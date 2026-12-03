@@ -43,5 +43,5 @@ def connect(account: Account):
         role=account.role,
         warehouse=account.warehouse,
         database=account.database,
-        session_parameters={"QUERY_TAG": "superheavy-conformance"},
+        session_parameters={"QUERY_TAG": "superheavy-conformance", "TIMEZONE": "UTC"},
     )
