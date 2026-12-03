@@ -13,36 +13,33 @@ pub enum Json {
     Object(BTreeMap<String, Json>),
 }
 
-/// The text of a JSON number, as the JSON grammar (RFC 8259 §6) defines it.
+/// A JSON number in plain decimal form: an optional `-`, integer digits without leading zeros,
+/// and optionally `.` with fraction digits that do not end in `0`, at most 38 digits in all,
+/// and never `-0`.
+///
+/// These are the numbers Snowflake parses as exact INTEGER or DECIMAL values and prints back
+/// unchanged. It rewrites other spellings (`12.50` as `12.5`, `-0` as `0`) and parses
+/// exponent forms as DOUBLE, printed with 16 significant digits, so a digest over those
+/// spellings could not be reproduced from Snowflake's copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonNumber(String);
 
 impl JsonNumber {
-    /// Returns `None` if `text` is not a JSON number.
+    /// Returns `None` unless `text` is in plain decimal form.
     pub fn new(text: &str) -> Option<Self> {
-        let rest = text.strip_prefix('-').unwrap_or(text);
-        let int_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let (int, rest) = rest.split_at(int_len);
-        if int.is_empty() || (int.len() > 1 && int.starts_with('0')) {
-            return None;
-        }
-        let rest = match rest.strip_prefix('.') {
-            Some(frac) => {
-                let frac_len = frac.bytes().take_while(u8::is_ascii_digit).count();
-                if frac_len == 0 {
-                    return None;
-                }
-                &frac[frac_len..]
-            }
-            None => rest,
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        let (int, frac) = match unsigned.split_once('.') {
+            Some((int, frac)) if !frac.is_empty() && !frac.ends_with('0') => (int, frac),
+            Some(_) => return None,
+            None => (unsigned, ""),
         };
-        let valid = match rest.strip_prefix(['e', 'E']) {
-            Some(exp) => {
-                let exp = exp.strip_prefix(['+', '-']).unwrap_or(exp);
-                !exp.is_empty() && exp.bytes().all(|b| b.is_ascii_digit())
-            }
-            None => rest.is_empty(),
-        };
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let valid = !int.is_empty()
+            && digits(int)
+            && digits(frac)
+            && (int == "0" || !int.starts_with('0'))
+            && int.len() + frac.len() <= 38
+            && !(text.starts_with('-') && int == "0" && frac.is_empty());
         valid.then(|| Self(text.to_string()))
     }
 
@@ -51,20 +48,35 @@ impl JsonNumber {
     }
 }
 
-impl From<serde_json::Value> for Json {
-    fn from(v: serde_json::Value) -> Self {
-        match v {
+/// A number whose text is not in [`JsonNumber`]'s plain decimal form.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0} is not a plain decimal JSON number")]
+pub struct NotPlainDecimal(pub String);
+
+impl TryFrom<serde_json::Value> for Json {
+    type Error = NotPlainDecimal;
+
+    fn try_from(v: serde_json::Value) -> Result<Self, NotPlainDecimal> {
+        Ok(match v {
             serde_json::Value::Null => Self::Null,
             serde_json::Value::Bool(b) => Self::Bool(b),
-            serde_json::Value::Number(n) => Self::Number(JsonNumber(n.to_string())),
+            serde_json::Value::Number(n) => {
+                let text = n.to_string();
+                Self::Number(JsonNumber::new(&text).ok_or(NotPlainDecimal(text))?)
+            }
             serde_json::Value::String(s) => Self::String(s),
-            serde_json::Value::Array(items) => {
-                Self::Array(items.into_iter().map(Self::from).collect())
-            }
-            serde_json::Value::Object(map) => {
-                Self::Object(map.into_iter().map(|(k, v)| (k, Self::from(v))).collect())
-            }
-        }
+            serde_json::Value::Array(items) => Self::Array(
+                items
+                    .into_iter()
+                    .map(Self::try_from)
+                    .collect::<Result<_, _>>()?,
+            ),
+            serde_json::Value::Object(map) => Self::Object(
+                map.into_iter()
+                    .map(|(k, v)| Ok((k, Self::try_from(v)?)))
+                    .collect::<Result<_, NotPlainDecimal>>()?,
+            ),
+        })
     }
 }
 
@@ -142,20 +154,40 @@ mod tests {
     }
 
     #[test]
-    fn numbers_follow_the_json_grammar() {
+    fn numbers_are_plain_decimals_snowflake_prints_back_unchanged() {
         for ok in [
             "0",
-            "-0",
+            "-1",
             "12.5",
-            "12.50",
-            "1.25e1",
-            "1E+2",
+            "-0.5",
+            "0.0001",
+            "9007199254740993",
             "-1.00000000000000001",
+            "12345678901234567890123456789012345678",
+            "0.1234567890123456789012345678901234567",
         ] {
             assert!(JsonNumber::new(ok).is_some(), "{ok}");
         }
         for bad in [
-            "", "-", "01", "1.", ".5", "+1", "1e", "1e+", "NaN", "inf", "0x10", "1 ",
+            "",
+            "-",
+            "-0",
+            "01",
+            "1.",
+            ".5",
+            "+1",
+            "12.50",
+            "1.0",
+            "0.0",
+            "1.25e1",
+            "1E+2",
+            "1e-7",
+            "NaN",
+            "inf",
+            "0x10",
+            "1 ",
+            "123456789012345678901234567890123456789",
+            "1.23456789012345678901234567890123456789",
         ] {
             assert!(JsonNumber::new(bad).is_none(), "{bad}");
         }
@@ -175,6 +207,5 @@ mod tests {
             doc.to_string(),
             r#"{"a":[null,"é\"\\\n\u0001"],"m":{},"z":1.00000000000000001}"#
         );
-        assert_ne!(num("12.5").to_string(), num("1.25e1").to_string());
     }
 }

@@ -10,7 +10,7 @@ const USAGE: &str = "usage: superheavy-testdata <command>
   snowflake  load every generated table into Snowflake and check its digest there
 
 snowflake reads SNOWFLAKE_ACCOUNT (organization-account identifier), SNOWFLAKE_USER,
-SNOWFLAKE_PRIVATE_KEY_PATH (unencrypted PKCS#8 PEM), SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE,
+SNOWFLAKE_PRIVATE_KEY_PATH (unencrypted PKCS#8 PEM, mode 600), SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE,
 SNOWFLAKE_DATABASE and optionally SNOWFLAKE_SCHEMA (default TESTDATA). It replaces the
 generated tables in that schema and suspends the warehouse when it finishes.";
 

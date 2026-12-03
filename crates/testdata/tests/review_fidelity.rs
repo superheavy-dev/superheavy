@@ -45,10 +45,10 @@ fn digest_detects_exact_variant_decimal_changes() {
 }
 
 #[test]
-fn digest_distinguishes_variant_decimal_from_double() {
-    let digest_of = |text| digest(&variant_table(number(text)));
-    assert_ne!(digest_of("12.5"), digest_of("1.25e1"));
-    assert_ne!(digest_of("12.5"), digest_of("12.50"));
+fn json_numbers_snowflake_would_rewrite_cannot_be_built() {
+    for text in ["1.25e1", "12.50", "-0", "1.0"] {
+        assert_eq!(JsonNumber::new(text), None, "{text}");
+    }
 }
 
 #[test]

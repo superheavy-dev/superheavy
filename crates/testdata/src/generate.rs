@@ -1,6 +1,8 @@
 use serde_json::{Value as Json, json};
 
-use crate::{Column, ColumnType, Date, DateTime, Table, Time, Value};
+use crate::{
+    Column, ColumnType, Date, DateTime, Json as JsonValue, JsonNumber, Table, Time, Value,
+};
 
 /// The seed the committed expected digests were generated with.
 pub const SEED: u64 = 1;
@@ -192,12 +194,26 @@ fn semi_structured() -> Table {
         Some(json!(9_007_199_254_740_993_i64)),
         Some(json!(i64::MIN)),
         Some(json!(12.5)),
+        Some(json!(-0.0001)),
         Some(deep),
     ];
+    let exact = [
+        "99999999999999999999999999999999999999",
+        "0.1000000000000000000001",
+    ]
+    .map(|text| {
+        Some(JsonValue::Number(
+            JsonNumber::new(text).expect("plain decimal"),
+        ))
+    });
     let rows = docs
         .into_iter()
+        .map(|doc| {
+            doc.map(|d| JsonValue::try_from(d).expect("generated JSON numbers are plain decimals"))
+        })
+        .chain(exact)
         .enumerate()
-        .map(|(i, doc)| vec![id(i), doc.map_or(Value::Null, json_value)])
+        .map(|(i, doc)| vec![id(i), doc.map_or(Value::Null, Value::Json)])
         .collect();
     Table {
         name: "SEMI_STRUCTURED".into(),
@@ -514,7 +530,10 @@ fn id(n: usize) -> Value {
 }
 
 fn json_value(v: Json) -> Value {
-    Value::Json(v.into())
+    Value::Json(
+        v.try_into()
+            .expect("generated JSON numbers are plain decimals"),
+    )
 }
 
 fn column(name: impl Into<String>, ty: ColumnType) -> Column {

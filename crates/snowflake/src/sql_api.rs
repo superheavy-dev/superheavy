@@ -15,6 +15,10 @@ const TOKEN_LIFETIME_SECS: u64 = 3_540;
 pub enum Error {
     #[error("private key: {0}")]
     Key(String),
+    #[error(
+        "account identifier {0:?} is not of the form <org>-<account> or <locator>[.<region>[.<cloud>]]"
+    )]
+    Account(String),
     #[error("signing the login token: {0}")]
     Token(#[from] jsonwebtoken::errors::Error),
     #[error("HTTP: {0}")]
@@ -36,6 +40,28 @@ pub struct KeyPair {
 }
 
 impl KeyPair {
+    /// Reads an unencrypted PKCS#8 PEM private key from a file that only its owner can read.
+    pub fn from_pkcs8_pem_file(path: &std::path::Path) -> Result<Self, Error> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .map_err(|e| Error::Key(format!("{}: {e}", path.display())))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(Error::Key(format!(
+                    "{} is readable by other users (mode {:o}); run chmod 600 on it",
+                    path.display(),
+                    mode & 0o777
+                )));
+            }
+        }
+        let pem = std::fs::read_to_string(path)
+            .map_err(|e| Error::Key(format!("{}: {e}", path.display())))?;
+        Self::from_pkcs8_pem(&pem)
+    }
+
     /// Reads an unencrypted PKCS#8 PEM private key.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
         let private = PrivateKey::from_pkcs8_pem(pem).map_err(|e| Error::Key(e.to_string()))?;
@@ -120,10 +146,7 @@ impl Client {
             http: reqwest::Client::builder()
                 .user_agent(concat!("superheavy/", env!("CARGO_PKG_VERSION")))
                 .build()?,
-            base_url: format!(
-                "https://{}.snowflakecomputing.com",
-                connection.account.to_ascii_lowercase()
-            ),
+            base_url: account_url(&connection.account)?,
             connection,
             key,
         })
@@ -181,7 +204,11 @@ impl Client {
             .result_set_meta_data
             .as_ref()
             .map_or(1, |m| m.partition_info.len().max(1));
-        let handle = response.statement_handle.clone().unwrap_or_default();
+        let handle = if partitions > 1 {
+            statement_handle(&response)?
+        } else {
+            String::new()
+        };
         let mut rows = std::mem::take(&mut response.data);
         for partition in 1..partitions {
             let page = self
@@ -242,5 +269,110 @@ impl Client {
             &claims,
             &self.key.encoding_key,
         )?)
+    }
+}
+
+fn account_url(account: &str) -> Result<String, Error> {
+    let valid = !account.is_empty()
+        && account.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    if !valid {
+        return Err(Error::Account(account.to_string()));
+    }
+    Ok(format!(
+        "https://{}.snowflakecomputing.com",
+        account.to_ascii_lowercase()
+    ))
+}
+
+fn statement_handle(response: &StatementResponse) -> Result<String, Error> {
+    match &response.statement_handle {
+        Some(handle)
+            if !handle.is_empty() && handle.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') =>
+        {
+            Ok(handle.clone())
+        }
+        other => Err(Error::Response {
+            status: 202,
+            body: format!("missing or malformed statement handle: {other:?}"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_account_identifiers_that_stay_on_snowflakecomputing_com() {
+        assert_eq!(
+            account_url("MyOrg-MyAccount").unwrap(),
+            "https://myorg-myaccount.snowflakecomputing.com"
+        );
+        assert_eq!(
+            account_url("xy12345.ap-northeast-2.aws").unwrap(),
+            "https://xy12345.ap-northeast-2.aws.snowflakecomputing.com"
+        );
+        for bad in [
+            "",
+            ".",
+            "a..b",
+            "evil.com/x",
+            "a@b",
+            "a:443",
+            "a b",
+            "a#",
+            "org-acct.",
+        ] {
+            assert!(
+                matches!(account_url(bad), Err(Error::Account(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_statement_handles_that_are_not_uuids() {
+        let response = |handle: Option<&str>| StatementResponse {
+            code: None,
+            message: None,
+            sql_state: None,
+            statement_handle: handle.map(str::to_string),
+            result_set_meta_data: None,
+            data: Vec::new(),
+        };
+        assert!(statement_handle(&response(Some("01b2c3d4-0000-1111-0000-abcdefabcdef"))).is_ok());
+        for bad in [None, Some(""), Some("../x"), Some("a?partition=1")] {
+            assert!(statement_handle(&response(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_key_file_other_users_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("superheavy-key-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.p8");
+        std::fs::write(&path, "not a key").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let open = KeyPair::from_pkcs8_pem_file(&path);
+        assert!(
+            matches!(&open, Err(Error::Key(m)) if m.contains("readable by other users")),
+            "{:?}",
+            open.err()
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let parse = KeyPair::from_pkcs8_pem_file(&path);
+        assert!(
+            matches!(&parse, Err(Error::Key(m)) if !m.contains("readable by other users")),
+            "{:?}",
+            parse.err()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

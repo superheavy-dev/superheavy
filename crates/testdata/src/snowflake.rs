@@ -174,7 +174,7 @@ mod tests {
                         unscaled: 0,
                         scale: 2,
                     },
-                    Value::Json(serde_json::json!({ "b": 1, "a": "x" }).into()),
+                    Value::Json(serde_json::json!({ "b": 1, "a": "x" }).try_into().unwrap()),
                 ],
             ],
         };
