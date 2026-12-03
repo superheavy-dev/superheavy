@@ -1,0 +1,43 @@
+[package]
+name = "superheavy-frontdoor"
+description = "Superheavy's front door: speaks the Snowflake driver protocol, forwards to Snowflake and tracks session state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "superheavy"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+ipnet = { version = "2", features = ["serde"] }
+jiff = "1"
+reqwest = { workspace = true, features = ["stream"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+superheavy-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "io-util", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+toml = "0.9"
+url = { version = "2", features = ["serde"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
