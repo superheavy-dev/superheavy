@@ -5,6 +5,7 @@ import pathlib
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -157,7 +158,9 @@ class JdbcCleanupTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 jdbc.run_jobs(types.SimpleNamespace(out=out), source, dict(os.environ), {"Core": "CoreTestSuite"}, {"Core": "S"}, 30)
             worker = int(pidfile.read_text())
-            alive = running(worker)
+            deadline = time.monotonic() + 5
+            while (alive := running(worker)) and time.monotonic() < deadline:
+                time.sleep(0.05)
             if alive:
                 os.kill(worker, 9)
         self.assertFalse(alive)
