@@ -48,6 +48,15 @@ its ordinary "some tests failed" status, or a selected test that never reports a
 test failure does not fail the run by itself; `--compare` fails it only when that test passes in the
 baseline.
 
+A front door whose certificate comes from a private test CA breaks a few upstream tests for reasons
+outside Superheavy: the CA publishes no CRL or OCSP responder, a test starts a child process that
+does not get the bundle, or a test assumes a `snowflakecomputing.com` host.
+`known-differences.json` lists them per suite, by test id, with the reason. They apply only to a
+front-door run with `--ca-file`, and only until a publicly trusted certificate replaces the test CA.
+`--compare` and `conformance/run compare` report such a regression under `known`, not
+`regressed`, so it does not fail the run. A listed test that no longer regresses, because it passes
+or is gone, is reported under `stale` so its entry can be removed.
+
 To record a new baseline, run a suite with `--endpoint direct` and copy its `summary.json` to
 `baseline/<suite>.json`.
 

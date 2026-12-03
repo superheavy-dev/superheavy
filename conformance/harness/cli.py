@@ -55,6 +55,7 @@ def run(args) -> int:
                 "suite": name,
                 "version": module.VERSION,
                 "endpoint": endpoint.label,
+                "ca_file": endpoint.ca_file is not None,
                 "started_at": started,
                 "finished_at": now(),
                 "tests": tests,
@@ -64,16 +65,24 @@ def run(args) -> int:
             print(f"{name} {module.VERSION} via {endpoint.label}: " + ", ".join(f"{v} {k}" for k, v in written["counts"].items()))
             if args.compare:
                 baseline_path = BASELINE_DIR / f"{name}.json"
-                diff = results.compare(json.loads(baseline_path.read_text()), written)
+                diff = results.compare(json.loads(baseline_path.read_text()), written, results.known_differences(written))
                 (out / "compare.json").write_text(json.dumps(diff, indent=2) + "\n")
-                print("  against the direct baseline: " + ", ".join(f"{len(v)} {k}" for k, v in diff.items()))
-                for test in diff["regressed"]:
-                    print(f"  regressed: {test}")
+                print_diff(diff)
                 regressions += len(diff["regressed"])
     finally:
         suspend(account)
     print(f"logs and summaries: {out_root}")
     return 1 if regressions else 0
+
+
+def print_diff(diff: dict) -> None:
+    print("  against the direct baseline: " + ", ".join(f"{len(v)} {k}" for k, v in diff.items()))
+    for test in diff["regressed"]:
+        print(f"  regressed: {test}")
+    for test, reason in diff["known"].items():
+        print(f"  known setup difference: {test} ({reason})")
+    for test, reason in diff["stale"].items():
+        print(f"  stale known difference, no longer regresses: {test} ({reason})")
 
 
 def suspend(account: accounts.Account) -> None:
@@ -104,7 +113,8 @@ def credits(args) -> int:
 
 
 def compare(args) -> int:
-    diff = results.compare(json.loads(pathlib.Path(args.baseline).read_text()), json.loads(pathlib.Path(args.run).read_text()))
+    run_summary = json.loads(pathlib.Path(args.run).read_text())
+    diff = results.compare(json.loads(pathlib.Path(args.baseline).read_text()), run_summary, results.known_differences(run_summary))
     print(json.dumps(diff, indent=2))
     return 1 if diff["regressed"] else 0
 

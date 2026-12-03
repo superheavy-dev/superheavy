@@ -1,0 +1,24 @@
+{
+  "python-connector": {
+    "tests.e2e.logging.test_troubleshooting.TestTroubleshootingMode::test_should_create_troubleshooting_log_file_when_async_connection_is_enabled_via_environment_variable": "the test starts a child Python process that does not receive the --ca-file bundle",
+    "tests.e2e.logging.test_troubleshooting.TestTroubleshootingMode::test_should_create_troubleshooting_log_file_when_enabled_via_environment_variable": "the test starts a child Python process that does not receive the --ca-file bundle",
+    "tests.e2e.tls.test_crl_enabled::test_should_connect_and_select_with_crl_enabled": "the private test CA publishes no CRL",
+    "tests.integ.config.test_default_connection_fallback.TestBareConnectDefaultProfile::test_honors_default_connection_name_in_config_toml": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare",
+    "tests.integ.config.test_default_connection_fallback.TestBareConnectDefaultProfile::test_honors_snowflake_default_connection_name_env": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare",
+    "tests.integ.config.test_default_connection_fallback.TestBareConnectDefaultProfile::test_loads_default_profile_when_no_args": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare",
+    "tests.integ.config.test_default_connection_fallback.TestConnectionsFilePathOverride::test_config_toml_default_connection_name_selects_profile_in_custom_file": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare",
+    "tests.integ.config.test_default_connection_fallback.TestConnectionsFilePathOverride::test_path_accepts_pathlib_path": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare",
+    "tests.integ.config.test_default_connection_fallback.TestConnectionsFilePathOverride::test_path_alone_loads_default_profile_from_that_file": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare",
+    "tests.integ.config.test_default_connection_fallback.TestConnectionsFilePathOverride::test_path_alone_prefers_custom_file_over_snowflake_home": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare",
+    "tests.integ.config.test_default_connection_fallback.TestNoDefaultProfileAvailable::test_connections_toml_without_default_section": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare",
+    "tests.integ.config.test_default_connection_fallback.TestNoDefaultProfileAvailable::test_no_connections_toml_at_all": "--ca-file reaches the connector through a wrapper around connect(), so these tests never call connect() bare"
+  },
+  "jdbc": {
+    "net.snowflake.client.internal.jdbc.ConnectionOcspDefaultLatestIT::ocspFailOpenFalseEnablesFailClosed": "the private test CA's certificate carries no OCSP responder URL",
+    "net.snowflake.client.internal.jdbc.SnowflakeChunkDownloaderLatestIT::testChunkDownloaderRetry": "the test bypasses its own proxy only for hosts under snowflakecomputing.com"
+  },
+  "gosnowflake": {
+    "gosnowflake::TestCrlE2E": "the private test CA publishes no CRL",
+    "gosnowflake::TestCrlE2E/Successful_flow": "the private test CA publishes no CRL"
+  }
+}

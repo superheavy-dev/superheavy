@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -95,7 +96,52 @@ class ResultsTest(unittest.TestCase):
     def test_compare_flags_only_baseline_passes_that_stop_passing(self):
         baseline = {"tests": {"a": "passed", "b": "failed", "c": "passed", "d": "skipped"}}
         run = {"tests": {"a": "failed", "b": "passed", "d": "skipped", "e": "passed"}}
-        self.assertEqual(results.compare(baseline, run), {"regressed": ["a", "c"], "fixed": ["b"], "new": ["e"], "missing": ["c"]})
+        self.assertEqual(results.compare(baseline, run), {"regressed": ["a", "c"], "known": {}, "stale": {}, "fixed": ["b"], "new": ["e"], "missing": ["c"]})
+
+    def test_known_differences_are_reported_apart_and_stale_ones_are_flagged(self):
+        baseline = {"tests": {"a": "passed", "b": "passed", "c": "passed"}}
+        run = {"tests": {"a": "failed", "b": "failed", "c": "passed"}}
+        known = {"b": "no CRL", "c": "no OCSP URL", "gone": "renamed upstream"}
+        diff = results.compare(baseline, run, known)
+        self.assertEqual(diff["regressed"], ["a"])
+        self.assertEqual(diff["known"], {"b": "no CRL"})
+        self.assertEqual(diff["stale"], {"c": "no OCSP URL", "gone": "renamed upstream"})
+
+    def test_known_differences_apply_only_through_a_front_door_with_a_ca_file(self):
+        entries = json.loads(results.KNOWN_DIFFERENCES.read_text())["jdbc"]
+        front_door = {"suite": "jdbc", "endpoint": "https://acct.localtest.me:8443", "ca_file": True}
+        self.assertEqual(results.known_differences(front_door), entries)
+        self.assertEqual(results.known_differences(dict(front_door, ca_file=False)), {})
+        self.assertEqual(results.known_differences(dict(front_door, endpoint="direct")), {})
+        self.assertEqual(results.known_differences({"suite": "jdbc", "endpoint": "https://acct.localtest.me:8443"}), {})
+
+    def test_every_known_difference_names_a_suite_and_a_reason(self):
+        from harness import cli
+
+        for suite, entries in json.loads(results.KNOWN_DIFFERENCES.read_text()).items():
+            self.assertIn(suite, cli.SUITES)
+            self.assertTrue(entries, suite)
+            for test, reason in entries.items():
+                self.assertTrue(reason.strip(), test)
+
+    def test_compare_passes_when_every_regression_is_known(self):
+        from harness import cli
+
+        test, reason = next(iter(json.loads(results.KNOWN_DIFFERENCES.read_text())["jdbc"].items()))
+        baseline = {"suite": "jdbc", "endpoint": "direct", "tests": {test: "passed", "other": "passed"}}
+        run = {"suite": "jdbc", "endpoint": "https://acct.localtest.me:8443", "ca_file": True, "tests": {test: "failed", "other": "passed"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name, summary in (("baseline", baseline), ("run", run)):
+                path = pathlib.Path(tmp) / f"{name}.json"
+                path.write_text(json.dumps(summary))
+                paths.append(str(path))
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(cli.compare(types.SimpleNamespace(baseline=paths[0], run=paths[1])), 0)
+            self.assertEqual(json.loads(printed.getvalue().split("\n}\n")[0] + "\n}")["known"], {test: reason})
+            pathlib.Path(paths[1]).write_text(json.dumps(dict(run, ca_file=False)))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.compare(types.SimpleNamespace(baseline=paths[0], run=paths[1])), 1)
 
 
 @unittest.skipUnless(shutil.which("go"), "needs the Go toolchain for test2json")
