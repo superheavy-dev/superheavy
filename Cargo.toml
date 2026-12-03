@@ -15,6 +15,12 @@ superheavy-core = { path = "crates/core" }
 arrow-array = "60.2.0"
 thiserror = "2.0.21"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
