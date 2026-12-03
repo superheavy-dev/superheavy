@@ -47,6 +47,21 @@ name the same `session_store` directory. The configuration options are documente
 The audit log has one JSON line per login, per refused client and per statement with its result.
 Statements are recorded by SHA-256, never by text.
 
+### Live checks against Snowflake
+
+These checks need a Snowflake account, so they run by hand, not in CI. Set `SNOWFLAKE_ACCOUNT`,
+`SNOWFLAKE_USER`, `SNOWFLAKE_PRIVATE_KEY_PATH`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE` and
+`SNOWFLAKE_DATABASE`, load the generated tables with `superheavy-testdata snowflake`, then run:
+
+```sh
+cargo build -p superheavy-frontdoor
+uv run crates/frontdoor/tests/live/session_map.py target/debug/superheavy
+uv run crates/frontdoor/tests/live/results.py 127.0.0.1 8085 http
+```
+
+`session_map.py` starts two front doors itself. `results.py` compares the Python connector's
+results directly and through a front door you have started on the given host and port.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
