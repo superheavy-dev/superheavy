@@ -74,6 +74,11 @@ def parse(spec: str, account: str, ca_file: str | None) -> Endpoint:
     return Endpoint("https", url.hostname, url.port or 443, ca_file, False)
 
 
+def node_trust_env(endpoint: Endpoint) -> dict[str, str]:
+    """Environment that makes a Node.js client trust the endpoint's CA bundle, or none for public trust."""
+    return {"NODE_EXTRA_CA_CERTS": endpoint.ca_file} if endpoint.ca_file else {}
+
+
 def java_trust_options(endpoint: Endpoint, store, keytool: str) -> list[str]:
     """JVM options that make a Java client trust the endpoint's CA bundle, or none for public trust."""
     if not endpoint.ca_file:

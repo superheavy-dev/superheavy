@@ -84,5 +84,27 @@
       "cause": "^crl_test\\.go:1127: \\[[^\\]]*\\] expected \"false\" to be equal to \"true\" but was not\\.",
       "reason": "the private test CA publishes no CRL"
     }
+  },
+  "python-connector-4": {
+    "test.integ.test_connection::test_mock_non_existing_server": {
+      "outcome": "failed",
+      "cause": "where False = all\\(<generator object test_mock_non_existing_server\\.",
+      "reason": "the private test CA's certificate carries no OCSP responder URL, so the connector never consults the OCSP cache the test checks"
+    },
+    "test.integ.test_connection::test_ocsp_cache_working": {
+      "outcome": "failed",
+      "cause": "assert \\((\\d+) \\+ 0\\) > \\1\\b",
+      "reason": "the private test CA's certificate carries no OCSP responder URL, so the connector never consults the OCSP cache the test checks"
+    },
+    "test.integ.test_crl::test_crl_validation_modes_parametrized[ENABLED-False-True]": {
+      "outcome": "failed",
+      "cause": "The certificate is revoked or could not be validated via CRL",
+      "reason": "the private test CA publishes no CRL"
+    },
+    "test.integ.test_large_result_set::test_multichunk_json_gzip_decompression_with_fix": {
+      "outcome": "failed",
+      "cause": "RetryRequest: Expecting value: line 1 column 1 \\(char 0\\)",
+      "reason": "the test strips gzip encoding from every response whose host is not under snowflakecomputing.com, including the front door's own"
+    }
   }
 }

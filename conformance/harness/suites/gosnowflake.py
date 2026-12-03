@@ -151,7 +151,7 @@ def build(source: pathlib.Path, bin_dir: pathlib.Path, go_cache: pathlib.Path, o
     bin_dir.mkdir(parents=True, exist_ok=True)
     go_cache.mkdir(parents=True, exist_ok=True)
     go = [
-        "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+        "docker", "run", "--rm", "--log-driver", "none", "--user", f"{os.getuid()}:{os.getgid()}",
         "-v", f"{source}:{SOURCE_MOUNT}:ro", "-v", f"{bin_dir}:{BIN_MOUNT}", "-v", f"{go_cache}:/go-cache",
         "-e", "HOME=/tmp", "-e", "GOCACHE=/go-cache/build", "-e", "GOMODCACHE=/go-cache/mod", "-e", "GOFLAGS=-buildvcs=false",
         "-w", SOURCE_MOUNT, IMAGE, "go",
@@ -199,7 +199,6 @@ def excluded(directory: pathlib.Path) -> set[str]:
     for path in directory.glob("*_test.go"):
         names.update(m.group(1) for m in TOP_LEVEL_TEST.finditer(path.read_text()) if any(pattern.search(m.group(2)) for pattern in (WIREMOCK, STRUCTURED_TYPES, OFFLINE_AUTHENTICATE)))
     return names
-
 
 
 def test_id(package: str, test: str) -> str:

@@ -22,7 +22,7 @@ dbt and Metabase read the generated tables in schema `TESTDATA`. Load them first
 `cargo run -p superheavy-testdata -- snowflake`.
 
 ```sh
-conformance/run suite python-connector jdbc gosnowflake dbt metabase              # direct to Snowflake
+conformance/run suite python-connector python-connector-4 jdbc gosnowflake nodejs dotnet odbc dbt metabase  # direct to Snowflake
 conformance/run suite jdbc --endpoint https://<account>.localtest.me:8443 --ca-file bundle.pem --compare   # through a front door
 conformance/run compare conformance/baseline/jdbc.json conformance-runs/<time>/jdbc/summary.json
 conformance/run credits --since 2026-12-03T13:00:00Z                                  # metered warehouse credits
@@ -78,6 +78,19 @@ Python 3.12 venv, points the tests at the endpoint's host, port and protocol, an
 120-second per-test timeout. Excluded: unit tests, tests that only talk to WireMock or a mocked
 driver core, and tests that create databases (`harness/suites/python_connector_plugin/` lists them).
 
+**python-connector-4** runs snowflake-connector-python 4.7.5's live tests, the last 4.x patch line
+that checks OCSP on every connection by default, from snowflakedb/snowflake-connector-python (tag
+`v4.7.5`, `test/integ`). It installs the published wheel with its development extras into a
+cached Python 3.12 venv, supplies the tests' `parameters.py` with the endpoint's host, port and
+protocol and key-pair authentication, and runs them with 8 pytest-xdist workers, the connector's
+integ marker filter (no SSO, pandas, Lambda or asyncio tests), the public-CI expectations, a
+300-second per-test timeout and no reruns, including for tests marked flaky. Each worker's schema
+is named after the run. Tests marked for one cloud run only on the account's cloud. Excluded: tests
+that only talk to WireMock or a local MITM proxy, and tests that create databases or users
+(`harness/suites/python_connector_4_plugin/` lists them). A run that exceeds 16 minutes, an xdist
+worker crash, or two results for one test id fail the run. `--ca-file` is passed to the connector
+as `REQUESTS_CA_BUNDLE`, which replaces its public roots.
+
 **jdbc** runs snowflake-jdbc 4.4.1's integration tests. It needs JDK 21 at
 `/opt/homebrew/opt/openjdk@21`. It builds the tagged release with the Maven wrapper, checks one
 connection, then runs the Arrow, Connection, Core, DatabaseMetaData, Diagnostic, Loader, Others,
@@ -100,6 +113,32 @@ functions, which wait forever unless an earlier test in the same process opened 
 shard that exits without finishing, or two tests that report the same id, fail the run. Password,
 MFA, OAuth, Okta, PAT and workload-identity tests skip themselves.
 
+**nodejs** runs snowflake-sdk 3.4.1's integration tests (`test/integration` at tag `v3.4.1`). It
+needs Node.js 22 at `/opt/homebrew/opt/node@22`. It installs the driver's development dependencies
+with npm as they resolved on the release day, lists the tests with mocha's dry run, checks one
+connection, then runs each test file in its own process and its own schema, six at a time, with the
+driver's 180-second per-test timeout and no retries. The driver's hang web server, which some HTTP
+client and OCSP tests expect on port 12345, runs beside them. `--ca-file` reaches the driver as
+`NODE_EXTRA_CA_CERTS`. Tests under a failed mocha hook count as errors. Excluded:
+`test/integration/wiremock` and other tests that only talk to a local WireMock server, one suite that
+creates databases, and two pairs of tests that share a title, so their results cannot be told apart
+(`harness/suites/nodejs.py` lists them). A runner exit that does not match its failure count, a
+test that never reports, or a result for a test that was not selected fails the run.
+
+**dotnet** needs Docker. It runs snowflake-connector-net 6.5.0's integration tests (tag `v6.5.0`,
+`Snowflake.Data.Tests.IntegrationTests`) for net10.0 in `mcr.microsoft.com/dotnet/sdk:10.0.404`,
+with the checkout and a NuGet cache mounted and the key mounted read-only. It checks one connection,
+then runs the command, data reader, binding, multi-statement, transaction, adapter, factory, vector,
+DECFLOAT, number-overflow and structured-type classes, plus SFConnectionIT, with xunit's default
+parallelism and the connector's own single retry; outcomes come from xunit's TRX report. Excluded,
+to keep a run to a few minutes of warehouse time: the connection-pool and async connection classes
+(they wait out session expiry and login timeouts), SFDbCommandITAsync and SFDbCommandITSlow
+(long `SYSTEM$WAIT` calls and a multi-billion-row insert), stage transfers, large results and LOBs,
+client configuration file tests, and CertificateRevocationIT, which the connector skips. The
+structured-type tests and two multi-statement tests fail on customer accounts because they set
+session parameters that only Snowflake's own accounts accept. `--ca-file` is installed into the
+container's trust store.
+
 **dbt** installs dbt-core 1.12.8 and dbt-snowflake 1.12.6 into a cached venv, writes a key-pair
 profile that takes host, port and protocol from the endpoint, and runs `dbt build` twice on the
 project in `dbt/`: a seed, a view, a table and an incremental merge model over the generated tables,
@@ -115,3 +154,18 @@ as the container sees it (`localhost` and loopback addresses become `host.docker
 `JAVA_TOOL_OPTIONS`; this needs `keytool` from JDK 21 at `/opt/homebrew/opt/openjdk@21`. After the
 first schema sync it checks that the three generated tables are found and that a native SQL row count, an MBQL count
 and a filtered, grouped MBQL question return Snowflake's counts.
+
+**odbc** needs Docker on an arm64 host. It downloads Snowflake's ODBC driver 4.4.0 for Linux
+aarch64 as a DEB from Snowflake's client repository, checks its pinned SHA-256, and builds an image
+from `python:3.13.18-slim-trixie` with unixODBC and pyodbc 5.5.0 (`harness/suites/odbc_probe/`).
+The build's first stage verifies the DEB's signature with GnuPG against Snowflake's ODBC 4.x signing
+key, which `odbc_probe/` carries and `odbc.SIGNING_KEY_FINGERPRINT` pins, and fails unless the
+signature is valid and made by that key; the driver files are extracted only from the verified
+package and its install scripts never run. Nothing is installed on the host; `docker image rm
+superheavy-conformance-odbc:4.4.0` and deleting `odbc/` in the cache remove everything.
+The key and any `--ca-file` bundle are mounted read-only, and the driver trusts the bundle through
+its `CUSTOM_ROOT_STORE_PATH` setting. Snowflake does not publish the driver's own tests, so the suite runs named checks over the generated tables:
+row counts, column metadata from `SQLColumns` and the result description for every type family,
+each TYPE_MATRIX, PRECISION_PAIRS and SEMI_STRUCTURED column's values and NULLs, parameter binding,
+a 200,000-row fetch in batches, DDL and DML in a throwaway schema, and commit and rollback. Expected
+values come from the Python connector reading the same rows, not from ODBC.

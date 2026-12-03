@@ -75,6 +75,32 @@ class EndpointTest(unittest.TestCase):
         })
         self.assertEqual(direct, [])
 
+    def test_docker_keeps_a_loopback_name_and_mounts_the_ca(self):
+        from harness.suites import odbc
+
+        e = endpoint.Endpoint("https", "frontdoor.test", 8443, "ca.pem", False)
+        with mock.patch.object(endpoint, "resolves_to_loopback", return_value=True):
+            options = endpoint.docker_args(e) + odbc.trust_mount(e)
+        self.assertEqual(options[:2], ["--add-host", "frontdoor.test:host-gateway"])
+        self.assertEqual(options[2:], ["-v", f"{pathlib.Path('ca.pem').resolve()}:{odbc.CA_IN_CONTAINER}:ro"])
+
+    def test_docker_leaves_a_public_name_alone(self):
+        from harness.suites import odbc
+
+        e = endpoint.Endpoint("https", "acct.snowflakecomputing.com", 443, None, True)
+        with mock.patch.object(endpoint, "resolves_to_loopback", return_value=False):
+            self.assertEqual(endpoint.docker_args(e) + odbc.trust_mount(e), [])
+
+    def test_odbc_reaches_loopback_addresses_and_localhost_through_the_docker_host(self):
+        from harness.suites import odbc
+
+        acct = account.Account("a-b", "U", "/k.p8", "R", "W", "D")
+        for host in ("127.0.0.1", "::1", "localhost"):
+            e = endpoint.Endpoint("https", host, 8443, None, False)
+            ctx = types.SimpleNamespace(account=acct, endpoint=e)
+            self.assertEqual(odbc.connection(ctx, "S")["SERVER"], "host.docker.internal", host)
+            self.assertEqual(endpoint.docker_args(e), ["--add-host", "host.docker.internal:host-gateway"], host)
+
 
 class ResultsTest(unittest.TestCase):
     def test_junit_outcomes_and_repeated_cases_keep_the_worst(self):
@@ -602,6 +628,385 @@ class JdbcCleanupTest(unittest.TestCase):
             if alive:
                 os.kill(worker, 9)
         self.assertFalse(alive)
+
+
+NODE_PATH = f"/opt/homebrew/opt/node@22/bin{os.pathsep}{os.environ.get('PATH', '')}"
+
+STUB_MOCHA = """
+const fs = require('fs');
+const spec = JSON.parse(process.env.STUB_SPEC);
+for (const event of spec.events) fs.appendFileSync(process.env.SUPERHEAVY_MOCHA_EVENTS, JSON.stringify(event) + '\\n');
+if (spec.pidfile) {
+  const child = require('child_process').spawn('sleep', ['300'], { stdio: 'ignore' });
+  fs.writeFileSync(spec.pidfile, String(child.pid));
+  child.unref();
+}
+process.exit(spec.code);
+"""
+
+
+def passed(*title_path):
+    return {"outcome": "passed", "hook": False, "file": "test/integration/testX.js", "titlePath": list(title_path)}
+
+
+@unittest.skipUnless(shutil.which("node", path=NODE_PATH), "needs Node.js")
+class NodejsRunTest(unittest.TestCase):
+    TESTS = {"testX.js::S > a": ["S", "a"], "testX.js::S > b": ["S", "b"]}
+
+    def run_stub(self, events, code, tests=TESTS, pidfile=None):
+        from harness.suites import nodejs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            mocha = tmp / "source" / nodejs.MOCHA
+            mocha.parent.mkdir(parents=True)
+            mocha.write_text(STUB_MOCHA)
+            out = tmp / "out"
+            out.mkdir()
+            env = dict(os.environ, PATH=NODE_PATH, STUB_SPEC=json.dumps({"events": events, "code": code, "pidfile": pidfile and str(pidfile)}))
+            return nodejs.run_files(types.SimpleNamespace(out=out), tmp / "source", env, {"testX.js": tests}, {"testX.js": "S"}, lambda text: text, 30, "tests")
+
+    def test_ordinary_failures_are_results(self):
+        failed = dict(passed("S", "b"), outcome="failed")
+        outcomes = self.run_stub([passed("S", "a"), failed, {"end": True, "failures": 1}], 1)
+        self.assertEqual(outcomes, {"testX.js::S > a": "passed", "testX.js::S > b": "failed"})
+
+    def test_a_runner_exit_that_does_not_match_its_failures_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_stub([passed("S", "a"), passed("S", "b"), {"end": True, "failures": 0}], 3)
+
+    def test_a_runner_that_never_ends_its_run_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_stub([passed("S", "a"), passed("S", "b")], 0)
+
+    def test_a_selected_test_that_never_reports_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_stub([passed("S", "a"), {"end": True, "failures": 0}], 0)
+
+    def test_a_result_for_a_test_that_was_not_selected_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_stub([passed("S", "a"), passed("S", "b"), passed("S", "c"), {"end": True, "failures": 0}], 0)
+
+    def test_tests_under_a_failed_hook_are_errors(self):
+        hook = {"outcome": "failed", "hook": True, "file": "test/integration/testX.js", "titlePath": ["S"]}
+        outcomes = self.run_stub([hook, {"end": True, "failures": 1}], 1)
+        self.assertEqual(outcomes, {"testX.js::S > a": "error", "testX.js::S > b": "error"})
+
+    def test_a_child_left_by_an_exited_runner_is_killed_before_returning(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            pidfile = pathlib.Path(scratch) / "child.pid"
+            with self.assertRaises(RuntimeError):
+                self.run_stub([{"end": True, "failures": 0}], 2, pidfile=pidfile)
+            child = int(pidfile.read_text())
+            deadline = time.monotonic() + 5
+            while (alive := running(child)) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if alive:
+                os.kill(child, 9)
+        self.assertFalse(alive)
+
+
+class NodejsSelectionTest(unittest.TestCase):
+    def test_two_tests_with_one_id_fail_the_run(self):
+        from harness.suites import nodejs
+
+        with mock.patch.dict(nodejs.EXCLUDED, clear=True):
+            with self.assertRaises(RuntimeError):
+                nodejs.select({"testX.js": [("testX.js::S > a", ["S", "a"]), ("testX.js::S > a", ["S", "a"])]})
+
+    def test_excluded_files_suites_and_tests_are_not_selected(self):
+        from harness.suites import nodejs
+
+        exclusions = {"testA.js": "x", "testB.js::S": "x", "testB.js::T > t": "x"}
+        listed = {
+            "testA.js": [("testA.js::a", ["a"])],
+            "testB.js": [("testB.js::S > s", ["S", "s"]), ("testB.js::SS > s", ["SS", "s"]), ("testB.js::T > t", ["T", "t"]), ("testB.js::T > tt", ["T", "tt"])],
+        }
+        with mock.patch.dict(nodejs.EXCLUDED, exclusions, clear=True):
+            self.assertEqual(nodejs.select(listed), {"testB.js": {"testB.js::SS > s": ["SS", "s"], "testB.js::T > tt": ["T", "tt"]}})
+            with self.assertRaises(RuntimeError):
+                nodejs.select({"testB.js": listed["testB.js"]})
+
+
+class RedactorTest(unittest.TestCase):
+    def test_pem_lines_der_encodings_and_login_tokens_are_removed(self):
+        der = os.urandom(1200)
+        body = base64.b64encode(der).decode()
+        lines = [body[i : i + 64] for i in range(0, len(body), 64)]
+        with tempfile.TemporaryDirectory() as tmp:
+            pem = pathlib.Path(tmp) / "key.p8"
+            pem.write_text("-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n")
+            redact = account.redactor(str(pem))
+        token = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJBLlUifQ.c2lnbmF0dXJl"
+        text = redact(f"key: {lines[3]}\nder: {base64.urlsafe_b64encode(der).decode()}\ntoken={token}&x=1")
+        self.assertNotIn(lines[3], text)
+        self.assertNotIn(base64.urlsafe_b64encode(der).decode()[:100], text)
+        self.assertNotIn(token, text)
+        self.assertIn("token=[key-pair token]&x=1", text)
+
+TRX_HEAD = '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><Results>'
+
+
+def trx(*cases) -> str:
+    results = "".join(f'<UnitTestResult testName="N.C.{name}" outcome="{outcome}" testId="{i}"/>' for i, (_, name, outcome) in enumerate(cases))
+    definitions = "".join(f'<UnitTest id="{i}"><TestMethod className="N.C" name="{method}"/></UnitTest>' for i, (method, _, _) in enumerate(cases))
+    return TRX_HEAD + results + "</Results><TestDefinitions>" + definitions + "</TestDefinitions></TestRun>"
+
+
+class DotnetRunnerTest(unittest.TestCase):
+    def execute(self, script, document, expected, timeout=30, redact=lambda text: text):
+        from harness.suites import dotnet
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "results.trx").write_text(document)
+            outcomes = dotnet.execute(tmp, "tests", ["sh", "-c", script], ["cat", str(tmp / "results.trx")], expected, redact, timeout)
+            return outcomes, (tmp / "tests.log").read_text() + (tmp / "tests.trx").read_text()
+
+    def test_failed_tests_are_results_and_theory_rows_keep_their_arguments(self):
+        document = trx(("A", "A(x: 1)", "Passed"), ("A", "A(x: 2)", "Failed"), ("B", "custom name", "NotExecuted"))
+        outcomes, _ = self.execute("exit 1", document, {"N.C.A", "N.C.B"})
+        self.assertEqual(outcomes, {"N.C::A(x: 1)": "passed", "N.C::A(x: 2)": "failed", "N.C::custom name": "skipped"})
+
+    def test_a_runner_exit_other_than_test_failures_fails_the_run(self):
+        for code in (2, 255):
+            with self.assertRaises(RuntimeError, msg=code):
+                self.execute(f"exit {code}", trx(("A", "A", "Passed")), {"N.C.A"})
+
+    def test_a_selected_test_that_never_reports_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.execute("exit 0", trx(("A", "A", "Passed")), {"N.C.A", "N.C.B"})
+
+    def test_two_results_with_one_id_fail_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.execute("exit 0", trx(("A", "A", "Passed"), ("A", "A", "Failed")), {"N.C.A"})
+
+    def test_a_runner_past_its_deadline_is_killed_and_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = pathlib.Path(tmp) / "worker.pid"
+            started = time.monotonic()
+            with self.assertRaises(RuntimeError):
+                self.execute(f"sleep 300 & echo $! > {pidfile}; wait", trx(("A", "A", "Passed")), {"N.C.A"}, timeout=1)
+            self.assertLess(time.monotonic() - started, 30)
+            worker = int(pidfile.read_text())
+            deadline = time.monotonic() + 5
+            while (alive := running(worker)) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if alive:
+                os.kill(worker, 9)
+        self.assertFalse(alive)
+
+    def test_the_private_key_is_redacted_from_the_log_and_the_results(self):
+        der = os.urandom(1200)
+        body = base64.b64encode(der).decode()
+        lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+        with tempfile.TemporaryDirectory() as tmp:
+            pem = pathlib.Path(tmp) / "key.p8"
+            pem.write_text("-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n")
+            redact = account.redactor(str(pem))
+        document = trx(("A", "A", "Passed")).replace("</Results>", f"<Output>{lines[3]}</Output></Results>")
+        _, written = self.execute(f"echo {body}; echo {lines[5]}; exit 0", document, {"N.C.A"}, redact=redact)
+        for secret in (body[:200], lines[3], lines[5]):
+            self.assertNotIn(secret, written)
+        self.assertIn("[private key]", written)
+
+class OdbcProbeTest(unittest.TestCase):
+    def execute(self, script, ids=("a", "b"), timeout=30, key_text=None):
+        from harness.suites import odbc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            key = tmp / "key.p8"
+            key.write_text(key_text or "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n")
+            runner = tmp / "runner.sh"
+            runner.write_text("#!/bin/sh\ncd \"$1\"\n" + script)
+            runner.chmod(0o755)
+            log = tmp / "probe.log"
+            try:
+                return odbc.execute([str(runner), str(tmp)], tmp, list(ids), timeout, account.redactor(str(key)), log)
+            finally:
+                self.log = log.read_text() if log.exists() else ""
+
+    def observed(self, ids):
+        return "echo '" + json.dumps({"driver": {}, "results": {i: {"rows": []} for i in ids}}) + "' > observed.json\n"
+
+    def test_a_complete_run_returns_every_result(self):
+        self.assertEqual(set(self.execute(self.observed(["a", "b"]))["results"]), {"a", "b"})
+
+    def test_a_runner_that_exits_with_an_infrastructure_code_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.execute(self.observed(["a", "b"]) + "exit 2\n")
+
+    def test_a_runner_that_cannot_connect_fails_the_run(self):
+        with self.assertRaises(ConnectionError):
+            self.execute("echo 'connect failed: 08001' >&2\nexit 3\n")
+
+    def test_a_selected_test_that_never_reports_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.execute(self.observed(["a"]))
+
+    def test_a_result_reported_twice_fails_the_run(self):
+        script = "echo '{\"driver\": {}, \"results\": {\"a\": {}, \"a\": {}, \"b\": {}}}' > observed.json\n"
+        with self.assertRaises(RuntimeError):
+            self.execute(script)
+
+    def test_two_checks_with_one_id_fail_before_running(self):
+        with self.assertRaises(RuntimeError):
+            self.execute(self.observed(["a"]), ids=("a", "a"))
+
+    def test_a_hung_runner_and_its_children_are_killed_at_the_deadline(self):
+        with tempfile.TemporaryDirectory() as keep:
+            pidfile = pathlib.Path(keep) / "child.pid"
+            started = time.monotonic()
+            with self.assertRaises(RuntimeError):
+                self.execute(f"sleep 60 &\necho $! > {pidfile}\nwait\n", timeout=1)
+            child = int(pidfile.read_text())
+        self.assertLess(time.monotonic() - started, 30)
+        deadline = time.monotonic() + 5
+        while (alive := running(child)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if alive:
+            os.kill(child, 9)
+        self.assertFalse(alive)
+
+    def test_the_private_key_never_reaches_the_log(self):
+        body = base64.b64encode(os.urandom(600)).decode()
+        lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+        key = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+        self.execute(f"echo 'key {body}'\necho '{lines[3]}'\n" + self.observed(["a", "b"]), key_text=key)
+        self.assertNotIn(lines[3], self.log)
+        self.assertNotIn(body[:100], self.log)
+        self.assertIn("[private key]", self.log)
+
+    def test_the_image_build_verifies_the_package_with_the_pinned_signing_key(self):
+        from harness.suites import odbc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            package = pathlib.Path(tmp) / "snowflake-odbc.deb"
+            package.write_bytes(b"deb")
+            with mock.patch.object(odbc.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as build:
+                odbc.build_image(package, pathlib.Path(tmp) / "build.log")
+            copied = (pathlib.Path(tmp) / odbc.SIGNING_KEY.name).read_text()
+        command = build.call_args.args[0]
+        self.assertEqual(copied, odbc.SIGNING_KEY.read_text())
+        self.assertIn(f"SIGNING_KEY_FINGERPRINT={odbc.SIGNING_KEY_FINGERPRINT}", command)
+        self.assertIn(f"DRIVER_PACKAGE={package.name}", command)
+        dockerfile = (odbc.PROBE_DIR / "Dockerfile").read_text()
+        self.assertIn("VALIDSIG .* ${SIGNING_KEY_FINGERPRINT}", dockerfile)
+        self.assertIn("COPY --from=verify", dockerfile)
+        self.assertTrue(odbc.DRIVER_URL.endswith(".deb"))
+
+    def test_the_private_key_never_reaches_the_observations_and_the_raw_file_is_removed(self):
+        from harness.suites import odbc
+
+        body = base64.b64encode(os.urandom(600)).decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            key = tmp / "key.p8"
+            key.write_text(f"-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n")
+            observed = {"driver": {}, "results": {"a": {"error": f"bad key {body}"}, "b": {"rows": [[body]]}}}
+            runner = tmp / "runner.sh"
+            runner.write_text(f"#!/bin/sh\ncat > {tmp / 'observed.json'} <<'EOF'\n{json.dumps(observed)}\nEOF\n")
+            runner.chmod(0o755)
+            report = odbc.execute([str(runner)], tmp, ["a", "b"], 30, account.redactor(str(key)), tmp / "probe.log")
+            left = list(tmp.iterdir())
+        self.assertNotIn(body, json.dumps(report))
+        self.assertIn("[private key]", report["results"]["a"]["error"])
+        self.assertNotIn(tmp / "observed.json", left)
+
+
+class PythonConnector4RunnerTest(unittest.TestCase):
+    SELECTED = ("test/integ/test_a.py::test_one", "test/integ/test_a.py::TestK::test_two[x::y]")
+    PASSING_JUNIT = (
+        '<testsuites><testsuite><testcase classname="test.integ.test_a" name="test_one"/>'
+        '<testcase classname="test.integ.test_a.TestK" name="test_two[x::y]"><failure/></testcase></testsuite></testsuites>'
+    )
+
+    def run_stub(self, selected, junit, exit_code, extra="", report=True):
+        from harness.suites import python_connector_4
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            out, scratch = tmp / "out", tmp / "scratch"
+            out.mkdir()
+            scratch.mkdir()
+            stub = tmp / "pytest_stub.py"
+            listing = "".join(test + "\n" for test in selected)
+            stub.write_text(
+                "import os, sys\n"
+                "path = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--junitxml=')][0]\n"
+                f"open(os.environ['SUPERHEAVY_CONFORMANCE_SELECTED'], 'w').write({listing!r})\n"
+                f"{extra}\n"
+                + (f"open(path, 'w').write({junit!r})\n" if report else "")
+                + f"sys.exit({exit_code})\n"
+            )
+            return python_connector_4.execute([sys.executable, str(stub)], tmp, dict(os.environ), out, scratch, lambda text: text, 30)
+
+    def test_ordinary_failures_are_results(self):
+        outcomes = self.run_stub(self.SELECTED, self.PASSING_JUNIT, 1)
+        self.assertEqual(outcomes, {"test.integ.test_a::test_one": "passed", "test.integ.test_a.TestK::test_two[x::y]": "failed"})
+
+    def test_an_infrastructure_exit_code_fails_the_run(self):
+        for code in (2, 3, 4, 5):
+            with self.assertRaises(RuntimeError, msg=code):
+                self.run_stub(self.SELECTED, self.PASSING_JUNIT, code)
+
+    def test_a_selected_test_that_never_reports_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_stub((*self.SELECTED, "test/integ/test_b.py::test_three"), self.PASSING_JUNIT, 1)
+
+    def test_two_results_for_one_id_fail_the_run(self):
+        doubled = self.PASSING_JUNIT.replace("</testsuite>", '<testcase classname="test.integ.test_a" name="test_one"/></testsuite>')
+        with self.assertRaises(RuntimeError):
+            self.run_stub(self.SELECTED, doubled, 0)
+
+    def test_a_crashed_worker_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_stub(self.SELECTED, self.PASSING_JUNIT, 1, "print(\"worker 'gw3' crashed while running 'test/integ/test_a.py::test_one'\")")
+
+    def test_a_runner_killed_before_its_report_fails_the_run_without_hanging(self):
+        with self.assertRaises(RuntimeError):
+            self.run_stub(self.SELECTED, self.PASSING_JUNIT, 0, "os.kill(os.getpid(), 9)")
+
+    def test_a_runner_that_writes_no_report_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_stub(self.SELECTED, self.PASSING_JUNIT, 1, report=False)
+
+    def test_a_runner_past_the_deadline_is_killed_with_its_children(self):
+        from harness.suites import python_connector_4
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            out, scratch = tmp / "out", tmp / "scratch"
+            out.mkdir()
+            scratch.mkdir()
+            pidfile = tmp / "child.pid"
+            stub = tmp / "stub.sh"
+            stub.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nwait\n")
+            stub.chmod(0o755)
+            with self.assertRaises(RuntimeError):
+                python_connector_4.execute([str(stub)], tmp, dict(os.environ), out, scratch, lambda text: text, 2)
+            child = int(pidfile.read_text())
+            deadline = time.monotonic() + 5
+            while (alive := running(child)) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if alive:
+                os.kill(child, 9)
+        self.assertFalse(alive)
+
+    def test_the_private_key_and_tokens_are_redacted(self):
+        der = os.urandom(1200)
+        body = base64.b64encode(der).decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            pem = pathlib.Path(tmp) / "key.p8"
+            lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+            pem.write_text("-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n")
+            redact = account.redactor(str(pem))
+        text = redact(f"a {body} b {lines[3]} c {base64.urlsafe_b64encode(der).decode()} d eyJhbGciOi.eyJpc3Mi.c2ln-_x e")
+        self.assertNotIn(lines[3], text)
+        self.assertNotIn("eyJhbGciOi", text)
+        self.assertTrue(text.startswith("a [private key] b [private key] c [private key] d [key-pair token] e"))
+
 
 
 def running(pid: int) -> bool:
