@@ -51,9 +51,11 @@ never by text. Nothing is forwarded when its record cannot be written.
 
 Request bodies of up to 256 MiB are accepted, enough for a statement that binds a value of
 Snowflake's 128 MB maximum. The front door holds at most 1 GiB of request bodies, counted as they
-arrive, and uses at most 1 GiB to decode the statements it reads. A request that does not fit is
-refused with HTTP 503, which the drivers retry. A body that stops arriving for 30 seconds, or
-takes longer than 10 minutes, is refused with HTTP 408.
+arrive, and at most a quarter of that for any one client. It uses at most 1 GiB to decode the
+statements it reads. A request that does not fit is refused with HTTP 503, which the drivers
+retry. A body is refused with HTTP 408 when it stops arriving for 30 seconds, averages less than
+256 KiB/s after its first 30 seconds, or takes longer than 10 minutes. A request Snowflake does
+not start answering within 10 minutes is answered with HTTP 504 and recorded as unknown.
 
 ### Live checks against Snowflake
 
@@ -69,8 +71,8 @@ uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy /tmp/f
 ```
 
 `crates/frontdoor/tests/budget.py` needs no account: it runs a front door against a local
-stand-in and checks that clients holding their bodies back delay no one and that memory stays
-within the budgets above.
+stand-in and checks that a client holding its bodies back delays no other client and that memory
+stays within the budgets above.
 
 `session_map.py` starts two front doors itself. `results.py` compares the Python connector's
 results directly and through a front door you have started on the given host and port.

@@ -98,6 +98,11 @@ pub struct Session {
     /// Statements Snowflake accepted but has not finished, by query id.
     pub pending: BTreeMap<String, Kind>,
     pub tokens: BTreeSet<TokenHash>,
+    /// Counts each time a REST API request that can change the session is sent or answered, so
+    /// it is odd while one is in flight. An answer to a statement sent at another count, or
+    /// while one is in flight, may not reflect that change.
+    #[serde(default)]
+    pub rest_changes: u64,
 }
 
 impl Session {
@@ -116,6 +121,7 @@ impl Session {
             pins: BTreeSet::new(),
             pending: BTreeMap::new(),
             tokens: BTreeSet::new(),
+            rest_changes: 0,
         }
     }
 
@@ -134,6 +140,7 @@ impl Session {
             pins: BTreeSet::from([Pin::StateLost]),
             pending: BTreeMap::new(),
             tokens: BTreeSet::from([token]),
+            rest_changes: 0,
         }
     }
 
@@ -203,11 +210,25 @@ impl Session {
     pub fn rest_api(&mut self, read_only: bool) {
         self.pins.insert(Pin::RestApi);
         if !read_only {
-            self.transaction = Transaction::Unknown;
-            self.names_unknown = true;
-            self.role_unknown = true;
-            self.secondary_roles_unknown = true;
+            self.rest_changes += 1;
+            self.forget();
         }
+    }
+
+    /// Applied after an answer to a statement sent when `rest_changes` was `sent_at`. If a REST
+    /// API request that can change the session is in flight, or was sent or answered since, the
+    /// answer may describe the session before that change, so nothing it reported is trusted.
+    pub fn answered_since(&mut self, sent_at: u64) {
+        if self.rest_changes != sent_at || self.rest_changes % 2 == 1 {
+            self.forget();
+        }
+    }
+
+    fn forget(&mut self) {
+        self.transaction = Transaction::Unknown;
+        self.names_unknown = true;
+        self.role_unknown = true;
+        self.secondary_roles_unknown = true;
     }
 
     /// Records that a statement may have run but Snowflake's answer was lost or unreadable, so

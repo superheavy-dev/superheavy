@@ -54,6 +54,22 @@ const DECODING_FACTOR: usize = 3;
 /// How long a request may take to send its whole body.
 const BODY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// How long Snowflake may take to start answering a request. Snowflake answers a statement that
+/// is still running with a handle the driver polls, so only a stalled connection waits this
+/// long; it holds the request body until then.
+const UPSTREAM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The most request body bytes one client may hold at once, so that no single client can spend
+/// the whole budget.
+const CLIENT_BUFFERED_BYTES: usize = BUFFERED_BYTES / 4;
+
+/// Request bodies are charged in steps of this many bytes.
+const CHARGE_CHUNK: usize = 64 << 10;
+
+/// The slowest average rate, in bytes per second, at which a request body may arrive after its
+/// first 30 seconds.
+const MIN_BODY_RATE: usize = 256 << 10;
+
 /// How long a request may go without sending any of its body.
 const BODY_IDLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -97,7 +113,8 @@ struct Shared {
     http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     sessions: Sessions<SessionStore>,
     audit: AuditLog,
-    buffered: tokio::sync::Semaphore,
+    buffered: Arc<tokio::sync::Semaphore>,
+    clients: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
     decoding: tokio::sync::Semaphore,
 }
 
@@ -131,7 +148,8 @@ impl FrontDoor {
                 http: Client::builder(TokioExecutor::new()).build(connector),
                 sessions: Sessions::new(store),
                 audit: AuditLog::open(&config.audit_log, instance).map_err(Error::Audit)?,
-                buffered: tokio::sync::Semaphore::new(BUFFERED_BYTES),
+                buffered: Arc::new(tokio::sync::Semaphore::new(BUFFERED_BYTES)),
+                clients: Arc::default(),
                 decoding: tokio::sync::Semaphore::new(DECODING_BYTES),
             }),
         })
@@ -202,6 +220,7 @@ enum Sent {
         session: SessionId,
         kind: Kind,
         request_id: Option<String>,
+        rest_changes: u64,
     },
     SqlApi {
         request_id: Option<String>,
@@ -209,6 +228,7 @@ enum Sent {
     Poll {
         session: SessionId,
         query_id: String,
+        rest_changes: u64,
     },
     SqlApiPoll {
         handle: String,
@@ -234,20 +254,31 @@ enum Answer {
 }
 
 impl Shared {
-    /// Reads a request body of at most `limit` bytes. Its buffer is charged to the body budget
-    /// as it grows, so a request holds budget only for bytes it has sent; when the budget is
-    /// spent the request is refused instead of waiting for it.
+    /// Reads a request body of at most `limit` bytes. The body is charged to the shared budget
+    /// and to its client's share as it arrives, so a request holds budget only for bytes it has
+    /// sent. When either is spent the request is refused instead of waiting.
     async fn read_body(
         &self,
+        client: IpAddr,
         mut body: Incoming,
         limit: usize,
-    ) -> Result<(Option<tokio::sync::SemaphorePermit<'_>>, Bytes), Response<Body>> {
-        let deadline = tokio::time::Instant::now() + BODY_DEADLINE;
+        declared: bool,
+    ) -> Result<Bytes, Response<Body>> {
+        let start = tokio::time::Instant::now();
         let mut bytes = Vec::new();
-        let mut held = None;
+        let mut charge = Charge {
+            clients: self.clients.clone(),
+            client,
+            bytes: 0,
+            permit: None,
+        };
         loop {
             let idle = tokio::time::Instant::now() + BODY_IDLE_DEADLINE;
-            let frame = match tokio::time::timeout_at(deadline.min(idle), body.frame()).await {
+            let slowest = start
+                + BODY_IDLE_DEADLINE
+                + std::time::Duration::from_secs_f64(bytes.len() as f64 / MIN_BODY_RATE as f64);
+            let until = idle.min(slowest).min(start + BODY_DEADLINE);
+            let frame = match tokio::time::timeout_at(until, body.frame()).await {
                 Err(_) => {
                     return Err(refuse(
                         StatusCode::REQUEST_TIMEOUT,
@@ -256,29 +287,35 @@ impl Shared {
                     ));
                 }
                 Ok(None) => break,
-                Ok(Some(frame)) => frame.map_err(|_| unreadable())?,
+                Ok(Some(Err(_))) => return Err(unreadable()),
+                Ok(Some(Ok(frame))) => frame,
             };
             let Ok(data) = frame.into_data() else {
                 continue;
             };
             let needed = bytes.len() + data.len();
             if needed > limit {
+                drain(body);
                 return Err(unreadable());
             }
-            if needed > bytes.capacity() {
-                let capacity = needed.max(2 * bytes.capacity()).min(limit);
-                let permit = self
-                    .buffered
-                    .try_acquire_many(u32::try_from(capacity).expect("the body limit fits in u32"))
-                    .map_err(|_| busy())?;
-                let mut grown = Vec::with_capacity(capacity);
-                grown.extend_from_slice(&bytes);
-                bytes = grown;
-                held = Some(permit);
+            let charged = needed.div_ceil(CHARGE_CHUNK) * CHARGE_CHUNK;
+            if charged > charge.bytes
+                && charge
+                    .grow(&self.buffered, charged - charge.bytes)
+                    .is_none()
+            {
+                drain(body);
+                return Err(busy());
+            }
+            if declared && bytes.capacity() == 0 {
+                bytes.reserve_exact(limit);
             }
             bytes.extend_from_slice(&data);
         }
-        Ok((held, Bytes::from(bytes)))
+        Ok(Bytes::from_owner(Budgeted {
+            bytes,
+            _charge: charge,
+        }))
     }
 
     async fn handle(&self, peer: IpAddr, request: Request<Incoming>) -> Response<Body> {
@@ -321,7 +358,10 @@ impl Shared {
             drain(body);
             return unreadable();
         };
-        let (buffered, body) = match self.read_body(body, limit).await {
+        let body = match self
+            .read_body(client, body, limit, declared.is_some())
+            .await
+        {
             Ok(read) => read,
             Err(response) => return response,
         };
@@ -352,23 +392,34 @@ impl Shared {
         *upstream.uri_mut() = self.edge.upstream(path_and_query);
         *upstream.headers_mut() = parts.headers;
         strip_hop_by_hop(upstream.headers_mut());
-        let response = self.http.request(upstream).await;
-        drop(buffered);
-        let response = match response {
-            Ok(response) => response,
-            Err(e) => {
-                let lost = refuse(
-                    StatusCode::BAD_GATEWAY,
-                    "390502",
-                    &format!("Superheavy could not reach Snowflake: {e}"),
-                );
-                return self
-                    .settle(sent, client, Answer::Lost)
-                    .await
-                    .err()
-                    .unwrap_or(lost);
-            }
-        };
+        let response =
+            match tokio::time::timeout(UPSTREAM_DEADLINE, self.http.request(upstream)).await {
+                Ok(Ok(response)) => response,
+                Err(_) => {
+                    let lost = refuse(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "390504",
+                        "Superheavy: Snowflake did not answer in time.",
+                    );
+                    return self
+                        .settle(sent, client, Answer::Lost)
+                        .await
+                        .err()
+                        .unwrap_or(lost);
+                }
+                Ok(Err(e)) => {
+                    let lost = refuse(
+                        StatusCode::BAD_GATEWAY,
+                        "390502",
+                        &format!("Superheavy could not reach Snowflake: {e}"),
+                    );
+                    return self
+                        .settle(sent, client, Answer::Lost)
+                        .await
+                        .err()
+                        .unwrap_or(lost);
+                }
+            };
 
         let (mut head, body) = response.into_parts();
         strip_hop_by_hop(&mut head.headers);
@@ -516,6 +567,7 @@ impl Shared {
                 );
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
                 Sent::Statement {
+                    rest_changes: session.rest_changes,
                     session: session.id,
                     kind: effect,
                     request_id,
@@ -568,9 +620,14 @@ impl Shared {
                 handle: handle.clone(),
             },
             (Endpoint::Poll { query_id }, Some(token)) => {
-                match self.sessions.find(&token).await.map_err(store_error)? {
+                let session = match self.sessions.find(&token).await.map_err(store_error)? {
+                    Some(id) => self.sessions.get(&id).await.map_err(store_error)?,
+                    None => None,
+                };
+                match session {
                     Some(session) => Sent::Poll {
-                        session,
+                        rest_changes: session.rest_changes,
+                        session: session.id,
                         query_id: query_id.clone(),
                     },
                     None => Sent::Plain,
@@ -656,6 +713,7 @@ impl Shared {
                 session,
                 kind,
                 request_id,
+                rest_changes,
             } => {
                 let response = json.and_then(protocol::query_response);
                 self.audit.write(&Event::Result {
@@ -668,9 +726,12 @@ impl Shared {
                     code: response.as_ref().and_then(|r| r.code.as_deref()),
                 })?;
                 self.sessions
-                    .update(&session, |s| match &response {
-                        Some(response) => s.answered(&kind, response),
-                        None => s.unanswered(),
+                    .update(&session, |s| {
+                        match &response {
+                            Some(response) => s.answered(&kind, response),
+                            None => s.unanswered(),
+                        }
+                        s.answered_since(rest_changes);
                     })
                     .await?;
                 if response.is_none() {
@@ -681,10 +742,6 @@ impl Shared {
                 let (handle, code) = protocol::sql_api_response(json.as_ref());
                 let outcome = match (sql_api_outcome(status, json.is_some()), &handle) {
                     (Outcome::Running, None) => Outcome::Rejected,
-                    (Outcome::Running, Some(handle)) => {
-                        self.sessions.sql_api_running(handle).await?;
-                        Outcome::Running
-                    }
                     (outcome, _) => outcome,
                 };
                 self.audit.write(&Event::Result {
@@ -694,31 +751,48 @@ impl Shared {
                     outcome,
                     code: code.as_deref(),
                 })?;
+                if let (Outcome::Running, Some(handle)) = (outcome, &handle) {
+                    self.sessions.sql_api_running(handle).await?;
+                }
             }
             Sent::SqlApiPoll { handle } => {
                 let outcome = sql_api_outcome(status, json.is_some());
-                if matches!(outcome, Outcome::Succeeded | Outcome::Failed)
-                    && self.sessions.sql_api_finished(&handle).await?
-                {
-                    let (_, code) = protocol::sql_api_response(json.as_ref());
-                    self.audit.write(&Event::Result {
-                        request_id: None,
-                        session: None,
-                        query_id: Some(&handle),
-                        outcome,
-                        code: code.as_deref(),
-                    })?;
+                if matches!(outcome, Outcome::Succeeded | Outcome::Failed) {
+                    let finished = self.sessions.sql_api_finished(&handle).await;
+                    if !matches!(finished, Ok(false)) {
+                        let (_, code) = protocol::sql_api_response(json.as_ref());
+                        self.audit.write(&Event::Result {
+                            request_id: None,
+                            session: None,
+                            query_id: Some(&handle),
+                            outcome,
+                            code: code.as_deref(),
+                        })?;
+                    }
+                    finished?;
                 }
             }
-            Sent::Poll { session, query_id } => {
+            Sent::Poll {
+                session,
+                query_id,
+                rest_changes,
+            } => {
                 let response = json
                     .and_then(protocol::query_response)
                     .ok_or(AfterError::Unreadable)?;
                 let mut finished = false;
-                self.sessions
-                    .update(&session, |s| finished = s.polled(&query_id, &response))
-                    .await?;
-                if finished {
+                let updated = self
+                    .sessions
+                    .update(&session, |s| {
+                        finished = s.polled(&query_id, &response);
+                        s.answered_since(rest_changes);
+                    })
+                    .await;
+                let terminal = matches!(
+                    response.outcome,
+                    session::Outcome::Succeeded | session::Outcome::Failed
+                );
+                if finished || (updated.is_err() && terminal) {
                     self.audit.write(&Event::Result {
                         request_id: None,
                         session: Some(&session),
@@ -727,17 +801,13 @@ impl Shared {
                         code: response.code.as_deref(),
                     })?;
                 }
+                updated?;
             }
             Sent::RestApi {
                 session,
                 request_id,
                 read_only,
             } => {
-                if let Some(session) = &session {
-                    self.sessions
-                        .update(session, |s| s.rest_api(read_only))
-                        .await?;
-                }
                 self.audit.write(&Event::Result {
                     request_id: request_id.as_deref(),
                     session: session.as_ref(),
@@ -748,11 +818,13 @@ impl Shared {
                         Some(_) => Outcome::Failed,
                         None => Outcome::Unknown,
                     },
-                    code: json
-                        .as_ref()
-                        .and_then(|j| j.get("code"))
-                        .and_then(Json::as_str),
+                    code: None,
                 })?;
+                if let Some(session) = &session {
+                    self.sessions
+                        .update(session, |s| s.rest_api(read_only))
+                        .await?;
+                }
             }
             Sent::Close { session } => {
                 if json.is_some_and(|j| j.get("success") == Some(&Json::Bool(true))) {
@@ -769,6 +841,59 @@ fn drain(mut body: Incoming) {
     tokio::spawn(tokio::time::timeout(DRAIN_DEADLINE, async move {
         while let Some(Ok(_)) = body.frame().await {}
     }));
+}
+
+/// A request body, which holds its share of the body budget until the last copy of it is gone.
+struct Budgeted {
+    bytes: Vec<u8>,
+    _charge: Charge,
+}
+
+/// The bytes one request body is charged, to the shared budget and to its client's share.
+struct Charge {
+    clients: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    client: IpAddr,
+    bytes: usize,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Charge {
+    fn grow(&mut self, budget: &Arc<tokio::sync::Semaphore>, more: usize) -> Option<()> {
+        let mut clients = self.clients.lock().expect("lock poisoned");
+        let held = clients.entry(self.client).or_default();
+        if *held + more > CLIENT_BUFFERED_BYTES {
+            return None;
+        }
+        let permit = budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(more).expect("the body limit fits in u32"))
+            .ok()?;
+        *held += more;
+        match &mut self.permit {
+            Some(held) => held.merge(permit),
+            None => self.permit = Some(permit),
+        }
+        self.bytes += more;
+        Some(())
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let mut clients = self.clients.lock().expect("lock poisoned");
+        if let Some(held) = clients.get_mut(&self.client) {
+            *held -= self.bytes;
+            if *held == 0 {
+                clients.remove(&self.client);
+            }
+        }
+    }
+}
+
+impl AsRef<[u8]> for Budgeted {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 fn busy() -> Response<Body> {

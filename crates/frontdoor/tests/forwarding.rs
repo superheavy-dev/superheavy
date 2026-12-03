@@ -70,6 +70,9 @@ impl Upstream {
                                 if headers.contains(&DROP) {
                                     return Err(std::io::Error::other("connection dropped"));
                                 }
+                                if headers.contains(&HANG) {
+                                    std::future::pending::<()>().await;
+                                }
                                 if headers.contains(&SLOW) {
                                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                                 }
@@ -1526,7 +1529,7 @@ async fn a_rest_api_change_leaves_the_session_unknown_after_statements_that_fini
         query("commit"),
     )
     .await;
-    assert_eq!(session(dir.path(), "7").unwrap()["transaction"], "closed");
+    assert_eq!(session(dir.path(), "7").unwrap()["transaction"], "unknown");
     assert_eq!(rest.await.unwrap(), 200);
     let state = session(dir.path(), "7").unwrap();
     assert_eq!(state["transaction"], "unknown");
@@ -1604,4 +1607,237 @@ async fn requests_that_send_only_their_headers_hold_back_no_one() {
     .await
     .expect("a statement is answered while other requests hold their bodies back");
     assert_eq!(answer["success"], true);
+}
+
+/// A reply header that makes the stand-in never answer.
+const HANG: (&str, &str) = ("x-test", "hang");
+
+#[tokio::test]
+async fn a_statement_answered_before_a_rest_api_change_cannot_make_the_session_known_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(
+        vec![SLOW, ("content-type", "application/json")],
+        serde_json::to_vec(&query_reply("q1", "PUBLIC"))
+            .unwrap()
+            .into(),
+    );
+    upstream.reply_raw(vec![], Bytes::from_static(br#"{"status":"ok"}"#));
+    let commit = {
+        let addr = door.addr;
+        tokio::spawn(async move {
+            client()
+                .post(format!(
+                    "http://{addr}/queries/v1/query-request?requestId=r1"
+                ))
+                .header("authorization", "Snowflake Token=\"t1\"")
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&query("commit")).unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    while upstream.received().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/api/v2/databases",
+        &[BEARER, JSON_TYPE],
+        br#"{"name":"DB2"}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(commit.await.unwrap(), 200);
+    let state = session(dir.path(), "7").unwrap();
+    assert_eq!(state["transaction"], "unknown");
+    assert_eq!(state["names_unknown"], true);
+}
+
+#[tokio::test]
+async fn a_rest_api_answer_is_audited_when_the_session_cannot_be_updated() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(vec![SLOW], Bytes::from_static(br#"{"status":"ok"}"#));
+    let rest = {
+        let addr = door.addr;
+        tokio::spawn(async move {
+            client()
+                .post(format!("http://{addr}/api/v2/databases"))
+                .header("authorization", "Snowflake Token=\"t1\"")
+                .header("content-type", "application/json")
+                .body(r#"{"name":"DB2"}"#)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    while upstream.received().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let sessions = dir.path().join("sessions/objects/front-door/sessions");
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let status = rest.await.unwrap();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status, 200);
+    let results: Vec<Json> = audit(&door)
+        .into_iter()
+        .filter(|r| r["event"] == "result" && r["session"] == "7")
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["outcome"], "succeeded");
+}
+
+#[tokio::test]
+async fn a_statement_snowflake_never_answers_is_given_up_and_left_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(vec![HANG], Bytes::new());
+    tokio::time::pause();
+    let body = serde_json::to_vec(&query("begin")).unwrap();
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/queries/v1/query-request?requestId=r1",
+        &[BEARER, JSON_TYPE],
+        &body,
+    )
+    .await;
+    assert_eq!(status, 504);
+    let result = audit(&door)
+        .into_iter()
+        .rfind(|r| r["event"] == "result")
+        .unwrap();
+    assert_eq!(result["outcome"], "unknown");
+    assert_eq!(session(dir.path(), "7").unwrap()["transaction"], "unknown");
+}
+
+#[tokio::test]
+async fn a_body_that_grows_past_the_limit_is_refused_without_a_reset() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let head = format!(
+        "POST /queries/v1/query-request HTTP/1.1\r\nhost: {}\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n",
+        door.addr
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let chunk = vec![b' '; 1 << 20];
+    for _ in 0..257 {
+        stream
+            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&chunk).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+    }
+    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 413"),
+        "{}",
+        String::from_utf8_lossy(&response[..response.len().min(64)])
+    );
+    assert!(upstream.received().is_empty());
+}
+
+/// Opens a request that sends a chunked body of `mib` MiB and never finishes it.
+async fn unfinished_body(door: &Door, client: &str, mib: usize) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let head = format!(
+        "POST /queries/v1/query-request HTTP/1.1\r\nhost: {}\r\nx-forwarded-for: {client}\r\ntransfer-encoding: chunked\r\n\r\n",
+        door.addr
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let chunk = vec![b' '; 1 << 20];
+    for _ in 0..mib {
+        stream
+            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&chunk).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+    }
+    stream
+}
+
+#[tokio::test]
+async fn one_client_cannot_hold_more_than_its_share_of_the_body_budget() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = door_with(
+        dir.path(),
+        "a",
+        upstream.start().await,
+        "127.0.0.1:0",
+        "allow = [\"10.0.0.0/8\"]\ntrusted_proxies = [\"127.0.0.0/8\"]",
+    )
+    .await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(unfinished_body(&door, "10.0.0.1", 60).await);
+    }
+    let mut over = unfinished_body(&door, "10.0.0.1", 60).await;
+    let mut response = [0; 12];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        over.read_exact(&mut response),
+    )
+    .await
+    .expect("the request over the client's share is answered")
+    .unwrap();
+    assert_eq!(&response[9..12], b"503");
+
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    let body = serde_json::to_vec(&query("select 1")).unwrap();
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/queries/v1/query-request?requestId=r1",
+        &[BEARER, JSON_TYPE, ("x-forwarded-for", "10.0.0.2")],
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn a_body_that_trickles_in_below_the_minimum_rate_is_refused() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let head = format!(
+        "POST /queries/v1/query-request HTTP/1.1\r\nhost: {}\r\ncontent-length: 1000\r\n\r\n",
+        door.addr
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::pause();
+    let mut response = [0; 12];
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        if let Ok(12) = stream.try_read(&mut response) {
+            break;
+        }
+        stream.write_all(b" ").await.unwrap();
+    }
+    assert_eq!(&response[9..12], b"408");
+    assert!(upstream.received().is_empty());
 }

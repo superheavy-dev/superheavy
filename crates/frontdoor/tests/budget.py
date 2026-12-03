@@ -5,6 +5,9 @@
 Runs the front door against a local stand-in for Snowflake, so it needs no account, and prints
 one JSON line per probe. Exits non-zero when a check fails.
 
+Requests that hold their bodies back come from one client, and the probes that must still be
+answered come from another.
+
 stall [holders]  Opens <holders> connections that send only the headers of a request declaring a
                  256 MiB body, then times an ordinary statement and a login from another client.
                  Every one must be answered within 5 seconds.
@@ -12,6 +15,9 @@ gzip K [MiB]     Sends K concurrent query requests whose gzip body decodes to a 
                  MiB. Each must be answered or refused with 503, and the front door's memory must
                  stay within its body and decoding budgets.
 plain MiB        Sends one uncompressed query request of MiB MiB, with the same memory check.
+fill             Opens chunked requests of falling sizes until the front door refuses them, keeps
+                 them alive one byte at a time, and checks that another client's statements and
+                 logins are answered for two minutes.
 """
 import gzip, http.client, json, os, pathlib, socket, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,7 +54,8 @@ threading.Thread(target=up.serve_forever, daemon=True).start()
 port = free_port()
 (work / "fd.toml").write_text(
     f'listen = "127.0.0.1:{port}"\nsnowflake = "http://127.0.0.1:{up.server_address[1]}"\n'
-    'audit_log = "audit.jsonl"\nsession_store = "sessions"\n[clients]\nallow = ["127.0.0.1/32"]\n')
+    'audit_log = "audit.jsonl"\nsession_store = "sessions"\n[clients]\nallow = ["10.0.0.0/8"]\n'
+    'trusted_proxies = ["127.0.0.0/8"]\n')
 proc = subprocess.Popen([binary, "front-door", str(work / "fd.toml")], stdout=subprocess.DEVNULL,
                         stderr=open(work / "front-door.stderr", "w"))
 for _ in range(100):
@@ -74,7 +81,7 @@ def request(path, body, headers=(), timeout=10):
     t = time.monotonic()
     try:
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        c.request("POST", path, body=body, headers={"Content-Type": "application/json", **dict(headers)})
+        c.request("POST", path, body=body, headers={"Content-Type": "application/json", "X-Forwarded-For": "10.0.0.2", **dict(headers)})
         r = c.getresponse(); r.read()
         return {"http": r.status, "seconds": round(time.monotonic() - t, 2)}
     except Exception as e:
@@ -95,7 +102,7 @@ def login(label, timeout=10):
 
 def holder(kind):
     s = socket.create_connection(("127.0.0.1", port))
-    head = "POST /queries/v1/query-request HTTP/1.1\r\nHost: x\r\n"
+    head = "POST /queries/v1/query-request HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.0.0.1\r\n"
     head += "Transfer-Encoding: chunked\r\n\r\n" if kind == "chunked" else f"Content-Length: {256 << 20}\r\n\r\n"
     s.sendall(head.encode())
     return s
@@ -148,6 +155,52 @@ try:
         r = request(f"/queries/v1/query-request?requestId={uuid.uuid4()}", body, [("Authorization", 'Snowflake Token="victim"')], 120)
         done.set(); time.sleep(0.1)
         show(r.get("http") == 200 and peak[0] <= BUDGETS_MIB, probe=f"plain-{mib}", **r, peak_rss_mib=round(peak[0]))
+    elif mode == "fill":
+        statement("before-fill")
+        held, sizes = [], []
+        def open_holder(size):
+            sk = socket.create_connection(("127.0.0.1", port))
+            sk.sendall(b"POST /queries/v1/query-request HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+            try:
+                sk.sendall(b"%x\r\n" % size + b"x" * size + b"\r\n")
+                time.sleep(0.05)
+                sk.sendall(b"1\r\nx\r\n")
+            except OSError:
+                return False
+            sk.settimeout(0.3)
+            try:
+                if sk.recv(64):
+                    sk.close(); return False
+            except socket.timeout:
+                pass
+            except OSError:
+                return False
+            held.append(sk); sizes.append(size); return True
+        size = 256 << 20
+        while size >= 16:
+            while open_holder(size):
+                pass
+            size //= 2
+        show(probe="filled", holders=len(held), sent_mib=round(sum(sizes) / (1 << 20), 1), rss_mib=rss_mib())
+        def keepalive():
+            for sk in held:
+                try:
+                    sk.sendall(b"1\r\nx\r\n")
+                except OSError:
+                    pass
+        keepalive()
+        start = time.monotonic(); last = start; probe = start - 10
+        while time.monotonic() - start < 120:
+            if time.monotonic() - last >= 8:
+                keepalive(); last = time.monotonic()
+            if time.monotonic() - probe >= 10:
+                statement(f"victim-at-{int(time.monotonic() - start)}s", timeout=5)
+                login(f"login-at-{int(time.monotonic() - start)}s", timeout=5)
+                probe = time.monotonic()
+            time.sleep(1)
+        for sk in held: sk.close()
+        time.sleep(0.5)
+        statement("after-holders-closed")
 finally:
     proc.terminate(); proc.wait(); up.shutdown()
 print(f"{len(failures)} failed checks: {failures}")
