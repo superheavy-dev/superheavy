@@ -1,0 +1,17 @@
+[package]
+name = "superheavy-core"
+description = "Source-agnostic core of Superheavy: mirror tables, watermarks and the interfaces to sources, storage, catalogs and engines."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+futures-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
