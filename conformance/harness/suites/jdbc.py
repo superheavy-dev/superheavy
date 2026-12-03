@@ -142,8 +142,10 @@ def run_jobs(ctx, source: pathlib.Path, env, jobs: dict[str, str], schemas: dict
         return outcomes
     finally:
         for tree, log, process in running.values():
-            if process.poll() is None:
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             process.wait()
             log.close()
             shutil.rmtree(tree, ignore_errors=True)

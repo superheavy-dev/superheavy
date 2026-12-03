@@ -66,18 +66,8 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(results.compare(baseline, run), {"regressed": ["a", "c"], "fixed": ["b"], "new": ["e"], "missing": ["c"]})
 
 
-class GoTestIdTest(unittest.TestCase):
-    def test_clock_values_in_subtest_names_do_not_change_the_id(self):
-        from harness.suites import gosnowflake
-
-        first = gosnowflake.test_id(gosnowflake.MODULE, "TestUnitIsInValidityRange/2026-12-01_05:58:42.228587_-0800_PST_m=-174434.662584874_2026-12-03_05:58:54.228587_-0800_PST_m=-1622.662584874")
-        second = gosnowflake.test_id(gosnowflake.MODULE, "TestUnitIsInValidityRange/2026-12-02_14:00:00.1_+0000_UTC_m=+5.3_2026-12-02_14:00:01_+0000_UTC")
-        self.assertEqual(first, second)
-        self.assertEqual(gosnowflake.test_id(gosnowflake.MODULE, "TestDecfloat/Binding_array/bulk=true,_idx=0"), "gosnowflake::TestDecfloat/Binding_array/bulk=true,_idx=0")
-
-
 @unittest.skipUnless(shutil.which("go"), "needs the Go toolchain for test2json")
-class GoRedactionTest(unittest.TestCase):
+class GoShardTest(unittest.TestCase):
     def test_a_long_key_line_is_redacted_before_test2json_splits_it(self):
         from harness.suites import gosnowflake
 
@@ -98,6 +88,72 @@ class GoRedactionTest(unittest.TestCase):
         self.assertEqual(outcomes, {"gosnowflake" + "example.com/pkg".removeprefix(gosnowflake.MODULE) + "::TestKey": "passed"})
         self.assertNotIn(secret[:200], written.replace("\n", ""))
         self.assertIn("<private key>", written)
+
+    def test_a_shard_that_crashes_after_passing_tests_is_not_a_result(self):
+        from harness.suites import gosnowflake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            binary = tmp / "crash.test"
+            binary.write_text("#!/bin/sh\necho '=== RUN   TestA'\necho '--- PASS: TestA (0.00s)'\necho '=== RUN   TestB'\necho 'panic: boom'\nexit 2\n")
+            binary.chmod(0o755)
+            with self.assertRaises(RuntimeError):
+                gosnowflake.execute(types.SimpleNamespace(out=tmp), "example.com/pkg", binary, tmp, ["TestA", "TestB"], dict(os.environ), "run", lambda text: text, "1m")
+
+    def run_fake_shard(self, script):
+        from harness.suites import gosnowflake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            binary = tmp / "fake.test"
+            binary.write_text("#!/bin/sh\n" + script)
+            binary.chmod(0o755)
+            return gosnowflake.execute(types.SimpleNamespace(out=tmp), gosnowflake.MODULE, binary, tmp, ["TestT"], dict(os.environ), "run", lambda text: text, "1m")
+
+    def test_subtests_that_differ_only_in_a_timestamp_keep_separate_ids(self):
+        outcomes = self.run_fake_shard(
+            "echo '=== RUN   TestT'\n"
+            "echo '=== RUN   TestT/2026-12-01_05:58:42.1_-0800_PST'\n"
+            "echo '=== RUN   TestT/2026-12-02_05:58:42.1_-0800_PST'\n"
+            "echo '--- PASS: TestT (0.00s)'\n"
+            "echo '    --- PASS: TestT/2026-12-01_05:58:42.1_-0800_PST (0.00s)'\n"
+            "echo '    --- PASS: TestT/2026-12-02_05:58:42.1_-0800_PST (0.00s)'\n"
+            "echo PASS\n"
+        )
+        self.assertEqual(len(outcomes), 3)
+
+    def test_two_tests_reporting_one_id_fail_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_fake_shard(
+                "echo '=== RUN   TestT'\necho '--- PASS: TestT (0.00s)'\n"
+                "echo '=== RUN   TestT'\necho '--- PASS: TestT (0.00s)'\necho PASS\n"
+            )
+
+
+class JdbcCleanupTest(unittest.TestCase):
+    def test_a_worker_left_by_an_exited_launcher_is_killed_before_returning(self):
+        from harness.suites import jdbc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            source = tmp / "source"
+            source.mkdir()
+            pidfile = tmp / "worker.pid"
+            (source / "mvnw").write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nexit 2\n")
+            (source / "mvnw").chmod(0o755)
+            out = tmp / "out"
+            out.mkdir()
+            with self.assertRaises(RuntimeError):
+                jdbc.run_jobs(types.SimpleNamespace(out=out), source, dict(os.environ), {"Core": "CoreTestSuite"}, {"Core": "S"}, 30)
+            worker = int(pidfile.read_text())
+            try:
+                os.kill(worker, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            if alive:
+                os.kill(worker, 9)
+        self.assertFalse(alive)
 
 
 if __name__ == "__main__":

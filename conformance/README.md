@@ -61,8 +61,9 @@ driver's public CI.
 The root package runs in parallel shards, each in its own schema; a test that never reports before
 the shard timeout is recorded as `error`. Excluded: tests that only talk to WireMock, tests that set
 structured-type parameters only Snowflake's own accounts accept (they fail or hang), tests that
-create databases, warehouses or users or switch to SYSADMIN, and one test that writes to the macOS
-keychain. Password, MFA, OAuth, Okta, PAT and workload-identity tests skip themselves. On macOS,
+create databases, warehouses or users or switch to SYSADMIN, one test that writes to the macOS
+keychain, and one offline unit test whose subtest names embed the current time. A shard that exits
+without finishing, or two tests that report the same id, fail the run. Password, MFA, OAuth, Okta, PAT and workload-identity tests skip themselves. On macOS,
 `--ca-file` is refused because Go there ignores `SSL_CERT_FILE`.
 
 **dbt** installs dbt-core 1.12.8 and dbt-snowflake 1.12.6 into a cached venv, writes a key-pair

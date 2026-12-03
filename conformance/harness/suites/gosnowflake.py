@@ -16,7 +16,6 @@ import subprocess
 import sys
 
 from harness import account as accounts
-from harness import results
 
 VERSION = "v2.4.0"
 REPOSITORY = "https://github.com/snowflakedb/gosnowflake"
@@ -34,12 +33,12 @@ EXCLUDED = {
     "TestPutLocalFile": "switches to SYSADMIN and creates a database and a warehouse",
     "TestSetAndGetCredential": "writes to the macOS login keychain, which waits on a password dialog",
     "TestUnitDownloadWithInvalidLocalPath": "switches to SYSADMIN",
+    "TestUnitIsInValidityRange": "an offline unit test whose subtest names embed the current time, so no two runs share test ids",
 }
 
 WIREMOCK = re.compile(r"(?<![\"\w])(?:wiremock|wiremockHTTPS)\.|\bnewWiremockMapping\(")
 STRUCTURED_TYPES = re.compile(r"\.(?:enableStructuredTypes\w*|forceNativeArrow)\(|\bforAllStructureTypeFormats\(")
 TOP_LEVEL_TEST = re.compile(r"^func (Test\w+)\(t \*testing\.T\) \{\n(.*?)^\}", re.S | re.M)
-CLOCK_IN_NAME = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2}(\.\d+)?_[-+]\d{4}_[A-Z]+(_m=[-+][\d.]+)?")
 ACTIONS = {"pass": "passed", "fail": "failed", "skip": "skipped"}
 
 
@@ -152,7 +151,7 @@ def redactor(private_key_path: str):
 
 
 def test_id(package: str, test: str) -> str:
-    return "gosnowflake" + package.removeprefix(MODULE) + "::" + CLOCK_IN_NAME.sub("<time>", test)
+    return "gosnowflake" + package.removeprefix(MODULE) + "::" + test
 
 
 def tail(path: pathlib.Path, lines: int = 15) -> str:
@@ -164,13 +163,16 @@ def execute(ctx, package, binary, directory, tests, env, name, redact, timeout) 
         str(binary), "-test.v=test2json", "-test.count=1", f"-test.timeout={timeout}",
         "-test.run", "^(" + "|".join(tests) + ")$",
     ]
-    raw = subprocess.run(command, cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    binary_run = subprocess.run(command, cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    raw = binary_run.stdout
     # test2json splits long output lines into 1 KiB events, so the key is removed before framing.
     framed = subprocess.run(
         ["go", "tool", "test2json", "-p", package], input=redact(raw.decode(errors="replace")).encode(),
         cwd=directory, env=env, stdout=subprocess.PIPE, check=True,
     ).stdout.decode()
     outcomes: dict[str, str] = {}
+    package_result = None
+    started: set[str] = set()
     with open(ctx.out / f"{name}.jsonl", "w") as events, open(ctx.out / f"{name}.log", "w") as log:
         for line in framed.splitlines(keepends=True):
             events.write(line)
@@ -181,11 +183,16 @@ def execute(ctx, package, binary, directory, tests, env, name, redact, timeout) 
                 continue
             if event.get("Action") == "output":
                 log.write(event.get("Output", ""))
+            elif event.get("Test") and event.get("Action") == "run":
+                if test_id(package, event["Test"]) in started:
+                    raise RuntimeError(f"{name}: two tests share the id {test_id(package, event['Test'])}")
+                started.add(test_id(package, event["Test"]))
             elif event.get("Test") and event.get("Action") in ACTIONS:
-                key = test_id(package, event["Test"])
-                outcomes[key] = results.worse(outcomes.get(key), ACTIONS[event["Action"]])
-    if not outcomes:
-        raise RuntimeError(f"no test ran in {name}; see {ctx.out / (name + '.log')}")
+                outcomes[test_id(package, event["Test"])] = ACTIONS[event["Action"]]
+            elif not event.get("Test") and event.get("Action") in ("pass", "fail"):
+                package_result = event["Action"]
+    if binary_run.returncode not in (0, 1) or package_result is None or not outcomes:
+        raise RuntimeError(f"{name} did not finish (exit {binary_run.returncode}); see {ctx.out / (name + '.log')}")
     for test in tests:
         outcomes.setdefault(test_id(package, test), "error")
     return outcomes

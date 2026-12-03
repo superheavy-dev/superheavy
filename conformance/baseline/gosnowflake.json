@@ -2841,8 +2841,6 @@
     "gosnowflake::TestUnitHandleMultiExec": "passed",
     "gosnowflake::TestUnitHandleMultiQuery": "passed",
     "gosnowflake::TestUnitInitOCSPCacheCorruptKey": "passed",
-    "gosnowflake::TestUnitIsInValidityRange": "passed",
-    "gosnowflake::TestUnitIsInValidityRange/<time>_<time>": "passed",
     "gosnowflake::TestUnitIsPrefixEqual": "passed",
     "gosnowflake::TestUnitIsPrefixEqual/both_explicit_same_port": "passed",
     "gosnowflake::TestUnitIsPrefixEqual/different_hostname": "passed",
@@ -3081,7 +3079,7 @@
     "gosnowflake::Test_snowflakeGcsClient_uploadFile": "passed"
   },
   "counts": {
-    "passed": 3003,
+    "passed": 3001,
     "failed": 21,
     "error": 0,
     "skipped": 50
