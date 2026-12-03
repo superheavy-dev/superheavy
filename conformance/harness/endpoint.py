@@ -5,6 +5,9 @@ clients reach the front door stay in this module.
 """
 
 import dataclasses
+import pathlib
+import subprocess
+import tempfile
 import urllib.parse
 
 
@@ -41,3 +44,25 @@ def parse(spec: str, account: str, ca_file: str | None) -> Endpoint:
         raise ValueError(f"endpoint must not carry a path or query: {spec!r}")
     port = url.port or (443 if url.scheme == "https" else 80)
     return Endpoint(url.scheme, url.hostname, port, ca_file, False)
+
+
+def java_trust_options(endpoint: Endpoint, store, keytool: str) -> list[str]:
+    """JVM options that make a Java client trust the endpoint's CA bundle, or none for public trust."""
+    if not endpoint.ca_file:
+        return []
+    store = pathlib.Path(store)
+    store.unlink(missing_ok=True)
+    bundle = pathlib.Path(endpoint.ca_file).read_text()
+    marker = "-----END CERTIFICATE-----"
+    certificates = [block + marker for block in bundle.split(marker) if "-----BEGIN CERTIFICATE-----" in block]
+    with tempfile.TemporaryDirectory() as scratch:
+        for index, certificate in enumerate(certificates):
+            pem = pathlib.Path(scratch) / f"{index}.pem"
+            pem.write_text(certificate.strip() + "\n")
+            subprocess.run(
+                [keytool, "-importcert", "-noprompt", "-alias", f"ca-{index}", "-file", str(pem),
+                 "-keystore", str(store), "-storetype", "PKCS12", "-storepass", "conformance"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+    return [f"-Djavax.net.ssl.trustStore={store}", "-Djavax.net.ssl.trustStoreType=PKCS12", "-Djavax.net.ssl.trustStorePassword=conformance"]
