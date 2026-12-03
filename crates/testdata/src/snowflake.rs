@@ -124,7 +124,7 @@ fn canonical_expression(ty: ColumnType, column: &str) -> String {
         ColumnType::Number { .. } | ColumnType::Float => format!("{column}::VARCHAR"),
         ColumnType::Varchar => column.to_string(),
         ColumnType::Binary => format!("HEX_ENCODE({column}, 0)"),
-        ColumnType::Boolean => format!("IFF({column}, 'true', 'false')"),
+        ColumnType::Boolean => format!("TO_VARCHAR({column})"),
         ColumnType::Date => format!("TO_VARCHAR({column}, 'YYYY-MM-DD')"),
         ColumnType::Time { .. } => format!("TO_VARCHAR({column}, 'HH24:MI:SS.FF9')"),
         ColumnType::TimestampNtz { .. } => format!("TO_VARCHAR({column}, {NTZ})"),
