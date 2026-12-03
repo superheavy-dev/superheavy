@@ -28,7 +28,8 @@ conformance/run compare conformance/baseline/jdbc.json conformance-runs/<time>/j
 conformance/run credits --since 2026-12-03T13:00:00Z                                  # metered warehouse credits
 ```
 
-`--endpoint` takes `direct` (the default) or the front door as `http(s)://host:port`.
+`--endpoint` takes `direct` (the default) or the front door as `https://host:port`; plain HTTP and
+credentials in the URL are refused.
 `--ca-file` is a PEM bundle for a front door whose certificate is not publicly trusted. Each suite
 writes its raw logs, `summary.json` and, with `--compare`, `compare.json` under `--out` (default
 `conformance-runs/<time>/`). `--compare` exits non-zero when a test that passes in the baseline does
