@@ -63,11 +63,9 @@ fn expected_json() -> String {
 
 async fn check_in_snowflake() -> Result<bool, Box<dyn std::error::Error>> {
     let env = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set"));
+    let key = KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH")?.as_ref())?;
     let schema = std::env::var("SNOWFLAKE_SCHEMA").unwrap_or_else(|_| "TESTDATA".into());
     let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
-    let key = KeyPair::from_pkcs8_pem(&std::fs::read_to_string(env(
-        "SNOWFLAKE_PRIVATE_KEY_PATH",
-    )?)?)?;
     let client = Client::new(
         Connection {
             account: env("SNOWFLAKE_ACCOUNT")?,

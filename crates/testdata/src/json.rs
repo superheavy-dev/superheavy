@@ -93,8 +93,8 @@ impl From<&str> for Json {
 }
 
 /// Writes compact JSON: no whitespace, keys in byte order, numbers as written, and strings with
-/// only `"`, `\\` and U+0000 to U+001F escaped (`\\b`, `\\f`, `\\n`, `\\r`, `\\t`, otherwise
-/// `\\u00xx` in lowercase hex).
+/// only `"`, `\\`, U+0000 to U+001F and U+007F escaped (`\\b`, `\\f`, `\\n`, `\\r`, `\\t`, otherwise
+/// `\\u00xx` in lowercase hex), the same bytes Snowflake's `TO_JSON` writes.
 impl fmt::Display for Json {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -138,7 +138,7 @@ fn write_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
             '\n' => f.write_str("\\n")?,
             '\r' => f.write_str("\\r")?,
             '\t' => f.write_str("\\t")?,
-            c if u32::from(c) < 0x20 => write!(f, "\\u{:04x}", u32::from(c))?,
+            c if u32::from(c) < 0x20 || c == '\u{7f}' => write!(f, "\\u{:04x}", u32::from(c))?,
             c => f.write_char(c)?,
         }
     }
@@ -206,6 +206,17 @@ mod tests {
         assert_eq!(
             doc.to_string(),
             r#"{"a":[null,"é\"\\\n\u0001"],"m":{},"z":1.00000000000000001}"#
+        );
+    }
+
+    #[test]
+    fn escapes_the_characters_snowflake_escapes() {
+        let key = "\u{7f}\u{0}\u{1f}\u{80}";
+        let value = "\u{7f}\u{9f}\u{a0}\u{ad}\u{2028}\u{feff}\u{fffd}\u{10ffff}/<>&'~";
+        let doc = Json::Object(BTreeMap::from([(key.to_string(), value.into())]));
+        assert_eq!(
+            doc.to_string(),
+            "{\"\\u007f\\u0000\\u001f\u{80}\":\"\\u007f\u{9f}\u{a0}\u{ad}\u{2028}\u{feff}\u{fffd}\u{10ffff}/<>&'~\"}"
         );
     }
 }

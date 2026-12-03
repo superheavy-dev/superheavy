@@ -195,6 +195,7 @@ fn semi_structured() -> Table {
         Some(json!(i64::MIN)),
         Some(json!(12.5)),
         Some(json!(-0.0001)),
+        Some(json!({ "\u{7f}\u{80}\u{2028}": "\u{7f}\u{9f}\u{ad}\u{feff}\u{10ffff}/<&'" })),
         Some(deep),
     ];
     let exact = [

@@ -15,9 +15,7 @@ const TOKEN_LIFETIME_SECS: u64 = 3_540;
 pub enum Error {
     #[error("private key: {0}")]
     Key(String),
-    #[error(
-        "account identifier {0:?} is not of the form <org>-<account> or <locator>[.<region>[.<cloud>]]"
-    )]
+    #[error("account identifier {0:?} is not of the form <org>-<account>")]
     Account(String),
     #[error("signing the login token: {0}")]
     Token(#[from] jsonwebtoken::errors::Error),
@@ -42,13 +40,13 @@ pub struct KeyPair {
 impl KeyPair {
     /// Reads an unencrypted PKCS#8 PEM private key from a file that only its owner can read.
     pub fn from_pkcs8_pem_file(path: &std::path::Path) -> Result<Self, Error> {
+        use std::io::Read;
+        let io = |e: std::io::Error| Error::Key(format!("{}: {e}", path.display()));
+        let mut file = std::fs::File::open(path).map_err(io)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)
-                .map_err(|e| Error::Key(format!("{}: {e}", path.display())))?
-                .permissions()
-                .mode();
+            let mode = file.metadata().map_err(io)?.permissions().mode();
             if mode & 0o077 != 0 {
                 return Err(Error::Key(format!(
                     "{} is readable by other users (mode {:o}); run chmod 600 on it",
@@ -57,8 +55,8 @@ impl KeyPair {
                 )));
             }
         }
-        let pem = std::fs::read_to_string(path)
-            .map_err(|e| Error::Key(format!("{}: {e}", path.display())))?;
+        let mut pem = String::new();
+        file.read_to_string(&mut pem).map_err(io)?;
         Self::from_pkcs8_pem(&pem)
     }
 
@@ -185,13 +183,7 @@ impl Client {
         );
         let mut response = self.send(self.http.post(url).json(&request)).await?;
         while response.result_set_meta_data.is_none() {
-            let handle = response
-                .statement_handle
-                .clone()
-                .ok_or_else(|| Error::Response {
-                    status: 202,
-                    body: "no statement handle while the statement is running".into(),
-                })?;
+            let handle = statement_handle(&response)?;
             tokio::time::sleep(POLL_INTERVAL).await;
             response = self
                 .send(
@@ -274,12 +266,9 @@ impl Client {
 
 fn account_url(account: &str) -> Result<String, Error> {
     let valid = !account.is_empty()
-        && account.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        });
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if !valid {
         return Err(Error::Account(account.to_string()));
     }
@@ -313,11 +302,8 @@ mod tests {
             account_url("MyOrg-MyAccount").unwrap(),
             "https://myorg-myaccount.snowflakecomputing.com"
         );
-        assert_eq!(
-            account_url("xy12345.ap-northeast-2.aws").unwrap(),
-            "https://xy12345.ap-northeast-2.aws.snowflakecomputing.com"
-        );
         for bad in [
+            "xy12345.ap-northeast-2.aws",
             "",
             ".",
             "a..b",
