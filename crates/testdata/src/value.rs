@@ -329,7 +329,9 @@ mod tests {
         assert_eq!(text(Value::Varchar("  a ".into())), "  a ");
         assert_eq!(
             text(Value::Json(
-                json!({"z": 1, "a": [null, "é"], "m": {}}).into()
+                json!({"z": 1, "a": [null, "é"], "m": {}})
+                    .try_into()
+                    .unwrap()
             )),
             r#"{"a":[null,"é"],"m":{},"z":1}"#
         );
