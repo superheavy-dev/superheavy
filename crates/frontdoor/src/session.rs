@@ -78,8 +78,14 @@ pub struct Session {
     /// role could see, not the ones the session now has. They stay unknown until the answer to
     /// a later statement reports them.
     pub names_unknown: bool,
+    /// True when the role is not known, as after a statement whose answer was lost, until a
+    /// later answer reports it.
+    pub role_unknown: bool,
     /// None until USE SECONDARY ROLES runs: the user's default applies.
     pub secondary_roles: Option<SecondaryRoles>,
+    /// True when the secondary roles are not known. Snowflake's answers never report them, so
+    /// they stay unknown until a USE SECONDARY ROLES succeeds.
+    pub secondary_roles_unknown: bool,
     /// Session parameters as Snowflake last reported them.
     pub parameters: BTreeMap<String, Json>,
     /// Parameters the client set or unset whose values Snowflake's responses do not report,
@@ -99,7 +105,9 @@ impl Session {
             user,
             context: login.context.clone(),
             names_unknown: false,
+            role_unknown: false,
             secondary_roles: None,
+            secondary_roles_unknown: false,
             parameters: login.parameters.clone(),
             unreported_parameters: BTreeSet::new(),
             transaction: Transaction::Closed,
@@ -115,7 +123,9 @@ impl Session {
             user: None,
             context: Context::default(),
             names_unknown: true,
+            role_unknown: true,
             secondary_roles: None,
+            secondary_roles_unknown: true,
             parameters: BTreeMap::new(),
             unreported_parameters: BTreeSet::new(),
             transaction: Transaction::Unknown,
@@ -162,6 +172,7 @@ impl Session {
             },
             Outcome::Succeeded => self.completed(kind),
             Outcome::Failed => self.failed(kind, response.code.as_deref()),
+            Outcome::Rejected => {}
         }
     }
 
@@ -169,7 +180,9 @@ impl Session {
     /// answer finished a statement this session was waiting for; answers to anything else,
     /// such as a result fetched again later, change nothing.
     pub fn polled(&mut self, query_id: &str, response: &QueryResponse) -> bool {
-        if response.outcome == Outcome::Running || !self.pending.contains_key(query_id) {
+        if matches!(response.outcome, Outcome::Running | Outcome::Rejected)
+            || !self.pending.contains_key(query_id)
+        {
             return false;
         }
         self.observe(response);
@@ -177,7 +190,7 @@ impl Session {
         match response.outcome {
             Outcome::Succeeded => self.completed(&kind),
             Outcome::Failed => self.failed(&kind, response.code.as_deref()),
-            Outcome::Running => unreachable!("checked above"),
+            Outcome::Running | Outcome::Rejected => unreachable!("checked above"),
         }
         true
     }
@@ -187,6 +200,8 @@ impl Session {
     pub fn unanswered(&mut self) {
         self.transaction = Transaction::Unknown;
         self.names_unknown = true;
+        self.role_unknown = true;
+        self.secondary_roles_unknown = true;
         self.pins.insert(Pin::AnswerLost);
     }
 
@@ -194,6 +209,7 @@ impl Session {
         if let Some(context) = &response.context {
             self.context = context.clone();
             self.names_unknown = false;
+            self.role_unknown = false;
         }
         self.parameters.extend(response.parameters.clone());
     }
@@ -232,7 +248,10 @@ impl Session {
         };
         match kind {
             Kind::UseRole => self.names_unknown = true,
-            Kind::UseSecondaryRoles(roles) => self.secondary_roles = Some(roles.clone()),
+            Kind::UseSecondaryRoles(roles) => {
+                self.secondary_roles = Some(roles.clone());
+                self.secondary_roles_unknown = false;
+            }
             Kind::AlterSession { parameters } => self.unreported_parameters.extend(
                 parameters
                     .iter()
@@ -251,6 +270,9 @@ pub enum Outcome {
     Failed,
     /// Accepted and still running; the client polls for the result.
     Running,
+    /// The request was refused before anything ran or finished (a 390xxx code, such as an
+    /// expired session token); the driver renews its token and sends the request again.
+    Rejected,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -276,6 +298,10 @@ fn session_path(id: &SessionId) -> ObjectPath {
 
 fn token_path(token: &TokenHash) -> ObjectPath {
     ObjectPath(format!("{PREFIX}/tokens/{}", token.0))
+}
+
+fn sql_api_path(handle: &str) -> ObjectPath {
+    ObjectPath(format!("{PREFIX}/sql-api/{handle}"))
 }
 
 impl<S: ObjectStore> Sessions<S> {
@@ -398,6 +424,24 @@ impl<S: ObjectStore> Sessions<S> {
                 Err(StoreError::PreconditionFailed(_)) => continue,
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    /// Records a SQL API statement Snowflake accepted but has not finished.
+    pub async fn sql_api_running(&self, handle: &str) -> Result<(), Error> {
+        self.store
+            .put(&sql_api_path(handle), Vec::new(), PutMode::Overwrite)
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets a running SQL API statement once it has finished. Returns whether it was
+    /// running, so that only the first answer that finishes it counts.
+    pub async fn sql_api_finished(&self, handle: &str) -> Result<bool, Error> {
+        match self.store.delete(&sql_api_path(handle)).await {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 

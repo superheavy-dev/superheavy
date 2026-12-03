@@ -50,7 +50,11 @@ pub enum Event<'a> {
         request_id: Option<&'a str>,
         session: Option<&'a SessionId>,
         user: Option<&'a str>,
+        /// True when the session's role is not known; it is then written as null.
+        role_unknown: bool,
         role: Option<&'a str>,
+        /// True when the session's secondary roles are not known; they are then written as null.
+        secondary_roles_unknown: bool,
         secondary_roles: Option<&'a SecondaryRoles>,
         /// True when the session's warehouse, database and schema are not known, as right
         /// after USE ROLE; they are then written as null.
@@ -98,6 +102,9 @@ pub enum Outcome {
     Failed,
     /// Snowflake accepted the statement and the client polls for its result.
     Running,
+    /// Snowflake refused the request before the statement ran, for example for an expired
+    /// token or too many requests.
+    Rejected,
     /// The answer never arrived or could not be read, so the statement may or may not have run.
     Unknown,
 }
@@ -132,8 +139,14 @@ impl<'a> Event<'a> {
             request_id,
             session: Some(&session.id),
             user: session.user.as_deref(),
-            role: session.context.role.as_deref(),
-            secondary_roles: session.secondary_roles.as_ref(),
+            role_unknown: session.role_unknown,
+            role: (!session.role_unknown)
+                .then_some(session.context.role.as_deref())
+                .flatten(),
+            secondary_roles_unknown: session.secondary_roles_unknown,
+            secondary_roles: (!session.secondary_roles_unknown)
+                .then_some(session.secondary_roles.as_ref())
+                .flatten(),
             names_unknown: session.names_unknown,
             warehouse: names.and_then(|c| c.warehouse.as_deref()),
             database: names.and_then(|c| c.database.as_deref()),
@@ -158,7 +171,9 @@ impl<'a> Event<'a> {
             request_id,
             session: None,
             user: None,
+            role_unknown: true,
             role: None,
+            secondary_roles_unknown: true,
             secondary_roles: None,
             names_unknown: true,
             warehouse: None,

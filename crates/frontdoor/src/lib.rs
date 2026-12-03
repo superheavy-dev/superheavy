@@ -120,7 +120,9 @@ impl FrontDoor {
             .expect("a bound listener has an address")
     }
 
-    /// Serves clients until the process ends.
+    /// Serves clients until the process ends. Each request is handled in its own task, so a
+    /// client that disconnects does not stop the front door from recording Snowflake's answer
+    /// to a statement it already forwarded.
     pub async fn serve(self) {
         loop {
             let Ok((stream, peer)) = self.listener.accept().await else {
@@ -130,7 +132,17 @@ impl FrontDoor {
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(|request| {
                     let shared = shared.clone();
-                    async move { Ok::<_, Infallible>(shared.handle(peer.ip(), request).await) }
+                    let handled =
+                        tokio::spawn(async move { shared.handle(peer.ip(), request).await });
+                    async move {
+                        Ok::<_, Infallible>(handled.await.unwrap_or_else(|_| {
+                            refuse(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "390500",
+                                "Superheavy failed while handling this request.",
+                            )
+                        }))
+                    }
                 });
                 let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
                 let result = match &shared.edge.tls {
@@ -530,17 +542,27 @@ impl Shared {
             }
             Sent::SqlApi { request_id } => {
                 let (handle, code) = protocol::sql_api_response(json.as_ref());
+                let outcome = match (sql_api_outcome(status, json.is_some()), &handle) {
+                    (Outcome::Running, None) => Outcome::Rejected,
+                    (Outcome::Running, Some(handle)) => {
+                        self.sessions.sql_api_running(handle).await?;
+                        Outcome::Running
+                    }
+                    (outcome, _) => outcome,
+                };
                 self.audit.write(&Event::Result {
                     request_id: request_id.as_deref(),
                     session: None,
                     query_id: handle.as_deref(),
-                    outcome: sql_api_outcome(status, json.is_some()),
+                    outcome,
                     code: code.as_deref(),
                 })?;
             }
             Sent::SqlApiPoll { handle } => {
                 let outcome = sql_api_outcome(status, json.is_some());
-                if outcome != Outcome::Running {
+                if matches!(outcome, Outcome::Succeeded | Outcome::Failed)
+                    && self.sessions.sql_api_finished(&handle).await?
+                {
                     let (_, code) = protocol::sql_api_response(json.as_ref());
                     self.audit.write(&Event::Result {
                         request_id: None,
@@ -584,14 +606,19 @@ fn audit_outcome(outcome: session::Outcome) -> Outcome {
         session::Outcome::Succeeded => Outcome::Succeeded,
         session::Outcome::Failed => Outcome::Failed,
         session::Outcome::Running => Outcome::Running,
+        session::Outcome::Rejected => Outcome::Rejected,
     }
 }
 
+/// Snowflake's SQL API answers 202 or 429 for a statement still running, 422 for one that
+/// failed, and other client errors, such as an expired token, for a request it refused
+/// without running anything.
 fn sql_api_outcome(status: Option<StatusCode>, readable: bool) -> Outcome {
     match status {
         Some(StatusCode::OK) if readable => Outcome::Succeeded,
-        Some(StatusCode::ACCEPTED) => Outcome::Running,
-        Some(s) if s.is_client_error() => Outcome::Failed,
+        Some(StatusCode::ACCEPTED | StatusCode::TOO_MANY_REQUESTS) => Outcome::Running,
+        Some(StatusCode::UNPROCESSABLE_ENTITY) => Outcome::Failed,
+        Some(s) if s.is_client_error() => Outcome::Rejected,
         _ => Outcome::Unknown,
     }
 }

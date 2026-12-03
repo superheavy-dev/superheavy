@@ -88,27 +88,18 @@ fn has_param(query: Option<&str>, name: &str, value: &str) -> bool {
     })
 }
 
-/// The session token from an `Authorization: Snowflake Token="..."` header. The scheme and the
-/// parameter name are matched without regard to case and the value may be quoted or bare,
-/// because Snowflake accepts such variants; other parameters are ignored.
+/// The session token from an `Authorization: Snowflake Token="..."` header, read the way
+/// Snowflake reads it: the scheme and the parameter name in any case, and the value up to its
+/// closing quote. A header with no quoted token has none.
 pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> {
     let value = authorization?.to_str().ok()?.trim();
     let (scheme, params) = value.split_once(char::is_whitespace)?;
     if !scheme.eq_ignore_ascii_case("snowflake") {
         return None;
     }
-    params.split(',').find_map(|param| {
-        let (name, value) = param.split_once('=')?;
-        if !name.trim().eq_ignore_ascii_case("token") {
-            return None;
-        }
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value);
-        (!value.is_empty()).then_some(value)
-    })
+    let start = params.to_ascii_lowercase().find("token=\"")? + "token=\"".len();
+    let (token, _) = params[start..].split_once('"')?;
+    (!token.is_empty()).then_some(token)
 }
 
 /// Decodes a body as JSON, undoing the gzip that drivers and Snowflake apply.
@@ -263,6 +254,9 @@ pub fn query_response(json: Json) -> Option<QueryResponse> {
     let outcome = match (&envelope.code, envelope.success) {
         (Some(code), true) if RUNNING.contains(&code.as_str()) => Outcome::Running,
         (_, true) => Outcome::Succeeded,
+        // Snowflake's 390xxx codes refuse the request itself, such as an expired session
+        // token, before any statement runs or finishes; the driver renews and asks again.
+        (Some(code), false) if code.starts_with("390") => Outcome::Rejected,
         (_, false) => Outcome::Failed,
     };
     Some(QueryResponse {
@@ -419,9 +413,11 @@ mod tests {
             "snowflake Token=\"abc\"",
             "Snowflake token=\"abc\"",
             "Snowflake  Token=\"abc\"",
-            "Snowflake Token=abc",
             "Snowflake Token=\"abc\", x=\"y\"",
             "Snowflake x=\"y\", Token=\"abc\"",
+            "Snowflake Token=\"abc\" Token=\"other\"",
+            "Snowflake Token=\"abc\";",
+            "Snowflake Token=\"abc\"x",
         ] {
             let v = http::HeaderValue::from_str(header).unwrap();
             assert_eq!(session_token(Some(&v)), Some("abc"), "{header}");
@@ -430,6 +426,8 @@ mod tests {
             "Basic abc",
             "Snowflake",
             "Snowflake Token=\"\"",
+            "Snowflake Token=abc",
+            "Snowflake Token=\"abc",
             "Bearer Token=\"abc\"",
         ] {
             let v = http::HeaderValue::from_str(header).unwrap();

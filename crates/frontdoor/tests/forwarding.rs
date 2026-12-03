@@ -19,6 +19,9 @@ type Reply = (Vec<(&'static str, &'static str)>, Bytes);
 /// has received the request.
 const DROP: (&str, &str) = ("x-test", "drop");
 
+/// A reply header that makes the stand-in wait before answering.
+const SLOW: (&str, &str) = ("x-test", "slow");
+
 #[derive(Clone, Debug)]
 struct Received {
     method: String,
@@ -66,8 +69,14 @@ impl Upstream {
                                 if headers.contains(&DROP) {
                                     return Err(std::io::Error::other("connection dropped"));
                                 }
+                                if headers.contains(&SLOW) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                }
                                 let mut response = http::Response::new(Full::new(body));
                                 for (k, v) in headers {
+                                    if k == "x-test" {
+                                        continue;
+                                    }
                                     if k == "x-test-status" {
                                         *response.status_mut() = v.parse().unwrap();
                                     } else {
@@ -841,6 +850,9 @@ async fn token_variants_snowflake_accepts_reach_the_same_session() {
         "snowflake Token=\"t1\"",
         "Snowflake token=\"t1\"",
         "Snowflake Token=\"t1\", x=\"y\"",
+        "Snowflake Token=\"t1\" Token=\"t2\"",
+        "Snowflake Token=\"t1\";",
+        "Snowflake Token=\"t1\"x",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::default();
@@ -871,7 +883,12 @@ async fn token_variants_snowflake_accepts_reach_the_same_session() {
 
 #[tokio::test]
 async fn requests_whose_token_cannot_be_read_are_refused() {
-    for header in [None, Some("Bearer t1"), Some("Snowflake Token=\"\"")] {
+    for header in [
+        None,
+        Some("Bearer t1"),
+        Some("Snowflake Token=\"\""),
+        Some("Snowflake Token=t1"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::default();
         let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
@@ -1046,4 +1063,197 @@ async fn nothing_is_forwarded_when_the_audit_log_cannot_be_written() {
     .await;
     assert_eq!(status, 503);
     assert!(upstream.received().is_empty());
+}
+
+fn results(door: &Door) -> Vec<(Json, Json)> {
+    audit(door)
+        .into_iter()
+        .filter(|r| r["event"] == "result")
+        .map(|r| (r["query_id"].clone(), r["outcome"].clone()))
+        .collect()
+}
+
+async fn get(door: &Door, path: &str, token: &str) -> u16 {
+    client()
+        .get(format!("http://{}{path}", door.addr))
+        .header("authorization", format!("Snowflake Token=\"{token}\""))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn a_poll_refused_for_an_expired_token_leaves_the_statement_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 5, "t").await;
+    upstream.reply(json!({
+        "data": {"queryId": "q1", "getResultUrl": "/queries/q1/result"},
+        "code": "333334", "message": "in progress", "success": true
+    }));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r1",
+        Some("t"),
+        query("begin"),
+    )
+    .await;
+    upstream.reply(json!({
+        "data": null, "code": "390112",
+        "message": "Your session has expired. Please login again.", "success": false
+    }));
+    assert_eq!(get(&door, "/queries/q1/result", "t").await, 200);
+    upstream.reply(json!({
+        "data": {"sessionToken": "t2", "validityInSecondsST": 3600},
+        "code": null, "message": null, "success": true
+    }));
+    post(
+        &door,
+        "/session/token-request?requestId=r2",
+        Some("t"),
+        json!({"oldSessionToken": "t", "requestType": "RENEW"}),
+    )
+    .await;
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    assert_eq!(get(&door, "/queries/q1/result", "t2").await, 200);
+
+    let s = session(dir.path(), "5").unwrap();
+    assert_eq!(s["transaction"], "open");
+    assert_eq!(s["pending"], json!({}));
+    assert_eq!(
+        results(&door),
+        [
+            (json!("q1"), json!("running")),
+            (json!("q1"), json!("succeeded"))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_answer_is_recorded_after_its_client_disconnects() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(
+        vec![SLOW, JSON_TYPE],
+        serde_json::to_vec(&query_reply("q1", "PUBLIC"))
+            .unwrap()
+            .into(),
+    );
+    let body = serde_json::to_vec(&query("begin")).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST /queries/v1/query-request?requestId=r1 HTTP/1.1\r\nhost: {}\r\n\
+                 authorization: Snowflake Token=\"t1\"\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\n\r\n",
+                door.addr,
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.write_all(&body).await.unwrap();
+    while upstream.received().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(stream);
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+    assert_eq!(session(dir.path(), "7").unwrap()["transaction"], "open");
+    assert_eq!(results(&door), [(json!("q1"), json!("succeeded"))]);
+}
+
+#[tokio::test]
+async fn a_sql_api_statement_is_finished_once_whatever_its_polls_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    let running = || {
+        Bytes::from(
+            serde_json::to_vec(&json!({"statementHandle": "h1", "code": "333334"})).unwrap(),
+        )
+    };
+    upstream.reply_raw(vec![("x-test-status", "202"), JSON_TYPE], running());
+    let body = serde_json::to_vec(&json!({"statement": "insert into t values (1)"})).unwrap();
+    raw(
+        &door,
+        "POST",
+        "/api/v2/statements?requestId=r1",
+        &[("authorization", "Bearer jwt"), JSON_TYPE],
+        &body,
+    )
+    .await;
+    upstream.reply_raw(vec![("x-test-status", "429"), JSON_TYPE], running());
+    upstream.reply(json!({"statementHandle": "h1", "code": "090001"}));
+    upstream.reply(json!({"statementHandle": "h1", "code": "090001"}));
+    for expected in [429, 200, 200] {
+        let (status, _) = raw(
+            &door,
+            "GET",
+            "/api/v2/statements/h1",
+            &[("authorization", "Bearer jwt")],
+            b"",
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
+
+    assert_eq!(
+        results(&door),
+        [
+            (json!("h1"), json!("running")),
+            (json!("h1"), json!("succeeded"))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_role_is_unknown_after_a_use_role_whose_answer_was_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(vec![DROP], Bytes::new());
+    let lost = client()
+        .post(format!(
+            "http://{}/queries/v1/query-request?requestId=r1",
+            door.addr
+        ))
+        .header("authorization", "Snowflake Token=\"t1\"")
+        .body(serde_json::to_vec(&query("use role other")).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lost.status(), 502);
+    for (id, sql) in [("q2", "select 1"), ("q3", "select 2")] {
+        upstream.reply(query_reply(id, "PUBLIC"));
+        post(
+            &door,
+            &format!("/queries/v1/query-request?requestId={id}"),
+            Some("t1"),
+            query(sql),
+        )
+        .await;
+    }
+
+    let statements: Vec<_> = audit(&door)
+        .into_iter()
+        .filter(|r| r["event"] == "statement")
+        .collect();
+    assert_eq!(statements[0]["role"], "ANALYST");
+    assert_eq!(statements[0]["role_unknown"], json!(false));
+    assert_eq!(statements[1]["role"], Json::Null);
+    assert_eq!(statements[1]["role_unknown"], json!(true));
+    assert_eq!(statements[1]["secondary_roles_unknown"], json!(true));
+    assert_eq!(statements[2]["role"], "ANALYST");
+    assert_eq!(statements[2]["role_unknown"], json!(false));
+    assert_eq!(statements[2]["secondary_roles_unknown"], json!(true));
 }
