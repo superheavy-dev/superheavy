@@ -31,16 +31,17 @@ use tokio::net::TcpListener;
 use crate::audit::{AuditLog, Event, Outcome};
 use crate::config::Config;
 use crate::edge::Edge;
-use crate::protocol::Endpoint;
+use crate::protocol::{Endpoint, MAX_BODY_BYTES};
 use crate::session::{Session, SessionId, Sessions, TokenHash};
 use crate::statement::Kind;
 use crate::store::{DirectoryStore, MemoryStore, SessionStore};
 
 type Body = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The largest request body the front door reads. Snowflake limits statement text to 1 MB;
-/// the rest of this allows for bind values.
-const MAX_REQUEST_BYTES: usize = 64 << 20;
+/// The most request body bytes the front door holds at once, across all requests. A request
+/// whose body does not fit waits for others to finish, so memory stays bounded however many
+/// clients send large statements.
+const BUFFERED_BYTES: usize = 1 << 30;
 
 const HOP_BY_HOP: [&str; 9] = [
     "connection",
@@ -78,6 +79,7 @@ struct Shared {
     http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     sessions: Sessions<SessionStore>,
     audit: AuditLog,
+    buffered: tokio::sync::Semaphore,
 }
 
 impl FrontDoor {
@@ -110,6 +112,7 @@ impl FrontDoor {
                 http: Client::builder(TokioExecutor::new()).build(connector),
                 sessions: Sessions::new(store),
                 audit: AuditLog::open(&config.audit_log, instance).map_err(Error::Audit)?,
+                buffered: tokio::sync::Semaphore::new(BUFFERED_BYTES),
             }),
         })
     }
@@ -190,6 +193,10 @@ enum Sent {
     SqlApiPoll {
         handle: String,
     },
+    RestApi {
+        session: Option<SessionId>,
+        request_id: Option<String>,
+    },
     Close {
         session: SessionId,
     },
@@ -209,18 +216,12 @@ impl Shared {
     async fn handle(&self, peer: IpAddr, request: Request<Incoming>) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let path = parts.uri.path().to_owned();
-        let body = match Limited::new(body, MAX_REQUEST_BYTES).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(_) => {
-                return refuse(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "390400",
-                    "Superheavy: the request body could not be read.",
-                );
-            }
-        };
         let client = match self.edge.client(peer, &parts.headers) {
-            Ok(client) if self.edge.admits(client) && protocol::plain_path(&path) => client,
+            Ok(client)
+                if self.edge.admits(client) && protocol::driver_path(&parts.method, &path) =>
+            {
+                client
+            }
             identified => {
                 let (client_ip, reason) = match identified {
                     Ok(client) if self.edge.admits(client) => {
@@ -242,6 +243,31 @@ impl Shared {
                     Err(_) => audit_unavailable(),
                 };
             }
+        };
+        let unreadable = || {
+            refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "390400",
+                "Superheavy: the request body could not be read.",
+            )
+        };
+        let declared = hyper::body::Body::size_hint(&body)
+            .exact()
+            .unwrap_or(MAX_BODY_BYTES as u64);
+        let Some(reserved) = u32::try_from(declared)
+            .ok()
+            .filter(|&n| n as usize <= MAX_BODY_BYTES)
+        else {
+            return unreadable();
+        };
+        let _buffered = self
+            .buffered
+            .acquire_many(reserved)
+            .await
+            .expect("the body budget is never closed");
+        let body = match Limited::new(body, reserved as usize).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(_) => return unreadable(),
         };
         let endpoint = Endpoint::of(&parts.method, &path, parts.uri.query());
         let sent = match self
@@ -427,6 +453,35 @@ impl Shared {
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
                 Sent::SqlApi { request_id }
             }
+            (Endpoint::RestApi, token) => {
+                let session = match token {
+                    Some(token) => {
+                        let id = self.sessions.resolve(&token).await.map_err(store_error)?;
+                        let read_only = method == http::Method::GET;
+                        self.sessions
+                            .update(&id, |s| s.rest_api(read_only))
+                            .await
+                            .map_err(store_error)?
+                            .ok_or_else(|| store_error(session::Error::Vanished(id.clone())))?;
+                        Some(id)
+                    }
+                    None => None,
+                };
+                self.audit
+                    .write(&Event::RestApi {
+                        client_ip: client,
+                        request_id: request_id.as_deref(),
+                        session: session.as_ref(),
+                        method: method.as_str(),
+                        path,
+                        body_sha256: audit::sha256(body),
+                    })
+                    .map_err(|_| audit_unavailable())?;
+                Sent::RestApi {
+                    session,
+                    request_id,
+                }
+            }
             (Endpoint::SqlApiPoll { handle }, _) => Sent::SqlApiPoll {
                 handle: handle.clone(),
             },
@@ -590,6 +645,26 @@ impl Shared {
                         code: response.code.as_deref(),
                     })?;
                 }
+            }
+            Sent::RestApi {
+                session,
+                request_id,
+            } => {
+                self.audit.write(&Event::Result {
+                    request_id: request_id.as_deref(),
+                    session: session.as_ref(),
+                    query_id: None,
+                    outcome: match status {
+                        Some(StatusCode::ACCEPTED) => Outcome::Running,
+                        Some(s) if s.is_success() => Outcome::Succeeded,
+                        Some(_) => Outcome::Failed,
+                        None => Outcome::Unknown,
+                    },
+                    code: json
+                        .as_ref()
+                        .and_then(|j| j.get("code"))
+                        .and_then(Json::as_str),
+                })?;
             }
             Sent::Close { session } => {
                 if json.is_some_and(|j| j.get("success") == Some(&Json::Bool(true))) {

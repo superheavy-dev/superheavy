@@ -67,6 +67,8 @@ pub enum Pin {
     StateLost,
     /// A statement may have run, but its answer never arrived or could not be read.
     AnswerLost,
+    /// Snowflake ran statements the front door never saw, for a request to its REST API.
+    RestApi,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,6 +195,19 @@ impl Session {
             Outcome::Running | Outcome::Rejected => unreachable!("checked above"),
         }
         true
+    }
+
+    /// Records a request to Snowflake's REST API in this session. Snowflake answers a GET with
+    /// SHOW and DESCRIBE statements of its own; any other method can run DDL or call a
+    /// procedure, so nothing those could change is known any more.
+    pub fn rest_api(&mut self, read_only: bool) {
+        self.pins.insert(Pin::RestApi);
+        if !read_only {
+            self.transaction = Transaction::Unknown;
+            self.names_unknown = true;
+            self.role_unknown = true;
+            self.secondary_roles_unknown = true;
+        }
     }
 
     /// Records that a statement may have run but Snowflake's answer was lost or unreadable, so

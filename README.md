@@ -45,9 +45,13 @@ name the same `session_store` directory. The configuration options are documente
 `superheavy_frontdoor::config::Config`.
 
 The audit log has one JSON line per login, per refused request, per statement (from drivers and
-from the SQL API) and per result, and records any other request with a body by the SHA-256 of
-that body. Statements are recorded by SHA-256, never by text. Nothing is forwarded when its
-record cannot be written.
+from the SQL API), per REST API request with the session it ran in, and per result, and records
+any other request with a body by the SHA-256 of that body. Statements are recorded by SHA-256,
+never by text. Nothing is forwarded when its record cannot be written.
+
+Request bodies of up to 256 MiB are accepted, enough for a statement that binds a value of
+Snowflake's 128 MB maximum. The front door holds at most 1 GiB of request bodies at once; a
+request that does not fit waits until it does.
 
 ### Live checks against Snowflake
 

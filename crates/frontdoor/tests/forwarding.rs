@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value as Json, json};
+use sha2::Digest;
 use superheavy_frontdoor::FrontDoor;
 use superheavy_frontdoor::config::Config;
 
@@ -622,6 +623,11 @@ async fn paths_that_are_not_plain_never_reach_snowflake() {
         "/queries/x/../v1/query-request?requestId=r1",
         "/queries//v1/query-request?requestId=r1",
         "/queries/v1/query%2Drequest?requestId=r1",
+        "/queries/v1/query-request/?requestId=r1",
+        "/api/v2/statements/?requestId=r1",
+        "/api/v2/statements//?requestId=r1",
+        "/api/v2//statements?requestId=r1",
+        "/monitoring/queries//q1/../../../queries/v1/query-request?requestId=r1",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::default();
@@ -1281,4 +1287,209 @@ async fn a_sql_api_statement_cancelled_at_its_timeout_is_audited_as_failed() {
     .await;
     assert_eq!(status, 408);
     assert_eq!(results(&door), [(json!("h1"), json!("failed"))]);
+}
+
+#[tokio::test]
+async fn query_status_at_the_python_connectors_double_slash_path_reaches_snowflake() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    let reply = br#"{"data":{"queries":[]},"success":true}"#;
+    upstream.reply_raw(vec![], Bytes::from_static(reply));
+    let target = "/monitoring/queries//01c8d35e-0002-78eb-0001-b7c2001088de";
+    let (status, response) = raw(&door, "GET", target, &[BEARER], b"").await;
+    assert_eq!(status, 200);
+    assert!(response.ends_with(std::str::from_utf8(reply).unwrap()));
+    assert_eq!(upstream.received()[1].path_and_query, target);
+}
+
+#[tokio::test]
+async fn rest_api_requests_are_audited_in_the_session_that_runs_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r1",
+        Some("t1"),
+        query("begin"),
+    )
+    .await;
+
+    let databases = br#"[{"name":"DB"}]"#;
+    upstream.reply_raw(vec![], Bytes::from_static(databases));
+    let (status, response) = raw(&door, "GET", "/api/v2/databases/", &[BEARER], b"").await;
+    assert_eq!(status, 200);
+    assert!(response.ends_with(std::str::from_utf8(databases).unwrap()));
+    let state = session(dir.path(), "7").unwrap();
+    assert_eq!(state["transaction"], "open");
+    assert!(
+        state["pins"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rest_api"))
+    );
+
+    upstream.reply_raw(
+        vec![("x-test-status", "409")],
+        Bytes::from_static(br#"{"code":"390409"}"#),
+    );
+    let create = br#"{"name":"DB2"}"#;
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/api/v2/databases?requestId=r2",
+        &[BEARER, JSON_TYPE],
+        create,
+    )
+    .await;
+    assert_eq!(status, 409);
+    let state = session(dir.path(), "7").unwrap();
+    assert_eq!(state["transaction"], "unknown");
+    assert_eq!(state["names_unknown"], true);
+    assert_eq!(state["role_unknown"], true);
+
+    upstream.reply_raw(vec![], Bytes::from_static(databases));
+    raw(
+        &door,
+        "GET",
+        "/api/v2/databases",
+        &[("authorization", "Bearer jwt")],
+        b"",
+    )
+    .await;
+
+    let records: Vec<Json> = audit(&door)
+        .into_iter()
+        .filter(|r| r["event"] == "rest_api" || r["event"] == "result")
+        .skip(1)
+        .collect();
+    let sha = |bytes: &[u8]| {
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let expected = [
+        (
+            "rest_api",
+            json!("7"),
+            "GET",
+            "/api/v2/databases/",
+            sha(b""),
+        ),
+        (
+            "rest_api",
+            json!("7"),
+            "POST",
+            "/api/v2/databases",
+            sha(create),
+        ),
+        ("rest_api", Json::Null, "GET", "/api/v2/databases", sha(b"")),
+    ];
+    let requests: Vec<&Json> = records
+        .iter()
+        .filter(|r| r["event"] == "rest_api")
+        .collect();
+    assert_eq!(requests.len(), expected.len());
+    for (record, (_, session, method, path, body)) in requests.iter().zip(expected) {
+        assert_eq!(record["session"], session);
+        assert_eq!(record["method"], method);
+        assert_eq!(record["path"], path);
+        assert_eq!(record["body_sha256"], body);
+    }
+    assert_eq!(requests[1]["request_id"], "r2");
+    let outcomes: Vec<(&Json, &Json)> = records
+        .iter()
+        .filter(|r| r["event"] == "result")
+        .map(|r| (&r["outcome"], &r["code"]))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (&json!("succeeded"), &Json::Null),
+            (&json!("failed"), &json!("390409")),
+            (&json!("succeeded"), &Json::Null),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_statement_carrying_a_128_mb_value_is_forwarded_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    let value = "x".repeat(128 << 20);
+    let body = Bytes::from(
+        serde_json::to_vec(&json!({
+            "sqlText": "insert into t values (?)", "asyncExec": false, "sequenceId": 1,
+            "bindings": {"1": {"type": "TEXT", "value": value}}
+        }))
+        .unwrap(),
+    );
+    drop(value);
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    let response = client()
+        .post(format!(
+            "http://{}/queries/v1/query-request?requestId=r1",
+            door.addr
+        ))
+        .header("authorization", "Snowflake Token=\"t1\"")
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(upstream.received()[1].body == body);
+    assert_eq!(statements(&door), 1);
+}
+
+/// Sends a request head that declares a body of `length` bytes, sends none of it, and returns
+/// the status of the answer, or 0 if none came within ten seconds.
+async fn head_only(door: &Door, target: &str, length: u64) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let head = format!(
+        "POST {target} HTTP/1.1\r\nhost: {}\r\nauthorization: Snowflake Token=\"t1\"\r\ncontent-length: {length}\r\n\r\n",
+        door.addr
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut response = [0; 12];
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_exact(&mut response),
+    )
+    .await
+    {
+        Ok(Ok(_)) => std::str::from_utf8(&response[9..12])
+            .unwrap()
+            .parse()
+            .unwrap(),
+        _ => 0,
+    }
+}
+
+#[tokio::test]
+async fn a_body_larger_than_snowflake_accepts_is_refused_before_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    let status = head_only(&door, "/queries/v1/query-request", (256 << 20) + 1).await;
+    assert_eq!(status, 413);
+    assert!(upstream.received().is_empty());
+}
+
+#[tokio::test]
+async fn a_client_outside_the_allowlist_is_refused_before_its_body_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "10.0.0.0/8").await;
+    let status = head_only(&door, "/queries/v1/query-request", 1 << 20).await;
+    assert_eq!(status, 403);
+    assert!(upstream.received().is_empty());
 }

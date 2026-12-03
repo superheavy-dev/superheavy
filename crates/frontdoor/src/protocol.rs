@@ -27,13 +27,35 @@ pub enum Endpoint {
     SqlApiPoll {
         handle: String,
     },
+    /// A request to Snowflake's REST API for an object such as a database, a table or a
+    /// procedure. Snowflake runs statements of its own for it, in the session its token names.
+    RestApi,
     Other,
 }
 
-/// Whether a path is in the plain form Snowflake's drivers send: no dot segments, empty
-/// segments (so no trailing slash), percent escapes, semicolons or backslashes. Anything else could reach a Snowflake endpoint
-/// under a name the front door does not recognise, after Snowflake normalises it.
-pub fn plain_path(path: &str) -> bool {
+/// Whether a path is in a form Snowflake's drivers send: a plain path, or one of the two other
+/// forms below. Anything else could reach a Snowflake endpoint under a name the front door does
+/// not recognise, after Snowflake normalises it.
+pub fn driver_path(method: &http::Method, path: &str) -> bool {
+    if plain_path(path) {
+        return true;
+    }
+    // Python connector 5.x asks for a query's status at /monitoring/queries//<query id>.
+    if let Some(query_id) = path.strip_prefix("/monitoring/queries//") {
+        return method == http::Method::GET
+            && !query_id.is_empty()
+            && query_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
+    // Snowflake CLI and the Python connector address REST API collections with a trailing slash.
+    path.strip_suffix('/')
+        .is_some_and(|path| plain_path(path) && rest_api(&path.to_ascii_lowercase()))
+}
+
+/// Whether a path has no dot segments, empty segments (so no trailing slash), percent escapes,
+/// semicolons or backslashes.
+fn plain_path(path: &str) -> bool {
     path == "/"
         || path.strip_prefix('/').is_some_and(|rest| {
             !path.contains(['%', ';', '\\'])
@@ -63,6 +85,7 @@ impl Endpoint {
             "/session" if post && has_param(query, "delete", "true") => Self::Close,
             "/queries/v1/query-request" if post => Self::Query,
             "/api/v2/statements" if post => Self::SqlApi,
+            _ if rest_api(path) => Self::RestApi,
             _ if method == http::Method::GET => {
                 let partition =
                     query.is_some_and(|q| q.split('&').any(|p| p.starts_with("partition=")));
@@ -79,6 +102,12 @@ impl Endpoint {
             _ => Self::Other,
         }
     }
+}
+
+/// Whether a lower-case path is in Snowflake's REST API but not in its SQL API.
+fn rest_api(path: &str) -> bool {
+    path.strip_prefix("/api/v2/")
+        .is_some_and(|rest| rest != "statements" && !rest.starts_with("statements/"))
 }
 
 fn has_param(query: Option<&str>, name: &str, value: &str) -> bool {
@@ -102,7 +131,14 @@ pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> 
     (!token.is_empty()).then_some(token)
 }
 
-/// Decodes a body as JSON, undoing the gzip that drivers and Snowflake apply.
+/// The largest request body the front door reads, and the most JSON it decodes from one gzip
+/// body. Snowflake stores text and semi-structured values of up to 128 MB and binary values of up
+/// to 64 MB, which drivers send as 128 MB of hex; twice that leaves room for JSON escapes and
+/// the rest of the request.
+pub const MAX_BODY_BYTES: usize = 256 << 20;
+
+/// Decodes a body as JSON, undoing the gzip that drivers and Snowflake apply. Gzip is decoded
+/// as it is parsed, so no decoded copy of the body is held.
 pub fn json_body<T: for<'de> Deserialize<'de>>(
     content_encoding: Option<&http::HeaderValue>,
     bytes: &[u8],
@@ -111,11 +147,8 @@ pub fn json_body<T: for<'de> Deserialize<'de>>(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
     if gzip || bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut decoded = Vec::new();
-        flate2::read::MultiGzDecoder::new(bytes)
-            .read_to_end(&mut decoded)
-            .ok()?;
-        serde_json::from_slice(&decoded).ok()
+        let decoded = flate2::read::MultiGzDecoder::new(bytes).take(MAX_BODY_BYTES as u64);
+        serde_json::from_reader(std::io::BufReader::new(decoded)).ok()
     } else {
         serde_json::from_slice(bytes).ok()
     }
@@ -380,12 +413,64 @@ mod tests {
             Endpoint::of(&post, "/session/heartbeat", None),
             Endpoint::Other
         );
+        for (method, path) in [
+            (&get, "/api/v2/databases"),
+            (&get, "/api/v2/databases/"),
+            (&post, "/api/v2/databases/DB/schemas/S/procedures/P:call"),
+            (&post, "/api/v2/statements-x"),
+        ] {
+            assert_eq!(
+                Endpoint::of(method, path, None),
+                Endpoint::RestApi,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            Endpoint::of(&get, "/monitoring/queries//01b-2", None),
+            Endpoint::Other
+        );
     }
 
     #[test]
-    fn only_plain_paths_pass() {
-        for path in ["/", "/queries/v1/query-request", "/queries/01b-2/result"] {
-            assert!(plain_path(path), "{path}");
+    fn only_driver_paths_pass() {
+        let get = http::Method::GET;
+        let post = http::Method::POST;
+        for (method, path) in [
+            (&post, "/"),
+            (&post, "/queries/v1/query-request"),
+            (&get, "/queries/01b-2/result"),
+            (
+                &get,
+                "/monitoring/queries//01c8d35e-0002-78eb-0001-b7c2001088de",
+            ),
+            (&get, "/api/v2/databases/"),
+            (&post, "/api/v2/databases/DB/schemas/"),
+        ] {
+            assert!(driver_path(method, path), "{method} {path}");
+        }
+        assert!(!driver_path(&post, "/monitoring/queries//01b-2"));
+        for path in [
+            "/monitoring/queries//",
+            "/monitoring/queries///01b-2",
+            "/monitoring//queries/01b-2",
+            "/monitoring/queries//01b-2/",
+            "/monitoring/queries//01b-2/result",
+            "/monitoring/queries//..",
+            "/monitoring/queries//%30",
+            "/api/v2/",
+            "/api/v2/statements/",
+            "/api/v2/statements//",
+            "/api/v2//statements",
+            "/api/v2/statements/h1/",
+            "/api/v2/statements/h1/cancel/",
+            "/API/V2/STATEMENTS/",
+            "/api/v2//databases/",
+            "/api/v2/databases//",
+            "/api/v2/./databases/",
+        ] {
+            for method in [&get, &post] {
+                assert!(!driver_path(method, path), "{method} {path}");
+            }
         }
         for path in [
             "",
@@ -401,7 +486,9 @@ mod tests {
             "/queries/v1/query-request;x=1",
             "/queries\\v1",
         ] {
-            assert!(!plain_path(path), "{path}");
+            for method in [&get, &post] {
+                assert!(!driver_path(method, path), "{method} {path}");
+            }
         }
     }
 
