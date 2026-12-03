@@ -36,6 +36,12 @@ writes its raw logs, `summary.json` and, with `--compare`, `compare.json` under 
 not pass. The runner suspends the warehouse when it finishes. Clones, virtual environments and
 build caches go to `SUPERHEAVY_CONFORMANCE_CACHE` (default `~/.cache/superheavy-conformance`).
 
+A run fails, and `--compare` exits non-zero whatever the baseline says, when a suite cannot
+finish: a build, launcher or connection failure, a crash or timeout, a test runner exit other than
+its ordinary "some tests failed" status, or a selected test that never reports a result. An ordinary
+test failure does not fail the run by itself; `--compare` fails it only when that test passes in the
+baseline.
+
 To record a new baseline, run a suite with `--endpoint direct` and copy its `summary.json` to
 `baseline/<suite>.json`.
 
@@ -58,8 +64,7 @@ the offline unit tests. Tests that need Snowflake's internal test deployment ski
 driver's public CI.
 
 **gosnowflake** runs gosnowflake v2.4.0's tests with Go 1.27, using key-pair (JWT) authentication.
-The root package runs in parallel shards, each in its own schema; a test that never reports before
-the shard timeout is recorded as `error`. Excluded: tests that only talk to WireMock, tests that set
+The root package runs in parallel shards, each in its own schema. Excluded: tests that only talk to WireMock, tests that set
 structured-type parameters only Snowflake's own accounts accept (they fail or hang), tests that
 create databases, warehouses or users or switch to SYSADMIN, one test that writes to the macOS
 keychain, and one offline unit test whose subtest names embed the current time. A shard that exits

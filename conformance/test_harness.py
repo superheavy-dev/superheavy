@@ -129,6 +129,17 @@ class GoShardTest(unittest.TestCase):
                 "echo '=== RUN   TestT'\necho '--- PASS: TestT (0.00s)'\necho PASS\n"
             )
 
+    def test_a_selected_test_that_never_reports_fails_the_run(self):
+        from harness.suites import gosnowflake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            binary = tmp / "partial.test"
+            binary.write_text("#!/bin/sh\necho '=== RUN   TestA'\necho '--- PASS: TestA (0.00s)'\necho PASS\n")
+            binary.chmod(0o755)
+            with self.assertRaises(RuntimeError):
+                gosnowflake.execute(types.SimpleNamespace(out=tmp), gosnowflake.MODULE, binary, tmp, ["TestA", "TestB"], dict(os.environ), "run", lambda text: text, "1m")
+
 
 class JdbcCleanupTest(unittest.TestCase):
     def test_a_worker_left_by_an_exited_launcher_is_killed_before_returning(self):

@@ -193,6 +193,7 @@ def execute(ctx, package, binary, directory, tests, env, name, redact, timeout) 
                 package_result = event["Action"]
     if binary_run.returncode not in (0, 1) or package_result is None or not outcomes:
         raise RuntimeError(f"{name} did not finish (exit {binary_run.returncode}); see {ctx.out / (name + '.log')}")
-    for test in tests:
-        outcomes.setdefault(test_id(package, test), "error")
+    missing = [test for test in tests if test_id(package, test) not in outcomes]
+    if missing:
+        raise RuntimeError(f"{name} finished without reporting {', '.join(missing)}; see {ctx.out / (name + '.log')}")
     return outcomes
