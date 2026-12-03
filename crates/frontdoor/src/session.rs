@@ -67,6 +67,8 @@ pub enum Pin {
     StateLost,
     /// A statement may have run, but its answer never arrived or could not be read.
     AnswerLost,
+    /// Snowflake ran statements the front door never saw, for a request to its REST API.
+    RestApi,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,6 +90,10 @@ pub struct Session {
     pub secondary_roles_unknown: bool,
     /// Session parameters as Snowflake last reported them.
     pub parameters: BTreeMap<String, Json>,
+    /// True when the parameters were forgotten, so one Snowflake has not reported since is
+    /// unknown rather than at its default.
+    #[serde(default)]
+    pub parameters_unknown: bool,
     /// Parameters the client set or unset whose values Snowflake's responses do not report,
     /// such as WEEK_START or QUERY_TAG.
     pub unreported_parameters: BTreeSet<String>,
@@ -95,7 +101,18 @@ pub struct Session {
     pub pins: BTreeSet<Pin>,
     /// Statements Snowflake accepted but has not finished, by query id.
     pub pending: BTreeMap<String, Kind>,
+    /// The generation each pending statement was sent at, by query id.
+    #[serde(default)]
+    pub pending_generations: BTreeMap<String, u64>,
     pub tokens: BTreeSet<TokenHash>,
+    /// Grows each time a REST API request that can change the session is sent or answered. An
+    /// answer to a statement sent at an earlier generation may describe the session before that
+    /// change.
+    #[serde(default)]
+    pub generation: u64,
+    /// REST API requests that can change the session, sent and not yet answered.
+    #[serde(default)]
+    pub rest_changes_in_flight: u64,
 }
 
 impl Session {
@@ -109,11 +126,15 @@ impl Session {
             secondary_roles: None,
             secondary_roles_unknown: false,
             parameters: login.parameters.clone(),
+            parameters_unknown: false,
             unreported_parameters: BTreeSet::new(),
             transaction: Transaction::Closed,
             pins: BTreeSet::new(),
             pending: BTreeMap::new(),
+            pending_generations: BTreeMap::new(),
             tokens: BTreeSet::new(),
+            generation: 0,
+            rest_changes_in_flight: 0,
         }
     }
 
@@ -127,16 +148,25 @@ impl Session {
             secondary_roles: None,
             secondary_roles_unknown: true,
             parameters: BTreeMap::new(),
+            parameters_unknown: true,
             unreported_parameters: BTreeSet::new(),
             transaction: Transaction::Unknown,
             pins: BTreeSet::from([Pin::StateLost]),
             pending: BTreeMap::new(),
+            pending_generations: BTreeMap::new(),
             tokens: BTreeSet::from([token]),
+            generation: 0,
+            rest_changes_in_flight: 0,
         }
     }
 
-    pub fn autocommit(&self) -> bool {
-        self.parameters.get("AUTOCOMMIT") != Some(&Json::Bool(false))
+    /// Whether AUTOCOMMIT is on, or None when it is not known.
+    pub fn autocommit(&self) -> Option<bool> {
+        match self.parameters.get("AUTOCOMMIT") {
+            Some(value) => Some(value != &Json::Bool(false)),
+            None if self.parameters_unknown => None,
+            None => Some(true),
+        }
     }
 
     /// Records what a statement does to the session as soon as it is sent, whatever its outcome.
@@ -160,19 +190,26 @@ impl Session {
         }
     }
 
-    /// Applies Snowflake's answer to a statement of this kind.
-    pub fn answered(&mut self, kind: &Kind, response: &QueryResponse) {
-        self.observe(response);
+    /// Applies Snowflake's answer to a statement of this kind sent at `generation`.
+    pub fn answered(&mut self, kind: &Kind, response: &QueryResponse, generation: u64) {
+        let current = self.current(generation);
+        if current {
+            self.observe(response);
+        }
         match response.outcome {
             Outcome::Running => match &response.query_id {
                 Some(id) => {
                     self.pending.insert(id.clone(), kind.clone());
+                    self.pending_generations.insert(id.clone(), generation);
                 }
                 None => self.unanswered(),
             },
             Outcome::Succeeded => self.completed(kind),
             Outcome::Failed => self.failed(kind, response.code.as_deref()),
             Outcome::Rejected => {}
+        }
+        if !current {
+            self.forget();
         }
     }
 
@@ -185,23 +222,65 @@ impl Session {
         {
             return false;
         }
-        self.observe(response);
         let kind = self.pending.remove(query_id).expect("checked above");
+        let current = self
+            .pending_generations
+            .remove(query_id)
+            .is_some_and(|generation| self.current(generation));
+        if current {
+            self.observe(response);
+        }
         match response.outcome {
             Outcome::Succeeded => self.completed(&kind),
             Outcome::Failed => self.failed(&kind, response.code.as_deref()),
             Outcome::Running | Outcome::Rejected => unreachable!("checked above"),
         }
+        if !current {
+            self.forget();
+        }
         true
+    }
+
+    /// Records a request to Snowflake's REST API in this session. Snowflake answers a GET with
+    /// SHOW and DESCRIBE statements of its own; any other method can run DDL or call a
+    /// procedure, so nothing those could change is known any more.
+    pub fn rest_api_sent(&mut self, read_only: bool) {
+        self.pins.insert(Pin::RestApi);
+        if !read_only {
+            self.generation += 1;
+            self.rest_changes_in_flight += 1;
+            self.forget();
+        }
+    }
+
+    /// Records the answer to, or the loss of, a REST API request `rest_api_sent` recorded.
+    pub fn rest_api_answered(&mut self, read_only: bool) {
+        if !read_only {
+            self.generation += 1;
+            self.rest_changes_in_flight = self.rest_changes_in_flight.saturating_sub(1);
+            self.forget();
+        }
+    }
+
+    /// Whether an answer to a statement sent at `generation` describes the session as it is: no
+    /// REST API change was sent or answered since, and none is in flight.
+    fn current(&self, generation: u64) -> bool {
+        self.generation == generation && self.rest_changes_in_flight == 0
+    }
+
+    fn forget(&mut self) {
+        self.transaction = Transaction::Unknown;
+        self.names_unknown = true;
+        self.role_unknown = true;
+        self.secondary_roles_unknown = true;
+        self.parameters.clear();
+        self.parameters_unknown = true;
     }
 
     /// Records that a statement may have run but Snowflake's answer was lost or unreadable, so
     /// nothing that statement could have changed is known any more.
     pub fn unanswered(&mut self) {
-        self.transaction = Transaction::Unknown;
-        self.names_unknown = true;
-        self.role_unknown = true;
-        self.secondary_roles_unknown = true;
+        self.forget();
         self.pins.insert(Pin::AnswerLost);
     }
 
@@ -224,7 +303,7 @@ impl Session {
             .is_some_and(|c| (1_000..3_000).contains(&c));
         let may_change = match kind {
             Kind::Dml | Kind::Ddl { .. } => {
-                self.transaction != Transaction::Closed || !self.autocommit()
+                self.transaction != Transaction::Closed || self.autocommit() != Some(true)
             }
             Kind::Procedure | Kind::Unknown => true,
             _ => false,
@@ -242,7 +321,11 @@ impl Session {
             Kind::AlterSession { parameters } if parameters.iter().any(|p| p == "AUTOCOMMIT") => {
                 Transaction::Closed
             }
-            Kind::Dml if !self.autocommit() => Transaction::Open,
+            Kind::Dml => match self.autocommit() {
+                Some(false) => Transaction::Open,
+                None if self.transaction == Transaction::Closed => Transaction::Unknown,
+                _ => self.transaction,
+            },
             Kind::Procedure | Kind::Unknown => Transaction::Unknown,
             _ => self.transaction,
         };
@@ -497,7 +580,7 @@ mod tests {
     fn run(s: &mut Session, sql: &str, outcome: Outcome, code: Option<&str>) {
         let statement = classify(sql);
         s.sent(&statement, false);
-        s.answered(&statement.kind, &answer(outcome, code));
+        s.answered(&statement.kind, &answer(outcome, code), 0);
     }
 
     #[test]
@@ -564,7 +647,7 @@ mod tests {
     fn only_a_pending_statement_is_finished_by_a_poll() {
         let mut s = session();
         let statement = classify("use schema OTHER");
-        s.answered(&statement.kind, &answer(Outcome::Running, None));
+        s.answered(&statement.kind, &answer(Outcome::Running, None), 0);
         let mut done = answer(Outcome::Succeeded, None);
         done.context = Some(Context {
             schema: Some("OTHER".into()),

@@ -1,11 +1,13 @@
 //! The parts of Snowflake's driver protocol the front door reads. It never changes what it reads:
 //! requests and responses are forwarded byte for byte, and these types are parsed from copies.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
 
 use serde::Deserialize;
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 
 use crate::session::{Context, Outcome, SessionId};
 
@@ -27,13 +29,35 @@ pub enum Endpoint {
     SqlApiPoll {
         handle: String,
     },
+    /// A request to Snowflake's REST API for an object such as a database, a table or a
+    /// procedure. Snowflake runs statements of its own for it, in the session its token names.
+    RestApi,
     Other,
 }
 
-/// Whether a path is in the plain form Snowflake's drivers send: no dot segments, empty
-/// segments (so no trailing slash), percent escapes, semicolons or backslashes. Anything else could reach a Snowflake endpoint
-/// under a name the front door does not recognise, after Snowflake normalises it.
-pub fn plain_path(path: &str) -> bool {
+/// Whether a path is in a form Snowflake's drivers send: a plain path, or one of the two other
+/// forms below. Anything else could reach a Snowflake endpoint under a name the front door does
+/// not recognise, after Snowflake normalises it.
+pub fn driver_path(method: &http::Method, path: &str) -> bool {
+    if plain_path(path) {
+        return true;
+    }
+    // Python connector 5.x asks for a query's status at /monitoring/queries//<query id>.
+    if let Some(query_id) = path.strip_prefix("/monitoring/queries//") {
+        return method == http::Method::GET
+            && !query_id.is_empty()
+            && query_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
+    // Snowflake CLI and the Python connector address REST API collections with a trailing slash.
+    path.strip_suffix('/')
+        .is_some_and(|path| plain_path(path) && rest_api(&path.to_ascii_lowercase()))
+}
+
+/// Whether a path has no dot segments, empty segments (so no trailing slash), percent escapes,
+/// semicolons or backslashes.
+fn plain_path(path: &str) -> bool {
     path == "/"
         || path.strip_prefix('/').is_some_and(|rest| {
             !path.contains(['%', ';', '\\'])
@@ -63,6 +87,7 @@ impl Endpoint {
             "/session" if post && has_param(query, "delete", "true") => Self::Close,
             "/queries/v1/query-request" if post => Self::Query,
             "/api/v2/statements" if post => Self::SqlApi,
+            _ if rest_api(path) => Self::RestApi,
             _ if method == http::Method::GET => {
                 let partition =
                     query.is_some_and(|q| q.split('&').any(|p| p.starts_with("partition=")));
@@ -79,6 +104,12 @@ impl Endpoint {
             _ => Self::Other,
         }
     }
+}
+
+/// Whether a lower-case path is in Snowflake's REST API but not in its SQL API.
+fn rest_api(path: &str) -> bool {
+    path.strip_prefix("/api/v2/")
+        .is_some_and(|rest| rest != "statements" && !rest.starts_with("statements/"))
 }
 
 fn has_param(query: Option<&str>, name: &str, value: &str) -> bool {
@@ -102,34 +133,150 @@ pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> 
     (!token.is_empty()).then_some(token)
 }
 
-/// Decodes a body as JSON, undoing the gzip that drivers and Snowflake apply.
+/// The largest request body the front door reads, and the most JSON it decodes from one gzip
+/// body. Snowflake stores text and semi-structured values of up to 128 MB and binary values of up
+/// to 64 MB, which drivers send as 128 MB of hex; twice that leaves room for JSON escapes and
+/// the rest of the request.
+pub const MAX_BODY_BYTES: usize = 256 << 20;
+
+fn gzip(content_encoding: Option<&http::HeaderValue>, bytes: &[u8]) -> bool {
+    content_encoding
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"))
+        || bytes.starts_with(&[0x1f, 0x8b])
+}
+
+/// How many bytes of JSON a body holds once its gzip is undone, or None when that is more than
+/// the front door reads. A gzip stream that is not valid counts up to where it breaks.
+pub fn decoded_len(content_encoding: Option<&http::HeaderValue>, bytes: &[u8]) -> Option<usize> {
+    if !gzip(content_encoding, bytes) {
+        return Some(bytes.len());
+    }
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes).take(MAX_BODY_BYTES as u64 + 1);
+    let mut buffer = [0; 64 << 10];
+    let mut len = 0;
+    while let Ok(n @ 1..) = decoder.read(&mut buffer) {
+        len += n;
+    }
+    (len <= MAX_BODY_BYTES).then_some(len)
+}
+
+/// Decodes a body as JSON, undoing the gzip that drivers and Snowflake apply. Gzip is decoded
+/// as it is parsed, so no decoded copy of the body is held.
 pub fn json_body<T: for<'de> Deserialize<'de>>(
     content_encoding: Option<&http::HeaderValue>,
     bytes: &[u8],
 ) -> Option<T> {
-    let gzip = content_encoding
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
-    if gzip || bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut decoded = Vec::new();
-        flate2::read::MultiGzDecoder::new(bytes)
-            .read_to_end(&mut decoded)
-            .ok()?;
-        serde_json::from_slice(&decoded).ok()
-    } else {
-        serde_json::from_slice(bytes).ok()
+    json_body_within(content_encoding, bytes, MAX_BODY_BYTES)
+}
+
+/// Decodes a body as JSON when it holds at most `limit` bytes of JSON and nothing after it.
+fn json_body_within<T: for<'de> Deserialize<'de>>(
+    content_encoding: Option<&http::HeaderValue>,
+    bytes: &[u8],
+    limit: usize,
+) -> Option<T> {
+    if !gzip(content_encoding, bytes) {
+        return serde_json::from_slice(bytes).ok();
     }
+    let mut decoded =
+        std::io::BufReader::new(flate2::read::MultiGzDecoder::new(bytes).take(limit as u64 + 1));
+    let mut json = serde_json::Deserializer::from_reader(&mut decoded);
+    let value = T::deserialize(&mut json).ok()?;
+    json.end().ok()?;
+    (decoded.into_inner().limit() > 0).then_some(value)
+}
+
+/// A request's JSON, decoded from gzip into memory when it was compressed. The decoded copy is
+/// charged to `budget`; None when it does not fit or the gzip is not valid.
+pub fn request_json<'a>(
+    content_encoding: Option<&http::HeaderValue>,
+    bytes: &'a [u8],
+    budget: &mut usize,
+) -> Option<Cow<'a, [u8]>> {
+    if !gzip(content_encoding, bytes) {
+        return Some(Cow::Borrowed(bytes));
+    }
+    let len = decoded_len(content_encoding, bytes).filter(|&len| len <= *budget)?;
+    *budget -= len;
+    let mut json = Vec::with_capacity(len);
+    flate2::read::MultiGzDecoder::new(bytes)
+        .take(len as u64)
+        .read_to_end(&mut json)
+        .ok()?;
+    (json.len() == len).then_some(Cow::Owned(json))
+}
+
+/// A JSON string in a request needs more memory to unescape than the request has left.
+#[derive(Debug)]
+pub struct TooLarge;
+
+/// The text of a JSON string in a request, or None for any other JSON value. Text without escapes
+/// is borrowed; text with escapes is copied into exactly its size, which is charged to `budget`.
+pub fn text<'a>(raw: &'a RawValue, budget: &mut usize) -> Result<Option<Cow<'a, str>>, TooLarge> {
+    let Some(inner) = raw
+        .get()
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+    else {
+        return Ok(None);
+    };
+    if !inner.contains('\\') {
+        return Ok(Some(Cow::Borrowed(inner)));
+    }
+    if inner.len() > *budget {
+        return Err(TooLarge);
+    }
+    *budget -= inner.len();
+    Ok(unescape(inner).map(Cow::Owned))
+}
+
+fn unescape(escaped: &str) -> Option<String> {
+    fn hex(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+        (0..4).try_fold(0, |n, _| Some(n * 16 + chars.next()?.to_digit(16)?))
+    }
+    let mut text = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        text.push(match chars.next()? {
+            '"' => '"',
+            '\\' => '\\',
+            '/' => '/',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => match hex(&mut chars)? {
+                high @ 0xD800..0xDC00 => {
+                    if chars.next()? != '\\' || chars.next()? != 'u' {
+                        return None;
+                    }
+                    let low = hex(&mut chars).filter(|n| (0xDC00..0xE000).contains(n))?;
+                    char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))?
+                }
+                code => char::from_u32(code)?,
+            },
+            _ => return None,
+        });
+    }
+    Some(text)
 }
 
 #[derive(Deserialize)]
-pub struct LoginRequest {
-    pub data: LoginRequestData,
+pub struct LoginRequest<'a> {
+    #[serde(borrow)]
+    pub data: LoginRequestData<'a>,
 }
 
 #[derive(Deserialize)]
-pub struct LoginRequestData {
-    #[serde(rename = "LOGIN_NAME")]
-    pub login_name: Option<String>,
+pub struct LoginRequestData<'a> {
+    #[serde(rename = "LOGIN_NAME", borrow)]
+    pub login_name: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -206,8 +353,9 @@ pub fn login_response(json: Json) -> Result<LoginResponse, Option<String>> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QueryRequest {
-    pub sql_text: String,
+pub struct QueryRequest<'a> {
+    #[serde(borrow)]
+    pub sql_text: &'a RawValue,
     #[serde(default)]
     pub async_exec: bool,
 }
@@ -274,8 +422,9 @@ pub fn query_response(json: Json) -> Option<QueryResponse> {
 }
 
 #[derive(Deserialize)]
-pub struct SqlApiRequest {
-    pub statement: String,
+pub struct SqlApiRequest<'a> {
+    #[serde(borrow)]
+    pub statement: &'a RawValue,
 }
 
 /// Snowflake's answer to a SQL API request: the statement handle and code, if it has them.
@@ -290,8 +439,9 @@ pub fn sql_api_response(json: Option<&Json>) -> (Option<String>, Option<String>)
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RenewalRequest {
-    pub old_session_token: String,
+pub struct RenewalRequest<'a> {
+    #[serde(borrow)]
+    pub old_session_token: &'a RawValue,
 }
 
 #[derive(Deserialize)]
@@ -380,12 +530,64 @@ mod tests {
             Endpoint::of(&post, "/session/heartbeat", None),
             Endpoint::Other
         );
+        for (method, path) in [
+            (&get, "/api/v2/databases"),
+            (&get, "/api/v2/databases/"),
+            (&post, "/api/v2/databases/DB/schemas/S/procedures/P:call"),
+            (&post, "/api/v2/statements-x"),
+        ] {
+            assert_eq!(
+                Endpoint::of(method, path, None),
+                Endpoint::RestApi,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            Endpoint::of(&get, "/monitoring/queries//01b-2", None),
+            Endpoint::Other
+        );
     }
 
     #[test]
-    fn only_plain_paths_pass() {
-        for path in ["/", "/queries/v1/query-request", "/queries/01b-2/result"] {
-            assert!(plain_path(path), "{path}");
+    fn only_driver_paths_pass() {
+        let get = http::Method::GET;
+        let post = http::Method::POST;
+        for (method, path) in [
+            (&post, "/"),
+            (&post, "/queries/v1/query-request"),
+            (&get, "/queries/01b-2/result"),
+            (
+                &get,
+                "/monitoring/queries//01c8d35e-0002-78eb-0001-b7c2001088de",
+            ),
+            (&get, "/api/v2/databases/"),
+            (&post, "/api/v2/databases/DB/schemas/"),
+        ] {
+            assert!(driver_path(method, path), "{method} {path}");
+        }
+        assert!(!driver_path(&post, "/monitoring/queries//01b-2"));
+        for path in [
+            "/monitoring/queries//",
+            "/monitoring/queries///01b-2",
+            "/monitoring//queries/01b-2",
+            "/monitoring/queries//01b-2/",
+            "/monitoring/queries//01b-2/result",
+            "/monitoring/queries//..",
+            "/monitoring/queries//%30",
+            "/api/v2/",
+            "/api/v2/statements/",
+            "/api/v2/statements//",
+            "/api/v2//statements",
+            "/api/v2/statements/h1/",
+            "/api/v2/statements/h1/cancel/",
+            "/API/V2/STATEMENTS/",
+            "/api/v2//databases/",
+            "/api/v2/databases//",
+            "/api/v2/./databases/",
+        ] {
+            for method in [&get, &post] {
+                assert!(!driver_path(method, path), "{method} {path}");
+            }
         }
         for path in [
             "",
@@ -401,7 +603,9 @@ mod tests {
             "/queries/v1/query-request;x=1",
             "/queries\\v1",
         ] {
-            assert!(!plain_path(path), "{path}");
+            for method in [&get, &post] {
+                assert!(!driver_path(method, path), "{method} {path}");
+            }
         }
     }
 
@@ -462,6 +666,52 @@ mod tests {
                 database: Some("D".into()),
                 schema: None
             })
+        );
+    }
+
+    #[test]
+    fn text_is_unescaped_as_serde_json_does_and_charged_only_when_copied() {
+        for json in [
+            r#""plain""#,
+            r#""quote \" slash \\ \/ \b\f\n\r\t""#,
+            r#""\u00e9\u4e2d\ud83d\ude00 tail""#,
+            r#""""#,
+        ] {
+            let raw: Box<RawValue> = serde_json::from_str(json).unwrap();
+            let mut budget = json.len();
+            let text = text(&raw, &mut budget).unwrap().unwrap();
+            assert_eq!(text, serde_json::from_str::<String>(json).unwrap());
+            let copied = matches!(text, Cow::Owned(_));
+            assert_eq!(budget, if copied { 2 } else { json.len() });
+        }
+        let raw: Box<RawValue> = serde_json::from_str(r#""a\nb""#).unwrap();
+        assert!(text(&raw, &mut 3).is_err());
+        let raw: Box<RawValue> = serde_json::from_str("null").unwrap();
+        assert!(text(&raw, &mut 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn gzip_json_must_end_within_the_limit() {
+        use std::io::Write;
+        let gzip = |text: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(text).unwrap();
+            encoder.finish().unwrap()
+        };
+        let fits = gzip(br#"{"sqlText":"x"}   "#);
+        assert_eq!(decoded_len(None, &fits), Some(18));
+        assert_eq!(
+            json_body_within::<Json>(None, &fits, 18),
+            Some(json!({"sqlText": "x"}))
+        );
+        assert_eq!(
+            json_body_within::<Json>(None, &gzip(br#"{"sqlText":"x"}    "#), 18),
+            None
+        );
+        assert_eq!(
+            json_body_within::<Json>(None, &gzip(br#"{"sqlText":"x"}{}"#), 18),
+            None
         );
     }
 }

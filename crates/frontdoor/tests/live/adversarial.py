@@ -5,15 +5,15 @@
 """Adversarial checks of one front door against a Snowflake account.
 
 Sends driver requests the way an attacker or an unusual client would: paths Snowflake routes
-after normalising them, Authorization header variants, two tokens at once, the SQL API, failing
-statements inside transactions, and token renewal. For every statement Snowflake ran, the audit
+after normalising them, Authorization header variants, two tokens at once, the SQL API, the REST
+API inside a driver session, failing statements inside transactions, and token renewal. For every statement Snowflake ran, the audit
 log must hold a record in the right session, and the session map must agree with Snowflake's
 CURRENT_TRANSACTION() or say "unknown". No token may appear in the audit log or on stderr.
 
     uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy <workdir>
 
 Reads the same SNOWFLAKE_* variables as session_map.py. Creates and drops the tables FD_ADV and
-FD_ADV_2 in the PUBLIC schema of SNOWFLAKE_DATABASE. Exits non-zero on any failed check.
+FD_ADV_2 in the PUBLIC schema of SNOWFLAKE_DATABASE, and the schema FD_ADV_REST. Exits non-zero on any failed check.
 """
 
 import base64
@@ -86,7 +86,7 @@ def raw(target, headers, body, method="POST"):
     c.putheader("Host", f"127.0.0.1:{port}")
     for k, v in headers:
         c.putheader(k, v)
-    data = json.dumps(body).encode()
+    data = b"" if body is None else json.dumps(body).encode()
     c.putheader("Content-Length", str(len(data)))
     c.endheaders()
     c.send(data)
@@ -168,6 +168,54 @@ try:
     h = hashlib.sha256(sql.encode()).hexdigest()
     records = [e for e in audit() if e.get("statement_sha256") == h and e.get("interface") == "sql_api"]
     show("sql-api", status == 200 and len(records) == 1, http=status, handle=j.get("statementHandle"), audited=len(records))
+
+    jwt_headers = [("Content-Type", "application/json"), ("Accept", "application/json"),
+                   ("Authorization", f"Bearer {token_jwt}"), ("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT"),
+                   ("User-Agent", "front-door-adversarial/1")]
+    for label, path in [
+        ("sql-api-trailing-slash", "/api/v2/statements/"),
+        ("sql-api-two-trailing-slashes", "/api/v2/statements//"),
+        ("sql-api-double-slash", "/api/v2//statements"),
+    ]:
+        sql = f"select 'probe-{label}-{uuid.uuid4().hex[:6]}' as marker"
+        status, j = raw(path, jwt_headers, {"statement": sql, "role": role, "timeout": 60})
+        h = hashlib.sha256(sql.encode()).hexdigest()
+        records = [e for e in audit() if e.get("statement_sha256") == h and e.get("interface") == "sql_api"]
+        ran = j.get("statementHandle") is not None
+        show(label, not ran or len(records) == 1, target=path, http=status, snowflake_ran=ran, audited=len(records))
+
+    rest_headers = [auth, ("Accept", "application/json"), ("User-Agent", "front-door-adversarial/1")]
+    cur = conn.cursor()
+    cur.execute("select 1")
+    status, j = raw(f"/monitoring/queries//{cur.sfqid}", rest_headers, None, method="GET")
+    show("monitoring-double-slash", status == 200 and j.get("success") is True, http=status)
+
+    def rest_statements():
+        cur.execute("select query_text from table(information_schema.query_history_by_session()) "
+                    "where query_text ilike 'show as resource%' or query_text ilike 'create%fd_adv_rest%'")
+        return len(cur.fetchall())
+
+    def rest_records(method, path):
+        return [e for e in audit() if e.get("event") == "rest_api" and e.get("method") == method and e.get("path") == path]
+
+    before = rest_statements()
+    status, j = raw("/api/v2/databases/", rest_headers, None, method="GET")
+    ran = rest_statements() - before
+    records = rest_records("GET", "/api/v2/databases/")
+    show("rest-api-trailing-slash", status == 200 and ran > 0 and [r.get("session") for r in records] == [str(conn.session_id)],
+         http=status, statements_in_session=ran, audited=[r.get("session") for r in records])
+
+    cur.execute("begin")
+    schemas = f"/api/v2/databases/{env['SNOWFLAKE_DATABASE']}/schemas"
+    status, j = raw(schemas, rest_headers + [("Content-Type", "application/json")], {"name": "FD_ADV_REST"})
+    mapped = session_map(conn)
+    cur.execute("select current_transaction()")
+    theirs = "open" if cur.fetchone()[0] else "closed"
+    records = rest_records("POST", schemas)
+    show("rest-api-ddl-in-transaction", [r.get("session") for r in records] == [str(conn.session_id)]
+         and mapped["transaction"] in (theirs, "unknown"), http=status, map=mapped["transaction"], snowflake=theirs)
+    cur.execute("rollback")
+    raw(f"{schemas}/FD_ADV_REST", rest_headers, None, method="DELETE")
 
     cur = conn.cursor()
 

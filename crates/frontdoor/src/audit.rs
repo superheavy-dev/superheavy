@@ -66,6 +66,16 @@ pub enum Event<'a> {
         kind: &'a Kind,
         source: Source,
     },
+    /// A request to Snowflake's REST API. Snowflake runs statements of its own for it, whose
+    /// text the front door never sees, in the session its token names.
+    RestApi {
+        client_ip: IpAddr,
+        request_id: Option<&'a str>,
+        session: Option<&'a SessionId>,
+        method: &'a str,
+        path: &'a str,
+        body_sha256: String,
+    },
     /// A request with a body sent to an endpoint the front door does not read, recorded so that
     /// a statement sent to an endpoint the front door does not know about still leaves a trace.
     Forwarded {
