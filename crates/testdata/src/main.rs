@@ -126,8 +126,47 @@ async fn load_and_check(client: &Client, schema: &str) -> Result<bool, Box<dyn s
                 format!("MISMATCH: Snowflake returned {rows:?}")
             }
         );
+        if !matches {
+            print_differences(client, schema, &table).await?;
+        }
     }
     Ok(all_match)
+}
+
+async fn print_differences(
+    client: &Client,
+    schema: &str,
+    table: &Table,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const PER_COLUMN: usize = 3;
+    let actual = client
+        .query(&snowflake::canonical_rows_sql(schema, table), &[])
+        .await?;
+    if actual.len() != table.rows.len() {
+        println!(
+            "  {} rows in Snowflake, {} generated",
+            actual.len(),
+            table.rows.len()
+        );
+    }
+    for (c, column) in table.columns.iter().enumerate() {
+        let differing: Vec<_> = table
+            .rows
+            .iter()
+            .zip(&actual)
+            .filter_map(|(row, got)| {
+                let want = row[c].canonical_text();
+                (want != got[c]).then(|| (want, got[c].clone()))
+            })
+            .collect();
+        for (want, got) in differing.iter().take(PER_COLUMN) {
+            println!("  {}: expected {want:?}, Snowflake {got:?}", column.name);
+        }
+        if differing.len() > PER_COLUMN {
+            println!("  {}: {} more", column.name, differing.len() - PER_COLUMN);
+        }
+    }
+    Ok(())
 }
 
 async fn load(

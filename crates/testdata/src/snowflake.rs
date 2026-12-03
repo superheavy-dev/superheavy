@@ -72,6 +72,21 @@ pub fn digest_sql(schema: &str, table: &Table) -> String {
     )
 }
 
+/// A query returning every column's canonical text, ordered by the table's first column.
+pub fn canonical_rows_sql(schema: &str, table: &Table) -> String {
+    let fields: Vec<String> = table
+        .columns
+        .iter()
+        .map(|c| canonical_expression(c.ty, &c.name))
+        .collect();
+    format!(
+        "SELECT {} FROM {schema}.{} ORDER BY {}",
+        fields.join(", "),
+        table.name,
+        table.columns[0].name
+    )
+}
+
 /// Parses the single row [`digest_sql`] returns.
 pub fn parse_digest(row: &[Option<String>]) -> Option<Digest> {
     let [Some(rows), Some(high), Some(low)] = row else {
