@@ -50,8 +50,10 @@ any other request with a body by the SHA-256 of that body. Statements are record
 never by text. Nothing is forwarded when its record cannot be written.
 
 Request bodies of up to 256 MiB are accepted, enough for a statement that binds a value of
-Snowflake's 128 MB maximum. The front door holds at most 1 GiB of request bodies at once; a
-request that does not fit waits until it does.
+Snowflake's 128 MB maximum. The front door holds at most 1 GiB of request bodies, counted as they
+arrive, and uses at most 1 GiB to decode the statements it reads. A request that does not fit is
+refused with HTTP 503, which the drivers retry. A body that stops arriving for 30 seconds, or
+takes longer than 10 minutes, is refused with HTTP 408.
 
 ### Live checks against Snowflake
 
@@ -65,6 +67,10 @@ uv run crates/frontdoor/tests/live/session_map.py target/debug/superheavy
 uv run crates/frontdoor/tests/live/results.py 127.0.0.1 8085 http
 uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy /tmp/front-door-adversarial
 ```
+
+`crates/frontdoor/tests/budget.py` needs no account: it runs a front door against a local
+stand-in and checks that clients holding their bodies back delay no one and that memory stays
+within the budgets above.
 
 `session_map.py` starts two front doors itself. `results.py` compares the Python connector's
 results directly and through a front door you have started on the given host and port.

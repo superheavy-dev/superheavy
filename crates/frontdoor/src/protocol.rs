@@ -137,21 +137,52 @@ pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> 
 /// the rest of the request.
 pub const MAX_BODY_BYTES: usize = 256 << 20;
 
+fn gzip(content_encoding: Option<&http::HeaderValue>, bytes: &[u8]) -> bool {
+    content_encoding
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"))
+        || bytes.starts_with(&[0x1f, 0x8b])
+}
+
+/// How many bytes of JSON a body holds once its gzip is undone, or None when that is more than
+/// the front door reads. A gzip stream that is not valid counts up to where it breaks.
+pub fn decoded_len(content_encoding: Option<&http::HeaderValue>, bytes: &[u8]) -> Option<usize> {
+    if !gzip(content_encoding, bytes) {
+        return Some(bytes.len());
+    }
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes).take(MAX_BODY_BYTES as u64 + 1);
+    let mut buffer = [0; 64 << 10];
+    let mut len = 0;
+    while let Ok(n @ 1..) = decoder.read(&mut buffer) {
+        len += n;
+    }
+    (len <= MAX_BODY_BYTES).then_some(len)
+}
+
 /// Decodes a body as JSON, undoing the gzip that drivers and Snowflake apply. Gzip is decoded
 /// as it is parsed, so no decoded copy of the body is held.
 pub fn json_body<T: for<'de> Deserialize<'de>>(
     content_encoding: Option<&http::HeaderValue>,
     bytes: &[u8],
 ) -> Option<T> {
-    let gzip = content_encoding
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
-    if gzip || bytes.starts_with(&[0x1f, 0x8b]) {
-        let decoded = flate2::read::MultiGzDecoder::new(bytes).take(MAX_BODY_BYTES as u64);
-        serde_json::from_reader(std::io::BufReader::new(decoded)).ok()
-    } else {
-        serde_json::from_slice(bytes).ok()
+    json_body_within(content_encoding, bytes, MAX_BODY_BYTES)
+}
+
+/// Decodes a body as JSON when it holds at most `limit` bytes of JSON and nothing after it.
+fn json_body_within<T: for<'de> Deserialize<'de>>(
+    content_encoding: Option<&http::HeaderValue>,
+    bytes: &[u8],
+    limit: usize,
+) -> Option<T> {
+    if !gzip(content_encoding, bytes) {
+        return serde_json::from_slice(bytes).ok();
     }
+    let mut decoded =
+        std::io::BufReader::new(flate2::read::MultiGzDecoder::new(bytes).take(limit as u64 + 1));
+    let mut json = serde_json::Deserializer::from_reader(&mut decoded);
+    let value = T::deserialize(&mut json).ok()?;
+    json.end().ok()?;
+    (decoded.into_inner().limit() > 0).then_some(value)
 }
 
 #[derive(Deserialize)]
@@ -549,6 +580,31 @@ mod tests {
                 database: Some("D".into()),
                 schema: None
             })
+        );
+    }
+
+    #[test]
+    fn gzip_json_must_end_within_the_limit() {
+        use std::io::Write;
+        let gzip = |text: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(text).unwrap();
+            encoder.finish().unwrap()
+        };
+        let fits = gzip(br#"{"sqlText":"x"}   "#);
+        assert_eq!(decoded_len(None, &fits), Some(18));
+        assert_eq!(
+            json_body_within::<Json>(None, &fits, 18),
+            Some(json!({"sqlText": "x"}))
+        );
+        assert_eq!(
+            json_body_within::<Json>(None, &gzip(br#"{"sqlText":"x"}    "#), 18),
+            None
+        );
+        assert_eq!(
+            json_body_within::<Json>(None, &gzip(br#"{"sqlText":"x"}{}"#), 18),
+            None
         );
     }
 }

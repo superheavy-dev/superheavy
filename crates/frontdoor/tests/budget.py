@@ -1,0 +1,154 @@
+"""Checks that the front door's memory stays bounded and that slow clients hold back no one.
+
+    python3 -I crates/frontdoor/tests/budget.py <superheavy binary> <workdir> stall|gzip|plain [args]
+
+Runs the front door against a local stand-in for Snowflake, so it needs no account, and prints
+one JSON line per probe. Exits non-zero when a check fails.
+
+stall [holders]  Opens <holders> connections that send only the headers of a request declaring a
+                 256 MiB body, then times an ordinary statement and a login from another client.
+                 Every one must be answered within 5 seconds.
+gzip K [MiB]     Sends K concurrent query requests whose gzip body decodes to a statement of MiB
+                 MiB. Each must be answered or refused with 503, and the front door's memory must
+                 stay within its body and decoding budgets.
+plain MiB        Sends one uncompressed query request of MiB MiB, with the same memory check.
+"""
+import gzip, http.client, json, os, pathlib, socket, subprocess, sys, threading, time, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+binary, work, mode = os.path.abspath(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve(), sys.argv[3]
+args = sys.argv[4:]
+work.mkdir(parents=True, exist_ok=True)
+
+class Snowflake(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _answer(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        while n > 0:
+            chunk = self.rfile.read(min(n, 1 << 20)); n -= len(chunk)
+            if not chunk: break
+        if self.path.startswith("/session/v1/login-request"):
+            body = {"success": True, "code": None, "data": {"sessionId": 7, "token": "standin-token", "parameters": [], "sessionInfo": {}}}
+        else:
+            body = {"success": True, "code": None, "data": {"queryId": "01b-" + uuid.uuid4().hex[:8], "parameters": [], "rowset": [["1"]]}}
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+    do_POST = do_GET = _answer
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+
+up = ThreadingHTTPServer(("127.0.0.1", 0), Snowflake)
+threading.Thread(target=up.serve_forever, daemon=True).start()
+port = free_port()
+(work / "fd.toml").write_text(
+    f'listen = "127.0.0.1:{port}"\nsnowflake = "http://127.0.0.1:{up.server_address[1]}"\n'
+    'audit_log = "audit.jsonl"\nsession_store = "sessions"\n[clients]\nallow = ["127.0.0.1/32"]\n')
+proc = subprocess.Popen([binary, "front-door", str(work / "fd.toml")], stdout=subprocess.DEVNULL,
+                        stderr=open(work / "front-door.stderr", "w"))
+for _ in range(100):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.1).close(); break
+    except OSError:
+        time.sleep(0.1)
+
+failures = []
+BUDGETS_MIB = 1024 + 1024 + 256
+
+
+def show(ok=True, **kw):
+    print(json.dumps({"ok": ok, **kw}), flush=True)
+    if not ok:
+        failures.append(kw.get("probe"))
+
+def rss_mib():
+    out = subprocess.run(["ps", "-o", "rss=", "-p", str(proc.pid)], capture_output=True, text=True).stdout.strip()
+    return int(out) / 1024 if out else None
+
+def request(path, body, headers=(), timeout=10):
+    t = time.monotonic()
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        c.request("POST", path, body=body, headers={"Content-Type": "application/json", **dict(headers)})
+        r = c.getresponse(); r.read()
+        return {"http": r.status, "seconds": round(time.monotonic() - t, 2)}
+    except Exception as e:
+        return {"error": type(e).__name__, "seconds": round(time.monotonic() - t, 2)}
+
+def statement(label, timeout=10):
+    body = json.dumps({"sqlText": f"select '{label}'", "sequenceId": 1}).encode()
+    answered(label, request(f"/queries/v1/query-request?requestId={uuid.uuid4()}", body,
+                                [("Authorization", 'Snowflake Token="victim"')], timeout))
+
+
+def answered(label, result):
+    show(result.get("http") == 200, probe=label, **result)
+
+def login(label, timeout=10):
+    body = json.dumps({"data": {"LOGIN_NAME": "VICTIM"}}).encode()
+    answered(label, request(f"/session/v1/login-request?requestId={uuid.uuid4()}", body, (), timeout))
+
+def holder(kind):
+    s = socket.create_connection(("127.0.0.1", port))
+    head = f"POST /queries/v1/query-request HTTP/1.1\r\nHost: x\r\n"
+    head += "Transfer-Encoding: chunked\r\n\r\n" if kind == "chunked" else f"Content-Length: {256 << 20}\r\n\r\n"
+    s.sendall(head.encode())
+    return s
+
+try:
+    if mode == "stall":
+        n = int(args[0]) if args else 4
+        statement("before-holders")
+        held = []
+        for i in range(n):
+            held.append(holder("chunked" if i % 2 else "declared"))
+            time.sleep(0.2)
+            statement(f"with-{i + 1}-holders", timeout=5)
+        login(f"login-with-{n}-holders", timeout=5)
+        time.sleep(60)
+        statement(f"after-60s-with-{n}-holders", timeout=5)
+        for s in held: s.close()
+        time.sleep(0.5)
+        statement("after-holders-closed")
+    elif mode == "gzip":
+        k, mib = int(args[0]), int(args[1]) if len(args) > 1 else 250
+        sql = "select '" + "x" * (mib << 20) + "'"
+        body = gzip.compress(json.dumps({"sqlText": sql, "sequenceId": 1}).encode(), 9)
+        del sql
+        show(probe="gzip-body", wire_bytes=len(body), decoded_mib=mib, concurrent=k, rss_before_mib=rss_mib())
+        peak = [0.0]; done = threading.Event()
+        def sample():
+            while not done.is_set():
+                r = rss_mib(); peak[0] = max(peak[0], r or 0); time.sleep(0.02)
+        threading.Thread(target=sample, daemon=True).start()
+        results = [None] * k
+        def go(i):
+            results[i] = request(f"/queries/v1/query-request?requestId={uuid.uuid4()}", body,
+                                 [("Authorization", 'Snowflake Token="victim"'), ("Content-Encoding", "gzip")], 120)
+        ts = [threading.Thread(target=go, args=(i,)) for i in range(k)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        done.set(); time.sleep(0.1)
+        ok = all(r.get("http") in (200, 503) for r in results) and any(r.get("http") == 200 for r in results)
+        show(ok and peak[0] <= BUDGETS_MIB, probe=f"gzip-x{k}", results=results, peak_rss_mib=round(peak[0]))
+    elif mode == "plain":
+        mib = int(args[0])
+        body = json.dumps({"sqlText": "select '" + "x" * (mib << 20) + "'", "sequenceId": 1}).encode()
+        show(probe="plain-body", wire_mib=round(len(body) / (1 << 20), 1), rss_before_mib=rss_mib())
+        peak = [0.0]; done = threading.Event()
+        def sample():
+            while not done.is_set():
+                r = rss_mib(); peak[0] = max(peak[0], r or 0); time.sleep(0.02)
+        threading.Thread(target=sample, daemon=True).start()
+        r = request(f"/queries/v1/query-request?requestId={uuid.uuid4()}", body, [("Authorization", 'Snowflake Token="victim"')], 120)
+        done.set(); time.sleep(0.1)
+        show(r.get("http") == 200 and peak[0] <= BUDGETS_MIB, probe=f"plain-{mib}", **r, peak_rss_mib=round(peak[0]))
+finally:
+    proc.terminate(); proc.wait(); up.shutdown()
+print(f"{len(failures)} failed checks: {failures}")
+sys.exit(1 if failures else 0)

@@ -37,7 +37,7 @@ uuid.workspace = true
 [dev-dependencies]
 reqwest.workspace = true
 tempfile = "3"
-tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true

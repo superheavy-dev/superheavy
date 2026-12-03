@@ -4,6 +4,8 @@
 //! few names that change how later statements in the session may be answered. Anything it does
 //! not recognise is reported as [`Kind::Unknown`], which pins the session.
 
+use std::borrow::Cow;
+
 /// What a statement is, as far as session state is concerned.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,10 +62,19 @@ pub struct Statement {
     pub reads_query_history: bool,
 }
 
+/// The most tokens of the first statement kept for classifying it. The rest of the text is
+/// scanned without being kept, so classifying a statement takes the same memory however long
+/// it is.
+const FIRST_STATEMENT_TOKENS: usize = 1024;
+
+/// Words longer than this are never keywords or names, so they are not upper-cased.
+const MAX_NAME_BYTES: usize = 256;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Token {
-    Word(String),
-    Quoted(String),
+enum Token<'a> {
+    Word(Cow<'a, str>),
+    /// A quoted name as written, with its doubled quotes still doubled.
+    Quoted(&'a str),
     Literal,
     Semicolon,
     Comma,
@@ -71,29 +82,54 @@ enum Token {
     Punct,
 }
 
-pub fn classify(sql: &str) -> Statement {
-    let tokens = tokenize(sql);
-    let mut statements = tokens
-        .split(|t| *t == Token::Semicolon)
-        .filter(|s| !s.is_empty());
-    let first = statements.next().unwrap_or(&[]);
-    let multiple = statements.next().is_some();
-    let reads_query_history = tokens.iter().any(|t| match t {
-        Token::Word(w) | Token::Quoted(w) => {
-            w.eq_ignore_ascii_case("LAST_QUERY_ID") || w.eq_ignore_ascii_case("RESULT_SCAN")
+impl Token<'_> {
+    fn is_name(&self, name: &str) -> bool {
+        match self {
+            Token::Word(w) => w.eq_ignore_ascii_case(name),
+            Token::Quoted(q) => q.eq_ignore_ascii_case(name),
+            _ => false,
         }
-        _ => false,
-    });
+    }
+}
+
+pub fn classify(sql: &str) -> Statement {
+    let mut first = Vec::new();
+    let mut truncated = false;
+    let mut statements = 0;
+    let mut in_statement = false;
+    let mut reads_query_history = false;
+    for token in tokens(sql) {
+        reads_query_history |= token.is_name("LAST_QUERY_ID") || token.is_name("RESULT_SCAN");
+        if token == Token::Semicolon {
+            in_statement = false;
+            continue;
+        }
+        if !in_statement {
+            in_statement = true;
+            statements += 1;
+        }
+        if statements == 1 {
+            if first.len() < FIRST_STATEMENT_TOKENS {
+                first.push(token);
+            } else {
+                truncated = true;
+            }
+        }
+    }
+    let kind = match kind(&first) {
+        Kind::AlterSession { .. } | Kind::UseSecondaryRoles(_) if truncated => Kind::Unknown,
+        kind => kind,
+    };
     Statement {
-        kind: kind(first),
-        multiple,
+        kind,
+        multiple: statements > 1,
         reads_query_history,
     }
 }
 
 fn kind(tokens: &[Token]) -> Kind {
     let word = |i: usize| match tokens.get(i) {
-        Some(Token::Word(w)) => Some(w.as_str()),
+        Some(Token::Word(w)) => Some(w.as_ref()),
         _ => None,
     };
     match word(0) {
@@ -110,11 +146,9 @@ fn kind(tokens: &[Token]) -> Kind {
             None => Kind::Unknown,
         },
         Some("SET" | "UNSET") => Kind::SessionVariable,
-        Some("BEGIN") => match tokens.get(1) {
-            None => Kind::Begin,
-            Some(Token::Word(w)) if matches!(w.as_str(), "TRANSACTION" | "WORK" | "NAME") => {
-                Kind::Begin
-            }
+        Some("BEGIN") => match word(1) {
+            None if tokens.len() == 1 => Kind::Begin,
+            Some("TRANSACTION" | "WORK" | "NAME") => Kind::Begin,
             _ => Kind::Procedure,
         },
         Some("START") if word(1) == Some("TRANSACTION") => Kind::Begin,
@@ -126,7 +160,7 @@ fn kind(tokens: &[Token]) -> Kind {
             temporary: tokens[1..]
                 .iter()
                 .map_while(|t| match t {
-                    Token::Word(w) => Some(w.as_str()),
+                    Token::Word(w) => Some(w.as_ref()),
                     _ => None,
                 })
                 .take_while(|w| {
@@ -156,18 +190,18 @@ fn session_parameters(tokens: &[Token]) -> Option<Vec<String>> {
     let (Some(Token::Word(verb)), rest) = (tokens.first(), tokens.get(1..)?) else {
         return None;
     };
-    let names: Vec<String> = match verb.as_str() {
+    let names: Vec<String> = match verb.as_ref() {
         "SET" => rest
             .windows(2)
             .filter_map(|pair| match pair {
-                [Token::Word(name), Token::Equals] => Some(name.clone()),
+                [Token::Word(name), Token::Equals] => Some(name.to_string()),
                 _ => None,
             })
             .collect(),
         "UNSET" => rest
             .iter()
             .filter_map(|t| match t {
-                Token::Word(name) => Some(name.clone()),
+                Token::Word(name) => Some(name.to_string()),
                 _ => None,
             })
             .collect(),
@@ -194,7 +228,8 @@ fn secondary_roles(tokens: &[Token]) -> Option<SecondaryRoles> {
     let mut roles = Vec::new();
     for (i, token) in rest.iter().enumerate() {
         match (i % 2, token) {
-            (0, Token::Word(name) | Token::Quoted(name)) => roles.push(name.clone()),
+            (0, Token::Word(name)) => roles.push(name.to_string()),
+            (0, Token::Quoted(name)) => roles.push(name.replace("\"\"", "\"")),
             (1, Token::Comma) => {}
             _ => return None,
         }
@@ -202,82 +237,86 @@ fn secondary_roles(tokens: &[Token]) -> Option<SecondaryRoles> {
     Some(SecondaryRoles::Roles(roles))
 }
 
-fn tokenize(sql: &str) -> Vec<Token> {
-    let chars: Vec<char> = sql.chars().collect();
-    let at = |i: usize| chars.get(i).copied();
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while let Some(c) = at(i) {
-        let next = at(i + 1);
-        if c.is_whitespace() {
-            i += 1;
-        } else if (c == '-' && next == Some('-')) || (c == '/' && next == Some('/')) {
-            while at(i).is_some_and(|c| c != '\n') {
-                i += 1;
+fn tokens(sql: &str) -> impl Iterator<Item = Token<'_>> {
+    let mut chars = sql.char_indices().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (start, c) = chars.next()?;
+            let next = chars.peek().map(|&(_, c)| c);
+            if c.is_whitespace() {
+                continue;
             }
-        } else if c == '/' && next == Some('*') {
-            i += 2;
-            while at(i).is_some() && !(at(i) == Some('*') && at(i + 1) == Some('/')) {
-                i += 1;
+            if (c == '-' && next == Some('-')) || (c == '/' && next == Some('/')) {
+                while chars.next_if(|&(_, c)| c != '\n').is_some() {}
+                continue;
             }
-            i += 2;
-        } else if c == '\'' {
-            i += 1;
-            while let Some(c) = at(i) {
-                match c {
-                    '\\' => i += 2,
-                    '\'' if at(i + 1) == Some('\'') => i += 2,
-                    '\'' => break,
-                    _ => i += 1,
-                }
-            }
-            i += 1;
-            tokens.push(Token::Literal);
-        } else if c == '$' && next == Some('$') {
-            i += 2;
-            while at(i).is_some() && !(at(i) == Some('$') && at(i + 1) == Some('$')) {
-                i += 1;
-            }
-            i += 2;
-            tokens.push(Token::Literal);
-        } else if c == '"' {
-            let mut name = String::new();
-            i += 1;
-            while let Some(c) = at(i) {
-                if c == '"' {
-                    if at(i + 1) != Some('"') {
+            if (c == '/' && next == Some('*')) || (c == '$' && next == Some('$')) {
+                let close = if c == '/' { '*' } else { '$' };
+                chars.next();
+                while let Some((_, c)) = chars.next() {
+                    if c == close
+                        && chars
+                            .next_if(|&(_, c)| c == if close == '*' { '/' } else { '$' })
+                            .is_some()
+                    {
                         break;
                     }
-                    i += 1;
                 }
-                name.push(c);
-                i += 1;
+                if close == '*' {
+                    continue;
+                }
+                return Some(Token::Literal);
             }
-            i += 1;
-            tokens.push(Token::Quoted(name));
-        } else if c.is_alphabetic() || c == '_' {
-            let start = i;
-            while at(i).is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$') {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            tokens.push(Token::Word(word.to_uppercase()));
-        } else if c.is_ascii_digit() {
-            while at(i).is_some_and(|c| c.is_ascii_alphanumeric() || c == '.') {
-                i += 1;
-            }
-            tokens.push(Token::Literal);
-        } else {
-            tokens.push(match c {
+            return Some(match c {
+                '\'' => {
+                    while let Some((_, c)) = chars.next() {
+                        match c {
+                            '\\' => {
+                                chars.next();
+                            }
+                            '\'' if chars.next_if(|&(_, c)| c == '\'').is_none() => break,
+                            _ => {}
+                        }
+                    }
+                    Token::Literal
+                }
+                '"' => {
+                    let mut end = sql.len();
+                    while let Some((i, c)) = chars.next() {
+                        if c == '"' && chars.next_if(|&(_, c)| c == '"').is_none() {
+                            end = i;
+                            break;
+                        }
+                    }
+                    Token::Quoted(&sql[start + 1..end])
+                }
+                c if c.is_alphabetic() || c == '_' => {
+                    while chars
+                        .next_if(|&(_, c)| c.is_alphanumeric() || c == '_' || c == '$')
+                        .is_some()
+                    {}
+                    let end = chars.peek().map_or(sql.len(), |&(i, _)| i);
+                    let word = &sql[start..end];
+                    Token::Word(if word.len() <= MAX_NAME_BYTES {
+                        Cow::Owned(word.to_uppercase())
+                    } else {
+                        Cow::Borrowed(word)
+                    })
+                }
+                c if c.is_ascii_digit() => {
+                    while chars
+                        .next_if(|&(_, c)| c.is_ascii_alphanumeric() || c == '.')
+                        .is_some()
+                    {}
+                    Token::Literal
+                }
                 ';' => Token::Semicolon,
                 ',' => Token::Comma,
                 '=' => Token::Equals,
                 _ => Token::Punct,
             });
-            i += 1;
         }
-    }
-    tokens
+    })
 }
 
 #[cfg(test)]
@@ -411,5 +450,28 @@ mod tests {
         assert!(classify("select 1; select 2").multiple);
         assert!(!classify("select 'a\\'; select 2'").multiple);
         assert!(!classify("select 'it''s; fine'").multiple);
+    }
+
+    #[test]
+    fn statements_longer_than_the_kept_tokens() {
+        let rows = vec!["(1)"; 5000].join(",");
+        let insert = format!("insert into t values {rows}");
+        assert_eq!(classify(&insert).kind, Kind::Dml);
+        assert!(!classify(&insert).multiple);
+        assert!(classify(&format!("{insert}; select 2")).multiple);
+        assert!(classify(&format!("{insert}, (last_query_id())")).reads_query_history);
+        let names = (0..2000).map(|i| format!("p{i} = 1")).collect::<Vec<_>>();
+        assert_eq!(
+            classify(&format!("alter session set {}", names.join(", "))).kind,
+            Kind::Unknown
+        );
+        assert_eq!(
+            classify(&format!("select '{}'", "x".repeat(1 << 20))).kind,
+            Kind::Query
+        );
+        assert_eq!(
+            classify(&format!("use secondary roles \"{}\"", "a\"\"b")).kind,
+            Kind::UseSecondaryRoles(SecondaryRoles::Roles(vec!["a\"b".into()]))
+        );
     }
 }

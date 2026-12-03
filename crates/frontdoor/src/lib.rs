@@ -19,7 +19,7 @@ use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
@@ -42,6 +42,24 @@ type Body = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 /// whose body does not fit waits for others to finish, so memory stays bounded however many
 /// clients send large statements.
 const BUFFERED_BYTES: usize = 1 << 30;
+
+/// The most memory all requests together may use at once to decode the statements, logins and
+/// token renewals the front door reads.
+const DECODING_BYTES: usize = 1 << 30;
+
+/// The memory decoding takes for each byte of JSON: serde_json reads a string into a scratch
+/// buffer that grows by doubling, and the statement text is then copied out of it.
+const DECODING_FACTOR: usize = 3;
+
+/// How long a request may take to send its whole body.
+const BODY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long a request may go without sending any of its body.
+const BODY_IDLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the front door keeps reading and discarding the body of a request it refused, so
+/// the client receives the refusal instead of a reset connection.
+const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 const HOP_BY_HOP: [&str; 9] = [
     "connection",
@@ -80,6 +98,7 @@ struct Shared {
     sessions: Sessions<SessionStore>,
     audit: AuditLog,
     buffered: tokio::sync::Semaphore,
+    decoding: tokio::sync::Semaphore,
 }
 
 impl FrontDoor {
@@ -113,6 +132,7 @@ impl FrontDoor {
                 sessions: Sessions::new(store),
                 audit: AuditLog::open(&config.audit_log, instance).map_err(Error::Audit)?,
                 buffered: tokio::sync::Semaphore::new(BUFFERED_BYTES),
+                decoding: tokio::sync::Semaphore::new(DECODING_BYTES),
             }),
         })
     }
@@ -196,6 +216,7 @@ enum Sent {
     RestApi {
         session: Option<SessionId>,
         request_id: Option<String>,
+        read_only: bool,
     },
     Close {
         session: SessionId,
@@ -213,6 +234,53 @@ enum Answer {
 }
 
 impl Shared {
+    /// Reads a request body of at most `limit` bytes. Its buffer is charged to the body budget
+    /// as it grows, so a request holds budget only for bytes it has sent; when the budget is
+    /// spent the request is refused instead of waiting for it.
+    async fn read_body(
+        &self,
+        mut body: Incoming,
+        limit: usize,
+    ) -> Result<(Option<tokio::sync::SemaphorePermit<'_>>, Bytes), Response<Body>> {
+        let deadline = tokio::time::Instant::now() + BODY_DEADLINE;
+        let mut bytes = Vec::new();
+        let mut held = None;
+        loop {
+            let idle = tokio::time::Instant::now() + BODY_IDLE_DEADLINE;
+            let frame = match tokio::time::timeout_at(deadline.min(idle), body.frame()).await {
+                Err(_) => {
+                    return Err(refuse(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "390408",
+                        "Superheavy: the request body did not arrive in time.",
+                    ));
+                }
+                Ok(None) => break,
+                Ok(Some(frame)) => frame.map_err(|_| unreadable())?,
+            };
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let needed = bytes.len() + data.len();
+            if needed > limit {
+                return Err(unreadable());
+            }
+            if needed > bytes.capacity() {
+                let capacity = needed.max(2 * bytes.capacity()).min(limit);
+                let permit = self
+                    .buffered
+                    .try_acquire_many(u32::try_from(capacity).expect("the body limit fits in u32"))
+                    .map_err(|_| busy())?;
+                let mut grown = Vec::with_capacity(capacity);
+                grown.extend_from_slice(&bytes);
+                bytes = grown;
+                held = Some(permit);
+            }
+            bytes.extend_from_slice(&data);
+        }
+        Ok((held, Bytes::from(bytes)))
+    }
+
     async fn handle(&self, peer: IpAddr, request: Request<Incoming>) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let path = parts.uri.path().to_owned();
@@ -230,6 +298,7 @@ impl Shared {
                     Ok(client) => (client, "client is not on the allowlist"),
                     Err(unidentified) => (peer.to_canonical(), unidentified.reason()),
                 };
+                drain(body);
                 return match self.audit.write(&Event::Refused {
                     client_ip,
                     path: &path,
@@ -244,30 +313,17 @@ impl Shared {
                 };
             }
         };
-        let unreadable = || {
-            refuse(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "390400",
-                "Superheavy: the request body could not be read.",
-            )
-        };
-        let declared = hyper::body::Body::size_hint(&body)
-            .exact()
-            .unwrap_or(MAX_BODY_BYTES as u64);
-        let Some(reserved) = u32::try_from(declared)
-            .ok()
-            .filter(|&n| n as usize <= MAX_BODY_BYTES)
+        let declared = hyper::body::Body::size_hint(&body).exact();
+        let Some(limit) = declared
+            .map_or(Some(MAX_BODY_BYTES), |n| usize::try_from(n).ok())
+            .filter(|&n| n <= MAX_BODY_BYTES)
         else {
+            drain(body);
             return unreadable();
         };
-        let _buffered = self
-            .buffered
-            .acquire_many(reserved)
-            .await
-            .expect("the body budget is never closed");
-        let body = match Limited::new(body, reserved as usize).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(_) => return unreadable(),
+        let (buffered, body) = match self.read_body(body, limit).await {
+            Ok(read) => read,
+            Err(response) => return response,
         };
         let endpoint = Endpoint::of(&parts.method, &path, parts.uri.query());
         let sent = match self
@@ -296,7 +352,9 @@ impl Shared {
         *upstream.uri_mut() = self.edge.upstream(path_and_query);
         *upstream.headers_mut() = parts.headers;
         strip_hop_by_hop(upstream.headers_mut());
-        let response = match self.http.request(upstream).await {
+        let response = self.http.request(upstream).await;
+        drop(buffered);
+        let response = match response {
             Ok(response) => response,
             Err(e) => {
                 let lost = refuse(
@@ -314,7 +372,16 @@ impl Shared {
 
         let (mut head, body) = response.into_parts();
         strip_hop_by_hop(&mut head.headers);
-        let body: Body = if matches!(sent, Sent::Plain) {
+        let body: Body = if matches!(sent, Sent::Plain | Sent::RestApi { .. }) {
+            if matches!(sent, Sent::RestApi { .. }) {
+                let answer = Answer::Received {
+                    status: head.status,
+                    json: None,
+                };
+                if let Err(response) = self.settle(sent, client, answer).await {
+                    return response;
+                }
+            }
             BodyExt::boxed(body.map_err(|e| Box::new(e) as _))
         } else {
             let bytes = match body.collect().await {
@@ -360,6 +427,20 @@ impl Shared {
         body: &[u8],
     ) -> Result<Sent, Response<Body>> {
         let encoding = headers.get(CONTENT_ENCODING);
+        let _decoding = match endpoint {
+            Endpoint::Login | Endpoint::TokenRenewal | Endpoint::Query | Endpoint::SqlApi => {
+                let len = protocol::decoded_len(encoding, body).ok_or_else(unreadable)?;
+                Some(
+                    self.decoding
+                        .try_acquire_many(
+                            u32::try_from(DECODING_FACTOR * len)
+                                .expect("the body limit fits in u32"),
+                        )
+                        .map_err(|_| busy())?,
+                )
+            }
+            _ => None,
+        };
         let token = protocol::session_token(headers.get(AUTHORIZATION)).map(TokenHash::of);
         let request_id = query.and_then(|q| {
             q.split('&')
@@ -454,10 +535,10 @@ impl Shared {
                 Sent::SqlApi { request_id }
             }
             (Endpoint::RestApi, token) => {
+                let read_only = method == http::Method::GET;
                 let session = match token {
                     Some(token) => {
                         let id = self.sessions.resolve(&token).await.map_err(store_error)?;
-                        let read_only = method == http::Method::GET;
                         self.sessions
                             .update(&id, |s| s.rest_api(read_only))
                             .await
@@ -480,6 +561,7 @@ impl Shared {
                 Sent::RestApi {
                     session,
                     request_id,
+                    read_only,
                 }
             }
             (Endpoint::SqlApiPoll { handle }, _) => Sent::SqlApiPoll {
@@ -649,7 +731,13 @@ impl Shared {
             Sent::RestApi {
                 session,
                 request_id,
+                read_only,
             } => {
+                if let Some(session) = &session {
+                    self.sessions
+                        .update(session, |s| s.rest_api(read_only))
+                        .await?;
+                }
                 self.audit.write(&Event::Result {
                     request_id: request_id.as_deref(),
                     session: session.as_ref(),
@@ -674,6 +762,29 @@ impl Shared {
         }
         Ok(())
     }
+}
+
+/// Reads and discards the rest of a refused request's body for a while, without holding it.
+fn drain(mut body: Incoming) {
+    tokio::spawn(tokio::time::timeout(DRAIN_DEADLINE, async move {
+        while let Some(Ok(_)) = body.frame().await {}
+    }));
+}
+
+fn busy() -> Response<Body> {
+    refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "390503",
+        "Superheavy is reading as many request bodies as it can hold; retry the request.",
+    )
+}
+
+fn unreadable() -> Response<Body> {
+    refuse(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "390400",
+        "Superheavy: the request body could not be read.",
+    )
 }
 
 fn audit_outcome(outcome: session::Outcome) -> Outcome {
