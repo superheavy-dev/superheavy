@@ -15,17 +15,20 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
+use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full, Limited, StreamBody};
-use hyper::body::{Frame, Incoming};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::Value as Json;
 use tokio::net::TcpListener;
 
-use crate::audit::{AuditLog, Event};
+use crate::audit::{AuditLog, Event, Outcome};
 use crate::config::Config;
 use crate::edge::Edge;
 use crate::protocol::Endpoint;
@@ -61,8 +64,8 @@ pub enum Error {
     Audit(std::io::Error),
     #[error("opening the session store: {0}")]
     Store(std::io::Error),
-    #[error("HTTP client: {0}")]
-    Client(#[from] reqwest::Error),
+    #[error("TLS client: {0}")]
+    Client(std::io::Error),
 }
 
 pub struct FrontDoor {
@@ -72,7 +75,7 @@ pub struct FrontDoor {
 
 struct Shared {
     edge: Edge,
-    http: reqwest::Client,
+    http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     sessions: Sessions<SessionStore>,
     audit: AuditLog,
 }
@@ -94,15 +97,17 @@ impl FrontDoor {
                 .map_err(|e| Error::Listen(config.listen, e))?,
             uuid::Uuid::new_v4()
         );
-        let http = reqwest::Client::builder()
-            .no_gzip()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_platform_verifier(rustls::crypto::aws_lc_rs::default_provider())
+            .map_err(Error::Client)?
+            .https_or_http()
+            .enable_http1()
+            .build();
         Ok(Self {
             listener,
             shared: Arc::new(Shared {
                 edge,
-                http,
+                http: Client::builder(TokioExecutor::new()).build(connector),
                 sessions: Sessions::new(store),
                 audit: AuditLog::open(&config.audit_log, instance).map_err(Error::Audit)?,
             }),
@@ -163,35 +168,35 @@ enum Sent {
         kind: Kind,
         request_id: Option<String>,
     },
+    SqlApi {
+        request_id: Option<String>,
+    },
     Poll {
         session: SessionId,
         query_id: String,
+    },
+    SqlApiPoll {
+        handle: String,
     },
     Close {
         session: SessionId,
     },
 }
 
+/// Snowflake's answer, as far as the front door could receive it.
+enum Answer {
+    Received {
+        status: StatusCode,
+        json: Option<Json>,
+    },
+    /// The request may have reached Snowflake, but no complete answer came back.
+    Lost,
+}
+
 impl Shared {
     async fn handle(&self, peer: IpAddr, request: Request<Incoming>) -> Response<Body> {
-        let client = self.edge.client(peer, request.headers());
         let (parts, body) = request.into_parts();
         let path = parts.uri.path().to_owned();
-        if !self.edge.admits(client) {
-            return match self.audit.write(&Event::Refused {
-                client_ip: client,
-                path: &path,
-            }) {
-                Ok(()) => refuse(
-                    StatusCode::FORBIDDEN,
-                    "390422",
-                    &format!(
-                        "Superheavy: client address {client} is not on the front door's allowlist."
-                    ),
-                ),
-                Err(_) => audit_unavailable(),
-            };
-        }
         let body = match Limited::new(body, MAX_REQUEST_BYTES).collect().await {
             Ok(body) => body.to_bytes(),
             Err(_) => {
@@ -202,74 +207,115 @@ impl Shared {
                 );
             }
         };
+        let client = match self.edge.client(peer, &parts.headers) {
+            Ok(client) if self.edge.admits(client) && protocol::plain_path(&path) => client,
+            identified => {
+                let (client_ip, reason) = match identified {
+                    Ok(client) if self.edge.admits(client) => {
+                        (client, "path is not in the form Snowflake drivers send")
+                    }
+                    Ok(client) => (client, "client is not on the allowlist"),
+                    Err(unidentified) => (peer.to_canonical(), unidentified.reason()),
+                };
+                return match self.audit.write(&Event::Refused {
+                    client_ip,
+                    path: &path,
+                    reason,
+                }) {
+                    Ok(()) => refuse(
+                        StatusCode::FORBIDDEN,
+                        "390422",
+                        &format!("Superheavy refused the request from {client_ip}: {reason}."),
+                    ),
+                    Err(_) => audit_unavailable(),
+                };
+            }
+        };
         let endpoint = Endpoint::of(&parts.method, &path, parts.uri.query());
         let sent = match self
-            .before(&endpoint, client, &parts.headers, parts.uri.query(), &body)
+            .before(
+                &endpoint,
+                &parts.method,
+                &path,
+                client,
+                &parts.headers,
+                parts.uri.query(),
+                &body,
+            )
             .await
         {
             Ok(sent) => sent,
             Err(response) => return response,
         };
 
-        let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-        let mut upstream = self
-            .http
-            .request(parts.method.clone(), self.edge.upstream(path_and_query))
-            .body(body);
-        for (name, value) in &parts.headers {
-            if !HOP_BY_HOP.contains(&name.as_str()) && name != http::header::CONTENT_LENGTH {
-                upstream = upstream.header(name, value);
-            }
-        }
-        let response = match upstream.send().await {
+        let path_and_query = parts
+            .uri
+            .path_and_query()
+            .cloned()
+            .unwrap_or_else(|| PathAndQuery::from_static("/"));
+        let mut upstream = Request::new(Full::new(body));
+        *upstream.method_mut() = parts.method.clone();
+        *upstream.uri_mut() = self.edge.upstream(path_and_query);
+        *upstream.headers_mut() = parts.headers;
+        strip_hop_by_hop(upstream.headers_mut());
+        let response = match self.http.request(upstream).await {
             Ok(response) => response,
             Err(e) => {
-                return refuse(
+                let lost = refuse(
                     StatusCode::BAD_GATEWAY,
                     "390502",
                     &format!("Superheavy could not reach Snowflake: {e}"),
                 );
+                return self
+                    .settle(sent, client, Answer::Lost)
+                    .await
+                    .err()
+                    .unwrap_or(lost);
             }
         };
 
-        let status = response.status();
-        let mut headers = response.headers().clone();
-        for name in HOP_BY_HOP {
-            headers.remove(name);
-        }
+        let (mut head, body) = response.into_parts();
+        strip_hop_by_hop(&mut head.headers);
         let body: Body = if matches!(sent, Sent::Plain) {
-            BodyExt::boxed(StreamBody::new(
-                response
-                    .bytes_stream()
-                    .map_ok(Frame::data)
-                    .map_err(|e| Box::new(e) as _),
-            ))
+            BodyExt::boxed(body.map_err(|e| Box::new(e) as _))
         } else {
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
+            let bytes = match body.collect().await {
+                Ok(body) => body.to_bytes(),
                 Err(e) => {
-                    return refuse(
+                    let lost = refuse(
                         StatusCode::BAD_GATEWAY,
                         "390502",
-                        &format!("Superheavy lost Snowflake's response: {e}"),
+                        &format!("Superheavy lost Snowflake's answer: {e}"),
                     );
+                    return self
+                        .settle(sent, client, Answer::Lost)
+                        .await
+                        .err()
+                        .unwrap_or(lost);
                 }
             };
-            let json = protocol::json_body::<Json>(headers.get(CONTENT_ENCODING), &bytes);
-            if let Err(e) = self.after(sent, client, json).await {
-                eprintln!("front door: session map not updated for {path}: {e}");
+            let json = protocol::json_body::<Json>(head.headers.get(CONTENT_ENCODING), &bytes);
+            let answer = Answer::Received {
+                status: head.status,
+                json,
+            };
+            if let Err(response) = self.settle(sent, client, answer).await {
+                return response;
             }
             full(bytes)
         };
-        let mut out = Response::new(body);
-        *out.status_mut() = status;
-        *out.headers_mut() = headers;
-        out
+        Response::from_parts(head, body)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one part of the request"
+    )]
     async fn before(
         &self,
         endpoint: &Endpoint,
+        method: &http::Method,
+        path: &str,
         client: IpAddr,
         headers: &HeaderMap,
         query: Option<&str>,
@@ -277,6 +323,11 @@ impl Shared {
     ) -> Result<Sent, Response<Body>> {
         let encoding = headers.get(CONTENT_ENCODING);
         let token = protocol::session_token(headers.get(AUTHORIZATION)).map(TokenHash::of);
+        let request_id = query.and_then(|q| {
+            q.split('&')
+                .find_map(|pair| pair.strip_prefix("requestId="))
+                .map(str::to_owned)
+        });
         let store_error = |e: session::Error| {
             refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -284,11 +335,32 @@ impl Shared {
                 &format!("Superheavy cannot record session state: {e}"),
             )
         };
+        let unreadable = || {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                "390400",
+                "Superheavy could not read the statement in this request.",
+            )
+        };
+        let no_token = || {
+            refuse(
+                StatusCode::UNAUTHORIZED,
+                "390101",
+                "Superheavy could not read the session token in this request.",
+            )
+        };
         Ok(match (endpoint, token) {
-            (Endpoint::Login, _) => Sent::Login {
-                user: protocol::json_body::<protocol::LoginRequest>(encoding, body)
-                    .and_then(|r| r.data.login_name),
-            },
+            (Endpoint::Login, _) => {
+                let user = protocol::json_body::<protocol::LoginRequest>(encoding, body)
+                    .and_then(|r| r.data.login_name);
+                self.audit
+                    .write(&Event::LoginRequest {
+                        client_ip: client,
+                        user: user.as_deref(),
+                    })
+                    .map_err(|_| audit_unavailable())?;
+                Sent::Login { user }
+            }
             (Endpoint::TokenRenewal, _) => {
                 match protocol::json_body::<protocol::RenewalRequest>(encoding, body) {
                     Some(r) => Sent::Renewal {
@@ -297,28 +369,25 @@ impl Shared {
                     None => Sent::Plain,
                 }
             }
+            (Endpoint::Query | Endpoint::Poll { .. } | Endpoint::Close, None) => {
+                return Err(no_token());
+            }
             (Endpoint::Query, Some(token)) => {
-                let Some(request) = protocol::json_body::<protocol::QueryRequest>(encoding, body)
-                else {
-                    return Err(refuse(
-                        StatusCode::BAD_REQUEST,
-                        "390400",
-                        "Superheavy could not read the statement in this request.",
-                    ));
-                };
+                let request = protocol::json_body::<protocol::QueryRequest>(encoding, body)
+                    .ok_or_else(unreadable)?;
                 let statement = statement::classify(&request.sql_text);
+                let effect = if statement.multiple {
+                    Kind::Unknown
+                } else {
+                    statement.kind.clone()
+                };
                 let id = self.sessions.resolve(&token).await.map_err(store_error)?;
                 let session = self
                     .sessions
                     .update(&id, |s| s.sent(&statement, request.async_exec))
                     .await
                     .map_err(store_error)?
-                    .ok_or_else(|| store_error(session::Error::Vanished(id.clone())))?;
-                let request_id = query.and_then(|q| {
-                    q.split('&')
-                        .find_map(|pair| pair.strip_prefix("requestId="))
-                        .map(str::to_owned)
-                });
+                    .ok_or_else(|| store_error(session::Error::Vanished(id)))?;
                 let event = Event::statement(
                     client,
                     request_id.as_deref(),
@@ -328,11 +397,27 @@ impl Shared {
                 );
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
                 Sent::Statement {
-                    session: id,
-                    kind: statement.kind,
+                    session: session.id,
+                    kind: effect,
                     request_id,
                 }
             }
+            (Endpoint::SqlApi, _) => {
+                let request = protocol::json_body::<protocol::SqlApiRequest>(encoding, body)
+                    .ok_or_else(unreadable)?;
+                let kind = statement::classify(&request.statement).kind;
+                let event = Event::sql_api_statement(
+                    client,
+                    request_id.as_deref(),
+                    &request.statement,
+                    &kind,
+                );
+                self.audit.write(&event).map_err(|_| audit_unavailable())?;
+                Sent::SqlApi { request_id }
+            }
+            (Endpoint::SqlApiPoll { handle }, _) => Sent::SqlApiPoll {
+                handle: handle.clone(),
+            },
             (Endpoint::Poll { query_id }, Some(token)) => {
                 match self.sessions.find(&token).await.map_err(store_error)? {
                     Some(session) => Sent::Poll {
@@ -348,16 +433,46 @@ impl Shared {
                     None => Sent::Plain,
                 }
             }
-            _ => Sent::Plain,
+            _ => {
+                if !body.is_empty() {
+                    self.audit
+                        .write(&Event::Forwarded {
+                            client_ip: client,
+                            method: method.as_str(),
+                            path,
+                            body_sha256: audit::sha256(body),
+                        })
+                        .map_err(|_| audit_unavailable())?;
+                }
+                Sent::Plain
+            }
         })
     }
 
-    async fn after(
+    /// Records Snowflake's answer. A login whose outcome cannot be audited is not handed to the
+    /// client; a statement's answer always is, because its record was written before it ran.
+    async fn settle(
         &self,
         sent: Sent,
         client: IpAddr,
-        json: Option<Json>,
-    ) -> Result<(), AfterError> {
+        answer: Answer,
+    ) -> Result<(), Response<Body>> {
+        let login = matches!(sent, Sent::Login { .. });
+        match self.record(sent, client, answer).await {
+            Ok(()) => Ok(()),
+            Err(AfterError::Audit(_)) if login => Err(audit_unavailable()),
+            Err(e) => {
+                eprintln!("front door: {e}");
+                Ok(())
+            }
+        }
+    }
+
+    async fn record(&self, sent: Sent, client: IpAddr, answer: Answer) -> Result<(), AfterError> {
+        let (status, json) = match answer {
+            Answer::Received { status, json } => (Some(status), json),
+            Answer::Lost => (None, None),
+        };
         match sent {
             Sent::Plain => {}
             Sent::Login { user } => {
@@ -370,7 +485,11 @@ impl Shared {
                     client_ip: client,
                     user: user.as_deref(),
                     session,
-                    success: outcome.is_ok(),
+                    outcome: match (&outcome, status) {
+                        (Ok(_), _) => Outcome::Succeeded,
+                        (Err(_), None) => Outcome::Unknown,
+                        (Err(_), Some(_)) => Outcome::Failed,
+                    },
                     code,
                 })?;
                 if let Ok(login) = outcome {
@@ -392,25 +511,63 @@ impl Shared {
                 let response = json.and_then(protocol::query_response);
                 self.audit.write(&Event::Result {
                     request_id: request_id.as_deref(),
-                    session: &session,
+                    session: Some(&session),
                     query_id: response.as_ref().and_then(|r| r.query_id.as_deref()),
-                    success: response
+                    outcome: response
                         .as_ref()
-                        .is_some_and(|r| r.outcome != session::Outcome::Failed),
+                        .map_or(Outcome::Unknown, |r| audit_outcome(r.outcome)),
                     code: response.as_ref().and_then(|r| r.code.as_deref()),
                 })?;
-                let response = response.ok_or(AfterError::Unreadable)?;
                 self.sessions
-                    .update(&session, |s| s.answered(&kind, &response))
+                    .update(&session, |s| match &response {
+                        Some(response) => s.answered(&kind, response),
+                        None => s.unanswered(),
+                    })
                     .await?;
+                if response.is_none() {
+                    return Err(AfterError::Unreadable);
+                }
+            }
+            Sent::SqlApi { request_id } => {
+                let (handle, code) = protocol::sql_api_response(json.as_ref());
+                self.audit.write(&Event::Result {
+                    request_id: request_id.as_deref(),
+                    session: None,
+                    query_id: handle.as_deref(),
+                    outcome: sql_api_outcome(status, json.is_some()),
+                    code: code.as_deref(),
+                })?;
+            }
+            Sent::SqlApiPoll { handle } => {
+                let outcome = sql_api_outcome(status, json.is_some());
+                if outcome != Outcome::Running {
+                    let (_, code) = protocol::sql_api_response(json.as_ref());
+                    self.audit.write(&Event::Result {
+                        request_id: None,
+                        session: None,
+                        query_id: Some(&handle),
+                        outcome,
+                        code: code.as_deref(),
+                    })?;
+                }
             }
             Sent::Poll { session, query_id } => {
                 let response = json
                     .and_then(protocol::query_response)
                     .ok_or(AfterError::Unreadable)?;
+                let mut finished = false;
                 self.sessions
-                    .update(&session, |s| s.polled(&query_id, &response))
+                    .update(&session, |s| finished = s.polled(&query_id, &response))
                     .await?;
+                if finished {
+                    self.audit.write(&Event::Result {
+                        request_id: None,
+                        session: Some(&session),
+                        query_id: Some(&query_id),
+                        outcome: audit_outcome(response.outcome),
+                        code: response.code.as_deref(),
+                    })?;
+                }
             }
             Sent::Close { session } => {
                 if json.is_some_and(|j| j.get("success") == Some(&Json::Bool(true))) {
@@ -422,14 +579,47 @@ impl Shared {
     }
 }
 
+fn audit_outcome(outcome: session::Outcome) -> Outcome {
+    match outcome {
+        session::Outcome::Succeeded => Outcome::Succeeded,
+        session::Outcome::Failed => Outcome::Failed,
+        session::Outcome::Running => Outcome::Running,
+    }
+}
+
+fn sql_api_outcome(status: Option<StatusCode>, readable: bool) -> Outcome {
+    match status {
+        Some(StatusCode::OK) if readable => Outcome::Succeeded,
+        Some(StatusCode::ACCEPTED) => Outcome::Running,
+        Some(s) if s.is_client_error() => Outcome::Failed,
+        _ => Outcome::Unknown,
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum AfterError {
-    #[error("Snowflake's response is not the expected JSON")]
+    #[error("Snowflake's answer is not the expected JSON")]
     Unreadable,
     #[error(transparent)]
     Session(#[from] session::Error),
     #[error("audit log: {0}")]
     Audit(#[from] std::io::Error),
+}
+
+/// Removes the headers that describe one connection rather than the message: the fixed
+/// hop-by-hop set and every header the Connection header names (RFC 9110 §7.6.1).
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<String> = headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    for name in named.iter().map(String::as_str).chain(HOP_BY_HOP) {
+        headers.remove(name);
+    }
 }
 
 fn full(bytes: Bytes) -> Body {

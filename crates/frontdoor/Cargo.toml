@@ -15,14 +15,13 @@ path = "src/main.rs"
 [dependencies]
 bytes = "1"
 flate2 = "1"
-futures-util = { version = "0.3", default-features = false }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
-hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "rustls-platform-verifier", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
 ipnet = { version = "2", features = ["serde"] }
 jiff = "1"
-reqwest = { workspace = true, features = ["stream"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +35,7 @@ url = { version = "2", features = ["serde"] }
 uuid.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros"] }
 

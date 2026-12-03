@@ -44,8 +44,10 @@ TLS under `clients.trusted_proxies`. Several front doors on one host share sessi
 name the same `session_store` directory. The configuration options are documented on
 `superheavy_frontdoor::config::Config`.
 
-The audit log has one JSON line per login, per refused client and per statement with its result.
-Statements are recorded by SHA-256, never by text.
+The audit log has one JSON line per login, per refused request, per statement (from drivers and
+from the SQL API) and per result, and records any other request with a body by the SHA-256 of
+that body. Statements are recorded by SHA-256, never by text. Nothing is forwarded when its
+record cannot be written.
 
 ### Live checks against Snowflake
 
@@ -57,10 +59,14 @@ These checks need a Snowflake account, so they run by hand, not in CI. Set `SNOW
 cargo build -p superheavy-frontdoor
 uv run crates/frontdoor/tests/live/session_map.py target/debug/superheavy
 uv run crates/frontdoor/tests/live/results.py 127.0.0.1 8085 http
+uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy /tmp/front-door-adversarial
 ```
 
 `session_map.py` starts two front doors itself. `results.py` compares the Python connector's
 results directly and through a front door you have started on the given host and port.
+`adversarial.py` starts its own front door and checks that unusual paths, header variants, the
+SQL API and failing statements cannot run a statement without an audit record or leave the
+session map wrong.
 
 ## License
 

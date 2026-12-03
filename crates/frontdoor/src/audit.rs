@@ -12,7 +12,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::session::{Session, SessionId};
-use crate::statement::Kind;
+use crate::statement::{Kind, SecondaryRoles};
 
 pub struct AuditLog {
     instance: String,
@@ -23,23 +23,38 @@ pub struct AuditLog {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event<'a> {
-    /// A request from a client outside the allowlist, refused before it reached Snowflake.
-    Refused { client_ip: IpAddr, path: &'a str },
+    /// A request refused before it reached Snowflake, because its client is not allowed or
+    /// cannot be identified. `client_ip` is the peer when the client is unknown.
+    Refused {
+        client_ip: IpAddr,
+        path: &'a str,
+        reason: &'a str,
+    },
+    /// A login about to be forwarded.
+    LoginRequest {
+        client_ip: IpAddr,
+        user: Option<&'a str>,
+    },
+    /// Snowflake's answer to a login.
     Login {
         client_ip: IpAddr,
         user: Option<&'a str>,
         session: Option<&'a SessionId>,
-        success: bool,
+        outcome: Outcome,
         code: Option<&'a str>,
     },
-    /// A statement about to be forwarded to Snowflake.
+    /// A statement about to be forwarded.
     Statement {
+        interface: Interface,
         client_ip: IpAddr,
         request_id: Option<&'a str>,
-        session: &'a SessionId,
+        session: Option<&'a SessionId>,
         user: Option<&'a str>,
         role: Option<&'a str>,
-        secondary_roles: Option<&'a crate::statement::SecondaryRoles>,
+        secondary_roles: Option<&'a SecondaryRoles>,
+        /// True when the session's warehouse, database and schema are not known, as right
+        /// after USE ROLE; they are then written as null.
+        names_unknown: bool,
         warehouse: Option<&'a str>,
         database: Option<&'a str>,
         schema: Option<&'a str>,
@@ -47,14 +62,44 @@ pub enum Event<'a> {
         kind: &'a Kind,
         source: Source,
     },
-    /// Snowflake's answer to a forwarded statement.
+    /// A request with a body sent to an endpoint the front door does not read, recorded so that
+    /// a statement sent to an endpoint the front door does not know about still leaves a trace.
+    Forwarded {
+        client_ip: IpAddr,
+        method: &'a str,
+        path: &'a str,
+        body_sha256: String,
+    },
+    /// Snowflake's answer to a forwarded statement, or to a poll that finished one.
     Result {
         request_id: Option<&'a str>,
-        session: &'a SessionId,
+        session: Option<&'a SessionId>,
         query_id: Option<&'a str>,
-        success: bool,
+        outcome: Outcome,
         code: Option<&'a str>,
     },
+}
+
+/// How a statement reached the front door.
+#[derive(Serialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum Interface {
+    /// The query-request endpoint the drivers use.
+    Driver,
+    /// Snowflake's SQL API, /api/v2/statements.
+    SqlApi,
+}
+
+/// What became of a forwarded request.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Succeeded,
+    Failed,
+    /// Snowflake accepted the statement and the client polls for its result.
+    Running,
+    /// The answer never arrived or could not be read, so the statement may or may not have run.
+    Unknown,
 }
 
 /// Where a statement was answered.
@@ -64,7 +109,15 @@ pub enum Source {
     Snowflake,
 }
 
+pub fn sha256(bytes: impl AsRef<[u8]>) -> String {
+    Sha256::digest(bytes.as_ref())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 impl<'a> Event<'a> {
+    /// A driver statement, with the session as the map knew it when the statement was sent.
     pub fn statement(
         client_ip: IpAddr,
         request_id: Option<&'a str>,
@@ -72,20 +125,46 @@ impl<'a> Event<'a> {
         sql: &str,
         kind: &'a Kind,
     ) -> Self {
+        let names = (!session.names_unknown).then_some(&session.context);
         Self::Statement {
+            interface: Interface::Driver,
             client_ip,
             request_id,
-            session: &session.id,
+            session: Some(&session.id),
             user: session.user.as_deref(),
             role: session.context.role.as_deref(),
             secondary_roles: session.secondary_roles.as_ref(),
-            warehouse: session.context.warehouse.as_deref(),
-            database: session.context.database.as_deref(),
-            schema: session.context.schema.as_deref(),
-            statement_sha256: Sha256::digest(sql.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            names_unknown: session.names_unknown,
+            warehouse: names.and_then(|c| c.warehouse.as_deref()),
+            database: names.and_then(|c| c.database.as_deref()),
+            schema: names.and_then(|c| c.schema.as_deref()),
+            statement_sha256: sha256(sql),
+            kind,
+            source: Source::Snowflake,
+        }
+    }
+
+    /// A SQL API statement. Each SQL API request carries its own context, which the front door
+    /// does not read.
+    pub fn sql_api_statement(
+        client_ip: IpAddr,
+        request_id: Option<&'a str>,
+        sql: &str,
+        kind: &'a Kind,
+    ) -> Self {
+        Self::Statement {
+            interface: Interface::SqlApi,
+            client_ip,
+            request_id,
+            session: None,
+            user: None,
+            role: None,
+            secondary_roles: None,
+            names_unknown: true,
+            warehouse: None,
+            database: None,
+            schema: None,
+            statement_sha256: sha256(sql),
             kind,
             source: Source::Snowflake,
         }
@@ -113,7 +192,7 @@ impl AuditLog {
         })
     }
 
-    /// Appends one record. A request whose record cannot be written is not forwarded.
+    /// Appends one record.
     pub fn write(&self, event: &Event<'_>) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&Record {
             time: jiff::Timestamp::now().to_string(),

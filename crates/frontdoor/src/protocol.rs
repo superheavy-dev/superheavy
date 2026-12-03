@@ -9,7 +9,8 @@ use serde_json::Value as Json;
 
 use crate::session::{Context, Outcome, SessionId};
 
-/// The endpoints whose traffic changes the session map. Everything else is forwarded untouched.
+/// The endpoints whose traffic the session map or the audit log records. Everything else is
+/// forwarded untouched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     Login,
@@ -20,26 +21,61 @@ pub enum Endpoint {
     Poll {
         query_id: String,
     },
+    /// A statement submitted through the SQL API.
+    SqlApi,
+    /// A request for the status or result of a SQL API statement.
+    SqlApiPoll {
+        handle: String,
+    },
     Other,
 }
 
+/// Whether a path is in the plain form Snowflake's drivers send: no dot segments, empty
+/// segments (so no trailing slash), percent escapes, semicolons or backslashes. Anything else could reach a Snowflake endpoint
+/// under a name the front door does not recognise, after Snowflake normalises it.
+pub fn plain_path(path: &str) -> bool {
+    path == "/"
+        || path.strip_prefix('/').is_some_and(|rest| {
+            !path.contains(['%', ';', '\\'])
+                && rest
+                    .split('/')
+                    .all(|segment| !matches!(segment, "" | "." | ".."))
+        })
+}
+
 impl Endpoint {
+    /// The endpoint a request is for. Paths are compared without regard to ASCII case, because
+    /// a server may route them that way.
     pub fn of(method: &http::Method, path: &str, query: Option<&str>) -> Self {
         let post = method == http::Method::POST;
+        let original = path;
+        let lower = path.to_ascii_lowercase();
+        let path = lower.as_str();
+        let between = |prefix: &str, suffix: &str| {
+            path.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+                .map(|_| original[prefix.len()..original.len() - suffix.len()].to_owned())
+        };
         match path {
             "/session/v1/login-request" if post => Self::Login,
             "/session/token-request" if post => Self::TokenRenewal,
             "/session" if post && has_param(query, "delete", "true") => Self::Close,
             "/queries/v1/query-request" if post => Self::Query,
-            _ if method == http::Method::GET => match path
-                .strip_prefix("/queries/")
-                .and_then(|rest| rest.strip_suffix("/result"))
-            {
-                Some(id) if !id.is_empty() && !id.contains('/') => Self::Poll {
-                    query_id: id.to_owned(),
-                },
-                _ => Self::Other,
-            },
+            "/api/v2/statements" if post => Self::SqlApi,
+            _ if method == http::Method::GET => {
+                let partition =
+                    query.is_some_and(|q| q.split('&').any(|p| p.starts_with("partition=")));
+                if let Some(query_id) = between("/queries/", "/result") {
+                    Self::Poll { query_id }
+                } else if let Some(handle) =
+                    between("/api/v2/statements/", "").filter(|_| !partition)
+                {
+                    Self::SqlApiPoll { handle }
+                } else {
+                    Self::Other
+                }
+            }
             _ => Self::Other,
         }
     }
@@ -52,14 +88,27 @@ fn has_param(query: Option<&str>, name: &str, value: &str) -> bool {
     })
 }
 
-/// The session token from an `Authorization: Snowflake Token="..."` header.
+/// The session token from an `Authorization: Snowflake Token="..."` header. The scheme and the
+/// parameter name are matched without regard to case and the value may be quoted or bare,
+/// because Snowflake accepts such variants; other parameters are ignored.
 pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> {
-    authorization?
-        .to_str()
-        .ok()?
-        .trim()
-        .strip_prefix("Snowflake Token=\"")?
-        .strip_suffix('"')
+    let value = authorization?.to_str().ok()?.trim();
+    let (scheme, params) = value.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("snowflake") {
+        return None;
+    }
+    params.split(',').find_map(|param| {
+        let (name, value) = param.split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("token") {
+            return None;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        (!value.is_empty()).then_some(value)
+    })
 }
 
 /// Decodes a body as JSON, undoing the gzip that drivers and Snowflake apply.
@@ -231,6 +280,21 @@ pub fn query_response(json: Json) -> Option<QueryResponse> {
 }
 
 #[derive(Deserialize)]
+pub struct SqlApiRequest {
+    pub statement: String,
+}
+
+/// Snowflake's answer to a SQL API request: the statement handle and code, if it has them.
+pub fn sql_api_response(json: Option<&Json>) -> (Option<String>, Option<String>) {
+    let field = |name: &str| {
+        json.and_then(|j| j.get(name))
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+    };
+    (field("statementHandle"), field("code"))
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenewalRequest {
     pub old_session_token: String,
@@ -281,6 +345,16 @@ mod tests {
         );
         assert_eq!(Endpoint::of(&post, "/session", None), Endpoint::Other);
         assert_eq!(
+            Endpoint::of(&post, "/Queries/V1/Query-Request", None),
+            Endpoint::Query
+        );
+        assert_eq!(
+            Endpoint::of(&get, "/QUERIES/01AB-2/RESULT", None),
+            Endpoint::Poll {
+                query_id: "01AB-2".into()
+            }
+        );
+        assert_eq!(
             Endpoint::of(&get, "/queries/01b-2/result", None),
             Endpoint::Poll {
                 query_id: "01b-2".into()
@@ -291,17 +365,76 @@ mod tests {
             Endpoint::Other
         );
         assert_eq!(
+            Endpoint::of(&post, "/api/v2/statements", Some("requestId=1")),
+            Endpoint::SqlApi
+        );
+        assert_eq!(
+            Endpoint::of(&get, "/api/v2/statements/h1", None),
+            Endpoint::SqlApiPoll {
+                handle: "h1".into()
+            }
+        );
+        assert_eq!(
+            Endpoint::of(&get, "/api/v2/statements/h1", Some("partition=2")),
+            Endpoint::Other
+        );
+        assert_eq!(
+            Endpoint::of(&post, "/api/v2/statements/h1/cancel", None),
+            Endpoint::Other
+        );
+        assert_eq!(
             Endpoint::of(&post, "/session/heartbeat", None),
             Endpoint::Other
         );
     }
 
     #[test]
+    fn only_plain_paths_pass() {
+        for path in ["/", "/queries/v1/query-request", "/queries/01b-2/result"] {
+            assert!(plain_path(path), "{path}");
+        }
+        for path in [
+            "",
+            "queries",
+            "/queries/v1/./query-request",
+            "/queries/x/../v1/query-request",
+            "/queries/v1/%2e/query-request",
+            "/queries/v1/query%2Drequest",
+            "/queries//v1/query-request",
+            "/session/",
+            "/queries/v1/query-request/",
+            "//queries/v1/query-request",
+            "/queries/v1/query-request;x=1",
+            "/queries\\v1",
+        ] {
+            assert!(!plain_path(path), "{path}");
+        }
+    }
+
+    #[test]
     fn token_header() {
         let v = http::HeaderValue::from_static("Snowflake Token=\"abc\"");
         assert_eq!(session_token(Some(&v)), Some("abc"));
-        let v = http::HeaderValue::from_static("Basic abc");
-        assert_eq!(session_token(Some(&v)), None);
+        for header in [
+            "snowflake Token=\"abc\"",
+            "Snowflake token=\"abc\"",
+            "Snowflake  Token=\"abc\"",
+            "Snowflake Token=abc",
+            "Snowflake Token=\"abc\", x=\"y\"",
+            "Snowflake x=\"y\", Token=\"abc\"",
+        ] {
+            let v = http::HeaderValue::from_str(header).unwrap();
+            assert_eq!(session_token(Some(&v)), Some("abc"), "{header}");
+        }
+        for header in [
+            "Basic abc",
+            "Snowflake",
+            "Snowflake Token=\"\"",
+            "Bearer Token=\"abc\"",
+        ] {
+            let v = http::HeaderValue::from_str(header).unwrap();
+            assert_eq!(session_token(Some(&v)), None, "{header}");
+        }
     }
 
     #[test]

@@ -15,6 +15,10 @@ use superheavy_frontdoor::config::Config;
 
 type Reply = (Vec<(&'static str, &'static str)>, Bytes);
 
+/// A reply header that makes the stand-in drop the connection instead of answering, after it
+/// has received the request.
+const DROP: (&str, &str) = ("x-test", "drop");
+
 #[derive(Clone, Debug)]
 struct Received {
     method: String,
@@ -59,11 +63,18 @@ impl Upstream {
                                     .unwrap()
                                     .pop_front()
                                     .expect("a scripted reply for every request");
+                                if headers.contains(&DROP) {
+                                    return Err(std::io::Error::other("connection dropped"));
+                                }
                                 let mut response = http::Response::new(Full::new(body));
                                 for (k, v) in headers {
-                                    response.headers_mut().insert(k, v.parse().unwrap());
+                                    if k == "x-test-status" {
+                                        *response.status_mut() = v.parse().unwrap();
+                                    } else {
+                                        response.headers_mut().insert(k, v.parse().unwrap());
+                                    }
                                 }
-                                Ok::<_, std::convert::Infallible>(response)
+                                Ok(response)
                             }
                         },
                     );
@@ -98,12 +109,29 @@ struct Door {
 }
 
 async fn front_door(dir: &Path, name: &str, upstream: SocketAddr, allow: &str) -> Door {
+    door_with(
+        dir,
+        name,
+        upstream,
+        "127.0.0.1:0",
+        &format!("allow = [\"{allow}\"]"),
+    )
+    .await
+}
+
+async fn door_with(
+    dir: &Path,
+    name: &str,
+    upstream: SocketAddr,
+    listen: &str,
+    clients: &str,
+) -> Door {
     let config = dir.join(format!("{name}.toml"));
     std::fs::write(
         &config,
         format!(
-            "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{upstream}\"\naudit_log = \"{name}.jsonl\"\n\
-             session_store = \"sessions\"\n[clients]\nallow = [\"{allow}\"]\n"
+            "listen = \"{listen}\"\nsnowflake = \"http://{upstream}\"\naudit_log = \"{name}.jsonl\"\n\
+             session_store = \"sessions\"\n[clients]\n{clients}\n"
         ),
     )
     .unwrap();
@@ -113,9 +141,49 @@ async fn front_door(dir: &Path, name: &str, upstream: SocketAddr, allow: &str) -
     let addr = door.local_addr();
     tokio::spawn(door.serve());
     Door {
-        addr,
+        addr: SocketAddr::from(([127, 0, 0, 1], addr.port())),
         audit: dir.join(format!("{name}.jsonl")),
     }
+}
+
+/// Sends one HTTP/1.1 request exactly as written, without any client-side URL normalisation,
+/// and returns the status and the raw response.
+async fn raw(
+    door: &Door,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let mut head = format!(
+        "{method} {target} HTTP/1.1\r\nhost: {}\r\nconnection: close\r\ncontent-length: {}\r\n",
+        door.addr,
+        body.len()
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response).into_owned();
+    let status = response
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, response)
+}
+
+fn statements(door: &Door) -> usize {
+    audit(door)
+        .iter()
+        .filter(|r| r["event"] == "statement")
+        .count()
 }
 
 fn client() -> reqwest::Client {
@@ -400,6 +468,7 @@ async fn every_statement_is_audited_by_hash_with_its_result() {
     assert_eq!(
         events,
         [
+            ("login_request", None),
             ("login", None),
             ("statement", Some("r1")),
             ("result", Some("r1")),
@@ -408,14 +477,14 @@ async fn every_statement_is_audited_by_hash_with_its_result() {
         ]
     );
     assert_eq!(
-        records[1]["statement_sha256"],
+        records[2]["statement_sha256"],
         "bba7c2fcfbe73b32b60836a05f084a07dec79c480cca723c35f0e55592b90d9c"
     );
-    assert_eq!(records[1]["user"], "ALICE");
-    assert_eq!(records[1]["role"], "ANALYST");
-    assert_eq!(records[2]["query_id"], "q1");
-    assert_eq!(records[4]["success"], json!(false));
-    assert_eq!(records[4]["code"], "002003");
+    assert_eq!(records[2]["user"], "ALICE");
+    assert_eq!(records[2]["role"], "ANALYST");
+    assert_eq!(records[3]["query_id"], "q1");
+    assert_eq!(records[5]["outcome"], "failed");
+    assert_eq!(records[5]["code"], "002003");
 }
 
 #[tokio::test]
@@ -448,6 +517,18 @@ async fn statements_that_finish_later_change_state_when_polled() {
     let s = session(dir.path(), "5").unwrap();
     assert_eq!(s["transaction"], "open");
     assert_eq!(s["pending"], json!({}));
+    let outcomes: Vec<_> = audit(&a)
+        .into_iter()
+        .filter(|r| r["event"] == "result")
+        .map(|r| (r["query_id"].clone(), r["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (json!("q1"), json!("running")),
+            (json!("q1"), json!("succeeded"))
+        ]
+    );
 }
 
 #[tokio::test]
@@ -502,7 +583,7 @@ async fn a_statement_whose_answer_is_not_json_is_audited_as_failed() {
     let records = audit(&a);
     let result = records.iter().find(|r| r["event"] == "result").unwrap();
     assert_eq!(result["request_id"], "r1");
-    assert_eq!(result["success"], json!(false));
+    assert_eq!(result["outcome"], "unknown");
 }
 
 #[tokio::test]
@@ -519,4 +600,450 @@ async fn plain_http_is_refused_off_loopback() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("plain HTTP"), "{error}");
+}
+
+const BEARER: (&str, &str) = ("authorization", "Snowflake Token=\"t1\"");
+const JSON_TYPE: (&str, &str) = ("content-type", "application/json");
+
+#[tokio::test]
+async fn paths_that_are_not_plain_never_reach_snowflake() {
+    for target in [
+        "/queries/v1/./query-request?requestId=r1",
+        "/queries/v1/%2e/query-request?requestId=r1",
+        "/queries/x/../v1/query-request?requestId=r1",
+        "/queries//v1/query-request?requestId=r1",
+        "/queries/v1/query%2Drequest?requestId=r1",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        login(&door, &upstream, 7, "t1").await;
+        let body = serde_json::to_vec(&query("begin")).unwrap();
+        let (status, _) = raw(&door, "POST", target, &[BEARER, JSON_TYPE], &body).await;
+        assert_eq!(status, 403, "{target}");
+        assert_eq!(upstream.received().len(), 1, "{target} reached Snowflake");
+        let refused = audit(&door)
+            .into_iter()
+            .find(|r| r["event"] == "refused")
+            .unwrap();
+        assert_eq!(
+            refused["reason"],
+            "path is not in the form Snowflake drivers send"
+        );
+    }
+}
+
+#[tokio::test]
+async fn endpoints_are_recognised_whatever_their_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    let body = serde_json::to_vec(&query("begin")).unwrap();
+    raw(
+        &door,
+        "POST",
+        "/Queries/V1/Query-Request?requestId=r1",
+        &[BEARER, JSON_TYPE],
+        &body,
+    )
+    .await;
+    assert_eq!(
+        upstream.received()[1].path_and_query,
+        "/Queries/V1/Query-Request?requestId=r1"
+    );
+    assert_eq!(statements(&door), 1);
+    assert_eq!(session(dir.path(), "7").unwrap()["transaction"], "open");
+}
+
+#[tokio::test]
+async fn query_strings_and_end_to_end_headers_pass_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    upstream.reply_raw(
+        vec![
+            ("x-kept", "1"),
+            ("x-private", "hop"),
+            ("connection", "x-private"),
+        ],
+        Bytes::from_static(b"ok"),
+    );
+    let (status, response) = raw(
+        &door,
+        "GET",
+        "/hello?requestId=r%2F&requestId=second&flag",
+        &[
+            ("connection", "close, x-secret"),
+            ("x-secret", "hop"),
+            ("x-end", "kept"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let received = &upstream.received()[0];
+    assert_eq!(
+        received.path_and_query,
+        "/hello?requestId=r%2F&requestId=second&flag"
+    );
+    assert_eq!(received.headers["x-end"], "kept");
+    assert!(received.headers.get("x-secret").is_none());
+    assert!(received.headers.get("accept").is_none());
+    let response = response.to_ascii_lowercase();
+    assert!(response.contains("x-kept: 1"));
+    assert!(!response.contains("x-private"));
+}
+
+#[tokio::test]
+async fn sql_api_statements_are_audited_until_they_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    upstream.reply_raw(
+        vec![("x-test-status", "202"), JSON_TYPE],
+        serde_json::to_vec(&json!({"statementHandle": "h1", "code": "333334"}))
+            .unwrap()
+            .into(),
+    );
+    let body = serde_json::to_vec(
+        &json!({"statement": "delete from orders where card = '4111'", "role": "ANALYST"}),
+    )
+    .unwrap();
+    raw(
+        &door,
+        "POST",
+        "/api/v2/statements?requestId=r1",
+        &[("authorization", "Bearer jwt"), JSON_TYPE],
+        &body,
+    )
+    .await;
+    upstream.reply(json!({"statementHandle": "h1", "code": "090001", "message": "Statement executed successfully."}));
+    raw(
+        &door,
+        "GET",
+        "/api/v2/statements/h1",
+        &[("authorization", "Bearer jwt")],
+        b"",
+    )
+    .await;
+
+    let records = audit(&door);
+    assert!(
+        !std::fs::read_to_string(&door.audit)
+            .unwrap()
+            .contains("4111")
+    );
+    let statement = &records[0];
+    assert_eq!(statement["event"], "statement");
+    assert_eq!(statement["interface"], "sql_api");
+    assert_eq!(statement["request_id"], "r1");
+    assert_eq!(statement["kind"], "dml");
+    let results: Vec<_> = records.iter().filter(|r| r["event"] == "result").collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["query_id"], "h1");
+    assert_eq!(results[0]["outcome"], "running");
+    assert_eq!(results[1]["query_id"], "h1");
+    assert_eq!(results[1]["outcome"], "succeeded");
+    assert_eq!(results[1]["code"], "090001");
+}
+
+#[tokio::test]
+async fn forwarded_for_entries_that_do_not_parse_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = door_with(
+        dir.path(),
+        "a",
+        upstream.start().await,
+        "127.0.0.1:0",
+        "allow = [\"127.0.0.1/32\"]\ntrusted_proxies = [\"127.0.0.0/8\"]",
+    )
+    .await;
+    for xff in [
+        "203.0.113.9",
+        "bogus, 203.0.113.9",
+        "203.0.113.9:51234",
+        "[2001:db8::9]:443",
+        "127.0.0.2",
+    ] {
+        let (status, _) = raw(
+            &door,
+            "POST",
+            "/session/heartbeat",
+            &[("x-forwarded-for", xff)],
+            b"{}",
+        )
+        .await;
+        assert_eq!(status, 403, "{xff}");
+    }
+    assert!(upstream.received().is_empty());
+    let reasons: Vec<_> = audit(&door)
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(reasons[0], "client is not on the allowlist");
+    assert_eq!(
+        reasons[1],
+        "trusted proxy named no client in X-Forwarded-For"
+    );
+}
+
+#[tokio::test]
+async fn plain_http_listeners_off_loopback_accept_only_their_proxies() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let snowflake = upstream.start().await;
+    let direct = door_with(
+        dir.path(),
+        "a",
+        snowflake,
+        "0.0.0.0:0",
+        "allow = [\"0.0.0.0/0\"]\ntrusted_proxies = [\"192.0.2.0/24\"]",
+    )
+    .await;
+    let (status, _) = raw(
+        &direct,
+        "POST",
+        "/session/heartbeat",
+        &[("x-forwarded-for", "10.0.0.1")],
+        b"{}",
+    )
+    .await;
+    assert_eq!(status, 403);
+    let proxied = door_with(
+        dir.path(),
+        "b",
+        snowflake,
+        "0.0.0.0:0",
+        "allow = [\"10.0.0.0/8\"]\ntrusted_proxies = [\"127.0.0.0/8\"]",
+    )
+    .await;
+    let (status, _) = raw(&proxied, "POST", "/session/heartbeat", &[], b"{}").await;
+    assert_eq!(status, 403);
+    upstream.reply(json!({"success": true}));
+    let (status, _) = raw(
+        &proxied,
+        "POST",
+        "/session/heartbeat",
+        &[("x-forwarded-for", "10.0.0.1")],
+        b"{}",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(upstream.received().len(), 1);
+}
+
+#[tokio::test]
+async fn token_variants_snowflake_accepts_reach_the_same_session() {
+    for header in [
+        "snowflake Token=\"t1\"",
+        "Snowflake token=\"t1\"",
+        "Snowflake Token=\"t1\", x=\"y\"",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        login(&door, &upstream, 7, "t1").await;
+        upstream.reply(query_reply("q1", "PUBLIC"));
+        let body = serde_json::to_vec(&query("begin")).unwrap();
+        raw(
+            &door,
+            "POST",
+            "/queries/v1/query-request?requestId=r1",
+            &[("authorization", header), JSON_TYPE],
+            &body,
+        )
+        .await;
+        let statement = audit(&door)
+            .into_iter()
+            .find(|r| r["event"] == "statement")
+            .unwrap();
+        assert_eq!(statement["session"], "7", "{header}");
+        assert_eq!(
+            session(dir.path(), "7").unwrap()["transaction"],
+            "open",
+            "{header}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn requests_whose_token_cannot_be_read_are_refused() {
+    for header in [None, Some("Bearer t1"), Some("Snowflake Token=\"\"")] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        let body = serde_json::to_vec(&query("select 1")).unwrap();
+        for (method, target) in [
+            ("POST", "/queries/v1/query-request?requestId=r1"),
+            ("GET", "/queries/q1/result"),
+            ("POST", "/session?delete=true"),
+        ] {
+            let headers: Vec<_> = header
+                .map(|h| ("authorization", h))
+                .into_iter()
+                .chain([JSON_TYPE])
+                .collect();
+            let (status, _) = raw(&door, method, target, &headers, &body).await;
+            assert_eq!(status, 401, "{header:?} {target}");
+        }
+        assert!(upstream.received().is_empty(), "{header:?}");
+    }
+}
+
+#[tokio::test]
+async fn statements_after_use_role_are_audited_with_names_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply(json!({
+        "data": {"queryId": "q1", "parameters": [], "finalDatabaseName": null, "finalSchemaName": null,
+                 "finalWarehouseName": null, "finalRoleName": "OTHER"},
+        "code": null, "success": true
+    }));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r1",
+        Some("t1"),
+        query("use role other"),
+    )
+    .await;
+    upstream.reply(query_reply("q2", "PUBLIC"));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r2",
+        Some("t1"),
+        query("select 1"),
+    )
+    .await;
+    upstream.reply(query_reply("q3", "PUBLIC"));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r3",
+        Some("t1"),
+        query("select 2"),
+    )
+    .await;
+
+    let statements: Vec<_> = audit(&door)
+        .into_iter()
+        .filter(|r| r["event"] == "statement")
+        .collect();
+    assert_eq!(statements[1]["role"], "OTHER");
+    assert_eq!(statements[1]["names_unknown"], json!(true));
+    assert_eq!(statements[1]["database"], Json::Null);
+    assert_eq!(statements[2]["names_unknown"], json!(false));
+    assert_eq!(statements[2]["database"], "DB");
+}
+
+#[tokio::test]
+async fn fetching_a_finished_result_again_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply(query_reply("q1", "OTHER"));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r1",
+        Some("t1"),
+        query("use schema OTHER"),
+    )
+    .await;
+    upstream.reply(query_reply("q0", "PUBLIC"));
+    let response = client()
+        .get(format!("http://{}/queries/q0/result", door.addr))
+        .header("authorization", "Snowflake Token=\"t1\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        session(dir.path(), "7").unwrap()["context"]["schema"],
+        "OTHER"
+    );
+    assert_eq!(
+        audit(&door)
+            .iter()
+            .filter(|r| r["event"] == "result")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_lost_answer_leaves_the_transaction_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(vec![DROP], Bytes::new());
+    let response = client()
+        .post(format!(
+            "http://{}/queries/v1/query-request?requestId=r1",
+            door.addr
+        ))
+        .header("authorization", "Snowflake Token=\"t1\"")
+        .body(serde_json::to_vec(&query("begin")).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(upstream.received().len(), 2);
+    let s = session(dir.path(), "7").unwrap();
+    assert_eq!(s["transaction"], "unknown");
+    assert_eq!(s["pins"], json!(["answer_lost"]));
+    let result = audit(&door)
+        .into_iter()
+        .find(|r| r["event"] == "result")
+        .unwrap();
+    assert_eq!(result["request_id"], "r1");
+    assert_eq!(result["outcome"], "unknown");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn nothing_is_forwarded_when_the_audit_log_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let config = dir.path().join("full.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{}\"\naudit_log = \"/dev/full\"\n[clients]\nallow = [\"127.0.0.1/32\"]\n",
+            upstream.start().await
+        ),
+    )
+    .unwrap();
+    let door = FrontDoor::bind(Config::load(&config).unwrap())
+        .await
+        .unwrap();
+    let addr = door.local_addr();
+    tokio::spawn(door.serve());
+    let door = Door {
+        addr,
+        audit: "/dev/full".into(),
+    };
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/session/v1/login-request",
+        &[JSON_TYPE],
+        b"{\"data\":{\"LOGIN_NAME\":\"ALICE\"}}",
+    )
+    .await;
+    assert_eq!(status, 503);
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/api/v2/statements",
+        &[JSON_TYPE],
+        b"{\"statement\":\"select 1\"}",
+    )
+    .await;
+    assert_eq!(status, 503);
+    assert!(upstream.received().is_empty());
 }

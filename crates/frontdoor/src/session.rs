@@ -65,6 +65,8 @@ pub enum Pin {
     AsyncExecution,
     /// The front doors saw a request for this session without having seen its login.
     StateLost,
+    /// A statement may have run, but its answer never arrived or could not be read.
+    AnswerLost,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,30 +154,40 @@ impl Session {
     pub fn answered(&mut self, kind: &Kind, response: &QueryResponse) {
         self.observe(response);
         match response.outcome {
-            Outcome::Running => {
-                if let Some(id) = &response.query_id {
+            Outcome::Running => match &response.query_id {
+                Some(id) => {
                     self.pending.insert(id.clone(), kind.clone());
                 }
-            }
+                None => self.unanswered(),
+            },
             Outcome::Succeeded => self.completed(kind),
-            Outcome::Failed => {}
+            Outcome::Failed => self.failed(kind, response.code.as_deref()),
         }
     }
 
-    /// Applies Snowflake's answer to a poll for a statement sent earlier.
-    pub fn polled(&mut self, query_id: &str, response: &QueryResponse) {
-        self.observe(response);
-        match response.outcome {
-            Outcome::Running => {}
-            Outcome::Succeeded => {
-                if let Some(kind) = self.pending.remove(query_id) {
-                    self.completed(&kind);
-                }
-            }
-            Outcome::Failed => {
-                self.pending.remove(query_id);
-            }
+    /// Applies Snowflake's answer to a poll for a statement sent earlier. Returns whether the
+    /// answer finished a statement this session was waiting for; answers to anything else,
+    /// such as a result fetched again later, change nothing.
+    pub fn polled(&mut self, query_id: &str, response: &QueryResponse) -> bool {
+        if response.outcome == Outcome::Running || !self.pending.contains_key(query_id) {
+            return false;
         }
+        self.observe(response);
+        let kind = self.pending.remove(query_id).expect("checked above");
+        match response.outcome {
+            Outcome::Succeeded => self.completed(&kind),
+            Outcome::Failed => self.failed(&kind, response.code.as_deref()),
+            Outcome::Running => unreachable!("checked above"),
+        }
+        true
+    }
+
+    /// Records that a statement may have run but Snowflake's answer was lost or unreadable, so
+    /// nothing that statement could have changed is known any more.
+    pub fn unanswered(&mut self) {
+        self.transaction = Transaction::Unknown;
+        self.names_unknown = true;
+        self.pins.insert(Pin::AnswerLost);
     }
 
     fn observe(&mut self, response: &QueryResponse) {
@@ -184,6 +196,26 @@ impl Session {
             self.names_unknown = false;
         }
         self.parameters.extend(response.parameters.clone());
+    }
+
+    /// A statement that failed while running may already have changed the transaction:
+    /// with AUTOCOMMIT off a failed INSERT still opens one, and a DDL statement that fails at
+    /// run time has already committed the open one. Only a syntax or compilation error (codes
+    /// 001000 to 002999) is known to have done nothing.
+    fn failed(&mut self, kind: &Kind, code: Option<&str>) {
+        let compile_error = code
+            .and_then(|c| c.parse::<u32>().ok())
+            .is_some_and(|c| (1_000..3_000).contains(&c));
+        let may_change = match kind {
+            Kind::Dml | Kind::Ddl { .. } => {
+                self.transaction != Transaction::Closed || !self.autocommit()
+            }
+            Kind::Procedure | Kind::Unknown => true,
+            _ => false,
+        };
+        if may_change && !compile_error {
+            self.transaction = Transaction::Unknown;
+        }
     }
 
     fn completed(&mut self, kind: &Kind) {
@@ -391,4 +423,116 @@ fn ignore_missing(result: Result<(), StoreError>) -> Result<(), StoreError> {
 
 fn encode(session: &Session) -> Vec<u8> {
     serde_json::to_vec_pretty(session).expect("sessions always serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::statement::classify;
+
+    fn session() -> Session {
+        let login = LoginResponse {
+            session: SessionId("1".into()),
+            token: "t".into(),
+            context: Context::default(),
+            parameters: BTreeMap::from([("AUTOCOMMIT".into(), Json::Bool(true))]),
+        };
+        Session::from_login(SessionId("1".into()), None, &login)
+    }
+
+    fn answer(outcome: Outcome, code: Option<&str>) -> QueryResponse {
+        QueryResponse {
+            outcome,
+            code: code.map(str::to_owned),
+            query_id: Some("q".into()),
+            context: None,
+            parameters: BTreeMap::new(),
+        }
+    }
+
+    fn run(s: &mut Session, sql: &str, outcome: Outcome, code: Option<&str>) {
+        let statement = classify(sql);
+        s.sent(&statement, false);
+        s.answered(&statement.kind, &answer(outcome, code));
+    }
+
+    #[test]
+    fn runtime_failures_leave_the_transaction_unknown() {
+        let mut s = session();
+        s.parameters.insert("AUTOCOMMIT".into(), Json::Bool(false));
+        run(
+            &mut s,
+            "insert into t select 1/0",
+            Outcome::Failed,
+            Some("100051"),
+        );
+        assert_eq!(s.transaction, Transaction::Unknown);
+
+        let mut s = session();
+        run(&mut s, "begin", Outcome::Succeeded, None);
+        run(
+            &mut s,
+            "create or replace table u as select 1/0",
+            Outcome::Failed,
+            Some("100051"),
+        );
+        assert_eq!(s.transaction, Transaction::Unknown);
+        run(&mut s, "commit", Outcome::Succeeded, None);
+        assert_eq!(s.transaction, Transaction::Closed);
+    }
+
+    #[test]
+    fn compile_failures_and_autocommit_failures_change_nothing() {
+        let mut s = session();
+        run(&mut s, "begin", Outcome::Succeeded, None);
+        run(
+            &mut s,
+            "create table t (a int)",
+            Outcome::Failed,
+            Some("002002"),
+        );
+        assert_eq!(s.transaction, Transaction::Open);
+
+        let mut s = session();
+        run(
+            &mut s,
+            "insert into t values (null)",
+            Outcome::Failed,
+            Some("100072"),
+        );
+        assert_eq!(s.transaction, Transaction::Closed);
+    }
+
+    #[test]
+    fn a_timed_out_statement_is_not_a_compile_error() {
+        let mut s = session();
+        run(&mut s, "begin", Outcome::Succeeded, None);
+        run(
+            &mut s,
+            "insert into t select 1",
+            Outcome::Failed,
+            Some("000630"),
+        );
+        assert_eq!(s.transaction, Transaction::Unknown);
+    }
+
+    #[test]
+    fn only_a_pending_statement_is_finished_by_a_poll() {
+        let mut s = session();
+        let statement = classify("use schema OTHER");
+        s.answered(&statement.kind, &answer(Outcome::Running, None));
+        let mut done = answer(Outcome::Succeeded, None);
+        done.context = Some(Context {
+            schema: Some("OTHER".into()),
+            ..Context::default()
+        });
+        assert!(s.polled("q", &done));
+        let mut replay = answer(Outcome::Succeeded, None);
+        replay.context = Some(Context {
+            schema: Some("PUBLIC".into()),
+            ..Context::default()
+        });
+        assert!(!s.polled("q", &replay));
+        assert_eq!(s.context.schema.as_deref(), Some("OTHER"));
+    }
 }

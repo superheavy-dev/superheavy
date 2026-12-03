@@ -44,6 +44,10 @@ pub struct Config {
 pub struct Clients {
     /// Client networks allowed to reach Snowflake through this front door.
     pub allow: Vec<IpNet>,
+    /// Load balancers whose X-Forwarded-For header names the client. A request from one of
+    /// them must name a client outside this list in X-Forwarded-For, or it is refused; the
+    /// Forwarded header is not read. On a plain-HTTP listener off loopback, only these peers
+    /// may connect.
     #[serde(default)]
     pub trusted_proxies: Vec<IpNet>,
 }
