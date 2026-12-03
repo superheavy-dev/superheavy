@@ -37,12 +37,35 @@ pub struct SourceInstant(pub i64);
 ///
 /// Two equal versions mean the source reports no change to the table between the two reads.
 /// The core only compares versions for equality; it never orders them or reads time from them.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SourceVersion(Vec<u8>);
 
 impl SourceVersion {
     pub fn new(token: Vec<u8>) -> Self {
         Self(token)
+    }
+}
+
+impl std::fmt::Debug for SourceVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SourceVersion(..)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_hides_the_source_version_token() {
+        let version = SourceVersion::new(vec![7, 42]);
+        assert_eq!(format!("{version:?}"), "SourceVersion(..)");
+        let watermark = Watermark::Covered {
+            source_version: version,
+            from: SourceInstant(1),
+            to: SourceInstant(2),
+        };
+        assert!(!format!("{watermark:?}").contains("42"));
     }
 }
 
