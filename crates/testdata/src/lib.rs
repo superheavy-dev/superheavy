@@ -8,6 +8,7 @@
 mod digest;
 mod generate;
 mod json;
+pub mod snowflake;
 mod value;
 
 pub use digest::{Digest, digest};
