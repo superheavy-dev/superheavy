@@ -5,7 +5,9 @@ clients reach the front door stay in this module.
 """
 
 import dataclasses
+import ipaddress
 import pathlib
+import socket
 import subprocess
 import tempfile
 import urllib.parse
@@ -33,6 +35,24 @@ LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 def container_host(endpoint: Endpoint) -> str:
     return "host.docker.internal" if endpoint.host in LOOPBACK_HOSTS else endpoint.host
+
+
+def docker_args(endpoint: Endpoint) -> list[str]:
+    """Docker run arguments that let a container reach the endpoint under the name container_host gives it."""
+    if endpoint.direct:
+        return []
+    host = container_host(endpoint)
+    if host != endpoint.host or resolves_to_loopback(host):
+        return ["--add-host", f"{host}:host-gateway"]
+    return []
+
+
+def resolves_to_loopback(host: str) -> bool:
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, None)}
+    except socket.gaierror:
+        return False
+    return bool(addresses) and all(ipaddress.ip_address(address.split("%")[0]).is_loopback for address in addresses)
 
 
 def account_host(account: str) -> str:

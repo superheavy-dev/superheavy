@@ -1,7 +1,10 @@
 """The Snowflake account and key-pair identity every suite runs as."""
 
+import base64
 import dataclasses
 import os
+import pathlib
+import re
 
 
 @dataclasses.dataclass(frozen=True)
@@ -45,3 +48,20 @@ def connect(account: Account):
         database=account.database,
         session_parameters={"QUERY_TAG": "superheavy-conformance", "TIMEZONE": "UTC"},
     )
+
+
+def redactor(private_key_path: str):
+    """A function that removes the private key, in the encodings clients print it, and key-pair login tokens from text."""
+    pem = pathlib.Path(private_key_path).read_text()
+    lines = [line.strip() for line in pem.splitlines() if line.strip() and not line.startswith("-----")]
+    der = base64.b64decode("".join(lines))
+    url_safe = base64.urlsafe_b64encode(der).decode()
+    secrets = sorted({url_safe, url_safe.replace("=", "%3D"), base64.b64encode(der).decode(), der.hex(), *(line for line in lines if len(line) >= 16)}, key=len, reverse=True)
+    token = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
+
+    def redact(text: str) -> str:
+        for secret in secrets:
+            text = text.replace(secret, "[private key]")
+        return token.sub("[key-pair token]", text)
+
+    return redact

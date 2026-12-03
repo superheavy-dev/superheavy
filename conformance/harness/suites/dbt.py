@@ -13,6 +13,7 @@ PACKAGES = ("dbt-core==1.12.8", "dbt-snowflake==1.12.6")
 PYTHON = "3.12"
 PROJECT = pathlib.Path(__file__).resolve().parents[2] / "dbt"
 PASSES = ("build1", "build2")
+SITECUSTOMIZE = pathlib.Path(__file__).resolve().parent / "dbt_sitecustomize"
 OUTCOMES = {
     "success": "passed",
     "pass": "passed",
@@ -38,8 +39,6 @@ def venv(cache: pathlib.Path) -> pathlib.Path:
 
 
 def write_profile(ctx, schema: str) -> pathlib.Path:
-    if ctx.endpoint.ca_file:
-        raise NotImplementedError("dbt-snowflake has no profile field for a custom CA bundle")
     a = ctx.account
     output = {
         "type": "snowflake",
@@ -68,6 +67,9 @@ def write_profile(ctx, schema: str) -> pathlib.Path:
 def build(ctx, dbt: pathlib.Path, profiles: pathlib.Path, name: str) -> dict[str, str]:
     target = ctx.out / name
     env = dict(os.environ, DBT_SEND_ANONYMOUS_USAGE_STATS="false", DO_NOT_TRACK="1")
+    env.pop("SUPERHEAVY_CONFORMANCE_CA_FILE", None)
+    if ctx.endpoint.ca_file:
+        env.update(PYTHONPATH=str(SITECUSTOMIZE), SUPERHEAVY_CONFORMANCE_CA_FILE=ctx.endpoint.ca_file)
     with open(ctx.out / f"{name}.log", "w") as log:
         code = subprocess.run(
             [str(dbt), "build", "--project-dir", str(PROJECT), "--profiles-dir", str(profiles),

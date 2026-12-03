@@ -151,5 +151,9 @@ def run_jobs(ctx, source: pathlib.Path, env, jobs: dict[str, str], schemas: dict
             shutil.rmtree(tree, ignore_errors=True)
 
 
+def failures(out: pathlib.Path) -> dict[str, list[str]]:
+    return results.junit_failures(sorted(out.glob("*/TEST-*.xml")))
+
+
 def schema_names(cursor, database: str) -> set[str]:
     return {row[1] for row in cursor.execute(f'SHOW TERSE SCHEMAS IN DATABASE "{database}"').fetchall()}

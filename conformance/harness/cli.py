@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import pathlib
+import signal
 
 from harness import account as accounts
 from harness import endpoint as endpoints
@@ -44,6 +45,7 @@ def run(args) -> int:
     if taken:
         raise SystemExit(f"error: {out_root} already holds results for {', '.join(taken)}; use a new --out")
     regressions = 0
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         for name in args.suites:
             module = suite_module(name)
@@ -55,25 +57,37 @@ def run(args) -> int:
                 "suite": name,
                 "version": module.VERSION,
                 "endpoint": endpoint.label,
+                "ca_file": endpoint.ca_file is not None,
                 "started_at": started,
                 "finished_at": now(),
                 "tests": tests,
             }
+            known = results.known_differences(summary)
+            if known and hasattr(module, "failures"):
+                summary["evidence"] = results.evidence(known, tests, module.failures(out))
             results.write_summary(out / "summary.json", summary)
             written = json.loads((out / "summary.json").read_text())
             print(f"{name} {module.VERSION} via {endpoint.label}: " + ", ".join(f"{v} {k}" for k, v in written["counts"].items()))
             if args.compare:
                 baseline_path = BASELINE_DIR / f"{name}.json"
-                diff = results.compare(json.loads(baseline_path.read_text()), written)
+                diff = results.compare(json.loads(baseline_path.read_text()), written, results.known_differences(written))
                 (out / "compare.json").write_text(json.dumps(diff, indent=2) + "\n")
-                print("  against the direct baseline: " + ", ".join(f"{len(v)} {k}" for k, v in diff.items()))
-                for test in diff["regressed"]:
-                    print(f"  regressed: {test}")
+                print_diff(diff)
                 regressions += len(diff["regressed"])
     finally:
         suspend(account)
     print(f"logs and summaries: {out_root}")
     return 1 if regressions else 0
+
+
+def print_diff(diff: dict) -> None:
+    print("  against the direct baseline: " + ", ".join(f"{len(v)} {k}" for k, v in diff.items()))
+    for test in diff["regressed"]:
+        print(f"  regressed: {test}")
+    for test, reason in diff["known"].items():
+        print(f"  known setup difference: {test} ({reason})")
+    for test, reason in diff["stale"].items():
+        print(f"  stale known difference, no longer regresses: {test} ({reason})")
 
 
 def suspend(account: accounts.Account) -> None:
@@ -104,7 +118,8 @@ def credits(args) -> int:
 
 
 def compare(args) -> int:
-    diff = results.compare(json.loads(pathlib.Path(args.baseline).read_text()), json.loads(pathlib.Path(args.run).read_text()))
+    run_summary = json.loads(pathlib.Path(args.run).read_text())
+    diff = results.compare(json.loads(pathlib.Path(args.baseline).read_text()), run_summary, results.known_differences(run_summary))
     print(json.dumps(diff, indent=2))
     return 1 if diff["regressed"] else 0
 
