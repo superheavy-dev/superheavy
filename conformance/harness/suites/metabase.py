@@ -86,7 +86,6 @@ def add_database(api: Api, ctx) -> int:
         "role": a.role,
         "schema-filters-type": "inclusion",
         "schema-filters-patterns": "TESTDATA",
-        "additional-options": "ssl=off" if ctx.endpoint.protocol == "http" else None,
     }
     body = {"engine": "snowflake", "name": "Superheavy", "details": details, "is_full_sync": False}
     return api.call("POST", "/api/database", body, timeout=300)["id"]

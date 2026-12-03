@@ -104,43 +104,49 @@ def build(source: pathlib.Path, env, log: pathlib.Path) -> None:
 def run_jobs(ctx, source: pathlib.Path, env, jobs: dict[str, str], schemas: dict[str, str], timeout: float) -> dict[str, str]:
     home = source.parent
     running = {}
-    for job, selection in jobs.items():
-        tree = home / "runs" / job
-        shutil.rmtree(tree, ignore_errors=True)
-        shutil.copytree(source, tree, symlinks=True, ignore=shutil.ignore_patterns(".git"))
-        log = (ctx.out / f"{job}.log").open("w")
-        command = maven(
-            home,
-            "-Dskip.unitTests=true",
-            "-Dmaven.test.failure.ignore=true",
-            f"-DintegrationTestSuites={selection}",
-            "failsafe:integration-test@DefaultIT",
-        )
-        job_env = dict(env, SNOWFLAKE_TEST_SCHEMA=schemas[job])
-        running[job] = (tree, log, subprocess.Popen(command, cwd=tree, env=job_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
-    deadline = time.monotonic() + timeout
-    outcomes: dict[str, str] = {}
-    failures = []
-    for job, (tree, log, process) in running.items():
-        try:
-            process.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+    try:
+        for job, selection in jobs.items():
+            tree = home / "runs" / job
+            shutil.rmtree(tree, ignore_errors=True)
+            shutil.copytree(source, tree, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            shutil.rmtree(tree / "target" / "failsafe-reports", ignore_errors=True)
+            log = (ctx.out / f"{job}.log").open("w")
+            command = maven(
+                home,
+                "-Dskip.unitTests=true",
+                "-Dmaven.test.failure.ignore=true",
+                f"-DintegrationTestSuites={selection}",
+                "failsafe:integration-test@DefaultIT",
+            )
+            job_env = dict(env, SNOWFLAKE_TEST_SCHEMA=schemas[job])
+            running[job] = (tree, log, subprocess.Popen(command, cwd=tree, env=job_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
+        deadline = time.monotonic() + timeout
+        outcomes: dict[str, str] = {}
+        failures = []
+        for job, (tree, log, process) in running.items():
+            try:
+                process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                failures.append(f"{job} (still running at the {timeout // 60:.0f} minute deadline)")
+                continue
+            reports = ctx.out / job
+            if (tree / "target" / "failsafe-reports").exists():
+                shutil.copytree(tree / "target" / "failsafe-reports", reports)
+            found = results.from_junit(sorted(reports.glob("TEST-*.xml")))
+            if process.returncode or not found:
+                failures.append(f"{job} (exit {process.returncode}, {len(found)} tests reported)")
+            for test, outcome in found.items():
+                outcomes[test] = results.worse(outcomes.get(test), outcome)
+        if failures:
+            raise RuntimeError(f"snowflake-jdbc did not finish {', '.join(failures)}; see the job logs in {ctx.out}")
+        return outcomes
+    finally:
+        for tree, log, process in running.values():
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-            print(f"jdbc: {job} stopped at the {timeout // 60:.0f} minute deadline; its unfinished test classes are missing")
-        log.close()
-        reports = ctx.out / job
-        if (tree / "target" / "failsafe-reports").exists():
-            shutil.copytree(tree / "target" / "failsafe-reports", reports, dirs_exist_ok=True)
-        found = results.from_junit(sorted(reports.glob("TEST-*.xml")))
-        if not found:
-            failures.append(f"{job} (exit {process.returncode}, see {ctx.out / f'{job}.log'})")
-        for test, outcome in found.items():
-            outcomes[test] = results.worse(outcomes.get(test), outcome)
-        shutil.rmtree(tree, ignore_errors=True)
-    if failures:
-        raise RuntimeError("snowflake-jdbc reported no tests for " + ", ".join(failures))
-    return outcomes
+            log.close()
+            shutil.rmtree(tree, ignore_errors=True)
 
 
 def schema_names(cursor, database: str) -> set[str]:

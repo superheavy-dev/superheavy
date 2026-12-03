@@ -69,15 +69,15 @@ def build(ctx, dbt: pathlib.Path, profiles: pathlib.Path, name: str) -> dict[str
     target = ctx.out / name
     env = dict(os.environ, DBT_SEND_ANONYMOUS_USAGE_STATS="false", DO_NOT_TRACK="1")
     with open(ctx.out / f"{name}.log", "w") as log:
-        subprocess.run(
+        code = subprocess.run(
             [str(dbt), "build", "--project-dir", str(PROJECT), "--profiles-dir", str(profiles),
              "--target-path", str(target), "--log-path", str(target), "--no-use-colors"],
             stdout=log, stderr=subprocess.STDOUT, env=env, cwd=PROJECT,
-        )
+        ).returncode
     path = target / "run_results.json"
-    if not path.exists():
+    if code not in (0, 1) or not path.exists():
         error = (ctx.out / f"{name}.log").read_text().partition("Encountered an error:")[2].strip()
-        raise RuntimeError(f"dbt {name} could not start: {error or 'no run_results.json'}")
+        raise RuntimeError(f"dbt {name} exited with {code}: {error or 'see the log'}")
     results = json.loads(path.read_text())["results"]
     if not any(r["status"] in ("success", "pass") for r in results):
         raise RuntimeError(f"dbt {name}: no node succeeded, so dbt could not use the endpoint; see {ctx.out / f'{name}.log'}")

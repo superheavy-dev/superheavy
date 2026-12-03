@@ -45,12 +45,13 @@ def parse(spec: str, account: str, ca_file: str | None) -> Endpoint:
             raise ValueError("--ca-file applies only to a front-door endpoint")
         return Endpoint("https", account_host(account), 443, None, True)
     url = urllib.parse.urlsplit(spec)
-    if url.scheme not in ("http", "https") or not url.hostname:
-        raise ValueError(f"endpoint must be 'direct' or http(s)://host[:port], got {spec!r}")
+    if url.scheme != "https" or not url.hostname:
+        raise ValueError("endpoint must be 'direct' or https://host[:port]")
+    if url.username is not None or url.password is not None:
+        raise ValueError("endpoint must not carry credentials; the suites authenticate with the key pair")
     if url.path not in ("", "/") or url.query or url.fragment:
-        raise ValueError(f"endpoint must not carry a path or query: {spec!r}")
-    port = url.port or (443 if url.scheme == "https" else 80)
-    return Endpoint(url.scheme, url.hostname, port, ca_file, False)
+        raise ValueError("endpoint must not carry a path, query or fragment")
+    return Endpoint("https", url.hostname, url.port or 443, ca_file, False)
 
 
 def java_trust_options(endpoint: Endpoint, store, keytool: str) -> list[str]:

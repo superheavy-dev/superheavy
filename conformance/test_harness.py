@@ -1,6 +1,11 @@
+import base64
+import json
+import os
 import pathlib
+import shutil
 import sys
 import tempfile
+import types
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -18,16 +23,20 @@ class EndpointTest(unittest.TestCase):
         self.assertEqual((e.protocol, e.host, e.port, e.ca_file, e.direct), ("https", "localhost", 8443, "/tmp/ca.pem", False))
         self.assertEqual(e.label, "https://localhost:8443")
 
-    def test_default_ports(self):
-        self.assertEqual(endpoint.parse("http://frontdoor", "a-b", None).port, 80)
+    def test_default_port(self):
         self.assertEqual(endpoint.parse("https://frontdoor", "a-b", None).port, 443)
 
-    def test_rejects_paths_unknown_schemes_and_ca_for_direct(self):
-        for spec in ("ftp://x", "https://x/path", "https://x?q=1", "frontdoor:443"):
+    def test_rejects_plain_http_paths_unknown_schemes_and_ca_for_direct(self):
+        for spec in ("http://frontdoor:8080", "ftp://x", "https://x/path", "https://x?q=1", "frontdoor:443"):
             with self.assertRaises(ValueError, msg=spec):
                 endpoint.parse(spec, "a-b", None)
         with self.assertRaises(ValueError):
             endpoint.parse("direct", "a-b", "/tmp/ca.pem")
+
+    def test_credentials_in_the_url_are_refused_without_echoing_them(self):
+        with self.assertRaises(ValueError) as caught:
+            endpoint.parse("https://user:hunter2@frontdoor:8443", "a-b", None)
+        self.assertNotIn("hunter2", str(caught.exception))
 
     def test_loopback_hosts_map_to_the_docker_host(self):
         self.assertEqual(endpoint.container_host(endpoint.parse("https://127.0.0.1:8443", "a-b", None)), "host.docker.internal")
@@ -55,6 +64,40 @@ class ResultsTest(unittest.TestCase):
         baseline = {"tests": {"a": "passed", "b": "failed", "c": "passed", "d": "skipped"}}
         run = {"tests": {"a": "failed", "b": "passed", "d": "skipped", "e": "passed"}}
         self.assertEqual(results.compare(baseline, run), {"regressed": ["a", "c"], "fixed": ["b"], "new": ["e"], "missing": ["c"]})
+
+
+class GoTestIdTest(unittest.TestCase):
+    def test_clock_values_in_subtest_names_do_not_change_the_id(self):
+        from harness.suites import gosnowflake
+
+        first = gosnowflake.test_id(gosnowflake.MODULE, "TestUnitIsInValidityRange/2026-12-01_05:58:42.228587_-0800_PST_m=-174434.662584874_2026-12-03_05:58:54.228587_-0800_PST_m=-1622.662584874")
+        second = gosnowflake.test_id(gosnowflake.MODULE, "TestUnitIsInValidityRange/2026-12-02_14:00:00.1_+0000_UTC_m=+5.3_2026-12-02_14:00:01_+0000_UTC")
+        self.assertEqual(first, second)
+        self.assertEqual(gosnowflake.test_id(gosnowflake.MODULE, "TestDecfloat/Binding_array/bulk=true,_idx=0"), "gosnowflake::TestDecfloat/Binding_array/bulk=true,_idx=0")
+
+
+@unittest.skipUnless(shutil.which("go"), "needs the Go toolchain for test2json")
+class GoRedactionTest(unittest.TestCase):
+    def test_a_long_key_line_is_redacted_before_test2json_splits_it(self):
+        from harness.suites import gosnowflake
+
+        der = os.urandom(1200)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            pem = tmp / "key.p8"
+            body = base64.b64encode(der).decode()
+            pem.write_text("-----BEGIN PRIVATE KEY-----\n" + "\n".join(body[i:i + 64] for i in range(0, len(body), 64)) + "\n-----END PRIVATE KEY-----\n")
+            secret = base64.urlsafe_b64encode(der).decode()
+            binary = tmp / "fake.test"
+            binary.write_text(f"#!/bin/sh\necho '=== RUN   TestKey'\necho 'dsn: privateKey={secret}&role=R'\necho '--- PASS: TestKey (0.00s)'\necho PASS\n")
+            binary.chmod(0o755)
+            ctx = types.SimpleNamespace(out=tmp)
+            outcomes = gosnowflake.execute(ctx, "example.com/pkg", binary, tmp, ["TestKey"], dict(os.environ), "run", gosnowflake.redactor(str(pem)), "1m")
+            events = [json.loads(line) for line in (tmp / "run.jsonl").read_text().splitlines()]
+            written = "".join(e.get("Output", "") for e in events) + (tmp / "run.log").read_text()
+        self.assertEqual(outcomes, {"gosnowflake" + "example.com/pkg".removeprefix(gosnowflake.MODULE) + "::TestKey": "passed"})
+        self.assertNotIn(secret[:200], written.replace("\n", ""))
+        self.assertIn("<private key>", written)
 
 
 if __name__ == "__main__":

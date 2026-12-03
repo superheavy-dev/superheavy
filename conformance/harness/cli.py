@@ -40,12 +40,15 @@ def run(args) -> int:
     out_root = pathlib.Path(args.out or f"conformance-runs/{run_id}").resolve()
     cache = pathlib.Path(os.environ.get("SUPERHEAVY_CONFORMANCE_CACHE", "~/.cache/superheavy-conformance")).expanduser()
     cache.mkdir(parents=True, exist_ok=True)
+    taken = [name for name in args.suites if (out_root / name).exists()]
+    if taken:
+        raise SystemExit(f"error: {out_root} already holds results for {', '.join(taken)}; use a new --out")
     regressions = 0
     try:
         for name in args.suites:
             module = suite_module(name)
             out = out_root / name
-            out.mkdir(parents=True, exist_ok=True)
+            out.mkdir(parents=True)
             started = now()
             tests = module.run(Context(endpoint, account, cache, out, run_id))
             summary = {
