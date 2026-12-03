@@ -3,6 +3,7 @@ name: PR title
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
+  merge_group:
 
 permissions: {}
 
@@ -11,6 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Check the title follows Conventional Commits
+        if: github.event_name == 'pull_request'
         env:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
