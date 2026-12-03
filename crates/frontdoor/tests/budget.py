@@ -1,6 +1,6 @@
 """Checks that the front door's memory stays bounded and that slow clients hold back no one.
 
-    python3 -I crates/frontdoor/tests/budget.py <superheavy binary> <workdir> stall|gzip|plain [args]
+    python3 -I crates/frontdoor/tests/budget.py <superheavy binary> <workdir> <mode> [args]
 
 Runs the front door against a local stand-in for Snowflake, so it needs no account, and prints
 one JSON line per probe. Exits non-zero when a check fails.
@@ -18,6 +18,10 @@ plain MiB        Sends one uncompressed query request of MiB MiB, with the same 
 fill             Opens chunked requests of falling sizes until the front door refuses them, keeps
                  them alive one byte at a time, and checks that another client's statements and
                  logins are answered for two minutes.
+fill-ips [ip ...] Opens one chunked request of 256 MiB less 4 KiB from each client address
+                 (default four addresses of one IPv6 /64), keeps them alive one byte at a time,
+                 and checks that another client's statements and logins are answered for two
+                 minutes.
 """
 import gzip, http.client, json, os, pathlib, socket, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,7 +58,7 @@ threading.Thread(target=up.serve_forever, daemon=True).start()
 port = free_port()
 (work / "fd.toml").write_text(
     f'listen = "127.0.0.1:{port}"\nsnowflake = "http://127.0.0.1:{up.server_address[1]}"\n'
-    'audit_log = "audit.jsonl"\nsession_store = "sessions"\n[clients]\nallow = ["10.0.0.0/8"]\n'
+    'audit_log = "audit.jsonl"\nsession_store = "sessions"\n[clients]\nallow = ["10.0.0.0/8", "2001:db8::/32"]\n'
     'trusted_proxies = ["127.0.0.0/8"]\n')
 proc = subprocess.Popen([binary, "front-door", str(work / "fd.toml")], stdout=subprocess.DEVNULL,
                         stderr=open(work / "front-door.stderr", "w"))
@@ -65,7 +69,7 @@ for _ in range(100):
         time.sleep(0.1)
 
 failures = []
-BUDGETS_MIB = 1024 + 1024 + 256
+BUDGETS_MIB = 3 * (256 + 3 * 256) + 512 + 256
 
 
 def show(ok=True, **kw):
@@ -182,6 +186,45 @@ try:
                 pass
             size //= 2
         show(probe="filled", holders=len(held), sent_mib=round(sum(sizes) / (1 << 20), 1), rss_mib=rss_mib())
+        def keepalive():
+            for sk in held:
+                try:
+                    sk.sendall(b"1\r\nx\r\n")
+                except OSError:
+                    pass
+        keepalive()
+        start = time.monotonic(); last = start; probe = start - 10
+        while time.monotonic() - start < 120:
+            if time.monotonic() - last >= 8:
+                keepalive(); last = time.monotonic()
+            if time.monotonic() - probe >= 10:
+                statement(f"victim-at-{int(time.monotonic() - start)}s", timeout=5)
+                login(f"login-at-{int(time.monotonic() - start)}s", timeout=5)
+                probe = time.monotonic()
+            time.sleep(1)
+        for sk in held: sk.close()
+        time.sleep(0.5)
+        statement("after-holders-closed")
+    elif mode == "fill-ips":
+        attackers = args or ["2001:db8::a1", "2001:db8::a2", "2001:db8::a3", "2001:db8::a4"]
+        statement("before-fill")
+        held = []
+        size = (256 << 20) - 4096
+        chunk = b"x" * (1 << 20)
+        for ip in attackers:
+            sk = socket.create_connection(("127.0.0.1", port))
+            sk.sendall(f"POST /queries/v1/query-request HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {ip}\r\nTransfer-Encoding: chunked\r\n\r\n".encode())
+            left = size
+            try:
+                while left:
+                    n = min(left, len(chunk))
+                    sk.sendall(b"%x\r\n" % n + chunk[:n] + b"\r\n")
+                    left -= n
+                held.append(sk)
+                show(probe=f"holder-{ip}", sent_mib=round(size / (1 << 20), 2))
+            except OSError:
+                show(probe=f"holder-{ip}-refused", sent_mib=round((size - left) / (1 << 20), 2))
+        show(probe="filled", holders=len(held), rss_mib=rss_mib())
         def keepalive():
             for sk in held:
                 try:

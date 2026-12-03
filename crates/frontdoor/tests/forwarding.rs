@@ -1660,7 +1660,7 @@ async fn a_statement_answered_before_a_rest_api_change_cannot_make_the_session_k
 }
 
 #[tokio::test]
-async fn a_rest_api_answer_is_audited_when_the_session_cannot_be_updated() {
+async fn a_rest_api_answer_the_session_cannot_record_is_audited_and_refused() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let upstream = Upstream::default();
@@ -1688,7 +1688,7 @@ async fn a_rest_api_answer_is_audited_when_the_session_cannot_be_updated() {
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
     let status = rest.await.unwrap();
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(status, 200);
+    assert_eq!(status, 503);
     let results: Vec<Json> = audit(&door)
         .into_iter()
         .filter(|r| r["event"] == "result" && r["session"] == "7")
@@ -1840,4 +1840,251 @@ async fn a_body_that_trickles_in_below_the_minimum_rate_is_refused() {
     }
     assert_eq!(&response[9..12], b"408");
     assert!(upstream.received().is_empty());
+}
+
+/// Opens a request from `client` that declares a body of `length` bytes and sends none of it.
+async fn declared_body(door: &Door, client: &str, length: u64) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let head = format!(
+        "POST /queries/v1/query-request HTTP/1.1\r\nhost: {}\r\nx-forwarded-for: {client}\r\ncontent-length: {length}\r\n\r\n",
+        door.addr
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// The status a request is answered with within five seconds, or 0 if it is not.
+async fn answered(stream: &mut tokio::net::TcpStream) -> u16 {
+    use tokio::io::AsyncReadExt;
+    let mut response = [0; 12];
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut response),
+    )
+    .await
+    {
+        Ok(Ok(_)) => std::str::from_utf8(&response[9..12])
+            .unwrap()
+            .parse()
+            .unwrap(),
+        _ => 0,
+    }
+}
+
+#[tokio::test]
+async fn large_bodies_wait_for_none_of_three_slots_one_per_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = door_with(
+        dir.path(),
+        "a",
+        upstream.start().await,
+        "127.0.0.1:0",
+        "allow = [\"10.0.0.0/8\", \"2001:db8::/32\"]\ntrusted_proxies = [\"127.0.0.0/8\"]",
+    )
+    .await;
+    let first = declared_body(&door, "10.0.0.1", 100 << 20).await;
+    let mut again = declared_body(&door, "10.0.0.1", 9 << 20).await;
+    assert_eq!(answered(&mut again).await, 503);
+    let v6 = declared_body(&door, "2001:db8::1", 100 << 20).await;
+    let mut same_64 = declared_body(&door, "2001:db8::2", 100 << 20).await;
+    assert_eq!(answered(&mut same_64).await, 503);
+    let third = declared_body(&door, "10.0.0.3", 100 << 20).await;
+    let mut fourth = declared_body(&door, "10.0.0.4", 100 << 20).await;
+    assert_eq!(answered(&mut fourth).await, 503);
+
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    let body = serde_json::to_vec(&query("select 1")).unwrap();
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/queries/v1/query-request?requestId=r1",
+        &[BEARER, JSON_TYPE, ("x-forwarded-for", "10.0.0.4")],
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    drop((first, v6, third));
+}
+
+#[tokio::test]
+async fn a_body_sent_mostly_at_once_must_keep_arriving_at_the_minimum_rate() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let head = format!(
+        "POST /queries/v1/query-request HTTP/1.1\r\nhost: {}\r\ncontent-length: {}\r\n\r\n",
+        door.addr,
+        32 << 20
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&vec![b' '; 16 << 20]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::pause();
+    let mut response = [0; 12];
+    for _ in 0..9 {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        if let Ok(12) = stream.try_read(&mut response) {
+            break;
+        }
+        stream.write_all(b" ").await.unwrap();
+    }
+    assert_eq!(&response[9..12], b"408");
+    assert!(upstream.received().is_empty());
+}
+
+#[tokio::test]
+async fn a_large_body_is_given_up_at_its_deadline_however_steadily_it_arrives() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let head = format!(
+        "POST /queries/v1/query-request HTTP/1.1\r\nhost: {}\r\ncontent-length: {}\r\n\r\n",
+        door.addr,
+        64 << 20
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let mut response = [0; 12];
+    let mut answered = false;
+    for _ in 0..7 {
+        if stream.write_all(&vec![b' '; 8 << 20]).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        if let Ok(12) = stream.try_read(&mut response) {
+            answered = true;
+            break;
+        }
+    }
+    if !answered {
+        stream.read_exact(&mut response).await.unwrap();
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(150));
+    assert_eq!(&response[9..12], b"408");
+    assert!(upstream.received().is_empty());
+}
+
+/// Sends a REST API request that can change the session, and returns its status once answered.
+fn rest_change(door: &Door) -> tokio::task::JoinHandle<reqwest::StatusCode> {
+    let addr = door.addr;
+    tokio::spawn(async move {
+        client()
+            .post(format!("http://{addr}/api/v2/databases"))
+            .header("authorization", "Snowflake Token=\"t1\"")
+            .header("content-type", "application/json")
+            .body(r#"{"name":"DB2"}"#)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    })
+}
+
+#[tokio::test]
+async fn a_statement_answered_while_two_rest_api_changes_are_in_flight_leaves_the_session_unknown()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(vec![SLOW], Bytes::from_static(br#"{"status":"ok"}"#));
+    upstream.reply_raw(vec![SLOW], Bytes::from_static(br#"{"status":"ok"}"#));
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    let first = rest_change(&door);
+    while upstream.received().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let second = rest_change(&door);
+    while upstream.received().len() < 3 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r1",
+        Some("t1"),
+        query("select 1"),
+    )
+    .await;
+    let state = session(dir.path(), "7").unwrap();
+    assert_eq!(state["names_unknown"], true);
+    assert_eq!(state["role_unknown"], true);
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(second.await.unwrap(), 200);
+}
+
+#[tokio::test]
+async fn a_poll_answered_after_a_rest_api_change_leaves_the_session_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply(json!({
+        "data": {"queryId": "q1", "getResultUrl": "/queries/q1/result"},
+        "code": "333334", "message": "in progress", "success": true
+    }));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r1",
+        Some("t1"),
+        query("begin"),
+    )
+    .await;
+    upstream.reply_raw(vec![], Bytes::from_static(br#"{"status":"ok"}"#));
+    assert_eq!(rest_change(&door).await.unwrap(), 200);
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    assert_eq!(get(&door, "/queries/q1/result", "t1").await, 200);
+    let state = session(dir.path(), "7").unwrap();
+    assert_eq!(state["transaction"], "unknown");
+    assert_eq!(state["names_unknown"], true);
+}
+
+#[tokio::test]
+async fn a_statement_whose_effect_the_session_cannot_record_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(
+        vec![SLOW, JSON_TYPE],
+        serde_json::to_vec(&query_reply("q1", "PUBLIC"))
+            .unwrap()
+            .into(),
+    );
+    let commit = {
+        let addr = door.addr;
+        tokio::spawn(async move {
+            client()
+                .post(format!(
+                    "http://{addr}/queries/v1/query-request?requestId=r1"
+                ))
+                .header("authorization", "Snowflake Token=\"t1\"")
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&query("commit")).unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    while upstream.received().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let sessions = dir.path().join("sessions/objects/front-door/sessions");
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let status = commit.await.unwrap();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status, 503);
+    let result = audit(&door)
+        .into_iter()
+        .rfind(|r| r["event"] == "result")
+        .unwrap();
+    assert_eq!(result["outcome"], "succeeded");
 }

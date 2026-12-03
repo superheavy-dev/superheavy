@@ -50,12 +50,16 @@ any other request with a body by the SHA-256 of that body. Statements are record
 never by text. Nothing is forwarded when its record cannot be written.
 
 Request bodies of up to 256 MiB are accepted, enough for a statement that binds a value of
-Snowflake's 128 MB maximum. The front door holds at most 1 GiB of request bodies, counted as they
-arrive, and at most a quarter of that for any one client. It uses at most 1 GiB to decode the
-statements it reads. A request that does not fit is refused with HTTP 503, which the drivers
-retry. A body is refused with HTTP 408 when it stops arriving for 30 seconds, averages less than
-256 KiB/s after its first 30 seconds, or takes longer than 10 minutes. A request Snowflake does
-not start answering within 10 minutes is answered with HTTP 504 and recorded as unknown.
+Snowflake's 128 MB maximum. A body larger than 8 MiB, one sent without a declared length, or one
+whose JSON decodes to more than 8 MiB takes one of three large-body slots, and a client holds at
+most one; it decodes at most 256 MiB of JSON. Smaller bodies share 512 MiB, raw and while being
+decoded, of which one client holds at most a quarter. A client is an IPv4 address or an IPv6 /64.
+A request that finds no slot or share free is refused with HTTP 503 before its body is read, and
+the drivers retry. A body is refused with HTTP 408 when it stops arriving for 30 seconds, sends
+less than 7.5 MiB in any 30-second period, or is not both received and passed to Snowflake
+within 2 minutes; at that point the front door drops it even if Snowflake has stopped reading. A
+request Snowflake does not start answering within 10 minutes is answered with HTTP 504 and
+recorded as unknown.
 
 ### Live checks against Snowflake
 

@@ -97,12 +97,18 @@ pub struct Session {
     pub pins: BTreeSet<Pin>,
     /// Statements Snowflake accepted but has not finished, by query id.
     pub pending: BTreeMap<String, Kind>,
-    pub tokens: BTreeSet<TokenHash>,
-    /// Counts each time a REST API request that can change the session is sent or answered, so
-    /// it is odd while one is in flight. An answer to a statement sent at another count, or
-    /// while one is in flight, may not reflect that change.
+    /// The generation each pending statement was sent at, by query id.
     #[serde(default)]
-    pub rest_changes: u64,
+    pub pending_generations: BTreeMap<String, u64>,
+    pub tokens: BTreeSet<TokenHash>,
+    /// Grows each time a REST API request that can change the session is sent or answered. An
+    /// answer to a statement sent at an earlier generation may describe the session before that
+    /// change.
+    #[serde(default)]
+    pub generation: u64,
+    /// REST API requests that can change the session, sent and not yet answered.
+    #[serde(default)]
+    pub rest_changes_in_flight: u64,
 }
 
 impl Session {
@@ -120,8 +126,10 @@ impl Session {
             transaction: Transaction::Closed,
             pins: BTreeSet::new(),
             pending: BTreeMap::new(),
+            pending_generations: BTreeMap::new(),
             tokens: BTreeSet::new(),
-            rest_changes: 0,
+            generation: 0,
+            rest_changes_in_flight: 0,
         }
     }
 
@@ -139,8 +147,10 @@ impl Session {
             transaction: Transaction::Unknown,
             pins: BTreeSet::from([Pin::StateLost]),
             pending: BTreeMap::new(),
+            pending_generations: BTreeMap::new(),
             tokens: BTreeSet::from([token]),
-            rest_changes: 0,
+            generation: 0,
+            rest_changes_in_flight: 0,
         }
     }
 
@@ -169,13 +179,14 @@ impl Session {
         }
     }
 
-    /// Applies Snowflake's answer to a statement of this kind.
-    pub fn answered(&mut self, kind: &Kind, response: &QueryResponse) {
+    /// Applies Snowflake's answer to a statement of this kind sent at `generation`.
+    pub fn answered(&mut self, kind: &Kind, response: &QueryResponse, generation: u64) {
         self.observe(response);
         match response.outcome {
             Outcome::Running => match &response.query_id {
                 Some(id) => {
                     self.pending.insert(id.clone(), kind.clone());
+                    self.pending_generations.insert(id.clone(), generation);
                 }
                 None => self.unanswered(),
             },
@@ -183,6 +194,7 @@ impl Session {
             Outcome::Failed => self.failed(kind, response.code.as_deref()),
             Outcome::Rejected => {}
         }
+        self.unless_current(generation);
     }
 
     /// Applies Snowflake's answer to a poll for a statement sent earlier. Returns whether the
@@ -196,10 +208,15 @@ impl Session {
         }
         self.observe(response);
         let kind = self.pending.remove(query_id).expect("checked above");
+        let generation = self.pending_generations.remove(query_id);
         match response.outcome {
             Outcome::Succeeded => self.completed(&kind),
             Outcome::Failed => self.failed(&kind, response.code.as_deref()),
             Outcome::Running | Outcome::Rejected => unreachable!("checked above"),
+        }
+        match generation {
+            Some(generation) => self.unless_current(generation),
+            None => self.forget(),
         }
         true
     }
@@ -207,19 +224,28 @@ impl Session {
     /// Records a request to Snowflake's REST API in this session. Snowflake answers a GET with
     /// SHOW and DESCRIBE statements of its own; any other method can run DDL or call a
     /// procedure, so nothing those could change is known any more.
-    pub fn rest_api(&mut self, read_only: bool) {
+    pub fn rest_api_sent(&mut self, read_only: bool) {
         self.pins.insert(Pin::RestApi);
         if !read_only {
-            self.rest_changes += 1;
+            self.generation += 1;
+            self.rest_changes_in_flight += 1;
             self.forget();
         }
     }
 
-    /// Applied after an answer to a statement sent when `rest_changes` was `sent_at`. If a REST
-    /// API request that can change the session is in flight, or was sent or answered since, the
-    /// answer may describe the session before that change, so nothing it reported is trusted.
-    pub fn answered_since(&mut self, sent_at: u64) {
-        if self.rest_changes != sent_at || self.rest_changes % 2 == 1 {
+    /// Records the answer to, or the loss of, a REST API request `rest_api_sent` recorded.
+    pub fn rest_api_answered(&mut self, read_only: bool) {
+        if !read_only {
+            self.generation += 1;
+            self.rest_changes_in_flight = self.rest_changes_in_flight.saturating_sub(1);
+            self.forget();
+        }
+    }
+
+    /// An answer to a statement sent at `generation` may describe the session before a REST API
+    /// change sent or answered since, or still in flight, so nothing it reported is trusted then.
+    fn unless_current(&mut self, generation: u64) {
+        if self.generation != generation || self.rest_changes_in_flight > 0 {
             self.forget();
         }
     }
@@ -533,7 +559,7 @@ mod tests {
     fn run(s: &mut Session, sql: &str, outcome: Outcome, code: Option<&str>) {
         let statement = classify(sql);
         s.sent(&statement, false);
-        s.answered(&statement.kind, &answer(outcome, code));
+        s.answered(&statement.kind, &answer(outcome, code), 0);
     }
 
     #[test]
@@ -600,7 +626,7 @@ mod tests {
     fn only_a_pending_statement_is_finished_by_a_poll() {
         let mut s = session();
         let statement = classify("use schema OTHER");
-        s.answered(&statement.kind, &answer(Outcome::Running, None));
+        s.answered(&statement.kind, &answer(Outcome::Running, None), 0);
         let mut done = answer(Outcome::Succeeded, None);
         done.context = Some(Context {
             schema: Some("OTHER".into()),
