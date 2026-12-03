@@ -1,9 +1,13 @@
 """The Go driver's own test suite (github.com/snowflakedb/gosnowflake) at a pinned release.
 
-The root package's tests run in SHARDS processes at once, each in its own throwaway schema, and the
+The test binaries are built and run in Linux containers, so a run direct to Snowflake and a run
+through a front door share one platform. Each container works on its own copy of the checkout. The
+root package's tests run in SHARDS containers at once, each in its own throwaway schema, and the
 other packages run beside them. Not run: tests in EXCLUDED, tests that only talk to a local
-WireMock server, and structured-type tests, which set session parameters that only Snowflake's own
-test accounts accept and then fail or hang.
+WireMock server, structured-type tests, which set session parameters that only Snowflake's own
+test accounts accept and then fail or hang, and offline tests that call authenticate() with stubbed
+HTTP functions, which wait forever on platform detection unless a test earlier in the same process
+opened a connection.
 """
 
 import base64
@@ -13,9 +17,10 @@ import os
 import pathlib
 import re
 import subprocess
-import sys
+import threading
 
 from harness import account as accounts
+from harness import endpoint as endpoints
 
 VERSION = "v2.4.0"
 REPOSITORY = "https://github.com/snowflakedb/gosnowflake"
@@ -23,6 +28,14 @@ MODULE = "github.com/snowflakedb/gosnowflake/v2"
 SHARDS = 8
 TIMEOUT = "6m"
 PREFLIGHT = "TestPing"
+IMAGE = "golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0"
+SOURCE_MOUNT = "/mnt/gosnowflake"
+BIN_MOUNT = "/mnt/gosnowflake-bin"
+SOURCE_IN_CONTAINER = "/tmp/gosnowflake"
+BIN_IN_CONTAINER = "/tmp/gosnowflake-bin"
+COPY_AND_RUN = f'cp -a {SOURCE_MOUNT} {SOURCE_IN_CONTAINER} && cp -a {BIN_MOUNT} {BIN_IN_CONTAINER} && cd "$1" && shift && exec "$@"'
+KEY_IN_CONTAINER = "/run/secrets/snowflake_key.p8"
+CA_FILE_IN_CONTAINER = "/run/secrets/ca-bundle.pem"
 
 EXCLUDED = {
     "TestConnIsCleanAfterClose": "creates a database",
@@ -31,55 +44,99 @@ EXCLUDED = {
     "TestLoadS3": "switches to SYSADMIN and creates a database and a warehouse",
     "TestPutLoadFromUserStage": "switches to SYSADMIN and creates a database and a warehouse",
     "TestPutLocalFile": "switches to SYSADMIN and creates a database and a warehouse",
-    "TestSetAndGetCredential": "writes to the macOS login keychain, which waits on a password dialog",
+    "TestSetAndGetCredential": "writes to the user's OS credential store",
     "TestUnitDownloadWithInvalidLocalPath": "switches to SYSADMIN",
     "TestUnitIsInValidityRange": "an offline unit test whose subtest names embed the current time, so no two runs share test ids",
 }
 
 WIREMOCK = re.compile(r"(?<![\"\w])(?:wiremock|wiremockHTTPS)\.|\bnewWiremockMapping\(")
+OFFLINE_AUTHENTICATE = re.compile(r"\bauthenticate(?:WithConfig)?\(")
 STRUCTURED_TYPES = re.compile(r"\.(?:enableStructuredTypes\w*|forceNativeArrow)\(|\bforAllStructureTypeFormats\(")
 TOP_LEVEL_TEST = re.compile(r"^func (Test\w+)\(t \*testing\.T\) \{\n(.*?)^\}", re.S | re.M)
 ACTIONS = {"pass": "passed", "fail": "failed", "skip": "skipped"}
 
 
 def run(ctx) -> dict[str, str]:
-    if ctx.endpoint.ca_file and sys.platform == "darwin":
-        raise RuntimeError("Go on macOS takes TLS trust only from the system keychain and ignores SSL_CERT_FILE")
     source = checkout(ctx.cache)
-    binaries = build(source, ctx.cache / "gosnowflake-bin" / VERSION, ctx.out)
+    bin_dir = ctx.cache / "gosnowflake-bin" / VERSION / "linux"
+    binaries = build(source, bin_dir, ctx.cache / "gosnowflake-go", ctx.out)
     redact = redactor(ctx.account.private_key_path)
     schemas = [f"GOSNOWFLAKE_{ctx.run_id}_{shard}" for shard in range(SHARDS)]
     base = environment(ctx)
-
-    jobs = []
-    for package, binary in binaries.items():
-        directory = source / package.removeprefix(MODULE).lstrip("/")
-        skip = excluded(directory)
-        tests = [t for t in listed(binary, directory, base) if t not in skip]
-        if package == MODULE:
-            for shard, schema in enumerate(schemas):
-                jobs.append((package, binary, directory, tests[shard::SHARDS], dict(base, SNOWFLAKE_TEST_SCHEMA=schema), f"root-{shard}"))
-        elif tests:
-            name = package.removeprefix(MODULE + "/").replace("/", "-")
-            jobs.append((package, binary, directory, tests, dict(base, SNOWFLAKE_TEST_SCHEMA=schemas[0]), name))
-
+    linux = Containers(ctx, source, bin_dir)
+    pool = concurrent.futures.ThreadPoolExecutor(SHARDS + len(binaries))
     outcomes: dict[str, str] = {}
     with accounts.connect(ctx.account) as connection:
         cursor = connection.cursor()
         try:
+            jobs = []
+            for package, binary in binaries.items():
+                directory = source / package.removeprefix(MODULE).lstrip("/")
+                name = package.removeprefix(MODULE + "/").replace("/", "-") if package != MODULE else "root"
+                skip = excluded(directory)
+                tests = [t for t in listed(linux.command, binary, directory, base, f"list-{name}") if t not in skip]
+                if package == MODULE:
+                    for shard, schema in enumerate(schemas):
+                        jobs.append((package, binary, directory, tests[shard::SHARDS], dict(base, SNOWFLAKE_TEST_SCHEMA=schema), f"root-{shard}"))
+                elif tests:
+                    jobs.append((package, binary, directory, tests, dict(base, SNOWFLAKE_TEST_SCHEMA=schemas[0]), name))
             for schema in schemas:
                 cursor.execute(f'CREATE SCHEMA "{ctx.account.database}"."{schema}"')
-            preflight = execute(ctx, MODULE, binaries[MODULE], source, [PREFLIGHT], dict(base, SNOWFLAKE_TEST_SCHEMA=schemas[0]), "preflight", redact, "3m")
+            preflight = execute(ctx, linux.command, MODULE, binaries[MODULE], source, [PREFLIGHT], dict(base, SNOWFLAKE_TEST_SCHEMA=schemas[0]), "preflight", redact, "3m")
             if preflight[test_id(MODULE, PREFLIGHT)] != "passed":
                 log = ctx.out / "preflight.log"
                 raise RuntimeError(f"{PREFLIGHT} did not pass through {ctx.endpoint.label}; {log} ends with:\n{tail(log)}")
-            with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
-                for result in pool.map(lambda job: execute(ctx, *job, redact, TIMEOUT), jobs):
-                    outcomes.update(result)
+            for result in pool.map(lambda job: execute(ctx, linux.command, *job, redact, TIMEOUT), jobs):
+                outcomes.update(result)
         finally:
+            linux.close()
+            pool.shutdown(cancel_futures=True)
             for schema in schemas:
                 cursor.execute(f'DROP SCHEMA IF EXISTS "{ctx.account.database}"."{schema}"')
     return outcomes
+
+
+class Containers:
+    """Starts each test binary in its own named Linux container and removes them all on close."""
+
+    def __init__(self, ctx, source: pathlib.Path, bin_dir: pathlib.Path):
+        self.prefix = f"superheavy-conformance-gosnowflake-{ctx.run_id}"
+        self.source = source
+        passwd = ctx.out / "container-passwd"
+        passwd.write_text(f"root:x:0:0:root:/root:/bin/sh\nconformance:x:{os.getuid()}:{os.getgid()}:conformance:/tmp:/bin/sh\n")
+        self.args = [
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "-v", f"{passwd}:/etc/passwd:ro",
+            *endpoints.docker_args(ctx.endpoint),
+            "-v", f"{source}:{SOURCE_MOUNT}:ro",
+            "-v", f"{bin_dir}:{BIN_MOUNT}:ro",
+            "-v", f"{ctx.account.private_key_path}:{KEY_IN_CONTAINER}:ro",
+        ]
+        if ctx.endpoint.ca_file:
+            self.args += ["-v", f"{pathlib.Path(ctx.endpoint.ca_file).resolve()}:{CA_FILE_IN_CONTAINER}:ro"]
+        self.names: list[str] = []
+        self.closed = False
+        self.lock = threading.Lock()
+
+    def command(self, name: str, binary: pathlib.Path, directory: pathlib.Path, variables: dict[str, str], args: list[str]) -> list[str]:
+        container = f"{self.prefix}-{name}"
+        with self.lock:
+            if self.closed:
+                raise RuntimeError(f"{name}: not started because the run is ending")
+            if container in self.names:
+                raise RuntimeError(f"two containers would share the name {container}")
+            self.names.append(container)
+        workdir = pathlib.PurePosixPath(SOURCE_IN_CONTAINER) / directory.relative_to(self.source).as_posix()
+        environment = [arg for key, value in variables.items() for arg in ("-e", f"{key}={value}")]
+        return ["docker", "run", "--rm", "--name", container, *self.args, *environment, IMAGE,
+                "sh", "-c", COPY_AND_RUN, "sh", str(workdir), f"{BIN_IN_CONTAINER}/{binary.name}", *args]
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            names = list(self.names)
+        if names:
+            subprocess.run(["docker", "rm", "-f", *names], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def checkout(cache: pathlib.Path) -> pathlib.Path:
@@ -89,24 +146,31 @@ def checkout(cache: pathlib.Path) -> pathlib.Path:
     return source
 
 
-def build(source: pathlib.Path, bin_dir: pathlib.Path, out: pathlib.Path) -> dict[str, pathlib.Path]:
+def build(source: pathlib.Path, bin_dir: pathlib.Path, go_cache: pathlib.Path, out: pathlib.Path) -> dict[str, pathlib.Path]:
     bin_dir.mkdir(parents=True, exist_ok=True)
+    go_cache.mkdir(parents=True, exist_ok=True)
+    go = [
+        "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+        "-v", f"{source}:{SOURCE_MOUNT}:ro", "-v", f"{bin_dir}:{BIN_MOUNT}", "-v", f"{go_cache}:/go-cache",
+        "-e", "HOME=/tmp", "-e", "GOCACHE=/go-cache/build", "-e", "GOMODCACHE=/go-cache/mod", "-e", "GOFLAGS=-buildvcs=false",
+        "-w", SOURCE_MOUNT, IMAGE, "go",
+    ]
     packages = subprocess.run(
-        ["go", "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./..."],
-        cwd=source, check=True, capture_output=True, text=True,
+        [*go, "list", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./..."],
+        check=True, capture_output=True, text=True,
     ).stdout.split()
     binaries = {}
     with open(out / "build.log", "w") as log:
         for package in packages:
-            binary = bin_dir / ((package.removeprefix(MODULE).strip("/").replace("/", "-") or "gosnowflake") + ".test")
-            subprocess.run(["go", "test", "-c", "-o", str(binary), package], cwd=source, check=True, stdout=log, stderr=subprocess.STDOUT)
-            binaries[package] = binary
+            name = (package.removeprefix(MODULE).strip("/").replace("/", "-") or "gosnowflake") + ".test"
+            subprocess.run([*go, "test", "-c", "-o", f"{BIN_MOUNT}/{name}", package], check=True, stdout=log, stderr=subprocess.STDOUT)
+            binaries[package] = bin_dir / name
     return binaries
 
 
 def environment(ctx) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("SNOWFLAKE_", "GITHUB_", "JENKINS_", "WIREMOCK_", "RUN_AUTH_TESTS"))}
-    env.update(
+    env = dict(
+        HOME="/tmp",
         SKIP_SETUP="true",
         SNOWFLAKE_TEST_PROTOCOL=ctx.endpoint.protocol,
         SNOWFLAKE_TEST_HOST=ctx.endpoint.host,
@@ -114,25 +178,25 @@ def environment(ctx) -> dict[str, str]:
         SNOWFLAKE_TEST_ACCOUNT=ctx.account.account,
         SNOWFLAKE_TEST_USER=ctx.account.user,
         SNOWFLAKE_TEST_AUTHENTICATOR="SNOWFLAKE_JWT",
-        SNOWFLAKE_TEST_PRIVATE_KEY=ctx.account.private_key_path,
+        SNOWFLAKE_TEST_PRIVATE_KEY=KEY_IN_CONTAINER,
         SNOWFLAKE_TEST_ROLE=ctx.account.role,
         SNOWFLAKE_TEST_WAREHOUSE=ctx.account.warehouse,
         SNOWFLAKE_TEST_DATABASE=ctx.account.database,
     )
     if ctx.endpoint.ca_file:
-        env["SSL_CERT_FILE"] = ctx.endpoint.ca_file
+        env["SSL_CERT_FILE"] = CA_FILE_IN_CONTAINER
     return env
 
 
-def listed(binary: pathlib.Path, directory: pathlib.Path, env: dict[str, str]) -> list[str]:
-    names = subprocess.run([str(binary), "-test.list", ".*"], cwd=directory, env=env, check=True, capture_output=True, text=True).stdout.split()
-    return sorted(name for name in names if name.startswith("Test"))
+def listed(launch, binary: pathlib.Path, directory: pathlib.Path, variables: dict[str, str], name: str) -> list[str]:
+    names = subprocess.run(launch(name, binary, directory, variables, ["-test.list", ".*"]), cwd=directory, check=True, capture_output=True, text=True).stdout.split()
+    return sorted(test for test in names if test.startswith("Test"))
 
 
 def excluded(directory: pathlib.Path) -> set[str]:
     names = set(EXCLUDED)
     for path in directory.glob("*_test.go"):
-        names.update(m.group(1) for m in TOP_LEVEL_TEST.finditer(path.read_text()) if WIREMOCK.search(m.group(2)) or STRUCTURED_TYPES.search(m.group(2)))
+        names.update(m.group(1) for m in TOP_LEVEL_TEST.finditer(path.read_text()) if any(pattern.search(m.group(2)) for pattern in (WIREMOCK, STRUCTURED_TYPES, OFFLINE_AUTHENTICATE)))
     return names
 
 
@@ -158,17 +222,15 @@ def tail(path: pathlib.Path, lines: int = 15) -> str:
     return "\n".join(path.read_text().splitlines()[-lines:])
 
 
-def execute(ctx, package, binary, directory, tests, env, name, redact, timeout) -> dict[str, str]:
-    command = [
-        str(binary), "-test.v=test2json", "-test.count=1", f"-test.timeout={timeout}",
-        "-test.run", "^(" + "|".join(tests) + ")$",
-    ]
-    binary_run = subprocess.run(command, cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def execute(ctx, launch, package, binary, directory, tests, variables, name, redact, timeout) -> dict[str, str]:
+    args = ["-test.v=test2json", "-test.count=1", f"-test.timeout={timeout}", "-test.run", "^(" + "|".join(tests) + ")$"]
+    command = launch(name, binary, directory, variables, args)
+    binary_run = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     raw = binary_run.stdout
     # test2json splits long output lines into 1 KiB events, so the key is removed before framing.
     framed = subprocess.run(
         ["go", "tool", "test2json", "-p", package], input=redact(raw.decode(errors="replace")).encode(),
-        cwd=directory, env=env, stdout=subprocess.PIPE, check=True,
+        cwd=directory, stdout=subprocess.PIPE, check=True,
     ).stdout.decode()
     outcomes: dict[str, str] = {}
     package_result = None

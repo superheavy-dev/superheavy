@@ -14,6 +14,8 @@ from harness import endpoint as endpoints
 VERSION = "v0.65.8.1"
 IMAGE = f"metabase/metabase:{VERSION}"
 KEY_IN_CONTAINER = "/run/secrets/snowflake_key.p8"
+TRUSTSTORE_IN_CONTAINER = "/run/secrets/truststore.p12"
+KEYTOOL = "/opt/homebrew/opt/openjdk@21/bin/keytool"
 TABLES = ("PRECISION_PAIRS", "SEMI_STRUCTURED", "TYPE_MATRIX")
 
 
@@ -97,19 +99,28 @@ def query(api: Api, database: int, body: dict) -> dict:
     return result["data"]
 
 
+def docker_command(ctx, name: str, port: int) -> list[str]:
+    store = ctx.out / "truststore.p12"
+    trust = endpoints.java_trust_options(ctx.endpoint, store, KEYTOOL)
+    trust_args = []
+    if trust:
+        store.chmod(0o644)
+        options = [option.replace(str(store), TRUSTSTORE_IN_CONTAINER) for option in trust]
+        trust_args = ["-v", f"{store}:{TRUSTSTORE_IN_CONTAINER}:ro", "-e", "JAVA_TOOL_OPTIONS=" + " ".join(options)]
+    return [
+        "docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:3000",
+        *endpoints.docker_args(ctx.endpoint),
+        "-v", f"{ctx.account.private_key_path}:{KEY_IN_CONTAINER}:ro",
+        *trust_args,
+        "-e", "MB_CHECK_FOR_UPDATES=false", "-e", "MB_ANON_TRACKING_ENABLED=false", IMAGE,
+    ]
+
+
 def run(ctx) -> dict[str, str]:
-    if ctx.endpoint.ca_file:
-        raise NotImplementedError("the Metabase container's JVM trusts only its bundled CA store")
     expected = expected_rows(ctx.account)
     name = f"superheavy-conformance-metabase-{ctx.run_id}"
     port = free_port()
-    subprocess.run(
-        ["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:3000",
-         "--add-host", "host.docker.internal:host-gateway",
-         "-v", f"{ctx.account.private_key_path}:{KEY_IN_CONTAINER}:ro",
-         "-e", "MB_CHECK_FOR_UPDATES=false", "-e", "MB_ANON_TRACKING_ENABLED=false", IMAGE],
-        check=True, capture_output=True,
-    )
+    subprocess.run(docker_command(ctx, name, port), check=True, capture_output=True)
     try:
         api = Api(f"http://127.0.0.1:{port}")
         wait_until("Metabase startup", 600, lambda: api.call("GET", "/api/health", timeout=5).get("status") == "ok")

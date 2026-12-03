@@ -1,13 +1,17 @@
 import base64
+import contextlib
 import json
 import os
 import pathlib
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -42,6 +46,33 @@ class EndpointTest(unittest.TestCase):
     def test_loopback_hosts_map_to_the_docker_host(self):
         self.assertEqual(endpoint.container_host(endpoint.parse("https://127.0.0.1:8443", "a-b", None)), "host.docker.internal")
         self.assertEqual(endpoint.container_host(endpoint.parse("https://sh.example.com", "a-b", None)), "sh.example.com")
+
+    def test_containers_reach_a_loopback_endpoint_under_its_own_name(self):
+        def resolve(addresses):
+            def getaddrinfo(host, port, *args, **kwargs):
+                if host not in addresses:
+                    raise socket.gaierror(host)
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0)) for address in addresses[host]]
+
+            return mock.patch("socket.getaddrinfo", getaddrinfo)
+
+        names = {"a-b.localtest.me": ["127.0.0.1"], "v6.example": ["::1"], "sh.example.com": ["203.0.113.7"], "mixed.example": ["127.0.0.1", "203.0.113.7"]}
+        with resolve(names):
+            args = {spec: endpoint.docker_args(endpoint.parse(spec, "a-b", None)) for spec in (
+                "https://a-b.localtest.me:8443", "https://v6.example", "https://127.0.0.1:8443", "https://localhost:8443",
+                "https://sh.example.com", "https://mixed.example", "https://unknown.example",
+            )}
+            direct = endpoint.docker_args(endpoint.parse("direct", "a-b", None))
+        self.assertEqual(args, {
+            "https://a-b.localtest.me:8443": ["--add-host", "a-b.localtest.me:host-gateway"],
+            "https://v6.example": ["--add-host", "v6.example:host-gateway"],
+            "https://127.0.0.1:8443": ["--add-host", "host.docker.internal:host-gateway"],
+            "https://localhost:8443": ["--add-host", "host.docker.internal:host-gateway"],
+            "https://sh.example.com": [],
+            "https://mixed.example": [],
+            "https://unknown.example": [],
+        })
+        self.assertEqual(direct, [])
 
 
 class ResultsTest(unittest.TestCase):
@@ -83,7 +114,7 @@ class GoShardTest(unittest.TestCase):
             binary.write_text(f"#!/bin/sh\necho '=== RUN   TestKey'\necho 'dsn: privateKey={secret}&role=R'\necho '--- PASS: TestKey (0.00s)'\necho PASS\n")
             binary.chmod(0o755)
             ctx = types.SimpleNamespace(out=tmp)
-            outcomes = gosnowflake.execute(ctx, "example.com/pkg", binary, tmp, ["TestKey"], dict(os.environ), "run", gosnowflake.redactor(str(pem)), "1m")
+            outcomes = gosnowflake.execute(ctx, on_host, "example.com/pkg", binary, tmp, ["TestKey"], {}, "run", gosnowflake.redactor(str(pem)), "1m")
             events = [json.loads(line) for line in (tmp / "run.jsonl").read_text().splitlines()]
             written = "".join(e.get("Output", "") for e in events) + (tmp / "run.log").read_text()
         self.assertEqual(outcomes, {"gosnowflake" + "example.com/pkg".removeprefix(gosnowflake.MODULE) + "::TestKey": "passed"})
@@ -99,7 +130,7 @@ class GoShardTest(unittest.TestCase):
             binary.write_text("#!/bin/sh\necho '=== RUN   TestA'\necho '--- PASS: TestA (0.00s)'\necho '=== RUN   TestB'\necho 'panic: boom'\nexit 2\n")
             binary.chmod(0o755)
             with self.assertRaises(RuntimeError):
-                gosnowflake.execute(types.SimpleNamespace(out=tmp), "example.com/pkg", binary, tmp, ["TestA", "TestB"], dict(os.environ), "run", lambda text: text, "1m")
+                gosnowflake.execute(types.SimpleNamespace(out=tmp), on_host, "example.com/pkg", binary, tmp, ["TestA", "TestB"], {}, "run", lambda text: text, "1m")
 
     def run_fake_shard(self, script):
         from harness.suites import gosnowflake
@@ -109,7 +140,7 @@ class GoShardTest(unittest.TestCase):
             binary = tmp / "fake.test"
             binary.write_text("#!/bin/sh\n" + script)
             binary.chmod(0o755)
-            return gosnowflake.execute(types.SimpleNamespace(out=tmp), gosnowflake.MODULE, binary, tmp, ["TestT"], dict(os.environ), "run", lambda text: text, "1m")
+            return gosnowflake.execute(types.SimpleNamespace(out=tmp), on_host, gosnowflake.MODULE, binary, tmp, ["TestT"], {}, "run", lambda text: text, "1m")
 
     def test_subtests_that_differ_only_in_a_timestamp_keep_separate_ids(self):
         outcomes = self.run_fake_shard(
@@ -139,7 +170,163 @@ class GoShardTest(unittest.TestCase):
             binary.write_text("#!/bin/sh\necho '=== RUN   TestA'\necho '--- PASS: TestA (0.00s)'\necho PASS\n")
             binary.chmod(0o755)
             with self.assertRaises(RuntimeError):
-                gosnowflake.execute(types.SimpleNamespace(out=tmp), gosnowflake.MODULE, binary, tmp, ["TestA", "TestB"], dict(os.environ), "run", lambda text: text, "1m")
+                gosnowflake.execute(types.SimpleNamespace(out=tmp), on_host, gosnowflake.MODULE, binary, tmp, ["TestA", "TestB"], {}, "run", lambda text: text, "1m")
+
+    def test_every_container_is_removed_before_the_schemas_are_dropped(self):
+        from harness.suites import gosnowflake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            log = tmp / "calls.log"
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "docker").write_text(
+                f"#!/bin/sh\necho \"docker $*\" >> {log}\n"
+                "case \"$*\" in *-test.list*) echo TestPing; echo TestOther ;; run*) exit 2 ;; esac\n"
+            )
+            (bin_dir / "docker").chmod(0o755)
+            source = tmp / "source"
+            source.mkdir()
+            key = tmp / "key.p8"
+            key.write_text("-----BEGIN PRIVATE KEY-----\n" + base64.b64encode(os.urandom(64)).decode() + "\n-----END PRIVATE KEY-----\n")
+            out = tmp / "out"
+            out.mkdir()
+
+            class Cursor:
+                def execute(self, statement):
+                    with open(log, "a") as calls:
+                        calls.write(f"sql {statement}\n")
+
+            connection = mock.MagicMock()
+            connection.__enter__.return_value.cursor.return_value = Cursor()
+            ctx = types.SimpleNamespace(
+                endpoint=endpoint.parse("direct", "a-b", None), out=out, cache=tmp, run_id="7",
+                account=types.SimpleNamespace(private_key_path=str(key), account="a-b", user="U", role="R", warehouse="W", database="DB"),
+            )
+            with contextlib.ExitStack() as patches:
+                patches.enter_context(mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}))
+                patches.enter_context(mock.patch.object(gosnowflake, "checkout", return_value=source))
+                patches.enter_context(mock.patch.object(gosnowflake, "build", return_value={gosnowflake.MODULE: tmp / "gosnowflake.test"}))
+                patches.enter_context(mock.patch.object(gosnowflake.accounts, "connect", return_value=connection))
+                with self.assertRaises(RuntimeError):
+                    gosnowflake.run(ctx)
+            calls = log.read_text().splitlines()
+        removal = next(i for i, call in enumerate(calls) if call.startswith("docker rm -f"))
+        first_drop = next(i for i, call in enumerate(calls) if call.startswith("sql DROP SCHEMA"))
+        started = [call.split("--name ")[1].split()[0] for call in calls if call.startswith("docker run")]
+        self.assertEqual(started, ["superheavy-conformance-gosnowflake-7-list-root", "superheavy-conformance-gosnowflake-7-preflight"])
+        self.assertEqual(calls[removal].split()[3:], started)
+        self.assertLess(removal, first_drop)
+
+    def test_a_closed_run_starts_no_container_and_names_never_repeat(self):
+        from harness.suites import gosnowflake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            ctx = types.SimpleNamespace(
+                endpoint=endpoint.parse("direct", "a-b", None), run_id="7", out=tmp,
+                account=types.SimpleNamespace(private_key_path=str(tmp / "key.p8")),
+            )
+            containers = gosnowflake.Containers(ctx, tmp, tmp / "bin")
+            containers.command("root-0", tmp / "x.test", tmp, {}, [])
+            with self.assertRaises(RuntimeError):
+                containers.command("root-0", tmp / "x.test", tmp, {}, [])
+            with mock.patch.object(gosnowflake.subprocess, "run") as run:
+                containers.close()
+            self.assertEqual(run.call_args.args[0], ["docker", "rm", "-f", "superheavy-conformance-gosnowflake-7-root-0"])
+            with self.assertRaises(RuntimeError):
+                containers.command("root-1", tmp / "x.test", tmp, {}, [])
+
+    def test_the_container_trusts_the_mounted_ca_bundle_and_reads_the_key_read_only(self):
+        from harness.suites import gosnowflake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "pkg").mkdir()
+            account = types.SimpleNamespace(private_key_path=str(tmp / "key.p8"), user="U", role="R", warehouse="W", database="D", account="a-b")
+            ctx = types.SimpleNamespace(endpoint=endpoint.parse("https://127.0.0.1:8443", "a-b", str(tmp / "bundle.pem")), run_id="7", out=tmp, account=account)
+            command = gosnowflake.Containers(ctx, tmp, tmp / "bin").command("root-0", tmp / "bin" / "x.test", tmp / "pkg", gosnowflake.environment(ctx), ["-test.list", ".*"])
+            passwd = (tmp / "container-passwd").read_text()
+        pairs = list(zip(command, command[1:]))
+        self.assertIn(("-v", f"{tmp / 'key.p8'}:{gosnowflake.KEY_IN_CONTAINER}:ro"), pairs)
+        self.assertIn(("-v", f"{(tmp / 'bundle.pem').resolve()}:{gosnowflake.CA_FILE_IN_CONTAINER}:ro"), pairs)
+        self.assertIn(("-e", f"SSL_CERT_FILE={gosnowflake.CA_FILE_IN_CONTAINER}"), pairs)
+        self.assertIn(("-e", f"SNOWFLAKE_TEST_PRIVATE_KEY={gosnowflake.KEY_IN_CONTAINER}"), pairs)
+        self.assertIn(("--add-host", "host.docker.internal:host-gateway"), pairs)
+        self.assertIn(("-v", f"{tmp}:{gosnowflake.SOURCE_MOUNT}:ro"), pairs)
+        self.assertIn(("-v", f"{tmp / 'bin'}:{gosnowflake.BIN_MOUNT}:ro"), pairs)
+        self.assertIn(("--user", f"{os.getuid()}:{os.getgid()}"), pairs)
+        self.assertIn(("-v", f"{tmp / 'container-passwd'}:/etc/passwd:ro"), pairs)
+        self.assertIn(f"conformance:x:{os.getuid()}:{os.getgid()}:", passwd)
+        self.assertEqual(command[command.index(gosnowflake.IMAGE):], [
+            gosnowflake.IMAGE, "sh", "-c", gosnowflake.COPY_AND_RUN, "sh",
+            f"{gosnowflake.SOURCE_IN_CONTAINER}/pkg", f"{gosnowflake.BIN_IN_CONTAINER}/x.test", "-test.list", ".*",
+        ])
+
+
+def on_host(name, binary, directory, variables, args):
+    return [str(binary), *args]
+
+
+class DbtTrustTest(unittest.TestCase):
+    def test_every_connection_gets_the_ca_file_only_when_one_is_set(self):
+        from harness.suites import dbt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            package = tmp / "snowflake" / "connector"
+            package.mkdir(parents=True)
+            (tmp / "snowflake" / "__init__.py").write_text("")
+            (package / "__init__.py").write_text("def connect(*args, **kwargs):\n    return kwargs\n")
+            probe = "import json, snowflake.connector; print(json.dumps([snowflake.connector.connect(account='a'), snowflake.connector.connect(extra_root_store_path='own')]))"
+
+            def connect_kwargs(extra):
+                env = {k: v for k, v in os.environ.items() if k != "SUPERHEAVY_CONFORMANCE_CA_FILE"}
+                env.update(PYTHONPATH=f"{dbt.SITECUSTOMIZE}{os.pathsep}{tmp}", **extra)
+                return json.loads(subprocess.run([sys.executable, "-c", probe], env=env, check=True, capture_output=True, text=True).stdout)
+
+            with_ca = connect_kwargs({"SUPERHEAVY_CONFORMANCE_CA_FILE": "/ca/bundle.pem"})
+            without_ca = connect_kwargs({})
+        self.assertEqual(with_ca, [{"account": "a", "extra_root_store_path": "/ca/bundle.pem"}, {"extra_root_store_path": "own"}])
+        self.assertEqual(without_ca, [{"account": "a"}, {"extra_root_store_path": "own"}])
+
+
+@unittest.skipUnless(os.path.exists("/opt/homebrew/opt/openjdk@21/bin/keytool"), "needs keytool from JDK 21")
+class MetabaseTrustTest(unittest.TestCase):
+    def test_the_container_jvm_trusts_the_bundle_through_a_mounted_truststore(self):
+        from harness.suites import metabase
+
+        bundle = subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "/dev/null", "-subj", "/CN=Conformance Test CA", "-days", "1"],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "bundle.pem").write_text(bundle)
+            ctx = types.SimpleNamespace(
+                endpoint=endpoint.parse("https://127.0.0.1:8443", "a-b", str(tmp / "bundle.pem")), out=tmp,
+                account=types.SimpleNamespace(private_key_path=str(tmp / "key.p8")),
+            )
+            command = metabase.docker_command(ctx, "mb", 3999)
+            store = subprocess.run(
+                [metabase.KEYTOOL, "-list", "-keystore", str(tmp / "truststore.p12"), "-storepass", "conformance"],
+                check=True, capture_output=True, text=True,
+            ).stdout
+        pairs = list(zip(command, command[1:]))
+        self.assertIn(("-v", f"{tmp / 'truststore.p12'}:{metabase.TRUSTSTORE_IN_CONTAINER}:ro"), pairs)
+        options = next(value for flag, value in pairs if flag == "-e" and value.startswith("JAVA_TOOL_OPTIONS="))
+        self.assertIn(f"-Djavax.net.ssl.trustStore={metabase.TRUSTSTORE_IN_CONTAINER}", options)
+        self.assertNotIn(str(tmp), options)
+        self.assertIn(("--add-host", "host.docker.internal:host-gateway"), pairs)
+        self.assertIn("1 entry", store)
+
+    def test_a_direct_run_mounts_no_truststore(self):
+        from harness.suites import metabase
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = types.SimpleNamespace(endpoint=endpoint.parse("direct", "a-b", None), out=pathlib.Path(tmp), account=types.SimpleNamespace(private_key_path="/k.p8"))
+            command = metabase.docker_command(ctx, "mb", 3999)
+        self.assertFalse([arg for arg in command if "JAVA_TOOL_OPTIONS" in arg or "truststore" in arg or arg == "--add-host"])
 
 
 class JdbcCleanupTest(unittest.TestCase):
