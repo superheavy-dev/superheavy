@@ -90,6 +90,10 @@ pub struct Session {
     pub secondary_roles_unknown: bool,
     /// Session parameters as Snowflake last reported them.
     pub parameters: BTreeMap<String, Json>,
+    /// True when the parameters were forgotten, so one Snowflake has not reported since is
+    /// unknown rather than at its default.
+    #[serde(default)]
+    pub parameters_unknown: bool,
     /// Parameters the client set or unset whose values Snowflake's responses do not report,
     /// such as WEEK_START or QUERY_TAG.
     pub unreported_parameters: BTreeSet<String>,
@@ -122,6 +126,7 @@ impl Session {
             secondary_roles: None,
             secondary_roles_unknown: false,
             parameters: login.parameters.clone(),
+            parameters_unknown: false,
             unreported_parameters: BTreeSet::new(),
             transaction: Transaction::Closed,
             pins: BTreeSet::new(),
@@ -143,6 +148,7 @@ impl Session {
             secondary_roles: None,
             secondary_roles_unknown: true,
             parameters: BTreeMap::new(),
+            parameters_unknown: true,
             unreported_parameters: BTreeSet::new(),
             transaction: Transaction::Unknown,
             pins: BTreeSet::from([Pin::StateLost]),
@@ -154,8 +160,13 @@ impl Session {
         }
     }
 
-    pub fn autocommit(&self) -> bool {
-        self.parameters.get("AUTOCOMMIT") != Some(&Json::Bool(false))
+    /// Whether AUTOCOMMIT is on, or None when it is not known.
+    pub fn autocommit(&self) -> Option<bool> {
+        match self.parameters.get("AUTOCOMMIT") {
+            Some(value) => Some(value != &Json::Bool(false)),
+            None if self.parameters_unknown => None,
+            None => Some(true),
+        }
     }
 
     /// Records what a statement does to the session as soon as it is sent, whatever its outcome.
@@ -181,7 +192,10 @@ impl Session {
 
     /// Applies Snowflake's answer to a statement of this kind sent at `generation`.
     pub fn answered(&mut self, kind: &Kind, response: &QueryResponse, generation: u64) {
-        self.observe(response);
+        let current = self.current(generation);
+        if current {
+            self.observe(response);
+        }
         match response.outcome {
             Outcome::Running => match &response.query_id {
                 Some(id) => {
@@ -194,7 +208,9 @@ impl Session {
             Outcome::Failed => self.failed(kind, response.code.as_deref()),
             Outcome::Rejected => {}
         }
-        self.unless_current(generation);
+        if !current {
+            self.forget();
+        }
     }
 
     /// Applies Snowflake's answer to a poll for a statement sent earlier. Returns whether the
@@ -206,17 +222,21 @@ impl Session {
         {
             return false;
         }
-        self.observe(response);
         let kind = self.pending.remove(query_id).expect("checked above");
-        let generation = self.pending_generations.remove(query_id);
+        let current = self
+            .pending_generations
+            .remove(query_id)
+            .is_some_and(|generation| self.current(generation));
+        if current {
+            self.observe(response);
+        }
         match response.outcome {
             Outcome::Succeeded => self.completed(&kind),
             Outcome::Failed => self.failed(&kind, response.code.as_deref()),
             Outcome::Running | Outcome::Rejected => unreachable!("checked above"),
         }
-        match generation {
-            Some(generation) => self.unless_current(generation),
-            None => self.forget(),
+        if !current {
+            self.forget();
         }
         true
     }
@@ -242,12 +262,10 @@ impl Session {
         }
     }
 
-    /// An answer to a statement sent at `generation` may describe the session before a REST API
-    /// change sent or answered since, or still in flight, so nothing it reported is trusted then.
-    fn unless_current(&mut self, generation: u64) {
-        if self.generation != generation || self.rest_changes_in_flight > 0 {
-            self.forget();
-        }
+    /// Whether an answer to a statement sent at `generation` describes the session as it is: no
+    /// REST API change was sent or answered since, and none is in flight.
+    fn current(&self, generation: u64) -> bool {
+        self.generation == generation && self.rest_changes_in_flight == 0
     }
 
     fn forget(&mut self) {
@@ -255,15 +273,14 @@ impl Session {
         self.names_unknown = true;
         self.role_unknown = true;
         self.secondary_roles_unknown = true;
+        self.parameters.clear();
+        self.parameters_unknown = true;
     }
 
     /// Records that a statement may have run but Snowflake's answer was lost or unreadable, so
     /// nothing that statement could have changed is known any more.
     pub fn unanswered(&mut self) {
-        self.transaction = Transaction::Unknown;
-        self.names_unknown = true;
-        self.role_unknown = true;
-        self.secondary_roles_unknown = true;
+        self.forget();
         self.pins.insert(Pin::AnswerLost);
     }
 
@@ -286,7 +303,7 @@ impl Session {
             .is_some_and(|c| (1_000..3_000).contains(&c));
         let may_change = match kind {
             Kind::Dml | Kind::Ddl { .. } => {
-                self.transaction != Transaction::Closed || !self.autocommit()
+                self.transaction != Transaction::Closed || self.autocommit() != Some(true)
             }
             Kind::Procedure | Kind::Unknown => true,
             _ => false,
@@ -304,7 +321,11 @@ impl Session {
             Kind::AlterSession { parameters } if parameters.iter().any(|p| p == "AUTOCOMMIT") => {
                 Transaction::Closed
             }
-            Kind::Dml if !self.autocommit() => Transaction::Open,
+            Kind::Dml => match self.autocommit() {
+                Some(false) => Transaction::Open,
+                None if self.transaction == Transaction::Closed => Transaction::Unknown,
+                _ => self.transaction,
+            },
             Kind::Procedure | Kind::Unknown => Transaction::Unknown,
             _ => self.transaction,
         };

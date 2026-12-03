@@ -22,6 +22,10 @@ fill-ips [ip ...] Opens one chunked request of 256 MiB less 4 KiB from each clie
                  (default four addresses of one IPv6 /64), keeps them alive one byte at a time,
                  and checks that another client's statements and logins are answered for two
                  minutes.
+pool-fill [ip ...] Keeps 16 requests per client address (default four addresses) that send
+                 only the headers of a request declaring an 8 MiB body, reopening any the front
+                 door closes, and checks that another client's statements and logins are
+                 answered for 90 seconds.
 """
 import gzip, http.client, json, os, pathlib, socket, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -242,6 +246,41 @@ try:
                 probe = time.monotonic()
             time.sleep(1)
         for sk in held: sk.close()
+        time.sleep(0.5)
+        statement("after-holders-closed")
+    elif mode == "pool-fill":
+        keys = args or ["10.0.0.66", "10.0.0.67", "10.0.0.68", "10.0.0.69"]
+        held = {}
+        def open_holder(ip):
+            sk = socket.create_connection(("127.0.0.1", port))
+            sk.sendall(f"POST /queries/v1/query-request HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {ip}\r\nContent-Length: {8 << 20}\r\n\r\n".encode())
+            return sk
+        def alive(sk):
+            sk.setblocking(False)
+            try:
+                sk.recv(1, socket.MSG_PEEK)
+                return False
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            finally:
+                sk.setblocking(True)
+        statement("before-pool-fill")
+        start = time.monotonic(); probe = start - 10
+        while time.monotonic() - start < 90:
+            for ip in keys:
+                socks = [sk for sk in held.get(ip, []) if alive(sk)]
+                while len(socks) < 16:
+                    socks.append(open_holder(ip))
+                held[ip] = socks
+            if time.monotonic() - probe >= 10:
+                statement(f"victim-at-{int(time.monotonic() - start)}s", timeout=5)
+                login(f"login-at-{int(time.monotonic() - start)}s", timeout=5)
+                probe = time.monotonic()
+            time.sleep(0.5)
+        for socks in held.values():
+            for sk in socks: sk.close()
         time.sleep(0.5)
         statement("after-holders-closed")
 finally:

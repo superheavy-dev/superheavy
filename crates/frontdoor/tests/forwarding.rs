@@ -2088,3 +2088,139 @@ async fn a_statement_whose_effect_the_session_cannot_record_is_refused() {
         .unwrap();
     assert_eq!(result["outcome"], "succeeded");
 }
+
+#[tokio::test]
+async fn an_answer_overtaken_by_a_rest_api_change_cannot_set_autocommit_for_later_statements() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply_raw(vec![SLOW], Bytes::from_static(br#"{"status":"ok"}"#));
+    let mut stale = query_reply("q1", "PUBLIC");
+    stale["data"]["parameters"] = json!([{"name": "AUTOCOMMIT", "value": false}]);
+    upstream.reply(stale);
+    let rest = rest_change(&door);
+    while upstream.received().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r1",
+        Some("t1"),
+        query("select 1"),
+    )
+    .await;
+    assert_eq!(rest.await.unwrap(), 200);
+    upstream.reply(query_reply("q2", "PUBLIC"));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r2",
+        Some("t1"),
+        query("insert into t values (1)"),
+    )
+    .await;
+    let state = session(dir.path(), "7").unwrap();
+    assert_ne!(state["parameters"]["AUTOCOMMIT"], false);
+    assert_eq!(state["transaction"], "unknown");
+}
+
+#[tokio::test]
+async fn a_slot_holds_the_body_and_its_decoded_json_within_256_mib_together() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    login(&door, &upstream, 7, "t1").await;
+    let value = "x".repeat(130 << 20);
+    let json = serde_json::to_vec(&json!({
+        "sqlText": "insert into t values (?)", "asyncExec": false, "sequenceId": 1,
+        "bindings": {"1": {"type": "TEXT", "value": value}}
+    }))
+    .unwrap();
+    drop(value);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+    gz.write_all(&json).unwrap();
+    let body = gz.finish().unwrap();
+    drop(json);
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/queries/v1/query-request?requestId=r1",
+        &[BEARER, JSON_TYPE, ("content-encoding", "gzip")],
+        &body,
+    )
+    .await;
+    assert_eq!(status, 413);
+    assert_eq!(upstream.received().len(), 1);
+}
+
+#[tokio::test]
+async fn an_upload_snowflake_stops_reading_is_cut_off_at_its_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let snowflake = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let door = front_door(
+        dir.path(),
+        "a",
+        snowflake.local_addr().unwrap(),
+        "127.0.0.1/32",
+    )
+    .await;
+    let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
+    let length = 64 << 20;
+    let head = format!(
+        "POST /api/v2/databases HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\ncontent-length: {length}\r\n\r\n",
+        door.addr
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&vec![b' '; length]).await.unwrap();
+    let (mut upload, _) = snowflake.accept().await.unwrap();
+    let mut start = vec![0; 64 << 10];
+    upload.read_exact(&mut start).await.unwrap();
+    tokio::time::pause();
+    let mut response = [0; 12];
+    let mut waited = 0;
+    while waited < 300 {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        waited += 10;
+        if let Ok(12) = stream.try_read(&mut response) {
+            break;
+        }
+    }
+    assert!(waited <= 150, "answered after {waited} s");
+    assert_eq!(&response[9..12], b"502");
+    drop(upload);
+}
+
+#[tokio::test]
+async fn small_bodies_that_never_arrive_hold_back_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = door_with(
+        dir.path(),
+        "a",
+        upstream.start().await,
+        "127.0.0.1:0",
+        "allow = [\"10.0.0.0/8\"]\ntrusted_proxies = [\"127.0.0.0/8\"]",
+    )
+    .await;
+    let mut held = Vec::new();
+    for client in ["10.0.0.66", "10.0.0.67", "10.0.0.68", "10.0.0.69"] {
+        for _ in 0..16 {
+            held.push(declared_body(&door, client, 8 << 20).await);
+        }
+    }
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    let body = serde_json::to_vec(&query("select 1")).unwrap();
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/queries/v1/query-request?requestId=r1",
+        &[BEARER, JSON_TYPE, ("x-forwarded-for", "10.0.0.2")],
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    drop(held);
+}

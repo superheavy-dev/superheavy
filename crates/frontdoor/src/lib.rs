@@ -10,12 +10,14 @@ pub mod session;
 pub mod statement;
 pub mod store;
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
+use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HOST};
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -46,15 +48,13 @@ const SLOTS: usize = 3;
 /// declared length, needs a slot.
 const LARGE_BODY_BYTES: usize = 8 << 20;
 
-/// The memory all smaller bodies together may hold, raw and while being decoded.
+/// The memory all smaller bodies together may hold, raw as it arrives and while being decoded.
+/// Decoding takes
+/// at most twice the decoded JSON: the decoded copy of gzip, and unescaped copies of its text.
 const SMALL_BODY_BYTES: usize = 512 << 20;
 
 /// The part of the small-body memory one client may hold at once.
 const CLIENT_SMALL_BODY_BYTES: usize = SMALL_BODY_BYTES / 4;
-
-/// The memory decoding takes for each byte of JSON: serde_json reads a string into a scratch
-/// buffer that grows by doubling, and the statement text is then copied out of it.
-const DECODING_FACTOR: usize = 3;
 
 /// How long a request may hold its body, from its first byte until Snowflake has read all of
 /// it. Past this the body is dropped and the request fails.
@@ -116,6 +116,7 @@ pub struct FrontDoor {
 struct Shared {
     edge: Edge,
     http: Client<HttpsConnector<HttpConnector>, Upload>,
+    connector: HttpsConnector<HttpConnector>,
     sessions: Sessions<SessionStore>,
     audit: AuditLog,
     slots: Budget,
@@ -149,7 +150,8 @@ impl FrontDoor {
             listener,
             shared: Arc::new(Shared {
                 edge,
-                http: Client::builder(TokioExecutor::new()).build(connector),
+                http: Client::builder(TokioExecutor::new()).build(connector.clone()),
+                connector,
                 sessions: Sessions::new(store),
                 audit: AuditLog::open(&config.audit_log, instance).map_err(Error::Audit)?,
                 slots: Budget::new(SLOTS, 1),
@@ -256,14 +258,17 @@ enum Answer {
 }
 
 impl Shared {
-    /// Reads a request body of at most `limit` bytes into the memory `hold` lends it. The body
-    /// must keep arriving: a frame at least every `BODY_IDLE_DEADLINE`, `MIN_BODY_RATE` over
-    /// each `RATE_WINDOW`, and all of it before `deadline`.
+    /// Reads a request body of at most `limit` bytes into the memory `hold` lends it. With a
+    /// `pool`, the hold grows from it as the body's buffer grows, so a request holds only memory
+    /// for bytes it has sent. The body must keep arriving: a frame at least every
+    /// `BODY_IDLE_DEADLINE`, `MIN_BODY_RATE` over each `RATE_WINDOW`, and all of it before
+    /// `deadline`.
     async fn read_body(
         mut body: Incoming,
         limit: usize,
         declared: bool,
-        hold: Hold,
+        mut hold: Hold,
+        pool: Option<&Budget>,
         deadline: tokio::time::Instant,
     ) -> Result<Bytes, Response<Body>> {
         let too_slow = || {
@@ -313,16 +318,71 @@ impl Shared {
                 return Err(unreadable());
             }
             if needed > bytes.capacity() {
-                let capacity = if declared {
+                let capacity = if declared && pool.is_none() {
                     limit
                 } else {
                     needed.max(2 * bytes.capacity()).min(limit)
                 };
+                if let Some(pool) = pool
+                    && !pool.grow(&mut hold, capacity - bytes.capacity())
+                {
+                    drain(body);
+                    return Err(busy());
+                }
                 bytes.reserve_exact(capacity - bytes.len());
             }
             bytes.extend_from_slice(&data);
         }
         Ok(Bytes::from_owner(Held { bytes, _hold: hold }))
+    }
+
+    /// Sends a request whose body holds a large-body slot on a connection of its own. The
+    /// connection is closed at `deadline` unless Snowflake has started answering, and the body
+    /// and its slot are kept until then, so no copy of a stalled upload outlives the slot.
+    async fn send_alone(
+        &self,
+        mut request: Request<Upload>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Response<Incoming>, String> {
+        use tower_service::Service;
+        let held = request.body().bytes.clone();
+        let uri = request.uri().clone();
+        let mut connector = self.connector.clone();
+        std::future::poll_fn(|cx| connector.poll_ready(cx))
+            .await
+            .map_err(|e| e.to_string())?;
+        let io = connector
+            .call(uri.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| e.to_string())?;
+        let answered = Arc::new(AtomicBool::new(false));
+        let closing = answered.clone();
+        tokio::spawn(async move {
+            let mut connection = std::pin::pin!(connection);
+            if tokio::time::timeout_at(deadline, connection.as_mut())
+                .await
+                .is_err()
+                && closing.load(Ordering::Relaxed)
+            {
+                let _ = connection.await;
+            }
+        });
+        if let Some(authority) = uri.authority() {
+            let host = HeaderValue::from_str(authority.as_str()).map_err(|e| e.to_string())?;
+            request.headers_mut().entry(HOST).or_insert(host);
+        }
+        *request.uri_mut() = uri
+            .path_and_query()
+            .cloned()
+            .unwrap_or_else(|| PathAndQuery::from_static("/"))
+            .into();
+        let response = sender.send_request(request).await;
+        answered.store(true, Ordering::Relaxed);
+        drop(held);
+        response.map_err(|e| e.to_string())
     }
 
     async fn handle(&self, peer: IpAddr, request: Request<Incoming>) -> Response<Body> {
@@ -368,42 +428,51 @@ impl Shared {
         let deadline = tokio::time::Instant::now() + UPLOAD_DEADLINE;
         let large = declared.is_none_or(|n| n > LARGE_BODY_BYTES as u64);
         let holder = holder(client);
-        let hold = if large {
-            self.slots.take(holder, 1)
+        let (hold, pool) = if large {
+            (self.slots.take(holder, 1), None)
         } else {
-            self.small.take(holder, limit)
+            (self.small.take(holder, 0), Some(&self.small))
         };
         let Some(hold) = hold else {
             drain(body);
             return busy();
         };
-        let body = match Self::read_body(body, limit, declared.is_some(), hold, deadline).await {
-            Ok(read) => read,
-            Err(response) => return response,
-        };
+        let body =
+            match Self::read_body(body, limit, declared.is_some(), hold, pool, deadline).await {
+                Ok(read) => read,
+                Err(response) => return response,
+            };
         let endpoint = Endpoint::of(&parts.method, &path, parts.uri.query());
-        let decoded = match endpoint {
+        let encoding = parts.headers.get(CONTENT_ENCODING);
+        let (budget, _decoding) = match endpoint {
             Endpoint::Login | Endpoint::TokenRenewal | Endpoint::Query | Endpoint::SqlApi => {
-                match protocol::decoded_len(parts.headers.get(CONTENT_ENCODING), &body) {
-                    Some(len) => len,
-                    None => return unreadable(),
-                }
-            }
-            _ => 0,
-        };
-        let _decoding = match (large, decoded) {
-            (true, _) | (false, 0) => None,
-            (false, len) => {
-                let hold = if len > LARGE_BODY_BYTES {
-                    self.slots.take(holder, 1)
-                } else {
-                    self.small.take(holder, DECODING_FACTOR * len)
+                let Some(len) = protocol::decoded_len(encoding, &body) else {
+                    return unreadable();
                 };
-                match hold {
-                    Some(hold) => Some(hold),
-                    None => return busy(),
+                let slot = large || len > LARGE_BODY_BYTES;
+                let hold = match (large, slot) {
+                    (true, _) => None,
+                    (false, true) => Some(self.slots.take(holder, 1)),
+                    (false, false) => Some(self.small.take(holder, 2 * len)),
+                };
+                if matches!(hold, Some(None)) {
+                    return busy();
                 }
+                let budget = if slot {
+                    MAX_BODY_BYTES.saturating_sub(body.len())
+                } else {
+                    2 * len
+                };
+                (Some(budget), hold.flatten())
             }
+            _ => (None, None),
+        };
+        let (json, budget) = match budget {
+            None => (Cow::Borrowed(&body[..0]), 0),
+            Some(mut budget) => match protocol::request_json(encoding, &body, &mut budget) {
+                Some(json) => (json, budget),
+                None => return unreadable(),
+            },
         };
         let sent = match self
             .before(
@@ -414,12 +483,15 @@ impl Shared {
                 &parts.headers,
                 parts.uri.query(),
                 &body,
+                &json,
+                budget,
             )
             .await
         {
             Ok(sent) => sent,
             Err(response) => return response,
         };
+        drop(json);
 
         let path_and_query = parts
             .uri
@@ -431,34 +503,40 @@ impl Shared {
         *upstream.uri_mut() = self.edge.upstream(path_and_query);
         *upstream.headers_mut() = parts.headers;
         strip_hop_by_hop(upstream.headers_mut());
-        let response =
-            match tokio::time::timeout(UPSTREAM_DEADLINE, self.http.request(upstream)).await {
-                Ok(Ok(response)) => response,
-                Err(_) => {
-                    let lost = refuse(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "390504",
-                        "Superheavy: Snowflake did not answer in time.",
-                    );
-                    return self
-                        .settle(sent, client, Answer::Lost)
-                        .await
-                        .err()
-                        .unwrap_or(lost);
-                }
-                Ok(Err(e)) => {
-                    let lost = refuse(
-                        StatusCode::BAD_GATEWAY,
-                        "390502",
-                        &format!("Superheavy could not reach Snowflake: {e}"),
-                    );
-                    return self
-                        .settle(sent, client, Answer::Lost)
-                        .await
-                        .err()
-                        .unwrap_or(lost);
-                }
-            };
+        let forwarded = async {
+            if large {
+                self.send_alone(upstream, deadline).await
+            } else {
+                self.http.request(upstream).await.map_err(|e| e.to_string())
+            }
+        };
+        let response = match tokio::time::timeout(UPSTREAM_DEADLINE, forwarded).await {
+            Ok(Ok(response)) => response,
+            Err(_) => {
+                let lost = refuse(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "390504",
+                    "Superheavy: Snowflake did not answer in time.",
+                );
+                return self
+                    .settle(sent, client, Answer::Lost)
+                    .await
+                    .err()
+                    .unwrap_or(lost);
+            }
+            Ok(Err(e)) => {
+                let lost = refuse(
+                    StatusCode::BAD_GATEWAY,
+                    "390502",
+                    &format!("Superheavy could not reach Snowflake: {e}"),
+                );
+                return self
+                    .settle(sent, client, Answer::Lost)
+                    .await
+                    .err()
+                    .unwrap_or(lost);
+            }
+        };
 
         let (mut head, body) = response.into_parts();
         strip_hop_by_hop(&mut head.headers);
@@ -515,8 +593,9 @@ impl Shared {
         headers: &HeaderMap,
         query: Option<&str>,
         body: &[u8],
+        json: &[u8],
+        budget: usize,
     ) -> Result<Sent, Response<Body>> {
-        let encoding = headers.get(CONTENT_ENCODING);
         let token = protocol::session_token(headers.get(AUTHORIZATION)).map(TokenHash::of);
         let request_id = query.and_then(|q| {
             q.split('&')
@@ -537,6 +616,8 @@ impl Shared {
                 "Superheavy could not read the statement in this request.",
             )
         };
+        let mut budget = budget;
+        let mut text = |raw| protocol::text(raw, &mut budget).map_err(|_| crate::unreadable());
         let no_token = || {
             refuse(
                 StatusCode::UNAUTHORIZED,
@@ -546,8 +627,13 @@ impl Shared {
         };
         Ok(match (endpoint, token) {
             (Endpoint::Login, _) => {
-                let user = protocol::json_body::<protocol::LoginRequest>(encoding, body)
-                    .and_then(|r| r.data.login_name);
+                let user = match serde_json::from_slice::<protocol::LoginRequest>(json)
+                    .ok()
+                    .and_then(|r| r.data.login_name)
+                {
+                    Some(raw) => text(raw)?.map(Cow::into_owned),
+                    None => None,
+                };
                 self.audit
                     .write(&Event::LoginRequest {
                         client_ip: client,
@@ -557,9 +643,13 @@ impl Shared {
                 Sent::Login { user }
             }
             (Endpoint::TokenRenewal, _) => {
-                match protocol::json_body::<protocol::RenewalRequest>(encoding, body) {
-                    Some(r) => Sent::Renewal {
-                        old: TokenHash::of(&r.old_session_token),
+                let old = match serde_json::from_slice::<protocol::RenewalRequest>(json) {
+                    Ok(r) => text(r.old_session_token)?,
+                    Err(_) => None,
+                };
+                match old {
+                    Some(old) => Sent::Renewal {
+                        old: TokenHash::of(&old),
                     },
                     None => Sent::Plain,
                 }
@@ -568,9 +658,10 @@ impl Shared {
                 return Err(no_token());
             }
             (Endpoint::Query, Some(token)) => {
-                let request = protocol::json_body::<protocol::QueryRequest>(encoding, body)
-                    .ok_or_else(unreadable)?;
-                let statement = statement::classify(&request.sql_text);
+                let request = serde_json::from_slice::<protocol::QueryRequest>(json)
+                    .map_err(|_| unreadable())?;
+                let sql_text = text(request.sql_text)?.ok_or_else(unreadable)?;
+                let statement = statement::classify(&sql_text);
                 let effect = if statement.multiple {
                     Kind::Unknown
                 } else {
@@ -587,7 +678,7 @@ impl Shared {
                     client,
                     request_id.as_deref(),
                     &session,
-                    &request.sql_text,
+                    &sql_text,
                     &statement.kind,
                 );
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
@@ -599,15 +690,12 @@ impl Shared {
                 }
             }
             (Endpoint::SqlApi, _) => {
-                let request = protocol::json_body::<protocol::SqlApiRequest>(encoding, body)
-                    .ok_or_else(unreadable)?;
-                let kind = statement::classify(&request.statement).kind;
-                let event = Event::sql_api_statement(
-                    client,
-                    request_id.as_deref(),
-                    &request.statement,
-                    &kind,
-                );
+                let request = serde_json::from_slice::<protocol::SqlApiRequest>(json)
+                    .map_err(|_| unreadable())?;
+                let sql_text = text(request.statement)?.ok_or_else(unreadable)?;
+                let kind = statement::classify(&sql_text).kind;
+                let event =
+                    Event::sql_api_statement(client, request_id.as_deref(), &sql_text, &kind);
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
                 Sent::SqlApi { request_id }
             }
@@ -898,8 +986,28 @@ impl Budget {
             held: self.held.clone(),
             client,
             amount,
-            _permit: permit,
+            permit,
         })
+    }
+
+    /// Lends `hold`'s client `more` on top of what it holds, or returns false when the pool or
+    /// the client's share is spent.
+    fn grow(&self, hold: &mut Hold, more: usize) -> bool {
+        let mut held = self.held.lock().expect("lock poisoned");
+        let client_held = held.get(&hold.client).copied().unwrap_or(0);
+        if client_held + more > self.share {
+            return false;
+        }
+        let Some(permit) = u32::try_from(more)
+            .ok()
+            .and_then(|more| self.pool.clone().try_acquire_many_owned(more).ok())
+        else {
+            return false;
+        };
+        held.insert(hold.client, client_held + more);
+        hold.permit.merge(permit);
+        hold.amount += more;
+        true
     }
 }
 
@@ -908,7 +1016,7 @@ struct Hold {
     held: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
     client: IpAddr,
     amount: usize,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Drop for Hold {
@@ -983,7 +1091,7 @@ impl hyper::body::Body for Upload {
         if this.sent == this.len {
             return std::task::Poll::Ready(None);
         }
-        let mut held = this.bytes.lock().expect("lock poisoned");
+        let held = this.bytes.lock().expect("lock poisoned");
         let Some(bytes) = held.as_ref() else {
             return std::task::Poll::Ready(Some(
                 Err("the request body passed its deadline".into()),
@@ -991,9 +1099,7 @@ impl hyper::body::Body for Upload {
         };
         let end = (this.sent + UPLOAD_CHUNK).min(this.len);
         let chunk = Bytes::copy_from_slice(&bytes[this.sent..end]);
-        if end == this.len {
-            held.take();
-        }
+        drop(held);
         this.sent = end;
         std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
     }

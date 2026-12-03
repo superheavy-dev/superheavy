@@ -1,11 +1,13 @@
 //! The parts of Snowflake's driver protocol the front door reads. It never changes what it reads:
 //! requests and responses are forwarded byte for byte, and these types are parsed from copies.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
 
 use serde::Deserialize;
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 
 use crate::session::{Context, Outcome, SessionId};
 
@@ -185,15 +187,96 @@ fn json_body_within<T: for<'de> Deserialize<'de>>(
     (decoded.into_inner().limit() > 0).then_some(value)
 }
 
-#[derive(Deserialize)]
-pub struct LoginRequest {
-    pub data: LoginRequestData,
+/// A request's JSON, decoded from gzip into memory when it was compressed. The decoded copy is
+/// charged to `budget`; None when it does not fit or the gzip is not valid.
+pub fn request_json<'a>(
+    content_encoding: Option<&http::HeaderValue>,
+    bytes: &'a [u8],
+    budget: &mut usize,
+) -> Option<Cow<'a, [u8]>> {
+    if !gzip(content_encoding, bytes) {
+        return Some(Cow::Borrowed(bytes));
+    }
+    let len = decoded_len(content_encoding, bytes).filter(|&len| len <= *budget)?;
+    *budget -= len;
+    let mut json = Vec::with_capacity(len);
+    flate2::read::MultiGzDecoder::new(bytes)
+        .take(len as u64)
+        .read_to_end(&mut json)
+        .ok()?;
+    (json.len() == len).then_some(Cow::Owned(json))
+}
+
+/// A JSON string in a request needs more memory to unescape than the request has left.
+#[derive(Debug)]
+pub struct TooLarge;
+
+/// The text of a JSON string in a request, or None for any other JSON value. Text without escapes
+/// is borrowed; text with escapes is copied into exactly its size, which is charged to `budget`.
+pub fn text<'a>(raw: &'a RawValue, budget: &mut usize) -> Result<Option<Cow<'a, str>>, TooLarge> {
+    let Some(inner) = raw
+        .get()
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+    else {
+        return Ok(None);
+    };
+    if !inner.contains('\\') {
+        return Ok(Some(Cow::Borrowed(inner)));
+    }
+    if inner.len() > *budget {
+        return Err(TooLarge);
+    }
+    *budget -= inner.len();
+    Ok(unescape(inner).map(Cow::Owned))
+}
+
+fn unescape(escaped: &str) -> Option<String> {
+    fn hex(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+        (0..4).try_fold(0, |n, _| Some(n * 16 + chars.next()?.to_digit(16)?))
+    }
+    let mut text = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        text.push(match chars.next()? {
+            '"' => '"',
+            '\\' => '\\',
+            '/' => '/',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => match hex(&mut chars)? {
+                high @ 0xD800..0xDC00 => {
+                    if chars.next()? != '\\' || chars.next()? != 'u' {
+                        return None;
+                    }
+                    let low = hex(&mut chars).filter(|n| (0xDC00..0xE000).contains(n))?;
+                    char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))?
+                }
+                code => char::from_u32(code)?,
+            },
+            _ => return None,
+        });
+    }
+    Some(text)
 }
 
 #[derive(Deserialize)]
-pub struct LoginRequestData {
-    #[serde(rename = "LOGIN_NAME")]
-    pub login_name: Option<String>,
+pub struct LoginRequest<'a> {
+    #[serde(borrow)]
+    pub data: LoginRequestData<'a>,
+}
+
+#[derive(Deserialize)]
+pub struct LoginRequestData<'a> {
+    #[serde(rename = "LOGIN_NAME", borrow)]
+    pub login_name: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -270,8 +353,9 @@ pub fn login_response(json: Json) -> Result<LoginResponse, Option<String>> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QueryRequest {
-    pub sql_text: String,
+pub struct QueryRequest<'a> {
+    #[serde(borrow)]
+    pub sql_text: &'a RawValue,
     #[serde(default)]
     pub async_exec: bool,
 }
@@ -338,8 +422,9 @@ pub fn query_response(json: Json) -> Option<QueryResponse> {
 }
 
 #[derive(Deserialize)]
-pub struct SqlApiRequest {
-    pub statement: String,
+pub struct SqlApiRequest<'a> {
+    #[serde(borrow)]
+    pub statement: &'a RawValue,
 }
 
 /// Snowflake's answer to a SQL API request: the statement handle and code, if it has them.
@@ -354,8 +439,9 @@ pub fn sql_api_response(json: Option<&Json>) -> (Option<String>, Option<String>)
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RenewalRequest {
-    pub old_session_token: String,
+pub struct RenewalRequest<'a> {
+    #[serde(borrow)]
+    pub old_session_token: &'a RawValue,
 }
 
 #[derive(Deserialize)]
@@ -581,6 +667,27 @@ mod tests {
                 schema: None
             })
         );
+    }
+
+    #[test]
+    fn text_is_unescaped_as_serde_json_does_and_charged_only_when_copied() {
+        for json in [
+            r#""plain""#,
+            r#""quote \" slash \\ \/ \b\f\n\r\t""#,
+            r#""\u00e9\u4e2d\ud83d\ude00 tail""#,
+            r#""""#,
+        ] {
+            let raw: Box<RawValue> = serde_json::from_str(json).unwrap();
+            let mut budget = json.len();
+            let text = text(&raw, &mut budget).unwrap().unwrap();
+            assert_eq!(text, serde_json::from_str::<String>(json).unwrap());
+            let copied = matches!(text, Cow::Owned(_));
+            assert_eq!(budget, if copied { 2 } else { json.len() });
+        }
+        let raw: Box<RawValue> = serde_json::from_str(r#""a\nb""#).unwrap();
+        assert!(text(&raw, &mut 3).is_err());
+        let raw: Box<RawValue> = serde_json::from_str("null").unwrap();
+        assert!(text(&raw, &mut 0).unwrap().is_none());
     }
 
     #[test]

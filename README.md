@@ -52,14 +52,21 @@ never by text. Nothing is forwarded when its record cannot be written.
 Request bodies of up to 256 MiB are accepted, enough for a statement that binds a value of
 Snowflake's 128 MB maximum. A body larger than 8 MiB, one sent without a declared length, or one
 whose JSON decodes to more than 8 MiB takes one of three large-body slots, and a client holds at
-most one; it decodes at most 256 MiB of JSON. Smaller bodies share 512 MiB, raw and while being
-decoded, of which one client holds at most a quarter. A client is an IPv4 address or an IPv6 /64.
-A request that finds no slot or share free is refused with HTTP 503 before its body is read, and
-the drivers retry. A body is refused with HTTP 408 when it stops arriving for 30 seconds, sends
-less than 7.5 MiB in any 30-second period, or is not both received and passed to Snowflake
-within 2 minutes; at that point the front door drops it even if Snowflake has stopped reading. A
-request Snowflake does not start answering within 10 minutes is answered with HTTP 504 and
-recorded as unknown.
+most one. A slot holds the body, its decoded JSON and any unescaped copy of its text within
+256 MiB together. Smaller bodies share 512 MiB, charged as their bytes arrive and while they are
+decoded, of which one client holds at most a quarter. A client is an IPv4 address or an IPv6
+/64. A request that finds no slot free is refused with HTTP 503 before its body is read, and one
+that finds no share free is refused with 503 as soon as its body would pass it; the drivers
+retry. A body is refused with HTTP 408 when it stops arriving for 30 seconds, sends less than
+7.5 MiB in a 30-second period, or is not both received and passed to Snowflake within 2 minutes.
+A large body's connection to Snowflake is closed at that point unless Snowflake has started
+answering. A request Snowflake does not start answering within 10 minutes is answered with HTTP
+504 and recorded as unknown.
+
+The minimum rate is checked over consecutive 30-second periods, so a body that sends a burst at
+the end of each period can stay open until its 2-minute deadline. Clients from many addresses
+that keep sending at the minimum rate can still fill the slots and the small-body memory, and
+other clients get 503 while they do.
 
 ### Live checks against Snowflake
 
