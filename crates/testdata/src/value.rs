@@ -104,8 +104,9 @@ impl Value {
     ///
     /// - Number: optional `-`, the integer digits without leading zeros, then `.` and exactly
     ///   `scale` fraction digits when the scale is above zero, such as `-0.50`.
-    /// - Float: `NaN`, `inf`, `-inf`, or the shortest decimal that reads back as the same
-    ///   double, in scientific notation with a lowercase `e`, such as `1.5e0` and `-0e0`.
+    /// - Float: `NaN`, `inf`, `-inf`, or scientific notation `[-]d[.ddd]e[-]x` with the
+    ///   fewest significant digits that read back as the same double and, among those, the
+    ///   digits nearest the double's exact value, such as `1.5e0`, `-0e0` and `5e-324`.
     /// - Varchar: the string itself.
     /// - Binary: lowercase hex.
     /// - Boolean: `true` or `false`.
@@ -114,7 +115,8 @@ impl Value {
     /// - Timestamp without time zone: `YYYY-MM-DDTHH:MM:SS.fffffffff`.
     /// - Timestamp with local time zone: the UTC wall-clock time followed by `+00:00`.
     /// - Timestamp with time zone: the wall-clock time followed by its offset, `±HH:MM`.
-    /// - Semi-structured: compact JSON with object keys in byte order.
+    /// - Semi-structured: compact JSON with object keys in byte order. Numbers keep the exact
+    ///   text they were parsed or built from, so `12.5`, `12.50` and `1.25e1` stay distinct.
     pub fn canonical_text(&self) -> Option<String> {
         Some(match self {
             Self::Null => return None,

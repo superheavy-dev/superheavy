@@ -87,6 +87,42 @@ fn the_type_matrix_covers_nulls_and_every_edge() {
     assert!(floats.contains(&f64::INFINITY));
 }
 
+#[test]
+fn generated_json_numbers_are_plain_decimals() {
+    fn check(j: &Json) {
+        match j {
+            Json::Number(n) => {
+                let text = n.to_string();
+                let (int, frac) = text
+                    .trim_start_matches('-')
+                    .split_once('.')
+                    .unwrap_or((text.trim_start_matches('-'), "1"));
+                assert!(
+                    !int.is_empty()
+                        && int.bytes().all(|b| b.is_ascii_digit())
+                        && (int == "0" || !int.starts_with('0'))
+                        && !frac.is_empty()
+                        && frac.bytes().all(|b| b.is_ascii_digit())
+                        && !frac.ends_with('0'),
+                    "{text} is not a plain decimal"
+                );
+            }
+            Json::Array(items) => items.iter().for_each(check),
+            Json::Object(map) => map.values().for_each(check),
+            _ => {}
+        }
+    }
+    for table in generate(SEED) {
+        for row in &table.rows {
+            for value in row {
+                if let Value::Json(j) = value {
+                    check(j);
+                }
+            }
+        }
+    }
+}
+
 fn fits(ty: ColumnType, value: &Value) -> bool {
     let precise =
         |t: &DateTime, p: u8| valid(t) && t.time.nanos.is_multiple_of(10_u32.pow(9 - u32::from(p)));

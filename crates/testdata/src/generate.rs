@@ -56,9 +56,9 @@ fn type_matrix(seed: u64) -> Table {
         column("BOOL", Boolean),
         column("D", Date),
     ];
+    columns.extend((0..=9).map(|p| column(format!("T{p}"), Time { precision: p })));
     for p in [0, 3, 6, 9] {
         columns.extend([
-            column(format!("T{p}"), Time { precision: p }),
             column(format!("NTZ{p}"), TimestampNtz { precision: p }),
             column(format!("LTZ{p}"), TimestampLtz { precision: p }),
             column(format!("TZ{p}"), TimestampTz { precision: p }),
@@ -589,7 +589,6 @@ fn add_nanos(t: DateTime, nanos: u32) -> DateTime {
     t
 }
 
-/// SplitMix64, written out so the generated data never changes with a dependency upgrade.
 struct Rng(u64);
 
 impl Rng {
@@ -627,9 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn splitmix64_matches_the_reference_sequence() {
-        // First outputs of the reference SplitMix64 for seed 0
-        // (https://prng.di.unimi.it/splitmix64.c).
+    fn rng_matches_the_reference_splitmix64_outputs_for_seed_0() {
         let mut rng = Rng(0);
         assert_eq!(rng.next(), 0xe220_a839_7b1d_cdaf);
         assert_eq!(rng.next(), 0x6e78_9e6a_a1b9_65f4);

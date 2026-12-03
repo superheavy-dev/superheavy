@@ -76,7 +76,6 @@ mod tests {
 
     #[test]
     fn matches_a_digest_computed_with_shasum() {
-        // printf '%s,n' "$(printf '' | shasum -a 256 | cut -c1-64)" | shasum -a 256
         let d = digest(&table(vec![vec![
             Value::Varchar(String::new()),
             Value::Null,
