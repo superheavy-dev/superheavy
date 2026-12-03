@@ -1,9 +1,9 @@
-use serde_json::Value as Json;
-use superheavy_testdata::{ColumnType, DateTime, SEED, Table, Value, digest, generate};
+use serde_json::Value as SerdeJson;
+use superheavy_testdata::{ColumnType, DateTime, Json, SEED, Table, Value, digest, generate};
 
 #[test]
 fn digests_match_the_committed_expected_digests() {
-    let expected: Json =
+    let expected: SerdeJson =
         serde_json::from_str(include_str!("../expected.json")).expect("expected.json parses");
     assert_eq!(expected["seed"], SEED);
     let committed: Vec<(String, u64, String, String)> = expected["tables"]
@@ -92,11 +92,12 @@ fn generated_json_numbers_are_plain_decimals() {
     fn check(j: &Json) {
         match j {
             Json::Number(n) => {
-                let text = n.to_string();
+                let text = n.as_str();
                 let (int, frac) = text
                     .trim_start_matches('-')
                     .split_once('.')
                     .unwrap_or((text.trim_start_matches('-'), "1"));
+                let int = int.to_string();
                 assert!(
                     !int.is_empty()
                         && int.bytes().all(|b| b.is_ascii_digit())
@@ -156,8 +157,8 @@ fn fits(ty: ColumnType, value: &Value) -> bool {
             precise(t, precision) && offset.abs() <= 14 * 60
         }
         (ColumnType::Variant, Value::Json(_)) => true,
-        (ColumnType::Object, Value::Json(j)) => j.is_object(),
-        (ColumnType::Array, Value::Json(j)) => j.is_array(),
+        (ColumnType::Object, Value::Json(j)) => matches!(j, Json::Object(_)),
+        (ColumnType::Array, Value::Json(j)) => matches!(j, Json::Array(_)),
         _ => false,
     }
 }

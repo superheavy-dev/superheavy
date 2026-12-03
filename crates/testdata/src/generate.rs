@@ -197,7 +197,7 @@ fn semi_structured() -> Table {
     let rows = docs
         .into_iter()
         .enumerate()
-        .map(|(i, doc)| vec![id(i), doc.map_or(Value::Null, Value::Json)])
+        .map(|(i, doc)| vec![id(i), doc.map_or(Value::Null, json_value)])
         .collect();
     Table {
         name: "SEMI_STRUCTURED".into(),
@@ -349,7 +349,7 @@ fn edges(ty: ColumnType) -> Vec<Value> {
             json!("naïve"),
         ]
         .into_iter()
-        .map(Value::Json)
+        .map(json_value)
         .collect(),
         ColumnType::Object => [
             json!({}),
@@ -359,7 +359,7 @@ fn edges(ty: ColumnType) -> Vec<Value> {
             json!({ "nested": { "list": [1, 2] } }),
         ]
         .into_iter()
-        .map(Value::Json)
+        .map(json_value)
         .collect(),
         ColumnType::Array => [
             json!([]),
@@ -369,7 +369,7 @@ fn edges(ty: ColumnType) -> Vec<Value> {
             json!(["a", { "b": 1 }]),
         ]
         .into_iter()
-        .map(Value::Json)
+        .map(json_value)
         .collect(),
     }
 }
@@ -433,9 +433,9 @@ fn random(ty: ColumnType, rng: &mut Rng) -> Value {
             let quarter_hours = i16::try_from(rng.below(113)).expect("below 113") - 56;
             Value::TimestampTz(t, quarter_hours * 15)
         }
-        ColumnType::Variant => Value::Json(random_json(rng, 3)),
-        ColumnType::Object => Value::Json(random_object(rng, 2)),
-        ColumnType::Array => Value::Json(random_array(rng, 2)),
+        ColumnType::Variant => json_value(random_json(rng, 3)),
+        ColumnType::Object => json_value(random_object(rng, 2)),
+        ColumnType::Array => json_value(random_array(rng, 2)),
     }
 }
 
@@ -504,6 +504,10 @@ fn id(n: usize) -> Value {
         unscaled: i128::try_from(n).expect("row count fits i128"),
         scale: 0,
     }
+}
+
+fn json_value(v: Json) -> Value {
+    Value::Json(v.into())
 }
 
 fn column(name: impl Into<String>, ty: ColumnType) -> Column {

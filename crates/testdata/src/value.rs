@@ -1,5 +1,7 @@
 use std::fmt::Write;
 
+use crate::Json;
+
 /// A column type of the source, with its declared parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnType {
@@ -96,7 +98,7 @@ pub enum Value {
     /// A wall-clock time and its offset from UTC in minutes.
     TimestampTz(DateTime, i16),
     /// A semi-structured value: VARIANT, OBJECT or ARRAY.
-    Json(serde_json::Value),
+    Json(Json),
 }
 
 impl Value {
@@ -106,7 +108,8 @@ impl Value {
     ///   `scale` fraction digits when the scale is above zero, such as `-0.50`.
     /// - Float: `NaN`, `inf`, `-inf`, or scientific notation `[-]d[.ddd]e[-]x` with the
     ///   fewest significant digits that read back as the same double and, among those, the
-    ///   digits nearest the double's exact value, such as `1.5e0`, `-0e0` and `5e-324`.
+    ///   digits nearest the double's exact value, taking the one farther from zero on an exact
+    ///   tie, such as `1.5e0`, `-0e0`, `5e-324` and `5.629499534213123e14`.
     /// - Varchar: the string itself.
     /// - Binary: lowercase hex.
     /// - Boolean: `true` or `false`.
@@ -115,8 +118,7 @@ impl Value {
     /// - Timestamp without time zone: `YYYY-MM-DDTHH:MM:SS.fffffffff`.
     /// - Timestamp with local time zone: the UTC wall-clock time followed by `+00:00`.
     /// - Timestamp with time zone: the wall-clock time followed by its offset, `±HH:MM`.
-    /// - Semi-structured: compact JSON with object keys in byte order. Numbers keep the exact
-    ///   text they were parsed or built from, so `12.5`, `12.50` and `1.25e1` stay distinct.
+    /// - Semi-structured: compact JSON as [`Json`]'s `Display` writes it.
     pub fn canonical_text(&self) -> Option<String> {
         Some(match self {
             Self::Null => return None,
@@ -237,6 +239,9 @@ mod tests {
         assert_eq!(f(0.1), "1e-1");
         assert_eq!(f(f64::MAX), "1.7976931348623157e308");
         assert_eq!(f(5e-324), "5e-324");
+        let tie = 562_949_953_421_312.0 + 0.25;
+        assert_eq!(f(tie), "5.629499534213123e14");
+        assert_eq!(f(-tie), "-5.629499534213123e14");
         assert_eq!(f(f64::NAN), "NaN");
         assert_eq!(f(f64::NEG_INFINITY), "-inf");
     }
@@ -280,10 +285,12 @@ mod tests {
         assert_eq!(text(Value::Boolean(false)), "false");
         assert_eq!(text(Value::Varchar("  a ".into())), "  a ");
         assert_eq!(
-            text(Value::Json(json!({"z": 1, "a": [null, "é"], "m": {}}))),
+            text(Value::Json(
+                json!({"z": 1, "a": [null, "é"], "m": {}}).into()
+            )),
             r#"{"a":[null,"é"],"m":{},"z":1}"#
         );
-        assert_eq!(text(Value::Json(json!(null))), "null");
+        assert_eq!(text(Value::Json(Json::Null)), "null");
         assert_eq!(Value::Null.canonical_text(), None);
     }
 }

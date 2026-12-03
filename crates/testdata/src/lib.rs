@@ -7,8 +7,10 @@
 
 mod digest;
 mod generate;
+mod json;
 mod value;
 
 pub use digest::{Digest, digest};
 pub use generate::{SEED, generate};
+pub use json::{Json, JsonNumber};
 pub use value::{Column, ColumnType, Date, DateTime, Table, Time, Value};
