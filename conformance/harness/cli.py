@@ -13,7 +13,7 @@ from harness import account as accounts
 from harness import endpoint as endpoints
 from harness import results
 
-SUITES = ("python-connector", "jdbc", "gosnowflake", "dbt", "metabase")
+SUITES = ("python-connector", "python-connector-4", "jdbc", "gosnowflake", "nodejs", "dotnet", "odbc", "dbt", "metabase")
 BASELINE_DIR = pathlib.Path(__file__).resolve().parent.parent / "baseline"
 
 
