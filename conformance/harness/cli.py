@@ -7,7 +7,6 @@ import importlib
 import json
 import os
 import pathlib
-import sys
 
 from harness import account as accounts
 from harness import endpoint as endpoints
