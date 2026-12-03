@@ -194,8 +194,8 @@ def execute(command, cwd, env, out: pathlib.Path, tmp: pathlib.Path, redact, dea
     return results.from_junit([out / "junit.xml"])
 
 
-def failure_text(out: pathlib.Path) -> dict[str, str]:
-    return results.junit_failure_text([out / "junit.xml"])
+def failures(out: pathlib.Path) -> dict[str, list[str]]:
+    return results.junit_failures([out / "junit.xml"])
 
 
 def stop(process: subprocess.Popen) -> None:

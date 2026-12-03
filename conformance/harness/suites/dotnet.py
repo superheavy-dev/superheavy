@@ -61,14 +61,14 @@ def run(ctx) -> dict[str, str]:
         cursor = connection.cursor()
         cloud = cursor.execute("SELECT CURRENT_REGION()").fetchone()[0].split("_", 1)[0]
         try:
-            subprocess.run(
-                ["docker", "run", "-d", "--log-driver", "none", "--name", container, *endpoints.docker_args(ctx.endpoint), *trust_mount(ctx.endpoint),
-                 "-v", f"{source}:{SOURCE_IN_CONTAINER}", "-v", f"{nuget}:/root/.nuget/packages",
-                 "-v", f"{ctx.account.private_key_path}:{KEY_IN_CONTAINER}:ro", "--tmpfs", "/results",
-                 "-e", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "-e", "DOTNET_NOLOGO=1", IMAGE, "sleep", "infinity"],
-                check=True, capture_output=True,
-            )
             try:
+                subprocess.run(
+                    ["docker", "run", "-d", "--log-driver", "none", "--name", container, *endpoints.docker_args(ctx.endpoint), *trust_mount(ctx.endpoint),
+                     "-v", f"{source}:{SOURCE_IN_CONTAINER}", "-v", f"{nuget}:/root/.nuget/packages",
+                     "-v", f"{ctx.account.private_key_path}:{KEY_IN_CONTAINER}:ro", "--tmpfs", "/results",
+                     "-e", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "-e", "DOTNET_NOLOGO=1", IMAGE, "sleep", "infinity"],
+                    check=True, capture_output=True,
+                )
                 return run_in_container(ctx, container, prefix, cloud, redact)
             finally:
                 subprocess.run(["docker", "rm", "-f", container], capture_output=True)
@@ -167,6 +167,12 @@ def execute(out: pathlib.Path, name: str, command: list[str], read_trx: list[str
     missing = sorted(expected - reported)
     if missing:
         raise RuntimeError(f"{name}: {len(missing)} selected tests never reported, among them {', '.join(missing[:5])}; see {log}")
+    failing = sum(outcome in ("failed", "error") for outcome in outcomes.values())
+    counters = ET.fromstring(text).find(f"{TRX}ResultSummary/{TRX}Counters")
+    errors = int(counters.get("error", "0")) if counters is not None else 0
+    if process.returncode != (1 if failing else 0) or errors > failing:
+        raise RuntimeError(f"{name}: the xunit runner exited with {process.returncode} and counted {errors} errors, but {failing} tests failed;"
+                           f" an error outside any test, such as a fixture's teardown, is not a test result; see {log}")
     return outcomes
 
 

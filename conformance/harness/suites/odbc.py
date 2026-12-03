@@ -184,22 +184,24 @@ def execute(command, work: pathlib.Path, ids, timeout: float, redact, log: pathl
     """Run one probe and return its observations, or raise if it did not run every planned check."""
     if len(set(ids)) != len(ids):
         raise RuntimeError(f"two checks share an id: {sorted(i for i in set(ids) if ids.count(i) > 1)}")
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    process = None
     timed_out = False
     output = b""
     try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         output, _ = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
     finally:
         if stop:
             subprocess.run(stop, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        if process.returncode is None:
-            output += process.communicate()[0] or b""
+        if process:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if process.returncode is None:
+                output += process.communicate()[0] or b""
     raw = work / "observed.json"
     try:
         text = redact(output.decode(errors="replace"))

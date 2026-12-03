@@ -232,9 +232,15 @@ def outcomes(file: str, tests: dict[str, list[str]], events: pathlib.Path, code:
         if test is None:
             raise RuntimeError(f"{file} reported {' > '.join(r['titlePath'])}, which was not selected; see {log}")
         found[test] = results.worse(found.get(test), r["outcome"])
-    for test, title_path in tests.items():
-        if test not in found and any(tuple(title_path[: len(suite)]) == suite for suite in broken):
-            found[test] = "error"
+    reported = set(found)
+    unexplained = []
+    for suite in broken:
+        cut_short = [test for test, title_path in tests.items() if test not in reported and tuple(title_path[: len(suite)]) == suite]
+        if not cut_short:
+            unexplained.append(" > ".join(suite) or "the root suite")
+        found.update(dict.fromkeys(cut_short, "error"))
+    if unexplained:
+        raise RuntimeError(f"{file}: a hook failed in {', '.join(unexplained)} after every test it covers had reported, so the exit is not explained by a test; see {log}")
     missing = sorted(set(tests) - set(found))
     if missing:
         raise RuntimeError(f"{file} finished without reporting {', '.join(missing)}; see {log}")

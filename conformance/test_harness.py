@@ -584,7 +584,52 @@ with mock.patch.object(account, "from_env", return_value=account.Account("a", "u
 """
 
 
+TERMINATED_DOTNET_START = """
+import contextlib, pathlib, sys, time, types
+from unittest import mock
+from harness import account, cli
+from harness.suites import dotnet
+root = pathlib.Path(sys.argv[1])
+
+class Cursor:
+    def execute(self, *args):
+        return types.SimpleNamespace(fetchone=lambda: ["AWS_US_WEST_2"], fetchall=lambda: [])
+
+@contextlib.contextmanager
+def connect(_):
+    yield types.SimpleNamespace(cursor=Cursor)
+
+def docker(command, **kwargs):
+    if command[:3] == ["docker", "run", "-d"]:
+        print("starting", flush=True)
+        time.sleep(60)
+    if command[:3] == ["docker", "rm", "-f"]:
+        (root / "removed").touch()
+
+def suspend(_):
+    (root / "suspended").write_text(str((root / "removed").exists()))
+
+with mock.patch.object(account, "from_env", return_value=account.Account("a", "u", "/dev/null", "R", "W", "D")), \\
+        mock.patch.object(account, "redactor", return_value=lambda text: text), \\
+        mock.patch.object(account, "connect", side_effect=connect), \\
+        mock.patch.object(dotnet, "checkout", side_effect=lambda path: path), \\
+        mock.patch.object(dotnet.subprocess, "run", side_effect=docker), \\
+        mock.patch.object(cli, "suspend", side_effect=suspend):
+    cli.main(["suite", "dotnet", "--out", str(root / "out")])
+"""
+
+
 class RunnerSignalTest(unittest.TestCase):
+    def test_sigterm_while_the_dotnet_container_starts_removes_it_before_suspending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, PYTHONPATH=str(pathlib.Path(__file__).resolve().parent), SUPERHEAVY_CONFORMANCE_CACHE=tmp)
+            run = subprocess.Popen([sys.executable, "-c", TERMINATED_DOTNET_START, tmp], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            self.assertEqual(run.stdout.readline().strip(), "starting")
+            run.terminate()
+            run.wait(timeout=10)
+            run.stdout.close()
+            self.assertEqual((pathlib.Path(tmp) / "suspended").read_text(), "True")
+
     def test_sigterm_while_metabase_starts_removes_its_container_before_suspending(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, PYTHONPATH=str(pathlib.Path(__file__).resolve().parent), SUPERHEAVY_CONFORMANCE_CACHE=tmp)
@@ -689,8 +734,13 @@ class NodejsRunTest(unittest.TestCase):
 
     def test_tests_under_a_failed_hook_are_errors(self):
         hook = {"outcome": "failed", "hook": True, "file": "test/integration/testX.js", "titlePath": ["S"]}
-        outcomes = self.run_stub([hook, {"end": True, "failures": 1}], 1)
+        outcomes = self.run_stub([hook, hook, {"end": True, "failures": 2}], 2)
         self.assertEqual(outcomes, {"testX.js::S > a": "error", "testX.js::S > b": "error"})
+
+    def test_a_hook_that_fails_after_every_test_reported_fails_the_run(self):
+        hook = {"outcome": "failed", "hook": True, "file": "test/integration/testX.js", "titlePath": ["S"]}
+        with self.assertRaises(RuntimeError):
+            self.run_stub([passed("S", "a"), passed("S", "b"), hook, {"end": True, "failures": 1}], 1)
 
     def test_a_child_left_by_an_exited_runner_is_killed_before_returning(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -747,10 +797,11 @@ class RedactorTest(unittest.TestCase):
 TRX_HEAD = '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><Results>'
 
 
-def trx(*cases) -> str:
+def trx(*cases, errors=None) -> str:
     results = "".join(f'<UnitTestResult testName="N.C.{name}" outcome="{outcome}" testId="{i}"/>' for i, (_, name, outcome) in enumerate(cases))
     definitions = "".join(f'<UnitTest id="{i}"><TestMethod className="N.C" name="{method}"/></UnitTest>' for i, (method, _, _) in enumerate(cases))
-    return TRX_HEAD + results + "</Results><TestDefinitions>" + definitions + "</TestDefinitions></TestRun>"
+    summary = "" if errors is None else f'<ResultSummary outcome="Failed"><Counters total="{len(cases)}" error="{errors}"/></ResultSummary>'
+    return TRX_HEAD + results + "</Results><TestDefinitions>" + definitions + "</TestDefinitions>" + summary + "</TestRun>"
 
 
 class DotnetRunnerTest(unittest.TestCase):
@@ -776,6 +827,15 @@ class DotnetRunnerTest(unittest.TestCase):
     def test_a_selected_test_that_never_reports_fails_the_run(self):
         with self.assertRaises(RuntimeError):
             self.execute("exit 0", trx(("A", "A", "Passed")), {"N.C.A", "N.C.B"})
+
+    def test_a_fixture_error_outside_any_test_fails_the_run(self):
+        for name, code, errors in (("exit 1 with an error count", 1, 1), ("exit 1 without one", 1, 0), ("exit 0 with an error count", 0, 1)):
+            with self.subTest(name), self.assertRaises(RuntimeError):
+                self.execute(f"exit {code}", trx(("A", "A", "Passed"), errors=errors), {"N.C.A"})
+
+    def test_errors_counted_for_failed_tests_are_explained_by_them(self):
+        outcomes, _ = self.execute("exit 1", trx(("A", "A", "Failed"), errors=1), {"N.C.A"})
+        self.assertEqual(outcomes, {"N.C::A": "failed"})
 
     def test_two_results_with_one_id_fail_the_run(self):
         with self.assertRaises(RuntimeError):

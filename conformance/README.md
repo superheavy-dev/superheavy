@@ -46,7 +46,9 @@ build caches go to `SUPERHEAVY_CONFORMANCE_CACHE` (default `~/.cache/superheavy-
 
 A run fails, and `--compare` exits non-zero whatever the baseline says, when a suite cannot
 finish: a build, launcher or connection failure, a crash or timeout, a test runner exit other than
-its ordinary "some tests failed" status, or a selected test that never reports a result. An ordinary
+its ordinary "some tests failed" status, a "some tests failed" exit that no failed test explains
+(such as a Mocha hook or an xUnit fixture failing after every test it covers reported), or a
+selected test that never reports a result. An ordinary
 test failure does not fail the run by itself; `--compare` fails it only when that test passes in the
 baseline.
 
