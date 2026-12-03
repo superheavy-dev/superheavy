@@ -611,13 +611,13 @@ fn audit_outcome(outcome: session::Outcome) -> Outcome {
 }
 
 /// Snowflake's SQL API answers 202 or 429 for a statement still running, 422 for one that
-/// failed, and other client errors, such as an expired token, for a request it refused
-/// without running anything.
+/// failed, 408 for one cancelled at its timeout, and other client errors, such as an expired
+/// token, for a request it refused without running anything.
 fn sql_api_outcome(status: Option<StatusCode>, readable: bool) -> Outcome {
     match status {
         Some(StatusCode::OK) if readable => Outcome::Succeeded,
         Some(StatusCode::ACCEPTED | StatusCode::TOO_MANY_REQUESTS) => Outcome::Running,
-        Some(StatusCode::UNPROCESSABLE_ENTITY) => Outcome::Failed,
+        Some(StatusCode::UNPROCESSABLE_ENTITY | StatusCode::REQUEST_TIMEOUT) => Outcome::Failed,
         Some(s) if s.is_client_error() => Outcome::Rejected,
         _ => Outcome::Unknown,
     }

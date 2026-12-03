@@ -1257,3 +1257,28 @@ async fn the_role_is_unknown_after_a_use_role_whose_answer_was_lost() {
     assert_eq!(statements[2]["role_unknown"], json!(false));
     assert_eq!(statements[2]["secondary_roles_unknown"], json!(true));
 }
+
+#[tokio::test]
+async fn a_sql_api_statement_cancelled_at_its_timeout_is_audited_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    upstream.reply_raw(
+        vec![("x-test-status", "408"), JSON_TYPE],
+        serde_json::to_vec(&json!({"statementHandle": "h1", "code": "000630"}))
+            .unwrap()
+            .into(),
+    );
+    let body = serde_json::to_vec(&json!({"statement": "insert into t values (1)", "timeout": 1}))
+        .unwrap();
+    let (status, _) = raw(
+        &door,
+        "POST",
+        "/api/v2/statements?requestId=r1",
+        &[("authorization", "Bearer jwt"), JSON_TYPE],
+        &body,
+    )
+    .await;
+    assert_eq!(status, 408);
+    assert_eq!(results(&door), [(json!("h1"), json!("failed"))]);
+}
