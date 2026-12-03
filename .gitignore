@@ -1,1 +1,3 @@
 /target
+/conformance-runs
+__pycache__/

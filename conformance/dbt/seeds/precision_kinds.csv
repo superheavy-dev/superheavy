@@ -1,0 +1,5 @@
+kind,min_nanos,max_nanos
+equal,0,0
+sub_microsecond,1,999
+sub_millisecond,1000,999000
+millisecond,1000000,1000000

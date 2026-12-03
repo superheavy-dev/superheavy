@@ -1,0 +1,28 @@
+version: 2
+
+seeds:
+  - name: precision_kinds
+    columns:
+      - name: kind
+        tests: [unique, not_null]
+
+models:
+  - name: precision_pair_deltas
+    columns:
+      - name: id
+        tests: [unique, not_null]
+      - name: kind
+        tests:
+          - accepted_values:
+              arguments:
+                values: [equal, sub_microsecond, sub_millisecond, millisecond]
+  - name: type_matrix_by_bool
+    columns:
+      - name: bool
+        tests: [unique]
+      - name: row_count
+        tests: [not_null]
+  - name: semi_structured_docs
+    columns:
+      - name: id
+        tests: [unique, not_null]

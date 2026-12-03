@@ -1,0 +1,16 @@
+name: superheavy_conformance
+version: "1.0.0"
+profile: superheavy_conformance
+config-version: 2
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+
+seeds:
+  superheavy_conformance:
+    precision_kinds:
+      +column_types:
+        kind: varchar
+        min_nanos: number(38, 0)
+        max_nanos: number(38, 0)

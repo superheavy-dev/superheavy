@@ -1,0 +1,176 @@
+"""Metabase OSS in Docker: connect to Snowflake with key-pair auth, sync TESTDATA, run native and MBQL questions."""
+
+import json
+import secrets
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+from harness import account as accounts
+from harness import endpoint as endpoints
+
+VERSION = "v0.65.8.1"
+IMAGE = f"metabase/metabase:{VERSION}"
+KEY_IN_CONTAINER = "/run/secrets/snowflake_key.p8"
+TABLES = ("PRECISION_PAIRS", "SEMI_STRUCTURED", "TYPE_MATRIX")
+
+
+class Api:
+    def __init__(self, base: str):
+        self.base = base
+        self.session: str | None = None
+
+    def call(self, method: str, path: str, body=None, timeout: float = 60):
+        request = urllib.request.Request(self.base + path, method=method)
+        request.add_header("Content-Type", "application/json")
+        if self.session:
+            request.add_header("X-Metabase-Session", self.session)
+        data = None if body is None else json.dumps(body).encode()
+        try:
+            with urllib.request.urlopen(request, data, timeout=timeout) as response:
+                return json.loads(response.read() or b"null")
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"{method} {path}: HTTP {error.code}: {error.read()[:2000].decode(errors='replace')}") from None
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def expected_rows(account: accounts.Account) -> dict[str, int]:
+    with accounts.connect(account) as connection:
+        cursor = connection.cursor().execute(f'SHOW TABLES IN SCHEMA "{account.database}"."TESTDATA"')
+        names = [c[0] for c in cursor.description]
+        return {row[names.index("name")]: row[names.index("rows")] for row in cursor.fetchall()}
+
+
+def wait_until(what: str, timeout: float, probe):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            value = probe()
+            if value:
+                return value
+        except (OSError, RuntimeError):
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{what} did not happen within {timeout:.0f}s")
+        time.sleep(3)
+
+
+def setup(api: Api) -> None:
+    token = api.call("GET", "/api/session/properties")["setup-token"]
+    password = secrets.token_urlsafe(18) + "aA1!"
+    user = {"first_name": "Conformance", "last_name": "Run", "email": "conformance@example.com", "password": password}
+    prefs = {"site_name": "Superheavy conformance", "allow_tracking": False}
+    api.session = api.call("POST", "/api/setup", {"token": token, "user": user, "prefs": prefs})["id"]
+
+
+def add_database(api: Api, ctx) -> int:
+    a = ctx.account
+    details = {
+        "use-hostname": True,
+        "host": f"{endpoints.container_host(ctx.endpoint)}:{ctx.endpoint.port}",
+        "account": a.account,
+        "user": a.user,
+        "auth-mode": "key-pair",
+        "use-password": False,
+        "private-key-options": "local",
+        "private-key-path": KEY_IN_CONTAINER,
+        "warehouse": a.warehouse,
+        "db": a.database,
+        "role": a.role,
+        "schema-filters-type": "inclusion",
+        "schema-filters-patterns": "TESTDATA",
+    }
+    body = {"engine": "snowflake", "name": "Superheavy", "details": details, "is_full_sync": False}
+    return api.call("POST", "/api/database", body, timeout=300)["id"]
+
+
+def query(api: Api, database: int, body: dict) -> dict:
+    result = api.call("POST", "/api/dataset", dict(body, database=database), timeout=300)
+    assert result.get("status") == "completed", result.get("error")
+    return result["data"]
+
+
+def run(ctx) -> dict[str, str]:
+    if ctx.endpoint.ca_file:
+        raise NotImplementedError("the Metabase container's JVM trusts only its bundled CA store")
+    expected = expected_rows(ctx.account)
+    name = f"superheavy-conformance-metabase-{ctx.run_id}"
+    port = free_port()
+    subprocess.run(
+        ["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:3000",
+         "--add-host", "host.docker.internal:host-gateway",
+         "-v", f"{ctx.account.private_key_path}:{KEY_IN_CONTAINER}:ro",
+         "-e", "MB_CHECK_FOR_UPDATES=false", "-e", "MB_ANON_TRACKING_ENABLED=false", IMAGE],
+        check=True, capture_output=True,
+    )
+    try:
+        api = Api(f"http://127.0.0.1:{port}")
+        wait_until("Metabase startup", 600, lambda: api.call("GET", "/api/health", timeout=5).get("status") == "ok")
+        setup(api)
+        database = add_database(api, ctx)
+        wait_until(
+            "the initial schema sync", 900,
+            lambda: api.call("GET", f"/api/database/{database}").get("initial_sync_status") == "complete",
+        )
+        tables = {
+            t["name"]: t["id"]
+            for t in api.call("GET", f"/api/database/{database}?include=tables")["tables"]
+            if t["schema"] == "TESTDATA"
+        }
+        evidence = {}
+
+        def sync_found_testdata_tables():
+            evidence["tables"] = sorted(tables)
+            assert set(TABLES) <= set(tables), sorted(tables)
+
+        def native_sql_row_count():
+            data = query(api, database, {"type": "native", "native": {"query": "SELECT * FROM TESTDATA.PRECISION_PAIRS"}})
+            evidence["native_rows"] = len(data["rows"])
+            assert len(data["rows"]) == expected["PRECISION_PAIRS"], (len(data["rows"]), expected["PRECISION_PAIRS"])
+
+        def mbql_count_type_matrix():
+            data = query(api, database, {"type": "query", "query": {"source-table": tables["TYPE_MATRIX"], "aggregation": [["count"]]}})
+            evidence["mbql_count"] = data["rows"]
+            assert data["rows"] == [[expected["TYPE_MATRIX"]]], (data["rows"], expected["TYPE_MATRIX"])
+
+        def mbql_filtered_grouped():
+            fields = {
+                f["name"]: f["id"]
+                for f in api.call("GET", f"/api/table/{tables['TYPE_MATRIX']}/query_metadata")["fields"]
+            }
+            data = query(api, database, {"type": "query", "query": {
+                "source-table": tables["TYPE_MATRIX"],
+                "aggregation": [["count"]],
+                "breakout": [["field", fields["BOOL"], None]],
+                "filter": [">", ["field", fields["N10_2"], None], 0],
+            }})
+            evidence["mbql_grouped"] = data["rows"]
+            groups = {row[0] for row in data["rows"]}
+            total = sum(row[1] for row in data["rows"])
+            assert groups and groups <= {True, False, None}, groups
+            assert 0 < total < expected["TYPE_MATRIX"], total
+
+        tests = {}
+        for check in (sync_found_testdata_tables, native_sql_row_count, mbql_count_type_matrix, mbql_filtered_grouped):
+            try:
+                check()
+                tests[check.__name__] = "passed"
+            except AssertionError as failure:
+                tests[check.__name__] = "failed"
+                evidence[check.__name__] = repr(failure)
+            except Exception as error:
+                tests[check.__name__] = "error"
+                evidence[check.__name__] = repr(error)
+        (ctx.out / "checks.json").write_text(json.dumps(evidence, indent=2, default=str) + "\n")
+        return tests
+    finally:
+        with open(ctx.out / "metabase.log", "w") as log:
+            subprocess.run(["docker", "logs", name], stdout=log, stderr=subprocess.STDOUT)
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)

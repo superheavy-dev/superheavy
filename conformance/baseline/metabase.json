@@ -1,0 +1,19 @@
+{
+  "suite": "metabase",
+  "version": "v0.65.8.1",
+  "endpoint": "direct",
+  "started_at": "2026-12-03T13:57:29+00:00",
+  "finished_at": "2026-12-03T13:58:05+00:00",
+  "tests": {
+    "mbql_count_type_matrix": "passed",
+    "mbql_filtered_grouped": "passed",
+    "native_sql_row_count": "passed",
+    "sync_found_testdata_tables": "passed"
+  },
+  "counts": {
+    "passed": 4,
+    "failed": 0,
+    "error": 0,
+    "skipped": 0
+  }
+}
