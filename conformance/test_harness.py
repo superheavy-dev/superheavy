@@ -146,14 +146,19 @@ class JdbcCleanupTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 jdbc.run_jobs(types.SimpleNamespace(out=out), source, dict(os.environ), {"Core": "CoreTestSuite"}, {"Core": "S"}, 30)
             worker = int(pidfile.read_text())
-            try:
-                os.kill(worker, 0)
-                alive = True
-            except ProcessLookupError:
-                alive = False
+            alive = running(worker)
             if alive:
                 os.kill(worker, 9)
         self.assertFalse(alive)
+
+
+def running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = pathlib.Path(f"/proc/{pid}/stat")
+    return not stat.exists() or stat.read_text().rpartition(")")[2].split()[0] != "Z"
 
 
 if __name__ == "__main__":
