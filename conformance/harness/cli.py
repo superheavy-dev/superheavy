@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import pathlib
+import signal
 
 from harness import account as accounts
 from harness import endpoint as endpoints
@@ -44,6 +45,7 @@ def run(args) -> int:
     if taken:
         raise SystemExit(f"error: {out_root} already holds results for {', '.join(taken)}; use a new --out")
     regressions = 0
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         for name in args.suites:
             module = suite_module(name)
@@ -60,6 +62,9 @@ def run(args) -> int:
                 "finished_at": now(),
                 "tests": tests,
             }
+            known = results.known_differences(summary)
+            if known and hasattr(module, "failure_text"):
+                summary["evidence"] = results.evidence(known, tests, module.failure_text(out))
             results.write_summary(out / "summary.json", summary)
             written = json.loads((out / "summary.json").read_text())
             print(f"{name} {module.VERSION} via {endpoint.label}: " + ", ".join(f"{v} {k}" for k, v in written["counts"].items()))

@@ -39,7 +39,9 @@ reach a host name that resolves to loopback through Docker's host gateway under 
 TLS verification still checks it. Each suite
 writes its raw logs, `summary.json` and, with `--compare`, `compare.json` under `--out` (default
 `conformance-runs/<time>/`). `--compare` exits non-zero when a test that passes in the baseline does
-not pass. The runner suspends the warehouse when it finishes. Clones, virtual environments and
+not pass. The runner suspends the warehouse when it finishes, and on Ctrl-C or SIGTERM it first
+stops the suite's processes and containers and then suspends it. Containers keep no log of their
+own; the runner captures their output and removes the private key before writing it. Clones, virtual environments and
 build caches go to `SUPERHEAVY_CONFORMANCE_CACHE` (default `~/.cache/superheavy-conformance`).
 
 A run fails, and `--compare` exits non-zero whatever the baseline says, when a suite cannot
@@ -51,10 +53,14 @@ baseline.
 A front door whose certificate comes from a private test CA breaks a few upstream tests for reasons
 outside Superheavy: the CA publishes no CRL or OCSP responder, a test starts a child process that
 does not get the bundle, or a test assumes a `snowflakecomputing.com` host.
-`known-differences.json` lists them per suite, by test id, with the reason. They apply only to a
-front-door run with `--ca-file`, and only until a publicly trusted certificate replaces the test CA.
-`--compare` and `conformance/run compare` report such a regression under `known`, not
-`regressed`, so it does not fail the run. A listed test that no longer regresses, because it passes
+`known-differences.json` lists them per suite, by test id, with the outcome the setup causes
+(`failed` or `error`), a regular expression for the failure text that shows the cause, and the
+reason. They apply only to a front-door run with `--ca-file`, and only until a publicly trusted
+certificate replaces the test CA. The runner reads each listed test's failure text from the suite's
+retained output and records the matched text in `summary.json` under `evidence`. `--compare` and
+`conformance/run compare` report a regression under `known`, not `regressed`, only when the test
+has the listed outcome and its evidence matches the cause; a listed test that is missing, skipped,
+fails another way, or has no matching evidence is a regression. A listed test that no longer regresses, because it passes
 or is gone, is reported under `stale` so its entry can be removed.
 
 To record a new baseline, run a suite with `--endpoint direct` and copy its `summary.json` to

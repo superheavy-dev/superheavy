@@ -16,7 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from harness import endpoint, results
+from harness import account, endpoint, results
 
 
 class EndpointTest(unittest.TestCase):
@@ -100,12 +100,55 @@ class ResultsTest(unittest.TestCase):
 
     def test_known_differences_are_reported_apart_and_stale_ones_are_flagged(self):
         baseline = {"tests": {"a": "passed", "b": "passed", "c": "passed"}}
-        run = {"tests": {"a": "failed", "b": "failed", "c": "passed"}}
-        known = {"b": "no CRL", "c": "no OCSP URL", "gone": "renamed upstream"}
+        run = {"tests": {"a": "failed", "b": "failed", "c": "passed"}, "evidence": {"b": "CRL validation failed"}}
+        known = {
+            "b": {"outcome": "failed", "cause": "CRL validation failed", "reason": "no CRL"},
+            "c": {"outcome": "failed", "cause": "OCSP", "reason": "no OCSP URL"},
+            "gone": {"outcome": "failed", "cause": "x", "reason": "renamed upstream"},
+        }
         diff = results.compare(baseline, run, known)
         self.assertEqual(diff["regressed"], ["a"])
         self.assertEqual(diff["known"], {"b": "no CRL"})
         self.assertEqual(diff["stale"], {"c": "no OCSP URL", "gone": "renamed upstream"})
+
+    def test_a_known_difference_needs_its_outcome_and_matching_evidence(self):
+        entry = {"outcome": "failed", "cause": r"CRL validation failed: \w+", "reason": "no CRL"}
+        baseline = {"tests": {"t": "passed"}}
+        cases = {
+            "failed with matching evidence": ({"t": "failed"}, {"t": "CRL validation failed: chain"}, False),
+            "failed with no evidence": ({"t": "failed"}, {}, True),
+            "failed for another cause": ({"t": "failed"}, {"t": "Connection refused"}, True),
+            "error instead of failed": ({"t": "error"}, {"t": "CRL validation failed: chain"}, True),
+            "skipped": ({"t": "skipped"}, {"t": "CRL validation failed: chain"}, True),
+            "absent": ({}, {"t": "CRL validation failed: chain"}, True),
+        }
+        for name, (tests, found, regresses) in cases.items():
+            with self.subTest(name):
+                diff = results.compare(baseline, {"tests": tests, "evidence": found}, {"t": entry})
+                self.assertEqual(diff["regressed"] == ["t"], regresses)
+                self.assertEqual("t" in diff["known"], not regresses)
+
+    def test_evidence_records_only_the_matched_cause_of_an_entry_whose_outcome_matches(self):
+        known = {
+            "t": {"outcome": "failed", "cause": r"CRL validation failed: \w+", "reason": "no CRL"},
+            "u": {"outcome": "error", "cause": "OCSP", "reason": "no OCSP URL"},
+            "v": {"outcome": "failed", "cause": "OCSP", "reason": "no OCSP URL"},
+        }
+        tests = {"t": "failed", "u": "failed", "v": "failed"}
+        text = {"t": "login to host.example failed. CRL validation failed: chain revoked; key=abc", "u": "OCSP", "v": "timeout"}
+        self.assertEqual(results.evidence(known, tests, text), {"t": "CRL validation failed: chain"})
+
+    def test_failure_text_comes_from_junit_failure_error_and_skip_elements(self):
+        xml = """<testsuite>
+<testcase classname="A" name="bad"><failure message="boom">trace</failure></testcase>
+<testcase classname="A" name="broken"><error message="io"/></testcase>
+<testcase classname="A" name="ok"/>
+</testsuite>"""
+        with tempfile.NamedTemporaryFile("w", suffix=".xml") as f:
+            f.write(xml)
+            f.flush()
+            text = results.junit_failure_text([f.name])
+        self.assertEqual(text, {"A::bad": "boom\ntrace\n", "A::broken": "io\n\n"})
 
     def test_known_differences_apply_only_through_a_front_door_with_a_ca_file(self):
         entries = json.loads(results.KNOWN_DIFFERENCES.read_text())["jdbc"]
@@ -115,21 +158,32 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(results.known_differences(dict(front_door, endpoint="direct")), {})
         self.assertEqual(results.known_differences({"suite": "jdbc", "endpoint": "https://acct.localtest.me:8443"}), {})
 
-    def test_every_known_difference_names_a_suite_and_a_reason(self):
+    def test_every_known_difference_names_a_suite_an_outcome_a_cause_and_a_reason(self):
+        import re
+
         from harness import cli
 
         for suite, entries in json.loads(results.KNOWN_DIFFERENCES.read_text()).items():
             self.assertIn(suite, cli.SUITES)
             self.assertTrue(entries, suite)
-            for test, reason in entries.items():
-                self.assertTrue(reason.strip(), test)
+            self.assertTrue(hasattr(cli.suite_module(suite), "failure_text"), suite)
+            for test, entry in entries.items():
+                self.assertEqual(set(entry), {"outcome", "cause", "reason"}, test)
+                self.assertIn(entry["outcome"], ("failed", "error"), test)
+                self.assertTrue(re.compile(entry["cause"]).pattern.strip(), test)
+                self.assertTrue(entry["reason"].strip(), test)
 
     def test_compare_passes_when_every_regression_is_known(self):
         from harness import cli
 
-        test, reason = next(iter(json.loads(results.KNOWN_DIFFERENCES.read_text())["jdbc"].items()))
+        test, entry = next(iter(json.loads(results.KNOWN_DIFFERENCES.read_text())["jdbc"].items()))
+        reason = entry["reason"]
         baseline = {"suite": "jdbc", "endpoint": "direct", "tests": {test: "passed", "other": "passed"}}
-        run = {"suite": "jdbc", "endpoint": "https://acct.localtest.me:8443", "ca_file": True, "tests": {test: "failed", "other": "passed"}}
+        run = {
+            "suite": "jdbc", "endpoint": "https://acct.localtest.me:8443", "ca_file": True,
+            "tests": {test: entry["outcome"], "other": "passed"},
+            "evidence": {test: "Certificate Revocation check failed. Could not retrieve OCSP Response"},
+        }
         with tempfile.TemporaryDirectory() as tmp:
             paths = []
             for name, summary in (("baseline", baseline), ("run", run)):
@@ -160,12 +214,12 @@ class GoShardTest(unittest.TestCase):
             binary.write_text(f"#!/bin/sh\necho '=== RUN   TestKey'\necho 'dsn: privateKey={secret}&role=R'\necho '--- PASS: TestKey (0.00s)'\necho PASS\n")
             binary.chmod(0o755)
             ctx = types.SimpleNamespace(out=tmp)
-            outcomes = gosnowflake.execute(ctx, on_host, "example.com/pkg", binary, tmp, ["TestKey"], {}, "run", gosnowflake.redactor(str(pem)), "1m")
+            outcomes = gosnowflake.execute(ctx, on_host, "example.com/pkg", binary, tmp, ["TestKey"], {}, "run", account.redactor(str(pem)), "1m")
             events = [json.loads(line) for line in (tmp / "run.jsonl").read_text().splitlines()]
             written = "".join(e.get("Output", "") for e in events) + (tmp / "run.log").read_text()
         self.assertEqual(outcomes, {"gosnowflake" + "example.com/pkg".removeprefix(gosnowflake.MODULE) + "::TestKey": "passed"})
         self.assertNotIn(secret[:200], written.replace("\n", ""))
-        self.assertIn("<private key>", written)
+        self.assertIn("[private key]", written)
 
     def test_a_shard_that_crashes_after_passing_tests_is_not_a_result(self):
         from harness.suites import gosnowflake
@@ -177,6 +231,37 @@ class GoShardTest(unittest.TestCase):
             binary.chmod(0o755)
             with self.assertRaises(RuntimeError):
                 gosnowflake.execute(types.SimpleNamespace(out=tmp), on_host, "example.com/pkg", binary, tmp, ["TestA", "TestB"], {}, "run", lambda text: text, "1m")
+
+    def test_an_exit_that_disagrees_with_the_raw_results_is_not_a_result(self):
+        from harness.suites import gosnowflake
+
+        cases = {
+            "exit 1 after every test passed": ("--- PASS: TestA (0.00s)\nPASS", 1),
+            "exit 0 after a failure": ("--- FAIL: TestA (0.00s)\nFAIL", 0),
+            "a started subtest without a result": ("=== RUN   TestA/sub\n--- PASS: TestA (0.00s)\nPASS", 0),
+            "no package result": ("--- PASS: TestA (0.00s)", 0),
+        }
+        for name, (body, code) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                tmp = pathlib.Path(tmp)
+                binary = tmp / "fake.test"
+                binary.write_text(f"#!/bin/sh\necho '=== RUN   TestA'\ncat <<'EOF'\n{body}\nEOF\nexit {code}\n")
+                binary.chmod(0o755)
+                with self.assertRaises(RuntimeError):
+                    gosnowflake.execute(types.SimpleNamespace(out=tmp), on_host, gosnowflake.MODULE, binary, tmp, ["TestA"], {}, "run", lambda text: text, "1m")
+
+    def test_failure_text_of_a_test_includes_its_subtests_output(self):
+        from harness.suites import gosnowflake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            binary = tmp / "fake.test"
+            binary.write_text("#!/bin/sh\necho '=== RUN   TestA'\necho '=== RUN   TestA/sub'\necho '    a_test.go:9: no CRL'\necho '--- FAIL: TestA/sub (0.00s)'\necho '--- FAIL: TestA (0.00s)'\necho FAIL\nexit 1\n")
+            binary.chmod(0o755)
+            gosnowflake.execute(types.SimpleNamespace(out=tmp), on_host, gosnowflake.MODULE, binary, tmp, ["TestA"], {}, "run", lambda text: text, "1m")
+            text = gosnowflake.failure_text(tmp)
+        self.assertIn("a_test.go:9: no CRL", text["gosnowflake::TestA"])
+        self.assertIn("a_test.go:9: no CRL", text["gosnowflake::TestA/sub"])
 
     def run_fake_shard(self, script):
         from harness.suites import gosnowflake
@@ -302,6 +387,7 @@ class GoShardTest(unittest.TestCase):
         self.assertIn(("-v", f"{tmp}:{gosnowflake.SOURCE_MOUNT}:ro"), pairs)
         self.assertIn(("-v", f"{tmp / 'bin'}:{gosnowflake.BIN_MOUNT}:ro"), pairs)
         self.assertIn(("--user", f"{os.getuid()}:{os.getgid()}"), pairs)
+        self.assertIn(("--log-driver", "none"), pairs)
         self.assertIn(("-v", f"{tmp / 'container-passwd'}:/etc/passwd:ro"), pairs)
         self.assertIn(f"conformance:x:{os.getuid()}:{os.getgid()}:", passwd)
         self.assertEqual(command[command.index(gosnowflake.IMAGE):], [
@@ -364,7 +450,17 @@ class MetabaseTrustTest(unittest.TestCase):
         self.assertIn(f"-Djavax.net.ssl.trustStore={metabase.TRUSTSTORE_IN_CONTAINER}", options)
         self.assertNotIn(str(tmp), options)
         self.assertIn(("--add-host", "host.docker.internal:host-gateway"), pairs)
+        self.assertIn(("--log-driver", "none"), pairs)
+        self.assertNotIn("-d", command)
         self.assertIn("1 entry", store)
+
+    def test_the_log_is_written_with_the_key_removed(self):
+        from harness.suites import metabase
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / "metabase.log"
+            metabase.copy_redacted(io.StringIO("start\nkey SECRET in a line\n"), log, lambda text: text.replace("SECRET", "[private key]"))
+            self.assertEqual(log.read_text(), "start\nkey [private key] in a line\n")
 
     def test_a_direct_run_mounts_no_truststore(self):
         from harness.suites import metabase
@@ -373,6 +469,41 @@ class MetabaseTrustTest(unittest.TestCase):
             ctx = types.SimpleNamespace(endpoint=endpoint.parse("direct", "a-b", None), out=pathlib.Path(tmp), account=types.SimpleNamespace(private_key_path="/k.p8"))
             command = metabase.docker_command(ctx, "mb", 3999)
         self.assertFalse([arg for arg in command if "JAVA_TOOL_OPTIONS" in arg or "truststore" in arg or arg == "--add-host"])
+
+
+TERMINATED_RUN = """
+import pathlib, sys, time, types
+from unittest import mock
+from harness import account, cli
+root = pathlib.Path(sys.argv[1])
+
+def run(ctx):
+    try:
+        print("entered", flush=True)
+        time.sleep(60)
+    finally:
+        (root / "workers-removed").touch()
+
+def suspend(_):
+    (root / "suspended").write_text(str((root / "workers-removed").exists()))
+
+with mock.patch.object(account, "from_env", return_value=account.Account("a", "u", "/dev/null", "R", "W", "D")), \\
+        mock.patch.object(cli, "suite_module", return_value=types.SimpleNamespace(run=run, VERSION="fixture")), \\
+        mock.patch.object(cli, "suspend", side_effect=suspend):
+    cli.main(["suite", "dbt", "--out", str(root / "out")])
+"""
+
+
+class RunnerSignalTest(unittest.TestCase):
+    def test_sigterm_removes_the_workers_and_then_suspends_the_warehouse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, PYTHONPATH=str(pathlib.Path(__file__).resolve().parent), SUPERHEAVY_CONFORMANCE_CACHE=tmp)
+            run = subprocess.Popen([sys.executable, "-c", TERMINATED_RUN, tmp], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            self.assertEqual(run.stdout.readline().strip(), "entered")
+            run.terminate()
+            run.wait(timeout=10)
+            run.stdout.close()
+            self.assertEqual((pathlib.Path(tmp) / "suspended").read_text(), "True")
 
 
 class JdbcCleanupTest(unittest.TestCase):

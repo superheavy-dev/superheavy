@@ -10,7 +10,6 @@ HTTP functions, which wait forever on platform detection unless a test earlier i
 opened a connection.
 """
 
-import base64
 import concurrent.futures
 import json
 import os
@@ -60,7 +59,7 @@ def run(ctx) -> dict[str, str]:
     source = checkout(ctx.cache)
     bin_dir = ctx.cache / "gosnowflake-bin" / VERSION / "linux"
     binaries = build(source, bin_dir, ctx.cache / "gosnowflake-go", ctx.out)
-    redact = redactor(ctx.account.private_key_path)
+    redact = accounts.redactor(ctx.account.private_key_path)
     schemas = [f"GOSNOWFLAKE_{ctx.run_id}_{shard}" for shard in range(SHARDS)]
     base = environment(ctx)
     linux = Containers(ctx, source, bin_dir)
@@ -128,7 +127,7 @@ class Containers:
             self.names.append(container)
         workdir = pathlib.PurePosixPath(SOURCE_IN_CONTAINER) / directory.relative_to(self.source).as_posix()
         environment = [arg for key, value in variables.items() for arg in ("-e", f"{key}={value}")]
-        return ["docker", "run", "--rm", "--name", container, *self.args, *environment, IMAGE,
+        return ["docker", "run", "--rm", "--log-driver", "none", "--name", container, *self.args, *environment, IMAGE,
                 "sh", "-c", COPY_AND_RUN, "sh", str(workdir), f"{BIN_IN_CONTAINER}/{binary.name}", *args]
 
     def close(self) -> None:
@@ -200,19 +199,6 @@ def excluded(directory: pathlib.Path) -> set[str]:
     return names
 
 
-def redactor(private_key_path: str):
-    pem = pathlib.Path(private_key_path).read_text()
-    der = base64.b64decode("".join(line for line in pem.splitlines() if line and not line.startswith("-----")))
-    url_safe = base64.urlsafe_b64encode(der).decode()
-    secrets = (url_safe, url_safe.replace("=", "%3D"), base64.b64encode(der).decode())
-
-    def redact(text: str) -> str:
-        for secret in secrets:
-            text = text.replace(secret, "<private key>")
-        return text
-
-    return redact
-
 
 def test_id(package: str, test: str) -> str:
     return "gosnowflake" + package.removeprefix(MODULE) + "::" + test
@@ -253,9 +239,32 @@ def execute(ctx, launch, package, binary, directory, tests, variables, name, red
                 outcomes[test_id(package, event["Test"])] = ACTIONS[event["Action"]]
             elif not event.get("Test") and event.get("Action") in ("pass", "fail"):
                 package_result = event["Action"]
-    if binary_run.returncode not in (0, 1) or package_result is None or not outcomes:
-        raise RuntimeError(f"{name} did not finish (exit {binary_run.returncode}); see {ctx.out / (name + '.log')}")
+    log = ctx.out / (name + ".log")
+    lines = [line.strip("\x16").strip() for line in raw.decode(errors="replace").splitlines() if line.strip("\x16").strip()]
+    raw_result = {"PASS": "pass", "FAIL": "fail"}.get(lines[-1] if lines else "")
+    failed = "failed" in outcomes.values()
+    expected = {0: ("pass", False), 1: ("fail", True)}.get(binary_run.returncode)
+    if not outcomes or raw_result is None or package_result != raw_result or (raw_result, failed) != expected:
+        raise RuntimeError(f"{name} did not finish (exit {binary_run.returncode}, package result {raw_result}, a test failed: {failed}); see {log}")
+    unfinished = sorted(started - outcomes.keys())
+    if unfinished:
+        raise RuntimeError(f"{name} started {', '.join(unfinished)} without a result; see {log}")
     missing = [test for test in tests if test_id(package, test) not in outcomes]
     if missing:
-        raise RuntimeError(f"{name} finished without reporting {', '.join(missing)}; see {ctx.out / (name + '.log')}")
+        raise RuntimeError(f"{name} finished without reporting {', '.join(missing)}; see {log}")
     return outcomes
+
+
+def failure_text(out: pathlib.Path) -> dict[str, str]:
+    """Each test's output with its subtests' output, from the retained test2json events."""
+    own: dict[str, str] = {}
+    for path in sorted(out.glob("*.jsonl")):
+        for line in path.read_text().splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("Test") and event.get("Action") == "output":
+                key = test_id(event.get("Package", MODULE), event["Test"])
+                own[key] = own.get(key, "") + event.get("Output", "")
+    return {test: "".join(text for other, text in own.items() if other == test or other.startswith(test + "/")) for test in own}

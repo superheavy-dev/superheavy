@@ -85,6 +85,10 @@ def run(ctx) -> dict[str, str]:
     return results.from_junit([junit])
 
 
+def failure_text(out: pathlib.Path) -> dict[str, str]:
+    return results.junit_failure_text([out / "junit.xml"])
+
+
 def test_parameters(ctx, schema: str) -> dict[str, str]:
     return {
         "SNOWFLAKE_TEST_ACCOUNT": ctx.account.account,

@@ -4,6 +4,7 @@ import json
 import secrets
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -108,7 +109,7 @@ def docker_command(ctx, name: str, port: int) -> list[str]:
         options = [option.replace(str(store), TRUSTSTORE_IN_CONTAINER) for option in trust]
         trust_args = ["-v", f"{store}:{TRUSTSTORE_IN_CONTAINER}:ro", "-e", "JAVA_TOOL_OPTIONS=" + " ".join(options)]
     return [
-        "docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:3000",
+        "docker", "run", "--rm", "--log-driver", "none", "--name", name, "-p", f"127.0.0.1:{port}:3000",
         *endpoints.docker_args(ctx.endpoint),
         "-v", f"{ctx.account.private_key_path}:{KEY_IN_CONTAINER}:ro",
         *trust_args,
@@ -120,10 +121,18 @@ def run(ctx) -> dict[str, str]:
     expected = expected_rows(ctx.account)
     name = f"superheavy-conformance-metabase-{ctx.run_id}"
     port = free_port()
-    subprocess.run(docker_command(ctx, name, port), check=True, capture_output=True)
+    server = subprocess.Popen(docker_command(ctx, name, port), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    copier = threading.Thread(target=copy_redacted, args=(server.stdout, ctx.out / "metabase.log", accounts.redactor(ctx.account.private_key_path)))
+    copier.start()
     try:
         api = Api(f"http://127.0.0.1:{port}")
-        wait_until("Metabase startup", 600, lambda: api.call("GET", "/api/health", timeout=5).get("status") == "ok")
+
+        def healthy():
+            if server.poll() is not None:
+                raise subprocess.CalledProcessError(server.returncode, "docker run (Metabase)")
+            return api.call("GET", "/api/health", timeout=5).get("status") == "ok"
+
+        wait_until("Metabase startup", 600, healthy)
         setup(api)
         database = add_database(api, ctx)
         wait_until(
@@ -182,6 +191,14 @@ def run(ctx) -> dict[str, str]:
         (ctx.out / "checks.json").write_text(json.dumps(evidence, indent=2, default=str) + "\n")
         return tests
     finally:
-        with open(ctx.out / "metabase.log", "w") as log:
-            subprocess.run(["docker", "logs", name], stdout=log, stderr=subprocess.STDOUT)
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        server.wait()
+        copier.join()
+
+
+def copy_redacted(stream, path, redact) -> None:
+    """Writes the container's output to the log with the key removed; the container itself keeps no log."""
+    with stream, open(path, "w") as log:
+        for line in stream:
+            log.write(redact(line))
+            log.flush()
