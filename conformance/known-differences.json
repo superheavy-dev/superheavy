@@ -76,12 +76,12 @@
   "gosnowflake": {
     "gosnowflake::TestCrlE2E": {
       "outcome": "failed",
-      "cause": "crl_test\\.go:\\d+: \\[[^\\]]*\\] expected \\\"false\\\" to be equal to \\\"true\\\"",
+      "cause": "^crl_test\\.go:1127: \\[[^\\]]*\\] expected \"false\" to be equal to \"true\" but was not\\.",
       "reason": "the private test CA publishes no CRL"
     },
     "gosnowflake::TestCrlE2E/Successful_flow": {
       "outcome": "failed",
-      "cause": "crl_test\\.go:\\d+: \\[[^\\]]*\\] expected \\\"false\\\" to be equal to \\\"true\\\"",
+      "cause": "^crl_test\\.go:1127: \\[[^\\]]*\\] expected \"false\" to be equal to \"true\" but was not\\.",
       "reason": "the private test CA publishes no CRL"
     }
   }

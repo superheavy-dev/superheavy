@@ -56,11 +56,13 @@ does not get the bundle, or a test assumes a `snowflakecomputing.com` host.
 `known-differences.json` lists them per suite, by test id, with the outcome the setup causes
 (`failed` or `error`), a regular expression for the failure text that shows the cause, and the
 reason. They apply only to a front-door run with `--ca-file`, and only until a publicly trusted
-certificate replaces the test CA. The runner reads each listed test's failure text from the suite's
-retained output and records the matched text in `summary.json` under `evidence`. `--compare` and
-`conformance/run compare` report a regression under `known`, not `regressed`, only when the test
-has the listed outcome and its evidence matches the cause; a listed test that is missing, skipped,
-fails another way, or has no matching evidence is a regression. A listed test that no longer regresses, because it passes
+certificate replaces the test CA. The runner reads each listed test's failures from the suite's
+retained output (each JUnit failure or error, or each Go `file.go:line:` message and panic, the
+subtests' included) and, when every one of them matches the cause, records the matched texts in
+`summary.json` under `evidence`. `--compare` and `conformance/run compare` report a regression
+under `known`, not `regressed`, only when the test has the listed outcome and that evidence; a
+listed test that is missing, skipped, fails another way, or fails for the listed cause and another
+one as well is a regression. A listed test that no longer regresses, because it passes
 or is gone, is reported under `stale` so its entry can be removed.
 
 To record a new baseline, run a suite with `--endpoint direct` and copy its `summary.json` to

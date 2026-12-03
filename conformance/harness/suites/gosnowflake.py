@@ -53,6 +53,8 @@ OFFLINE_AUTHENTICATE = re.compile(r"\bauthenticate(?:WithConfig)?\(")
 STRUCTURED_TYPES = re.compile(r"\.(?:enableStructuredTypes\w*|forceNativeArrow)\(|\bforAllStructureTypeFormats\(")
 TOP_LEVEL_TEST = re.compile(r"^func (Test\w+)\(t \*testing\.T\) \{\n(.*?)^\}", re.S | re.M)
 ACTIONS = {"pass": "passed", "fail": "failed", "skip": "skipped"}
+REPORTED_LINE = re.compile(r"^\s*(?:[\w.-]+\.go:\d+: |panic: )")
+STATUS_LINE = re.compile(r"^\s*(?:=== (?:RUN|PAUSE|CONT|NAME)|--- (?:PASS|FAIL|SKIP):|PASS$|FAIL$|ok\s)")
 
 
 def run(ctx) -> dict[str, str]:
@@ -255,16 +257,21 @@ def execute(ctx, launch, package, binary, directory, tests, variables, name, red
     return outcomes
 
 
-def failure_text(out: pathlib.Path) -> dict[str, str]:
-    """Each test's output with its subtests' output, from the retained test2json events."""
-    own: dict[str, str] = {}
+def failures(out: pathlib.Path) -> dict[str, list[str]]:
+    """Each test's reported lines (file.go:line messages and panics) with its subtests', from the retained test2json events."""
+    own: dict[str, list[str]] = {}
     for path in sorted(out.glob("*.jsonl")):
         for line in path.read_text().splitlines():
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if event.get("Test") and event.get("Action") == "output":
-                key = test_id(event.get("Package", MODULE), event["Test"])
-                own[key] = own.get(key, "") + event.get("Output", "")
-    return {test: "".join(text for other, text in own.items() if other == test or other.startswith(test + "/")) for test in own}
+            if not (event.get("Test") and event.get("Action") == "output"):
+                continue
+            reported = own.setdefault(test_id(event.get("Package", MODULE), event["Test"]), [])
+            text = event.get("Output", "")
+            if REPORTED_LINE.match(text):
+                reported.append(text.strip())
+            elif reported and text.strip() and not STATUS_LINE.match(text):
+                reported[-1] += "\n" + text.strip()
+    return {test: [text for other, lines in own.items() if other == test or other.startswith(test + "/") for text in lines] for test in own}

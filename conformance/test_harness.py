@@ -100,7 +100,7 @@ class ResultsTest(unittest.TestCase):
 
     def test_known_differences_are_reported_apart_and_stale_ones_are_flagged(self):
         baseline = {"tests": {"a": "passed", "b": "passed", "c": "passed"}}
-        run = {"tests": {"a": "failed", "b": "failed", "c": "passed"}, "evidence": {"b": "CRL validation failed"}}
+        run = {"tests": {"a": "failed", "b": "failed", "c": "passed"}, "evidence": {"b": ["CRL validation failed"]}}
         known = {
             "b": {"outcome": "failed", "cause": "CRL validation failed", "reason": "no CRL"},
             "c": {"outcome": "failed", "cause": "OCSP", "reason": "no OCSP URL"},
@@ -115,12 +115,14 @@ class ResultsTest(unittest.TestCase):
         entry = {"outcome": "failed", "cause": r"CRL validation failed: \w+", "reason": "no CRL"}
         baseline = {"tests": {"t": "passed"}}
         cases = {
-            "failed with matching evidence": ({"t": "failed"}, {"t": "CRL validation failed: chain"}, False),
+            "failed with matching evidence": ({"t": "failed"}, {"t": ["CRL validation failed: chain"]}, False),
             "failed with no evidence": ({"t": "failed"}, {}, True),
-            "failed for another cause": ({"t": "failed"}, {"t": "Connection refused"}, True),
-            "error instead of failed": ({"t": "error"}, {"t": "CRL validation failed: chain"}, True),
-            "skipped": ({"t": "skipped"}, {"t": "CRL validation failed: chain"}, True),
-            "absent": ({}, {"t": "CRL validation failed: chain"}, True),
+            "failed with empty evidence": ({"t": "failed"}, {"t": []}, True),
+            "failed for another cause": ({"t": "failed"}, {"t": ["Connection refused"]}, True),
+            "failed for the cause and another": ({"t": "failed"}, {"t": ["CRL validation failed: chain", "Connection refused"]}, True),
+            "error instead of failed": ({"t": "error"}, {"t": ["CRL validation failed: chain"]}, True),
+            "skipped": ({"t": "skipped"}, {"t": ["CRL validation failed: chain"]}, True),
+            "absent": ({}, {"t": ["CRL validation failed: chain"]}, True),
         }
         for name, (tests, found, regresses) in cases.items():
             with self.subTest(name):
@@ -128,27 +130,32 @@ class ResultsTest(unittest.TestCase):
                 self.assertEqual(diff["regressed"] == ["t"], regresses)
                 self.assertEqual("t" in diff["known"], not regresses)
 
-    def test_evidence_records_only_the_matched_cause_of_an_entry_whose_outcome_matches(self):
+    def test_evidence_records_the_matched_causes_only_when_every_failure_matches(self):
         known = {
             "t": {"outcome": "failed", "cause": r"CRL validation failed: \w+", "reason": "no CRL"},
             "u": {"outcome": "error", "cause": "OCSP", "reason": "no OCSP URL"},
             "v": {"outcome": "failed", "cause": "OCSP", "reason": "no OCSP URL"},
+            "w": {"outcome": "failed", "cause": "OCSP", "reason": "no OCSP URL"},
         }
-        tests = {"t": "failed", "u": "failed", "v": "failed"}
-        text = {"t": "login to host.example failed. CRL validation failed: chain revoked; key=abc", "u": "OCSP", "v": "timeout"}
-        self.assertEqual(results.evidence(known, tests, text), {"t": "CRL validation failed: chain"})
+        tests = {"t": "failed", "u": "failed", "v": "failed", "w": "failed"}
+        failures = {
+            "t": ["login to host.example failed. CRL validation failed: chain revoked; key=abc"],
+            "u": ["OCSP"], "v": ["timeout"], "w": ["OCSP responder", "assert 1 == 2"],
+        }
+        self.assertEqual(results.evidence(known, tests, failures), {"t": ["CRL validation failed: chain"]})
 
-    def test_failure_text_comes_from_junit_failure_error_and_skip_elements(self):
+    def test_failures_come_from_junit_failure_and_error_elements(self):
         xml = """<testsuite>
 <testcase classname="A" name="bad"><failure message="boom">trace</failure></testcase>
 <testcase classname="A" name="broken"><error message="io"/></testcase>
 <testcase classname="A" name="ok"/>
+<testcase classname="A" name="skip"><skipped message="later"/></testcase>
 </testsuite>"""
         with tempfile.NamedTemporaryFile("w", suffix=".xml") as f:
             f.write(xml)
             f.flush()
-            text = results.junit_failure_text([f.name])
-        self.assertEqual(text, {"A::bad": "boom\ntrace\n", "A::broken": "io\n\n"})
+            found = results.junit_failures([f.name])
+        self.assertEqual(found, {"A::bad": ["boom\ntrace"], "A::broken": ["io\n"]})
 
     def test_known_differences_apply_only_through_a_front_door_with_a_ca_file(self):
         entries = json.loads(results.KNOWN_DIFFERENCES.read_text())["jdbc"]
@@ -166,7 +173,7 @@ class ResultsTest(unittest.TestCase):
         for suite, entries in json.loads(results.KNOWN_DIFFERENCES.read_text()).items():
             self.assertIn(suite, cli.SUITES)
             self.assertTrue(entries, suite)
-            self.assertTrue(hasattr(cli.suite_module(suite), "failure_text"), suite)
+            self.assertTrue(hasattr(cli.suite_module(suite), "failures"), suite)
             for test, entry in entries.items():
                 self.assertEqual(set(entry), {"outcome", "cause", "reason"}, test)
                 self.assertIn(entry["outcome"], ("failed", "error"), test)
@@ -182,7 +189,7 @@ class ResultsTest(unittest.TestCase):
         run = {
             "suite": "jdbc", "endpoint": "https://acct.localtest.me:8443", "ca_file": True,
             "tests": {test: entry["outcome"], "other": "passed"},
-            "evidence": {test: "Certificate Revocation check failed. Could not retrieve OCSP Response"},
+            "evidence": {test: ["Certificate Revocation check failed. Could not retrieve OCSP Response"]},
         }
         with tempfile.TemporaryDirectory() as tmp:
             paths = []
@@ -250,18 +257,40 @@ class GoShardTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     gosnowflake.execute(types.SimpleNamespace(out=tmp), on_host, gosnowflake.MODULE, binary, tmp, ["TestA"], {}, "run", lambda text: text, "1m")
 
-    def test_failure_text_of_a_test_includes_its_subtests_output(self):
+    def test_failures_of_a_test_include_its_subtests_reported_lines(self):
         from harness.suites import gosnowflake
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             binary = tmp / "fake.test"
-            binary.write_text("#!/bin/sh\necho '=== RUN   TestA'\necho '=== RUN   TestA/sub'\necho '    a_test.go:9: no CRL'\necho '--- FAIL: TestA/sub (0.00s)'\necho '--- FAIL: TestA (0.00s)'\necho FAIL\nexit 1\n")
+            binary.write_text("#!/bin/sh\necho '=== RUN   TestA'\necho '=== RUN   TestA/sub'\necho '    a_test.go:9: no CRL'\necho '        detail'\necho '--- FAIL: TestA/sub (0.00s)'\necho '--- FAIL: TestA (0.00s)'\necho FAIL\nexit 1\n")
             binary.chmod(0o755)
             gosnowflake.execute(types.SimpleNamespace(out=tmp), on_host, gosnowflake.MODULE, binary, tmp, ["TestA"], {}, "run", lambda text: text, "1m")
-            text = gosnowflake.failure_text(tmp)
-        self.assertIn("a_test.go:9: no CRL", text["gosnowflake::TestA"])
-        self.assertIn("a_test.go:9: no CRL", text["gosnowflake::TestA/sub"])
+            found = gosnowflake.failures(tmp)
+        self.assertEqual(found["gosnowflake::TestA"], ["a_test.go:9: no CRL\ndetail"])
+        self.assertEqual(found["gosnowflake::TestA/sub"], ["a_test.go:9: no CRL\ndetail"])
+
+    def test_only_the_snowflake_connection_crl_assertion_is_a_known_go_difference(self):
+        from harness import cli
+        from harness.suites import gosnowflake
+
+        baseline = json.loads((cli.BASELINE_DIR / "gosnowflake.json").read_text())
+        ids = [gosnowflake.test_id(gosnowflake.MODULE, t) for t in ("TestCrlE2E", "TestCrlE2E/Successful_flow")]
+        for lines, regresses in (((1127,), False), ((1138,), True), ((1127, 1138), True)):
+            with self.subTest(lines=lines), tempfile.TemporaryDirectory() as tmp:
+                out = pathlib.Path(tmp)
+                events = [{"Package": gosnowflake.MODULE, "Action": "output", "Test": "TestCrlE2E", "Output": "=== RUN   TestCrlE2E\n"}]
+                events += [
+                    {"Package": gosnowflake.MODULE, "Action": "output", "Test": "TestCrlE2E/Successful_flow",
+                     "Output": f'    crl_test.go:{line}: [2026-12-03T16:01:55Z] expected "false" to be equal to "true" but was not. \n'}
+                    for line in lines
+                ]
+                (out / "root-0.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+                run = {"suite": "gosnowflake", "endpoint": "https://a.localtest.me:8443", "ca_file": True, "tests": dict(baseline["tests"], **dict.fromkeys(ids, "failed"))}
+                known = results.known_differences(run)
+                run["evidence"] = results.evidence(known, run["tests"], gosnowflake.failures(out))
+                diff = results.compare(baseline, run, known)
+            self.assertEqual(diff["regressed"], ids if regresses else [])
 
     def run_fake_shard(self, script):
         from harness.suites import gosnowflake
@@ -494,7 +523,52 @@ with mock.patch.object(account, "from_env", return_value=account.Account("a", "u
 """
 
 
+TERMINATED_METABASE_START = """
+import pathlib, sys, time, types
+from unittest import mock
+from harness import account, cli
+from harness.suites import metabase
+root = pathlib.Path(sys.argv[1])
+
+class Server:
+    stdout = types.SimpleNamespace(close=lambda: None)
+    def poll(self): return None
+    def terminate(self): pass
+    def wait(self, timeout=None): return 0
+
+def starting_log_copier(*args, **kwargs):
+    print("launched", flush=True)
+    time.sleep(60)
+
+def docker(command, **kwargs):
+    if command[:3] == ["docker", "rm", "-f"]:
+        (root / "removed").touch()
+
+def suspend(_):
+    (root / "suspended").write_text(str((root / "removed").exists()))
+
+with mock.patch.object(account, "from_env", return_value=account.Account("a", "u", "/dev/null", "R", "W", "D")), \\
+        mock.patch.object(account, "redactor", return_value=lambda text: text), \\
+        mock.patch.object(metabase, "expected_rows", return_value={}), \\
+        mock.patch.object(metabase.subprocess, "Popen", return_value=Server()), \\
+        mock.patch.object(metabase.subprocess, "run", side_effect=docker), \\
+        mock.patch.object(metabase.threading, "Thread", side_effect=starting_log_copier), \\
+        mock.patch.object(cli, "suspend", side_effect=suspend):
+    cli.main(["suite", "metabase", "--out", str(root / "out")])
+"""
+
+
 class RunnerSignalTest(unittest.TestCase):
+    def test_sigterm_while_metabase_starts_removes_its_container_before_suspending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, PYTHONPATH=str(pathlib.Path(__file__).resolve().parent), SUPERHEAVY_CONFORMANCE_CACHE=tmp)
+            run = subprocess.Popen([sys.executable, "-c", TERMINATED_METABASE_START, tmp], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            self.assertEqual(run.stdout.readline().strip(), "launched")
+            run.terminate()
+            run.wait(timeout=10)
+            run.stdout.close()
+            self.assertEqual((pathlib.Path(tmp) / "suspended").read_text(), "True")
+
     def test_sigterm_removes_the_workers_and_then_suspends_the_warehouse(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, PYTHONPATH=str(pathlib.Path(__file__).resolve().parent), SUPERHEAVY_CONFORMANCE_CACHE=tmp)

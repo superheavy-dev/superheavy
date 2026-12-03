@@ -121,10 +121,12 @@ def run(ctx) -> dict[str, str]:
     expected = expected_rows(ctx.account)
     name = f"superheavy-conformance-metabase-{ctx.run_id}"
     port = free_port()
-    server = subprocess.Popen(docker_command(ctx, name, port), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    copier = threading.Thread(target=copy_redacted, args=(server.stdout, ctx.out / "metabase.log", accounts.redactor(ctx.account.private_key_path)))
-    copier.start()
+    redact = accounts.redactor(ctx.account.private_key_path)
+    server = copier = None
     try:
+        server = subprocess.Popen(docker_command(ctx, name, port), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        copier = threading.Thread(target=copy_redacted, args=(server.stdout, ctx.out / "metabase.log", redact))
+        copier.start()
         api = Api(f"http://127.0.0.1:{port}")
 
         def healthy():
@@ -192,8 +194,17 @@ def run(ctx) -> dict[str, str]:
         return tests
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        server.wait()
-        copier.join()
+        if server:
+            server.terminate()
+            try:
+                server.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            if copier:
+                copier.join()
+            else:
+                server.stdout.close()
 
 
 def copy_redacted(stream, path, redact) -> None:

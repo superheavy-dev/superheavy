@@ -63,8 +63,8 @@ def run(args) -> int:
                 "tests": tests,
             }
             known = results.known_differences(summary)
-            if known and hasattr(module, "failure_text"):
-                summary["evidence"] = results.evidence(known, tests, module.failure_text(out))
+            if known and hasattr(module, "failures"):
+                summary["evidence"] = results.evidence(known, tests, module.failures(out))
             results.write_summary(out / "summary.json", summary)
             written = json.loads((out / "summary.json").read_text())
             print(f"{name} {module.VERSION} via {endpoint.label}: " + ", ".join(f"{v} {k}" for k, v in written["counts"].items()))

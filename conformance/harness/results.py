@@ -29,17 +29,18 @@ def from_junit(paths) -> dict[str, str]:
     return outcomes
 
 
-def junit_failure_text(paths) -> dict[str, str]:
-    texts: dict[str, str] = collections.defaultdict(str)
+def junit_failures(paths) -> dict[str, list[str]]:
+    """Each test's failures, one text per failure or error element."""
+    failures: dict[str, list[str]] = collections.defaultdict(list)
     for path in paths:
         for case in ET.parse(path).getroot().iter("testcase"):
             name = case.get("name", "")
             classname = case.get("classname", "")
             test_id = f"{classname}::{name}" if classname else name
             for element in case:
-                if element.tag in ("failure", "error", "skipped"):
-                    texts[test_id] += f"{element.get('message') or ''}\n{element.text or ''}\n"
-    return dict(texts)
+                if element.tag in ("failure", "error"):
+                    failures[test_id].append(f"{element.get('message') or ''}\n{element.text or ''}")
+    return dict(failures)
 
 
 def worse(previous: str | None, outcome: str) -> str:
@@ -66,18 +67,19 @@ def known_differences(run: dict) -> dict[str, dict]:
     return json.loads(KNOWN_DIFFERENCES.read_text()).get(run["suite"], {})
 
 
-def evidence(known: dict[str, dict], tests: dict[str, str], failure_text: dict[str, str]) -> dict[str, str]:
-    """For each known difference whose outcome and failure text match its entry, the text that matched its cause."""
+def evidence(known: dict[str, dict], tests: dict[str, str], failures: dict[str, list[str]]) -> dict[str, list[str]]:
+    """For each known difference with its listed outcome whose every failure matches its cause, the matched texts."""
     found = {}
     for test, entry in known.items():
-        match = re.search(entry["cause"], failure_text.get(test, "")) if tests.get(test) == entry["outcome"] else None
-        if match:
-            found[test] = match.group(0)
+        reported = failures.get(test, []) if tests.get(test) == entry["outcome"] else []
+        matches = [re.search(entry["cause"], text) for text in reported]
+        if matches and all(matches):
+            found[test] = [match.group(0) for match in matches]
     return found
 
 
-def explained(entry: dict | None, outcome: str, evidence: str | None) -> bool:
-    return bool(entry and outcome == entry["outcome"] and evidence is not None and re.search(entry["cause"], evidence))
+def explained(entry: dict | None, outcome: str, evidence: list[str] | None) -> bool:
+    return bool(entry and outcome == entry["outcome"] and evidence and all(re.search(entry["cause"], text) for text in evidence))
 
 
 def compare(baseline: dict, run: dict, known: dict[str, dict] | None = None) -> dict:
