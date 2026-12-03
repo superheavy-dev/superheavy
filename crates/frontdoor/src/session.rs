@@ -1,0 +1,582 @@
+//! The session map: what Snowflake holds for each client session, as far as later statements
+//! depend on it (DESIGN §6.5).
+//!
+//! Every front door writes the map to one shared [`ObjectStore`], so a session whose requests
+//! alternate between front doors has one state. Context (role, warehouse, database, schema and
+//! session parameters) is copied from Snowflake's responses, never inferred from the SQL text.
+//! Bearer tokens are never stored; a session is found by the SHA-256 of its session token.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use sha2::{Digest, Sha256};
+use superheavy_core::{ObjectPath, ObjectStore, PutMode, StoreError};
+
+use crate::protocol::{LoginResponse, QueryResponse};
+use crate::statement::{Kind, SecondaryRoles, Statement};
+
+/// Snowflake's id for a session, as its login response reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SessionId(pub String);
+
+/// The SHA-256 of a session token, hex encoded.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TokenHash(pub String);
+
+impl TokenHash {
+    pub fn of(token: &str) -> Self {
+        Self(
+            Sha256::digest(token.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Context {
+    pub role: Option<String>,
+    pub warehouse: Option<String>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transaction {
+    Closed,
+    Open,
+    /// A statement ran whose effect on the transaction cannot be known, such as a procedure.
+    Unknown,
+}
+
+/// Why a session may never be answered from anywhere but Snowflake until it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pin {
+    TemporaryObject,
+    Procedure,
+    Unclassified,
+    QueryHistory,
+    SessionVariable,
+    MultiStatement,
+    AsyncExecution,
+    /// The front doors saw a request for this session without having seen its login.
+    StateLost,
+    /// A statement may have run, but its answer never arrived or could not be read.
+    AnswerLost,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: SessionId,
+    pub user: Option<String>,
+    pub context: Context,
+    /// Snowflake's answer to USE ROLE reports the warehouse, database and schema the previous
+    /// role could see, not the ones the session now has. They stay unknown until the answer to
+    /// a later statement reports them.
+    pub names_unknown: bool,
+    /// True when the role is not known, as after a statement whose answer was lost, until a
+    /// later answer reports it.
+    pub role_unknown: bool,
+    /// None until USE SECONDARY ROLES runs: the user's default applies.
+    pub secondary_roles: Option<SecondaryRoles>,
+    /// True when the secondary roles are not known. Snowflake's answers never report them, so
+    /// they stay unknown until a USE SECONDARY ROLES succeeds.
+    pub secondary_roles_unknown: bool,
+    /// Session parameters as Snowflake last reported them.
+    pub parameters: BTreeMap<String, Json>,
+    /// Parameters the client set or unset whose values Snowflake's responses do not report,
+    /// such as WEEK_START or QUERY_TAG.
+    pub unreported_parameters: BTreeSet<String>,
+    pub transaction: Transaction,
+    pub pins: BTreeSet<Pin>,
+    /// Statements Snowflake accepted but has not finished, by query id.
+    pub pending: BTreeMap<String, Kind>,
+    pub tokens: BTreeSet<TokenHash>,
+}
+
+impl Session {
+    pub fn from_login(id: SessionId, user: Option<String>, login: &LoginResponse) -> Self {
+        Self {
+            id,
+            user,
+            context: login.context.clone(),
+            names_unknown: false,
+            role_unknown: false,
+            secondary_roles: None,
+            secondary_roles_unknown: false,
+            parameters: login.parameters.clone(),
+            unreported_parameters: BTreeSet::new(),
+            transaction: Transaction::Closed,
+            pins: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            tokens: BTreeSet::new(),
+        }
+    }
+
+    fn lost(token: TokenHash) -> Self {
+        Self {
+            id: SessionId(format!("unknown-{}", token.0)),
+            user: None,
+            context: Context::default(),
+            names_unknown: true,
+            role_unknown: true,
+            secondary_roles: None,
+            secondary_roles_unknown: true,
+            parameters: BTreeMap::new(),
+            unreported_parameters: BTreeSet::new(),
+            transaction: Transaction::Unknown,
+            pins: BTreeSet::from([Pin::StateLost]),
+            pending: BTreeMap::new(),
+            tokens: BTreeSet::from([token]),
+        }
+    }
+
+    pub fn autocommit(&self) -> bool {
+        self.parameters.get("AUTOCOMMIT") != Some(&Json::Bool(false))
+    }
+
+    /// Records what a statement does to the session as soon as it is sent, whatever its outcome.
+    pub fn sent(&mut self, statement: &Statement, async_exec: bool) {
+        let pin = match &statement.kind {
+            Kind::Ddl { temporary: true } => Some(Pin::TemporaryObject),
+            Kind::Procedure => Some(Pin::Procedure),
+            Kind::Unknown => Some(Pin::Unclassified),
+            Kind::SessionVariable => Some(Pin::SessionVariable),
+            _ => None,
+        };
+        self.pins.extend(pin);
+        if statement.reads_query_history {
+            self.pins.insert(Pin::QueryHistory);
+        }
+        if statement.multiple {
+            self.pins.insert(Pin::MultiStatement);
+        }
+        if async_exec {
+            self.pins.insert(Pin::AsyncExecution);
+        }
+    }
+
+    /// Applies Snowflake's answer to a statement of this kind.
+    pub fn answered(&mut self, kind: &Kind, response: &QueryResponse) {
+        self.observe(response);
+        match response.outcome {
+            Outcome::Running => match &response.query_id {
+                Some(id) => {
+                    self.pending.insert(id.clone(), kind.clone());
+                }
+                None => self.unanswered(),
+            },
+            Outcome::Succeeded => self.completed(kind),
+            Outcome::Failed => self.failed(kind, response.code.as_deref()),
+            Outcome::Rejected => {}
+        }
+    }
+
+    /// Applies Snowflake's answer to a poll for a statement sent earlier. Returns whether the
+    /// answer finished a statement this session was waiting for; answers to anything else,
+    /// such as a result fetched again later, change nothing.
+    pub fn polled(&mut self, query_id: &str, response: &QueryResponse) -> bool {
+        if matches!(response.outcome, Outcome::Running | Outcome::Rejected)
+            || !self.pending.contains_key(query_id)
+        {
+            return false;
+        }
+        self.observe(response);
+        let kind = self.pending.remove(query_id).expect("checked above");
+        match response.outcome {
+            Outcome::Succeeded => self.completed(&kind),
+            Outcome::Failed => self.failed(&kind, response.code.as_deref()),
+            Outcome::Running | Outcome::Rejected => unreachable!("checked above"),
+        }
+        true
+    }
+
+    /// Records that a statement may have run but Snowflake's answer was lost or unreadable, so
+    /// nothing that statement could have changed is known any more.
+    pub fn unanswered(&mut self) {
+        self.transaction = Transaction::Unknown;
+        self.names_unknown = true;
+        self.role_unknown = true;
+        self.secondary_roles_unknown = true;
+        self.pins.insert(Pin::AnswerLost);
+    }
+
+    fn observe(&mut self, response: &QueryResponse) {
+        if let Some(context) = &response.context {
+            self.context = context.clone();
+            self.names_unknown = false;
+            self.role_unknown = false;
+        }
+        self.parameters.extend(response.parameters.clone());
+    }
+
+    /// A statement that failed while running may already have changed the transaction:
+    /// with AUTOCOMMIT off a failed INSERT still opens one, and a DDL statement that fails at
+    /// run time has already committed the open one. Only a syntax or compilation error (codes
+    /// 001000 to 002999) is known to have done nothing.
+    fn failed(&mut self, kind: &Kind, code: Option<&str>) {
+        let compile_error = code
+            .and_then(|c| c.parse::<u32>().ok())
+            .is_some_and(|c| (1_000..3_000).contains(&c));
+        let may_change = match kind {
+            Kind::Dml | Kind::Ddl { .. } => {
+                self.transaction != Transaction::Closed || !self.autocommit()
+            }
+            Kind::Procedure | Kind::Unknown => true,
+            _ => false,
+        };
+        if may_change && !compile_error {
+            self.transaction = Transaction::Unknown;
+        }
+    }
+
+    fn completed(&mut self, kind: &Kind) {
+        self.transaction = match kind {
+            Kind::Begin => Transaction::Open,
+            Kind::Commit | Kind::Rollback => Transaction::Closed,
+            Kind::Ddl { .. } => Transaction::Closed,
+            Kind::AlterSession { parameters } if parameters.iter().any(|p| p == "AUTOCOMMIT") => {
+                Transaction::Closed
+            }
+            Kind::Dml if !self.autocommit() => Transaction::Open,
+            Kind::Procedure | Kind::Unknown => Transaction::Unknown,
+            _ => self.transaction,
+        };
+        match kind {
+            Kind::UseRole => self.names_unknown = true,
+            Kind::UseSecondaryRoles(roles) => {
+                self.secondary_roles = Some(roles.clone());
+                self.secondary_roles_unknown = false;
+            }
+            Kind::AlterSession { parameters } => self.unreported_parameters.extend(
+                parameters
+                    .iter()
+                    .filter(|p| !self.parameters.contains_key(*p))
+                    .cloned(),
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// Snowflake's verdict on a statement in one response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Succeeded,
+    Failed,
+    /// Accepted and still running; the client polls for the result.
+    Running,
+    /// The request was refused before anything ran or finished (a 390xxx code, such as an
+    /// expired session token); the driver renews its token and sends the request again.
+    Rejected,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("session store: {0}")]
+    Store(#[from] StoreError),
+    #[error("session {0:?} was removed while a statement was being recorded")]
+    Vanished(SessionId),
+    #[error("session store holds an unreadable object at {0}: {1}")]
+    Corrupt(String, serde_json::Error),
+}
+
+/// The session map, shared by every front door that writes to the same store.
+pub struct Sessions<S> {
+    store: S,
+}
+
+const PREFIX: &str = "front-door";
+
+fn session_path(id: &SessionId) -> ObjectPath {
+    ObjectPath(format!("{PREFIX}/sessions/{}.json", id.0))
+}
+
+fn token_path(token: &TokenHash) -> ObjectPath {
+    ObjectPath(format!("{PREFIX}/tokens/{}", token.0))
+}
+
+fn sql_api_path(handle: &str) -> ObjectPath {
+    ObjectPath(format!("{PREFIX}/sql-api/{handle}"))
+}
+
+impl<S: ObjectStore> Sessions<S> {
+    pub fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    pub async fn get(&self, id: &SessionId) -> Result<Option<Session>, Error> {
+        match self.store.get(&session_path(id)).await {
+            Ok(object) => serde_json::from_slice(&object.bytes)
+                .map(Some)
+                .map_err(|e| Error::Corrupt(session_path(id).0, e)),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Finds the session a token belongs to.
+    pub async fn find(&self, token: &TokenHash) -> Result<Option<SessionId>, Error> {
+        match self.store.get(&token_path(token)).await {
+            Ok(object) => Ok(Some(SessionId(
+                String::from_utf8_lossy(&object.bytes).into_owned(),
+            ))),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Stores a new session reachable through `token`.
+    pub async fn create(&self, mut session: Session, token: TokenHash) -> Result<(), Error> {
+        session.tokens.insert(token.clone());
+        self.store
+            .put(
+                &token_path(&token),
+                session.id.0.clone().into_bytes(),
+                PutMode::Overwrite,
+            )
+            .await?;
+        self.store
+            .put(
+                &session_path(&session.id),
+                encode(&session),
+                PutMode::Overwrite,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Makes `new` a second way to reach the session `old` reaches, as after a token renewal.
+    pub async fn alias(&self, old: &TokenHash, new: TokenHash) -> Result<(), Error> {
+        let id = match self.find(old).await? {
+            Some(id) => id,
+            None => self.lost(old.clone()).await?,
+        };
+        self.store
+            .put(
+                &token_path(&new),
+                id.0.clone().into_bytes(),
+                PutMode::Overwrite,
+            )
+            .await?;
+        self.update(&id, |s| {
+            s.tokens.insert(new.clone());
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Finds the session for `token`, recording one with lost state if no front door saw its login.
+    pub async fn resolve(&self, token: &TokenHash) -> Result<SessionId, Error> {
+        match self.find(token).await? {
+            Some(id) => Ok(id),
+            None => self.lost(token.clone()).await,
+        }
+    }
+
+    async fn lost(&self, token: TokenHash) -> Result<SessionId, Error> {
+        let session = Session::lost(token.clone());
+        let id = session.id.clone();
+        match self
+            .store
+            .put(&session_path(&id), encode(&session), PutMode::Create)
+            .await
+        {
+            Ok(_) | Err(StoreError::PreconditionFailed(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.store
+            .put(
+                &token_path(&token),
+                id.0.clone().into_bytes(),
+                PutMode::Overwrite,
+            )
+            .await?;
+        Ok(id)
+    }
+
+    /// Applies `change` to the stored session, retrying when another front door wrote first.
+    pub async fn update(
+        &self,
+        id: &SessionId,
+        mut change: impl FnMut(&mut Session),
+    ) -> Result<Option<Session>, Error> {
+        let path = session_path(id);
+        loop {
+            let object = match self.store.get(&path).await {
+                Ok(object) => object,
+                Err(StoreError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let mut session: Session = serde_json::from_slice(&object.bytes)
+                .map_err(|e| Error::Corrupt(path.0.clone(), e))?;
+            change(&mut session);
+            match self
+                .store
+                .put(&path, encode(&session), PutMode::Update(object.etag))
+                .await
+            {
+                Ok(_) => return Ok(Some(session)),
+                Err(StoreError::PreconditionFailed(_)) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Records a SQL API statement Snowflake accepted but has not finished.
+    pub async fn sql_api_running(&self, handle: &str) -> Result<(), Error> {
+        self.store
+            .put(&sql_api_path(handle), Vec::new(), PutMode::Overwrite)
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets a running SQL API statement once it has finished. Returns whether it was
+    /// running, so that only the first answer that finishes it counts.
+    pub async fn sql_api_finished(&self, handle: &str) -> Result<bool, Error> {
+        match self.store.delete(&sql_api_path(handle)).await {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Forgets a session Snowflake has closed.
+    pub async fn remove(&self, id: &SessionId) -> Result<(), Error> {
+        let Some(session) = self.get(id).await? else {
+            return Ok(());
+        };
+        for token in &session.tokens {
+            ignore_missing(self.store.delete(&token_path(token)).await)?;
+        }
+        ignore_missing(self.store.delete(&session_path(id)).await)?;
+        Ok(())
+    }
+}
+
+fn ignore_missing(result: Result<(), StoreError>) -> Result<(), StoreError> {
+    match result {
+        Err(StoreError::NotFound(_)) => Ok(()),
+        other => other,
+    }
+}
+
+fn encode(session: &Session) -> Vec<u8> {
+    serde_json::to_vec_pretty(session).expect("sessions always serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::statement::classify;
+
+    fn session() -> Session {
+        let login = LoginResponse {
+            session: SessionId("1".into()),
+            token: "t".into(),
+            context: Context::default(),
+            parameters: BTreeMap::from([("AUTOCOMMIT".into(), Json::Bool(true))]),
+        };
+        Session::from_login(SessionId("1".into()), None, &login)
+    }
+
+    fn answer(outcome: Outcome, code: Option<&str>) -> QueryResponse {
+        QueryResponse {
+            outcome,
+            code: code.map(str::to_owned),
+            query_id: Some("q".into()),
+            context: None,
+            parameters: BTreeMap::new(),
+        }
+    }
+
+    fn run(s: &mut Session, sql: &str, outcome: Outcome, code: Option<&str>) {
+        let statement = classify(sql);
+        s.sent(&statement, false);
+        s.answered(&statement.kind, &answer(outcome, code));
+    }
+
+    #[test]
+    fn runtime_failures_leave_the_transaction_unknown() {
+        let mut s = session();
+        s.parameters.insert("AUTOCOMMIT".into(), Json::Bool(false));
+        run(
+            &mut s,
+            "insert into t select 1/0",
+            Outcome::Failed,
+            Some("100051"),
+        );
+        assert_eq!(s.transaction, Transaction::Unknown);
+
+        let mut s = session();
+        run(&mut s, "begin", Outcome::Succeeded, None);
+        run(
+            &mut s,
+            "create or replace table u as select 1/0",
+            Outcome::Failed,
+            Some("100051"),
+        );
+        assert_eq!(s.transaction, Transaction::Unknown);
+        run(&mut s, "commit", Outcome::Succeeded, None);
+        assert_eq!(s.transaction, Transaction::Closed);
+    }
+
+    #[test]
+    fn compile_failures_and_autocommit_failures_change_nothing() {
+        let mut s = session();
+        run(&mut s, "begin", Outcome::Succeeded, None);
+        run(
+            &mut s,
+            "create table t (a int)",
+            Outcome::Failed,
+            Some("002002"),
+        );
+        assert_eq!(s.transaction, Transaction::Open);
+
+        let mut s = session();
+        run(
+            &mut s,
+            "insert into t values (null)",
+            Outcome::Failed,
+            Some("100072"),
+        );
+        assert_eq!(s.transaction, Transaction::Closed);
+    }
+
+    #[test]
+    fn a_timed_out_statement_is_not_a_compile_error() {
+        let mut s = session();
+        run(&mut s, "begin", Outcome::Succeeded, None);
+        run(
+            &mut s,
+            "insert into t select 1",
+            Outcome::Failed,
+            Some("000630"),
+        );
+        assert_eq!(s.transaction, Transaction::Unknown);
+    }
+
+    #[test]
+    fn only_a_pending_statement_is_finished_by_a_poll() {
+        let mut s = session();
+        let statement = classify("use schema OTHER");
+        s.answered(&statement.kind, &answer(Outcome::Running, None));
+        let mut done = answer(Outcome::Succeeded, None);
+        done.context = Some(Context {
+            schema: Some("OTHER".into()),
+            ..Context::default()
+        });
+        assert!(s.polled("q", &done));
+        let mut replay = answer(Outcome::Succeeded, None);
+        replay.context = Some(Context {
+            schema: Some("PUBLIC".into()),
+            ..Context::default()
+        });
+        assert!(!s.polled("q", &replay));
+        assert_eq!(s.context.schema.as_deref(), Some("OTHER"));
+    }
+}
