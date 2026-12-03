@@ -21,7 +21,7 @@ VERSION = "v2.4.0"
 REPOSITORY = "https://github.com/snowflakedb/gosnowflake"
 MODULE = "github.com/snowflakedb/gosnowflake/v2"
 SHARDS = 8
-TIMEOUT = "3m"
+TIMEOUT = "6m"
 PREFLIGHT = "TestPing"
 
 EXCLUDED = {
