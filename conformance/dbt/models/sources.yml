@@ -1,0 +1,25 @@
+version: 2
+
+sources:
+  - name: testdata
+    schema: TESTDATA
+    tables:
+      - name: TYPE_MATRIX
+        columns:
+          - name: ID
+            tests: [unique, not_null]
+      - name: PRECISION_PAIRS
+        columns:
+          - name: ID
+            tests: [unique, not_null]
+          - name: KIND
+            tests:
+              - not_null
+              - relationships:
+                  arguments:
+                    to: ref('precision_kinds')
+                    field: kind
+      - name: SEMI_STRUCTURED
+        columns:
+          - name: ID
+            tests: [unique, not_null]

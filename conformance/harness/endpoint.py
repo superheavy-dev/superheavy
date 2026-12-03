@@ -28,6 +28,13 @@ class Endpoint:
         return f"{self.protocol}://{self.host}:{self.port}"
 
 
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def container_host(endpoint: Endpoint) -> str:
+    return "host.docker.internal" if endpoint.host in LOOPBACK_HOSTS else endpoint.host
+
+
 def account_host(account: str) -> str:
     return f"{account.lower()}.snowflakecomputing.com"
 
