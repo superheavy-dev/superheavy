@@ -172,7 +172,12 @@ def running(pid: int) -> bool:
     except ProcessLookupError:
         return False
     stat = pathlib.Path(f"/proc/{pid}/stat")
-    return not stat.exists() or stat.read_text().rpartition(")")[2].split()[0] != "Z"
+    if not pathlib.Path("/proc").is_dir():
+        return True
+    try:
+        return stat.read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
 
 
 if __name__ == "__main__":
