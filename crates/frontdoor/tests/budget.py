@@ -95,7 +95,7 @@ def login(label, timeout=10):
 
 def holder(kind):
     s = socket.create_connection(("127.0.0.1", port))
-    head = f"POST /queries/v1/query-request HTTP/1.1\r\nHost: x\r\n"
+    head = "POST /queries/v1/query-request HTTP/1.1\r\nHost: x\r\n"
     head += "Transfer-Encoding: chunked\r\n\r\n" if kind == "chunked" else f"Content-Length: {256 << 20}\r\n\r\n"
     s.sendall(head.encode())
     return s
