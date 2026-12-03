@@ -361,6 +361,7 @@ name = "superheavy-core"
 version = "0.0.0"
 dependencies = [
  "arrow-array",
+ "futures-core",
  "thiserror",
 ]
 

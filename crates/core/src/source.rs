@@ -20,6 +20,9 @@ pub struct StagedCopy {
     pub before: SourceVersion,
     /// The table's version read after the copy finished.
     pub after: SourceVersion,
+    /// Taken before the request for `after` was sent. When `before` equals `after`, the copy
+    /// equals the source from `read_at` through this instant.
+    pub after_requested_at: SourceInstant,
     pub columns: Vec<ColumnSpec>,
     pub files: Vec<ObjectPath>,
 }

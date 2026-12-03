@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
   schedule:
@@ -46,7 +47,9 @@ jobs:
             exit 0
           fi
           printf 'Changed files:\n%s\n' "$changed"
-          if [ -n "$changed" ] && ! grep -Ev '^(docs/.*|[^/]*\.md|LICENSE)$' <<<"$changed" > /dev/null; then
+          status=0
+          grep -Evq '^(docs/.*|[^/]*\.md|LICENSE)$' <<<"$changed" || status=$?
+          if [ -n "$changed" ] && [ "$status" -eq 1 ]; then
             echo "Only documentation changed, so the Rust jobs skip."
             echo "rust=false" >> "$GITHUB_OUTPUT"
           else

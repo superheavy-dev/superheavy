@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 superheavy-core = { path = "crates/core" }
 arrow-array = "60.2.0"
+futures-core = "0.3.31"
 thiserror = "2.0.21"
 
 [profile.dev]

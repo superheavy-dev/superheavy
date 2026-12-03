@@ -38,7 +38,13 @@ pub struct SourceInstant(pub i64);
 /// Two equal versions mean the source reports no change to the table between the two reads.
 /// The core only compares versions for equality; it never orders them or reads time from them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SourceVersion(pub Vec<u8>);
+pub struct SourceVersion(Vec<u8>);
+
+impl SourceVersion {
+    pub fn new(token: Vec<u8>) -> Self {
+        Self(token)
+    }
+}
 
 /// What the mirror knows about a table's equality with its source.
 #[derive(Clone, Debug, PartialEq, Eq)]
