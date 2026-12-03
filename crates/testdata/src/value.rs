@@ -106,18 +106,20 @@ impl Value {
     ///
     /// - Number: optional `-`, the integer digits without leading zeros, then `.` and exactly
     ///   `scale` fraction digits when the scale is above zero, such as `-0.50`.
-    /// - Float: `NaN`, `inf`, `-inf`, or scientific notation `[-]d[.ddd]e[-]x` with the
-    ///   fewest significant digits that read back as the same double and, among those, the
-    ///   digits nearest the double's exact value, taking the one farther from zero on an exact
-    ///   tie, such as `1.5e0`, `-0e0`, `5e-324` and `5.629499534213123e14`.
+    /// - Float: `NaN`, `inf`, `-inf`, or C's `printf("%.17g")`: the value rounded to 17
+    ///   significant digits (exact ties to even), printed in fixed notation when the decimal
+    ///   exponent is from -4 to 16 and otherwise as `d.ddde±XX` with at least two exponent
+    ///   digits, with trailing fraction zeros and a bare `.` removed, such as `0`, `-0`,
+    ///   `1.5`, `0.10000000000000001` and `1.7976931348623157e+308`.
     /// - Varchar: the string itself.
     /// - Binary: lowercase hex.
     /// - Boolean: `true` or `false`.
     /// - Date: `YYYY-MM-DD`.
     /// - Time: `HH:MM:SS.fffffffff`, always nine fraction digits.
     /// - Timestamp without time zone: `YYYY-MM-DDTHH:MM:SS.fffffffff`.
-    /// - Timestamp with local time zone: the UTC wall-clock time followed by `+00:00`.
-    /// - Timestamp with time zone: the wall-clock time followed by its offset, `±HH:MM`.
+    /// - Timestamp with local time zone: the UTC wall-clock time followed by `Z`.
+    /// - Timestamp with time zone: the wall-clock time followed by its offset, `±HH:MM`, or `Z`
+    ///   for a zero offset.
     /// - Semi-structured: compact JSON as [`Json`]'s `Display` writes it.
     pub fn canonical_text(&self) -> Option<String> {
         Some(match self {
@@ -133,7 +135,8 @@ impl Value {
             Self::Date(d) => date_text(*d),
             Self::Time(t) => time_text(*t),
             Self::TimestampNtz(dt) => datetime_text(*dt),
-            Self::TimestampLtz(dt) => format!("{}+00:00", datetime_text(*dt)),
+            Self::TimestampLtz(dt) => format!("{}Z", datetime_text(*dt)),
+            Self::TimestampTz(dt, 0) => format!("{}Z", datetime_text(*dt)),
             Self::TimestampTz(dt, offset) => {
                 let sign = if *offset < 0 { '-' } else { '+' };
                 let minutes = offset.unsigned_abs();
@@ -164,12 +167,39 @@ fn number_text(unscaled: i128, scale: u8) -> String {
 
 fn float_text(f: f64) -> String {
     if f.is_nan() {
-        "NaN".into()
-    } else if f.is_infinite() {
-        if f > 0.0 { "inf".into() } else { "-inf".into() }
-    } else {
-        format!("{f:e}")
+        return "NaN".into();
     }
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    if f.is_infinite() {
+        return format!("{sign}inf");
+    }
+    if f == 0.0 {
+        return format!("{sign}0");
+    }
+    let scientific = format!("{:.16e}", f.abs());
+    let (mantissa, exponent) = scientific.split_once('e').expect("scientific notation");
+    let exponent: i32 = exponent.parse().expect("integer exponent");
+    let digits = mantissa.replace('.', "");
+    let trim = |s: String| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s
+        }
+    };
+    if !(-4..17).contains(&exponent) {
+        let mantissa = trim(format!("{}.{}", &digits[..1], &digits[1..]));
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{sign}{mantissa}e{exponent_sign}{:02}", exponent.abs());
+    }
+    let fixed = if exponent >= 0 {
+        let (int, frac) = digits.split_at(usize::try_from(exponent).expect("0..17") + 1);
+        format!("{int}.{frac}")
+    } else {
+        let zeros = "0".repeat(usize::try_from(-exponent - 1).expect("0..4"));
+        format!("0.{zeros}{digits}")
+    };
+    format!("{sign}{}", trim(fixed))
 }
 
 fn date_text(d: Date) -> String {
@@ -231,18 +261,27 @@ mod tests {
     }
 
     #[test]
-    fn floats_use_shortest_round_trip_scientific_notation() {
+    fn floats_print_like_printf_17g() {
         let f = |x| text(Value::Float(x));
-        assert_eq!(f(0.0), "0e0");
-        assert_eq!(f(-0.0), "-0e0");
-        assert_eq!(f(1.5), "1.5e0");
-        assert_eq!(f(0.1), "1e-1");
-        assert_eq!(f(f64::MAX), "1.7976931348623157e308");
-        assert_eq!(f(5e-324), "5e-324");
-        let tie = 562_949_953_421_312.0 + 0.25;
-        assert_eq!(f(tie), "5.629499534213123e14");
-        assert_eq!(f(-tie), "-5.629499534213123e14");
+        assert_eq!(f(0.0), "0");
+        assert_eq!(f(-0.0), "-0");
+        assert_eq!(f(1.5), "1.5");
+        assert_eq!(f(-2.25), "-2.25");
+        assert_eq!(f(123.0), "123");
+        assert_eq!(f(0.1), "0.10000000000000001");
+        assert_eq!(f(1.0 / 3.0), "0.33333333333333331");
+        assert_eq!(f(0.0001), "0.0001");
+        assert_eq!(f(0.00001), "1.0000000000000001e-05");
+        assert_eq!(f(1e16), "10000000000000000");
+        assert_eq!(f(1e17), "1e+17");
+        assert_eq!(f(12_345_678_901_234_567.0), "12345678901234568");
+        assert_eq!(f(f64::MAX), "1.7976931348623157e+308");
+        assert_eq!(f(f64::MIN_POSITIVE), "2.2250738585072014e-308");
+        assert_eq!(f(5e-324), "4.9406564584124654e-324");
+        assert_eq!(f(2_251_799_813_685_247.0 + 0.25), "2251799813685247.2");
+        assert_eq!(f(2_251_799_813_685_247.0 + 0.75), "2251799813685247.8");
         assert_eq!(f(f64::NAN), "NaN");
+        assert_eq!(f(f64::INFINITY), "inf");
         assert_eq!(f(f64::NEG_INFINITY), "-inf");
     }
 
@@ -262,11 +301,15 @@ mod tests {
         );
         assert_eq!(
             text(Value::TimestampLtz(dt(2038, 1, 19, 3, 14, 8, 0))),
-            "2038-01-19T03:14:08.000000000+00:00"
+            "2038-01-19T03:14:08.000000000Z"
         );
         assert_eq!(
             text(Value::TimestampTz(dt(2026, 11, 1, 1, 30, 0, 1_000), -480)),
             "2026-11-01T01:30:00.000001000-08:00"
+        );
+        assert_eq!(
+            text(Value::TimestampTz(dt(2024, 2, 29, 0, 0, 0, 0), 0)),
+            "2024-02-29T00:00:00.000000000Z"
         );
         assert_eq!(
             text(Value::TimestampTz(dt(1700, 1, 1, 0, 0, 0, 0), 345)),
