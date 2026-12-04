@@ -1,5 +1,6 @@
 mod catalog;
 mod engine;
+pub mod policy;
 pub mod rightsizing;
 pub mod selection;
 mod source;

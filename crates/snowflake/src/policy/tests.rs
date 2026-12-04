@@ -1,0 +1,607 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value as Json;
+use superheavy_core::policy::{Classification, MappingTable, ReadPolicies, TablePolicies};
+use superheavy_core::{Ident, SourceId, TableRef};
+
+use super::PolicyPoller;
+use crate::Rows;
+use crate::fake::fake_account;
+
+const RECORDED: &str = include_str!("../testdata/policy_reads.json");
+const DATABASE: &str = "SUPERHEAVY_TEST";
+const SCHEMA: &str = "GOVERNED";
+const TEXT: &str =
+    r#"{"type":"TEXT","length":16777216,"byteLength":67108864,"nullable":true,"fixed":false}"#;
+const INT: &str = r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#;
+const AMOUNT: &str = r#"{"type":"FIXED","precision":10,"scale":2,"nullable":true}"#;
+const PRIVILEGES: [&str; 5] = [
+    "APPLY MASKING POLICY",
+    "APPLY ROW ACCESS POLICY",
+    "APPLY AGGREGATION POLICY",
+    "APPLY PROJECTION POLICY",
+    "APPLY JOIN POLICY",
+];
+const RAP_REGION_BODY: &str = "is_role_in_session('EXECUTIVE') or exists (select 1 from SUPERHEAVY_TEST.GOVERNED.REGION_MAP m where m.region = r and is_role_in_session(m.role_name))";
+
+/// The account the recorded responses came from, as the statements the setup ran define it.
+#[derive(Clone)]
+struct World {
+    privileges: Vec<&'static str>,
+    reader: bool,
+    rap_region_body: String,
+    column_added: bool,
+    unreadable: BTreeSet<&'static str>,
+    mapping_token_moves: bool,
+    mapping_has_policy: bool,
+    describe_refused: bool,
+}
+
+impl World {
+    fn reader() -> Self {
+        Self {
+            privileges: PRIVILEGES.to_vec(),
+            reader: true,
+            rap_region_body: RAP_REGION_BODY.into(),
+            column_added: false,
+            unreadable: BTreeSet::new(),
+            mapping_token_moves: false,
+            mapping_has_policy: false,
+            describe_refused: false,
+        }
+    }
+
+    fn select_only() -> Self {
+        Self {
+            privileges: Vec::new(),
+            reader: false,
+            ..Self::reader()
+        }
+    }
+
+    fn columns(&self, table: &str) -> Vec<(&'static str, &'static str)> {
+        match table {
+            "P" | "CUST" => vec![
+                ("ID", INT),
+                ("REGION", TEXT),
+                ("EMAIL", TEXT),
+                ("PHONE", TEXT),
+                ("AMOUNT", AMOUNT),
+            ],
+            "P2" => vec![("ID", INT), ("EMAIL", TEXT), ("AMOUNT", AMOUNT)],
+            "AG" | "J" | "MT" | "DT" | "ORD" => {
+                vec![("ID", INT), ("REGION", TEXT), ("AMOUNT", AMOUNT)]
+            }
+            "CUST2" if self.column_added => vec![
+                ("ID", INT),
+                ("EMAIL", TEXT),
+                ("CITY", TEXT),
+                ("AMOUNT", AMOUNT),
+                ("NOTE", TEXT),
+            ],
+            "CUST2" => vec![
+                ("ID", INT),
+                ("EMAIL", TEXT),
+                ("CITY", TEXT),
+                ("AMOUNT", AMOUNT),
+            ],
+            "REGION_MAP" => vec![("ROLE_NAME", TEXT), ("REGION", TEXT)],
+            other => panic!("no table {other}"),
+        }
+    }
+}
+
+fn recorded() -> Json {
+    serde_json::from_str(RECORDED).unwrap()
+}
+
+fn rows(columns: &[&str], rows: Vec<Vec<Option<String>>>) -> Rows {
+    Rows {
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        rows,
+    }
+}
+
+fn cell(value: &Json) -> Option<String> {
+    value.as_str().map(String::from)
+}
+
+/// One table's recorded POLICY_REFERENCES rows as policy database, schema, name, kind, column
+/// and status. Every recorded policy was created in the table's own schema, and a status the
+/// recording did not select is the ACTIVE every recorded attachment had where it was selected.
+fn references(world: &World, table: &str) -> Vec<Vec<Option<String>>> {
+    let recorded = recorded();
+    let key = if table == "CUST2" && world.column_added {
+        "CUST2_AFTER_ADD_COLUMN"
+    } else {
+        table
+    };
+    let set = if world.reader {
+        "references"
+    } else {
+        "references_select_only"
+    };
+    let read = &recorded[set][key];
+    let columns: Vec<&str> = read["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    let get = |row: &Json, name: &str| {
+        columns
+            .iter()
+            .position(|c| *c == name)
+            .map(|i| cell(&row[i]))
+    };
+    read["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            vec![
+                Some(DATABASE.into()),
+                Some(SCHEMA.into()),
+                get(row, "POLICY_NAME").flatten(),
+                get(row, "POLICY_KIND").unwrap_or(Some("MASKING_POLICY".into())),
+                get(row, "REF_COLUMN_NAME").flatten(),
+                get(row, "POLICY_STATUS").unwrap_or(Some("ACTIVE".into())),
+            ]
+        })
+        .collect()
+}
+
+/// DESCRIBE output: recorded where the recording ran it, otherwise the policy's creating
+/// statement in the four columns every recorded DESCRIBE returned.
+fn describe(world: &World, name: &str) -> Result<Rows, String> {
+    let recorded = recorded();
+    let set = if world.reader && !world.describe_refused {
+        "describe"
+    } else {
+        "describe_select_only"
+    };
+    if let Some(read) = recorded[set].get(name) {
+        if let Some(code) = read.get("error") {
+            return Err(format!("{} not authorized", code.as_str().unwrap()));
+        }
+        let row = read["rows"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(cell)
+            .collect();
+        return Ok(rows(
+            &["name", "signature", "return_type", "body"],
+            vec![row],
+        ));
+    }
+    if !world.reader || world.describe_refused {
+        return Err("002003 not authorized".into());
+    }
+    let (signature, return_type, body) = match name {
+        "RAP_REGION" => ("(R VARCHAR)", "BOOLEAN", world.rap_region_body.as_str()),
+        "MP_EMAIL" => (
+            "(V VARCHAR)",
+            "VARCHAR",
+            "case when is_role_in_session('PII_READER') then v else '***' end",
+        ),
+        "MP_PHONE_COND" => (
+            "(V VARCHAR, R VARCHAR)",
+            "VARCHAR",
+            "case when r = 'EMEA' and not is_role_in_session('PII_READER') then null else v end",
+        ),
+        "MP_TAG_STR" => (
+            "(V VARCHAR)",
+            "VARCHAR",
+            "case when current_role() in ('PII_READER') then v else '#' end",
+        ),
+        "PP_NULL" => (
+            "()",
+            "PROJECTION_CONSTRAINT",
+            "case when is_role_in_session('ANALYST') then projection_constraint(allow=>true) else projection_constraint(allow=>false, enforcement=>'NULLIFY') end",
+        ),
+        other => panic!("no policy {other}"),
+    };
+    let row = [name, signature, return_type, body]
+        .map(|c| Some(c.to_string()))
+        .to_vec();
+    Ok(rows(
+        &["name", "signature", "return_type", "body"],
+        vec![row],
+    ))
+}
+
+fn quoted_names(statement: &str) -> Vec<String> {
+    statement
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect()
+}
+
+async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Requests) {
+    let clock = Arc::new(AtomicI64::new(1_796_000_000_000_000_000));
+    let tokens = Arc::new(AtomicI64::new(1_796_000_000_000));
+    let (client, requests) = fake_account(move |statement| {
+        let world = world.lock().unwrap().clone();
+        let now = clock.fetch_add(1_000_000, Ordering::SeqCst).to_string();
+        if statement == "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())" {
+            return Ok(rows(&["NOW"], vec![vec![Some(now)]]));
+        }
+        if statement == "select current_role()" {
+            return Ok(rows(
+                &["CURRENT_ROLE()"],
+                vec![vec![Some("POLICY_READER".into())]],
+            ));
+        }
+        if statement.starts_with("show grants to role") {
+            let granted = world.privileges.iter().map(|p| {
+                vec![
+                    Some(p.to_string()),
+                    Some("ACCOUNT".into()),
+                    Some("ACCT".into()),
+                ]
+            });
+            let select = vec![
+                Some("SELECT".into()),
+                Some("TABLE".into()),
+                Some("SUPERHEAVY_TEST.GOVERNED.P".into()),
+            ];
+            return Ok(rows(
+                &["privilege", "granted_on", "name"],
+                granted.chain([select]).collect(),
+            ));
+        }
+        if let Some(rest) = statement.strip_prefix("SHOW COLUMNS IN ") {
+            let names = quoted_names(rest);
+            let tables: Vec<&str> = match names.as_slice() {
+                [_, _, table] => vec![table.as_str()],
+                _ => vec![
+                    "P",
+                    "P2",
+                    "AG",
+                    "J",
+                    "MT",
+                    "DT",
+                    "CUST",
+                    "CUST2",
+                    "ORD",
+                    "REGION_MAP",
+                ],
+            };
+            let listed = tables
+                .iter()
+                .flat_map(|t| {
+                    world.columns(t).into_iter().map(move |(c, ty)| {
+                        vec![Some(t.to_string()), Some(c.into()), Some(ty.into())]
+                    })
+                })
+                .collect();
+            return Ok(rows(&["table_name", "column_name", "data_type"], listed));
+        }
+        if statement.contains("POLICY_REFERENCES") {
+            let mut found = Vec::new();
+            for select in statement.split(" UNION ALL ") {
+                let index = select
+                    .strip_prefix("SELECT ")
+                    .unwrap()
+                    .split(' ')
+                    .next()
+                    .unwrap();
+                let names = quoted_names(select.split("REF_ENTITY_NAME => ").nth(1).unwrap());
+                let table = names.last().unwrap().as_str();
+                if world.unreadable.contains(table) {
+                    return Err("002003 not authorized".into());
+                }
+                let attached = match table {
+                    "REGION_MAP" if world.mapping_has_policy => references(&world, "ORD"),
+                    "REGION_MAP" => Vec::new(),
+                    table => references(&world, table),
+                };
+                for row in attached {
+                    found.push(
+                        std::iter::once(Some(index.to_string()))
+                            .chain(row)
+                            .collect(),
+                    );
+                }
+            }
+            return Ok(rows(
+                &[
+                    "T",
+                    "POLICY_DB",
+                    "POLICY_SCHEMA",
+                    "POLICY_NAME",
+                    "POLICY_KIND",
+                    "REF_COLUMN_NAME",
+                    "POLICY_STATUS",
+                ],
+                found,
+            ));
+        }
+        if let Some(rest) = statement.strip_prefix("DESCRIBE TABLE ") {
+            let names = quoted_names(rest);
+            let described = world
+                .columns(&names[2])
+                .iter()
+                .map(|(c, _)| vec![Some(c.to_string()), Some("VARCHAR(16777216)".into())])
+                .collect();
+            return Ok(rows(&["name", "type"], described));
+        }
+        if statement.starts_with("DESCRIBE ") {
+            return describe(&world, quoted_names(statement).last().unwrap());
+        }
+        if statement.starts_with("SHOW TABLES LIKE 'REGION_MAP'") {
+            let row = [
+                "1796345206.429",
+                "REGION_MAP",
+                "TABLE",
+                "2",
+                "1",
+                "OFF",
+                "N",
+                "N",
+                "N",
+                "N",
+                "N",
+                "N",
+            ];
+            return Ok(rows(
+                &[
+                    "created_on",
+                    "name",
+                    "kind",
+                    "rows",
+                    "retention_time",
+                    "change_tracking",
+                    "is_external",
+                    "is_event",
+                    "is_hybrid",
+                    "is_iceberg",
+                    "is_dynamic",
+                    "is_interactive",
+                ],
+                vec![row.map(|c| Some(c.to_string())).to_vec()],
+            ));
+        }
+        if statement.contains("SYSTEM$LAST_CHANGE_COMMIT_TIME") {
+            let token = if world.mapping_token_moves {
+                tokens.fetch_add(1, Ordering::SeqCst)
+            } else {
+                tokens.load(Ordering::SeqCst)
+            };
+            return Ok(rows(
+                &["NOW", "TOKEN"],
+                vec![vec![Some(now), Some(token.to_string())]],
+            ));
+        }
+        if statement.starts_with("SELECT DISTINCT \"ROLE_NAME\"") {
+            return Ok(rows(
+                &["ROLE_NAME"],
+                vec![
+                    vec![Some("SALES_EMEA".into())],
+                    vec![Some("SALES_AMER".into())],
+                    vec![None],
+                ],
+            ));
+        }
+        panic!("unexpected statement {statement}");
+    })
+    .await;
+    (
+        PolicyPoller::new(client, SourceId("ACME-PROD".into())),
+        requests,
+    )
+}
+
+fn table(name: &str) -> TableRef {
+    TableRef {
+        source: SourceId("ACME-PROD".into()),
+        path: [DATABASE, SCHEMA, name].map(|p| Ident(p.into())).to_vec(),
+    }
+}
+
+fn idents(names: &[&str]) -> BTreeSet<Ident> {
+    names.iter().map(|n| Ident(n.to_string())).collect()
+}
+
+async fn cycle(world: World, names: &[&str]) -> BTreeMap<String, TablePolicies> {
+    let (poller, _) = account(Arc::new(Mutex::new(world))).await;
+    let tables: Vec<TableRef> = names.iter().map(|n| table(n)).collect();
+    let states = poller.cycle(&tables).await.unwrap();
+    assert_eq!(
+        states.iter().map(|s| s.table.clone()).collect::<Vec<_>>(),
+        tables
+    );
+    assert!(states.iter().all(|s| s.read_from < s.read_until));
+    names
+        .iter()
+        .map(|n| n.to_string())
+        .zip(states.into_iter().map(|s| s.policies))
+        .collect()
+}
+
+fn read(policies: &TablePolicies) -> &ReadPolicies {
+    match policies {
+        TablePolicies::Read(read) => read,
+        TablePolicies::Unknown { reason } => panic!("unknown: {reason}"),
+    }
+}
+
+const ALL: [&str; 9] = ["P", "P2", "AG", "J", "MT", "DT", "CUST", "CUST2", "ORD"];
+
+#[tokio::test]
+async fn the_reader_role_gets_each_table_s_excluded_columns_live_policies_and_row_access() {
+    let states = cycle(World::reader(), &ALL).await;
+    let excluded = |t: &str| read(&states[t]).excluded.clone();
+    assert_eq!(excluded("P"), idents(&["EMAIL", "PHONE"]));
+    assert_eq!(excluded("P2"), idents(&["EMAIL"]));
+    assert_eq!(excluded("CUST"), idents(&["EMAIL", "PHONE"]));
+    assert_eq!(excluded("CUST2"), idents(&["CITY", "EMAIL"]));
+    for t in ["AG", "J", "MT", "DT", "ORD"] {
+        assert_eq!(excluded(t), idents(&[]), "{t}");
+    }
+    assert_eq!(
+        read(&states["AG"]).live,
+        BTreeSet::from(["aggregation policy SUPERHEAVY_TEST.GOVERNED.AP".to_string()])
+    );
+    assert_eq!(
+        read(&states["J"]).live,
+        BTreeSet::from(["join policy SUPERHEAVY_TEST.GOVERNED.JP".to_string()])
+    );
+    for t in ["P", "P2", "CUST", "CUST2", "MT", "DT", "ORD"] {
+        assert!(read(&states[t]).live.is_empty(), "{t}");
+    }
+    assert_eq!(
+        read(&states["CUST"])
+            .columns
+            .iter()
+            .map(|(c, _)| c.0.as_str())
+            .collect::<Vec<_>>(),
+        ["ID", "REGION", "EMAIL", "PHONE", "AMOUNT"]
+    );
+    for t in ["MT", "DT"] {
+        let row_access = read(&states[t]).row_access.as_ref().unwrap();
+        assert!(
+            matches!(
+                row_access.classification,
+                Classification::Unclassifiable { .. }
+            ),
+            "{t}"
+        );
+    }
+    let row_access = read(&states["ORD"]).row_access.as_ref().unwrap();
+    assert_eq!(row_access.policy, table("RAP_REGION"));
+    let Classification::RoleOnly {
+        roles,
+        tests_current_role,
+        mapping_tables,
+    } = &row_access.classification
+    else {
+        panic!("{:?}", row_access.classification);
+    };
+    assert_eq!(
+        roles,
+        &BTreeSet::from(["EXECUTIVE", "SALES_AMER", "SALES_EMEA"].map(String::from))
+    );
+    assert!(!tests_current_role);
+    assert_eq!(
+        mapping_tables,
+        &vec![MappingTable {
+            table: table("REGION_MAP"),
+            created_on: 1_796_345_206_429_000_000,
+            change_token: "1796000000000".into(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_role_without_the_apply_privileges_makes_every_table_unknown() {
+    let states = cycle(World::select_only(), &ALL).await;
+    for (t, policies) in &states {
+        let TablePolicies::Unknown { reason } = policies else {
+            panic!("{t}: {policies:?}");
+        };
+        assert!(reason.contains("APPLY ROW ACCESS POLICY"), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_policy_its_describe_refuses_makes_every_table_unknown() {
+    let states = cycle(
+        World {
+            describe_refused: true,
+            ..World::reader()
+        },
+        &ALL,
+    )
+    .await;
+    for (t, policies) in &states {
+        assert!(
+            matches!(policies, TablePolicies::Unknown { reason } if reason.contains("002003")),
+            "{t}: {policies:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_body_changed_in_place_changes_its_hash_and_is_classified_again() {
+    let world = Arc::new(Mutex::new(World::reader()));
+    let (poller, _) = account(world.clone()).await;
+    let hash = |states: Vec<superheavy_core::policy::PolicyState>| {
+        read(&states[0].policies).row_access.clone().unwrap()
+    };
+    let first = hash(poller.cycle(&[table("ORD")]).await.unwrap());
+    let again = hash(poller.cycle(&[table("ORD")]).await.unwrap());
+    assert_eq!(first.body_hash, again.body_hash);
+    let after: Json = recorded()["describe"]["RAP_REGION_AFTER_SET_BODY"]["rows"][0][3].clone();
+    world.lock().unwrap().rap_region_body = after.as_str().unwrap().into();
+    let changed = hash(poller.cycle(&[table("ORD")]).await.unwrap());
+    assert_ne!(changed.body_hash, first.body_hash);
+    assert!(matches!(
+        first.classification,
+        Classification::RoleOnly { .. }
+    ));
+    assert!(matches!(
+        changed.classification,
+        Classification::Unclassifiable { .. }
+    ));
+    let shown = &recorded()["show_row_access_policies"];
+    assert_eq!(shown["before"], shown["after"]);
+}
+
+#[tokio::test]
+async fn a_mapping_table_that_moves_while_read_or_carries_a_policy_is_unclassifiable() {
+    for world in [
+        World {
+            mapping_token_moves: true,
+            ..World::reader()
+        },
+        World {
+            mapping_has_policy: true,
+            ..World::reader()
+        },
+    ] {
+        let states = cycle(world, &["ORD"]).await;
+        let row_access = read(&states["ORD"]).row_access.clone().unwrap();
+        assert!(
+            matches!(
+                row_access.classification,
+                Classification::Unclassifiable { .. }
+            ),
+            "{row_access:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_column_added_to_a_tagged_table_is_read_with_the_tag_s_mask() {
+    let states = cycle(
+        World {
+            column_added: true,
+            ..World::reader()
+        },
+        &["CUST2"],
+    )
+    .await;
+    let read = read(&states["CUST2"]);
+    assert_eq!(read.excluded, idents(&["CITY", "EMAIL", "NOTE"]));
+    assert_eq!(read.columns.last().map(|(c, _)| c.0.as_str()), Some("NOTE"));
+}
+
+#[tokio::test]
+async fn a_table_the_role_cannot_read_is_unknown_and_the_rest_of_its_batch_is_read() {
+    let world = World {
+        unreadable: BTreeSet::from(["P2"]),
+        ..World::reader()
+    };
+    let states = cycle(world, &["P", "P2", "CUST"]).await;
+    assert!(
+        matches!(&states["P2"], TablePolicies::Unknown { reason } if reason.contains("002003"))
+    );
+    assert_eq!(read(&states["P"]).excluded, idents(&["EMAIL", "PHONE"]));
+    assert_eq!(read(&states["CUST"]).excluded, idents(&["EMAIL", "PHONE"]));
+}

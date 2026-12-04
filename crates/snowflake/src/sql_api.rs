@@ -33,6 +33,7 @@ pub enum Error {
     Response { status: u16, body: String },
 }
 
+#[derive(Clone)]
 pub struct KeyPair {
     encoding_key: EncodingKey,
     public_key_fingerprint: String,
@@ -83,6 +84,7 @@ impl KeyPair {
 }
 
 /// How the client proves who it is to the SQL API.
+#[derive(Clone)]
 pub enum Credential {
     /// Signs a short-lived JWT with the user's registered key.
     KeyPair(KeyPair),
@@ -92,6 +94,7 @@ pub enum Credential {
     ProgrammaticAccessToken(String),
 }
 
+#[derive(Clone)]
 pub struct Connection {
     /// The account identifier in organization-account form, such as `myorg-myaccount`.
     pub account: String,
@@ -110,6 +113,7 @@ pub struct Rows {
     pub rows: Vec<Vec<Option<String>>>,
 }
 
+#[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base_url: String,

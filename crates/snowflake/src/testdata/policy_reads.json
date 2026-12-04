@@ -1,0 +1,478 @@
+{
+ "about": "Responses recorded on a Snowflake Enterprise account on 2026-12-04 by a role holding every APPLY privilege on the account (reader) and by a role holding only SELECT (select_only). Schema and role names are renamed, nulls the recorder printed as None are null, and failed statements keep only their error code.",
+ "references": {
+  "P": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": [
+    [
+     "PROJECTION_POLICY",
+     "EMAIL",
+     "PP_FAIL",
+     null,
+     null
+    ],
+    [
+     "PROJECTION_POLICY",
+     "PHONE",
+     "PP_NULL",
+     null,
+     null
+    ]
+   ]
+  },
+  "P2": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": [
+    [
+     "PROJECTION_POLICY",
+     "EMAIL",
+     "PP_FAIL",
+     "PT",
+     null
+    ]
+   ]
+  },
+  "AG": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": [
+    [
+     "AGGREGATION_POLICY",
+     null,
+     "AP",
+     null,
+     null
+    ]
+   ]
+  },
+  "J": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": [
+    [
+     "JOIN_POLICY",
+     null,
+     "JP",
+     null,
+     "[ \"ID\" ]"
+    ]
+   ]
+  },
+  "MT": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": [
+    [
+     "ROW_ACCESS_POLICY",
+     null,
+     "RAP_M1",
+     null,
+     "[ \"REGION\" ]"
+    ]
+   ]
+  },
+  "DT": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": [
+    [
+     "ROW_ACCESS_POLICY",
+     null,
+     "RAP_D1",
+     null,
+     "[ \"REGION\" ]"
+    ]
+   ]
+  },
+  "SV": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  },
+  "S": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": [
+    [
+     "MASKING_POLICY",
+     "EMAIL",
+     "MS",
+     null,
+     null
+    ],
+    [
+     "ROW_ACCESS_POLICY",
+     null,
+     "RAP_S",
+     null,
+     "[ \"REGION\" ]"
+    ]
+   ]
+  },
+  "CUST": {
+   "columns": [
+    "POLICY_NAME",
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "REF_ARG_COLUMN_NAMES",
+    "TAG_NAME",
+    "POLICY_STATUS"
+   ],
+   "rows": [
+    [
+     "MP_EMAIL",
+     "MASKING_POLICY",
+     "EMAIL",
+     null,
+     null,
+     "ACTIVE"
+    ],
+    [
+     "MP_PHONE_COND",
+     "MASKING_POLICY",
+     "PHONE",
+     "[ \"REGION\" ]",
+     null,
+     "ACTIVE"
+    ]
+   ]
+  },
+  "CUST2": {
+   "columns": [
+    "POLICY_NAME",
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "REF_ARG_COLUMN_NAMES",
+    "TAG_NAME",
+    "POLICY_STATUS"
+   ],
+   "rows": [
+    [
+     "MP_TAG_STR",
+     "MASKING_POLICY",
+     "CITY",
+     null,
+     "PII_TAG",
+     "ACTIVE"
+    ],
+    [
+     "MP_TAG_STR",
+     "MASKING_POLICY",
+     "EMAIL",
+     null,
+     "PII_TAG",
+     "ACTIVE"
+    ]
+   ]
+  },
+  "ORD": {
+   "columns": [
+    "POLICY_NAME",
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "REF_ARG_COLUMN_NAMES",
+    "TAG_NAME",
+    "POLICY_STATUS"
+   ],
+   "rows": [
+    [
+     "RAP_REGION",
+     "ROW_ACCESS_POLICY",
+     null,
+     "[ \"REGION\" ]",
+     null,
+     "ACTIVE"
+    ]
+   ]
+  },
+  "CUST2_AFTER_ADD_COLUMN": {
+   "columns": [
+    "POLICY_NAME",
+    "REF_COLUMN_NAME",
+    "TAG_NAME"
+   ],
+   "rows": [
+    [
+     "MP_TAG_STR",
+     "CITY",
+     "PII_TAG"
+    ],
+    [
+     "MP_TAG_STR",
+     "EMAIL",
+     "PII_TAG"
+    ],
+    [
+     "MP_TAG_STR",
+     "NOTE",
+     "PII_TAG"
+    ]
+   ]
+  }
+ },
+ "references_select_only": {
+  "P": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  },
+  "P2": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  },
+  "AG": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  },
+  "J": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  },
+  "MT": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  },
+  "DT": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  },
+  "SV": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  },
+  "S": {
+   "columns": [
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_NAME",
+    "TAG_NAME",
+    "REF_ARG_COLUMN_NAMES"
+   ],
+   "rows": []
+  }
+ },
+ "describe": {
+  "PP_FAIL": {
+   "columns": [
+    "name",
+    "signature",
+    "return_type",
+    "body"
+   ],
+   "rows": [
+    [
+     "PP_FAIL",
+     "()",
+     "PROJECTION_CONSTRAINT",
+     "case when is_role_in_session('ANALYST') then projection_constraint(allow=>true) else projection_constraint(allow=>false) end"
+    ]
+   ]
+  },
+  "AP": {
+   "columns": [
+    "name",
+    "signature",
+    "return_type",
+    "body"
+   ],
+   "rows": [
+    [
+     "AP",
+     "()",
+     "AGGREGATION_CONSTRAINT",
+     "case when is_role_in_session('ANALYST') then no_aggregation_constraint() else aggregation_constraint(min_group_size=>2) end"
+    ]
+   ]
+  },
+  "JP": {
+   "columns": [
+    "name",
+    "signature",
+    "return_type",
+    "body"
+   ],
+   "rows": [
+    [
+     "JP",
+     "()",
+     "JOIN_CONSTRAINT",
+     "case when is_role_in_session('ANALYST') then join_constraint(join_required=>false) else join_constraint(join_required=>true) end"
+    ]
+   ]
+  },
+  "RAP_M1": {
+   "columns": [
+    "name",
+    "signature",
+    "return_type",
+    "body"
+   ],
+   "rows": [
+    [
+     "RAP_M1",
+     "(R VARCHAR)",
+     "BOOLEAN",
+     "array_contains(r::variant, SUPERHEAVY_TEST.GOVERNED.MF1())"
+    ]
+   ]
+  },
+  "RAP_D1": {
+   "columns": [
+    "name",
+    "signature",
+    "return_type",
+    "body"
+   ],
+   "rows": [
+    [
+     "RAP_D1",
+     "(R VARCHAR)",
+     "BOOLEAN",
+     "is_database_role_in_session('REGION_DB_ROLE') or r = 'APAC'"
+    ]
+   ]
+  },
+  "RAP_REGION_AFTER_SET_BODY": {
+   "columns": [
+    "name",
+    "signature",
+    "return_type",
+    "body"
+   ],
+   "rows": [
+    [
+     "RAP_REGION",
+     "(R VARCHAR)",
+     "BOOLEAN",
+     "is_role_in_session('EXECUTIVE') or current_user() = 'NOBODY' or exists (select 1 from SUPERHEAVY_TEST.GOVERNED.REGION_MAP m where m.region = r and is_role_in_session(m.role_name))"
+    ]
+   ]
+  }
+ },
+ "describe_select_only": {
+  "PP_FAIL": {
+   "error": "002003"
+  },
+  "AP": {
+   "error": "002003"
+  },
+  "JP": {
+   "error": "002003"
+  },
+  "RAP_M1": {
+   "error": "002003"
+  },
+  "RAP_D1": {
+   "error": "002003"
+  }
+ },
+ "show_row_access_policies": {
+  "before": [
+   [
+    "2026-12-03 22:04:53.056000-08:00",
+    "RAP_REGION",
+    "SUPERHEAVY_TEST",
+    "GOVERNED",
+    "ROW_ACCESS_POLICY",
+    "SUPERHEAVY_PROBE_APPLY",
+    "",
+    "ROLE"
+   ]
+  ],
+  "after": [
+   [
+    "2026-12-03 22:04:53.056000-08:00",
+    "RAP_REGION",
+    "SUPERHEAVY_TEST",
+    "GOVERNED",
+    "ROW_ACCESS_POLICY",
+    "SUPERHEAVY_PROBE_APPLY",
+    "",
+    "ROLE"
+   ]
+  ]
+ }
+}

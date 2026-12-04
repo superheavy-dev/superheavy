@@ -6,6 +6,7 @@ mod copy;
 pub mod fake;
 mod metadata;
 mod oauth;
+mod policy;
 mod predicates;
 mod row_access;
 mod siblings;
@@ -20,6 +21,7 @@ pub use access_log::{
 };
 pub use constructs::unsupported_constructs;
 pub use oauth::sign_in_with_browser;
+pub use policy::PolicyPoller;
 pub use predicates::{BaseColumns, predicate_columns};
 pub use row_access::{MappingColumn, Rejection, RoleOnly, RoleOnlyBody, TableColumns, classify};
 pub use source::{CreatedOnSibling, SnowflakeSource, SourceError, created_on_siblings};
