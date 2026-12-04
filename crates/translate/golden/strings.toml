@@ -121,7 +121,7 @@ rows = [
 name = "upper-sharp-s"
 sql = "SELECT UPPER(w) AS u FROM words WHERE id = 5"
 expect = "recorded"
-mismatch = { involves = ["fn:UPPER(VARCHAR)"], reason = "DuckDB upper-cases ß to ẞ; Snowflake gives SS" }
+mismatch = { involves = ["fn:UPPER(VARCHAR)"], reason = "DuckDB upper-cases ß to ẞ; Snowflake gives SS", differs = 'rows [["STRAẞE"]] where Snowflake returns [["STRASSE"]]' }
 
 [case.snowflake]
 version = "10.43.102"

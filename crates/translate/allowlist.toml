@@ -271,10 +271,6 @@ construct = "op:*(FLOAT,NUMBER(*,0))"
 cases = ["float/float-overflow"]
 
 [[entry]]
-construct = "op:*(NUMBER(*,0),NUMBER(*,0))"
-cases = ["arithmetic-scale/integer-overflow"]
-
-[[entry]]
 construct = "op:*(NUMBER(*,8),NUMBER(*,8))"
 cases = ["arithmetic-scale/multiply-scale-capped-at-12"]
 

@@ -84,6 +84,7 @@ struct Case {
 struct Mismatch {
     involves: Vec<String>,
     reason: String,
+    differs: String,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +118,7 @@ struct Outcome {
     candidate: Option<Candidate>,
     documented: Option<String>,
     involves: Vec<String>,
+    returns_rows: bool,
 }
 
 fn golden_dir() -> PathBuf {
@@ -557,6 +559,7 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
             candidate: None,
             documented: case.documented.clone(),
             involves: Vec::new(),
+            returns_rows: false,
         });
     }
     let candidate = match translation.outcome {
@@ -569,6 +572,7 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
                 candidate: None,
                 documented: case.documented.clone(),
                 involves: Vec::new(),
+                returns_rows: false,
             });
         }
     };
@@ -611,6 +615,12 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
                 "{id}: declared a mismatch but now equals Snowflake"
             ));
         }
+        (Verdict::Mismatch(why), Some(m)) if *why != m.differs => {
+            return Err(format!(
+                "{id}: the declared mismatch was {:?}, now {why:?}\n  DuckDB: {sql}",
+                m.differs
+            ));
+        }
         _ => {}
     }
     let mut involves = Vec::new();
@@ -639,18 +649,22 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
         candidate: Some(candidate),
         documented: case.documented.clone(),
         involves,
+        returns_rows: case.snowflake.as_ref().is_some_and(|r| r.error.is_none()),
     })
 }
 
 /// The parts of the allowlist rule that recorded results can check: every entry cites
-/// recorded cases that equal Snowflake and use the construct, and no open mismatch involves
-/// it.
+/// recorded cases that equal Snowflake and use the construct, at least one of them returns
+/// rows rather than an error, and no open mismatch involves it.
 fn allowlist_violations(allowlist: &Allowlist, outcomes: &[Outcome]) -> Vec<String> {
     let by_id: BTreeMap<&str, &Outcome> = outcomes.iter().map(|o| (o.id.as_str(), o)).collect();
     let mut violations = Vec::new();
     for (construct, cases) in allowlist.entries() {
-        if cases.is_empty() {
-            violations.push(format!("{construct}: cites no case"));
+        if !cases
+            .iter()
+            .any(|c| by_id.get(c.as_str()).is_some_and(|o| o.returns_rows))
+        {
+            violations.push(format!("{construct}: cites no case that returns rows"));
         }
         for case in cases {
             match by_id.get(case.as_str()) {
@@ -894,4 +908,36 @@ rows = [['\N']]
         matches!(verdict, Verdict::Mismatch(_)),
         "all-NULL VARCHAR matched BOOLEAN: {verdict:?}"
     );
+}
+
+#[test]
+fn a_construct_proven_only_by_an_error_is_not_served() {
+    let (_, area) = load()
+        .into_iter()
+        .find(|(name, _)| name == "arithmetic-scale")
+        .unwrap();
+    let case = area
+        .case
+        .iter()
+        .find(|c| c.name == "integer-overflow")
+        .unwrap();
+    assert!(case.snowflake.as_ref().unwrap().error.is_some());
+    let translation = translate(&case.sql, &session(case), &catalog(&area));
+    assert!(Allowlist::shipped().admit(&translation).is_err());
+}
+
+#[test]
+fn a_declared_mismatch_does_not_waive_a_different_difference() {
+    let (_, mut area) = load()
+        .into_iter()
+        .find(|(name, _)| name == "strings")
+        .unwrap();
+    let i = area
+        .case
+        .iter()
+        .position(|c| c.name == "upper-sharp-s")
+        .unwrap();
+    assert!(evaluate("strings", &area, &area.case[i]).is_ok());
+    area.case[i].sql = area.case[i].sql.replace("id = 5", "id = 9999");
+    assert!(evaluate("strings", &area, &area.case[i]).is_err());
 }
