@@ -68,7 +68,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let path = self.path(table)?;
         let owned = path.map(Clone::clone);
         let checked = self.sibling_census(std::slice::from_ref(&owned)).await?;
-        let (_, observed) = self.observe_policies(std::slice::from_ref(table)).await?;
+        let (_, observed) = Box::pin(self.observe_policies(std::slice::from_ref(table))).await?;
         let Some(Some(before)) = observed.into_iter().next() else {
             return match self.view_kind(path).await? {
                 Some(kind) => Err(SourceError::NotATable {
@@ -149,7 +149,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let files = landed?;
         cleared?;
 
-        let (_, observed) = self.observe_policies(std::slice::from_ref(table)).await?;
+        let (_, observed) = Box::pin(self.observe_policies(std::slice::from_ref(table))).await?;
         let Some(Some(after)) = observed.into_iter().next() else {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         };

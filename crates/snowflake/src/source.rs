@@ -335,7 +335,7 @@ impl<S> SnowflakeSource<S> {
     where
         S: ObjectStore + Sync,
     {
-        let (_, observed) = self.observe_policies(std::slice::from_ref(table)).await?;
+        let (_, observed) = Box::pin(self.observe_policies(std::slice::from_ref(table))).await?;
         let after = observed.into_iter().next().flatten();
         let verdict = ineligible_verdict(
             table,
@@ -972,7 +972,7 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
                 paths.iter().map(|path| counts.losses(path)).collect(),
             )
         };
-        let (requested_at, observed) = self.observe_policies(tables).await?;
+        let (requested_at, observed) = Box::pin(self.observe_policies(tables)).await?;
         let (lost, outstanding): (Vec<Option<SourceInstant>>, Vec<bool>) = {
             let census = self.census.lock().expect("census lock");
             paths
