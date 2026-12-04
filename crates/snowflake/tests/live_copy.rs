@@ -575,6 +575,53 @@ async fn copies_a_table_without_time_travel_when_it_does_not_change() {
 }
 
 #[tokio::test]
+async fn every_staged_file_keeps_a_decimal_column_at_its_declared_scale() {
+    let Some(live) = live().await else { return };
+    live.run(
+        "CREATE OR REPLACE TABLE {s}.COPY_DECIMAL_SCALE (X NUMBER(38,20), S VARCHAR) AS \
+         SELECT IFF(SEQ4() = 0, 0.12345678901234567890, SEQ4() % 1000), \
+         RANDSTR(64, RANDOM(13)) FROM TABLE(GENERATOR(ROWCOUNT => 1500000))",
+    )
+    .await;
+    let staged = live
+        .staged("COPY_DECIMAL_SCALE", "staging/COPY_DECIMAL_SCALE")
+        .await;
+    assert!(staged.files.len() > 1, "{} files", staged.files.len());
+    for file in &staged.files {
+        let bytes = live.source_store().get(file).await.unwrap().bytes;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+        let x = reader
+            .schema()
+            .field_with_name("X")
+            .unwrap()
+            .data_type()
+            .clone();
+        assert_eq!(format!("{x:?}"), "Decimal128(38, 20)", "{file:?}");
+    }
+    let table = Table {
+        name: "COPY_DECIMAL_SCALE".into(),
+        columns: vec![
+            superheavy_testdata::Column {
+                name: "X".into(),
+                ty: ColumnType::Number {
+                    precision: 38,
+                    scale: 20,
+                },
+            },
+            superheavy_testdata::Column {
+                name: "S".into(),
+                ty: ColumnType::Varchar,
+            },
+        ],
+        rows: live.rows(&staged).await,
+    };
+    assert_eq!(
+        digest(&table),
+        live.oracle(&table, Some(staged.read_at.0)).await
+    );
+}
+
+#[tokio::test]
 async fn an_empty_table_with_nanosecond_columns_copies_to_no_files() {
     let Some(live) = live().await else { return };
     live.run("CREATE OR REPLACE TABLE {s}.COPY_EMPTY (TS TIMESTAMP_NTZ(9), T TIME(9))")

@@ -225,8 +225,8 @@ fn staged_expression(column: &MirrorColumn) -> String {
             format!("(DATE_PART(TZH, {of}) * 60 + DATE_PART(TZM, {of}))::NUMBER(38,0)")
         }
         MirrorType::Json => format!("TO_JSON({c})"),
+        MirrorType::Decimal { precision, scale } => format!("{c}::NUMBER({precision},{scale})"),
         MirrorType::Boolean
-        | MirrorType::Decimal { .. }
         | MirrorType::Double
         | MirrorType::String
         | MirrorType::Binary

@@ -1090,6 +1090,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_unloads_each_decimal_column_at_its_declared_precision_and_scale() {
+        let (source, requests) = source(one_table_account("A", false)).await;
+        let t = table("M2_ADAPTER", "A");
+        assert!(matches!(
+            source.full_copy(&t, &ObjectPath("staging".into())).await,
+            Ok(CopyOutcome::Staged(_))
+        ));
+        let requests = requests.lock().unwrap();
+        let copy = requests
+            .iter()
+            .find(|sql| sql.starts_with("COPY INTO"))
+            .unwrap();
+        assert!(
+            copy.contains(r#"SELECT "X"::NUMBER(38,0) AS "X" FROM"#),
+            "{copy}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_account_too_large_for_one_page_is_read_schema_by_schema() {
         let mut account_tables = with_dropped_on(recorded(include_str!(
             "../tests/recorded/show_tables_kinds.json"
