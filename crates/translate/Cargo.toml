@@ -1,0 +1,21 @@
+[package]
+name = "superheavy-translate"
+description = "Translates Snowflake SELECT statements to DuckDB SQL, construct by construct, and reports every column a statement reads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+sqlparser.workspace = true
+superheavy-core.workspace = true
+toml = "1.2.3"
+
+[dev-dependencies]
+duckdb = { version = "1.20001.0", features = ["bundled"] }
+
+[lints]
+workspace = true

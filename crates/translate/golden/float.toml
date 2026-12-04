@@ -1,0 +1,61 @@
+area = "FLOAT"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/data-types-numeric",
+    "https://duckdb.org/docs/2.0/sql/data_types/numeric",
+]
+
+[[table]]
+name = "MEASURES"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "V", type = "FLOAT" },
+]
+rows = [
+    ["1", "0.1"], ["2", "-0.0"], ["3", "0.0"], ["4", "NaN"], ["5", "inf"], ["6", "-inf"],
+    ["7", "\\N"], ["8", "1.7976931348623157e308"], ["9", "5e-324"], ["10", "NaN"],
+]
+
+[[case]]
+name = "float-is-64-bit"
+sql = "SELECT 1.1::FLOAT AS a, CAST(0.1 AS REAL) AS b, 16777217::FLOAT4 AS c"
+expect = "pending"
+documented = "every FLOAT spelling is 64-bit, so 16777217 survives"
+
+[[case]]
+name = "float-sum"
+sql = "SELECT 0.1::FLOAT + 0.2::FLOAT AS s"
+expect = "pending"
+
+[[case]]
+name = "nan-equals-nan"
+sql = "SELECT COUNT(*) AS n FROM measures a JOIN measures b ON a.v = b.v WHERE a.id = 4"
+expect = "pending"
+documented = "NaN = NaN is TRUE in Snowflake"
+
+[[case]]
+name = "order-with-nan-and-infinity"
+sql = "SELECT id FROM measures ORDER BY v, id"
+ordered = true
+expect = "pending"
+documented = "NaN sorts above +inf; NULL last"
+
+[[case]]
+name = "group-negative-zero"
+sql = "SELECT COUNT(*) AS n FROM measures WHERE v = 0"
+expect = "pending"
+documented = "-0.0 = 0.0"
+
+[[case]]
+name = "group-by-float"
+sql = "SELECT v, COUNT(*) AS n FROM measures GROUP BY v"
+expect = "pending"
+
+[[case]]
+name = "float-overflow"
+sql = "SELECT v * 10 AS big FROM measures WHERE id = 8"
+expect = "pending"
+
+[[case]]
+name = "float-compared-with-number"
+sql = "SELECT id FROM measures WHERE v > 0.05"
+expect = "pending"

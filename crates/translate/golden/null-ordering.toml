@@ -1,0 +1,66 @@
+area = "NULL ordering"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/constructs/order-by",
+    "https://duckdb.org/docs/2.0/sql/query_syntax/orderby",
+]
+
+[[table]]
+name = "SCORES"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "SCORE", type = "NUMBER(10,2)" },
+]
+rows = [["1", "2.50"], ["2", "\\N"], ["3", "-1.00"], ["4", "\\N"], ["5", "7.25"]]
+
+[[case]]
+name = "asc-default"
+sql = "SELECT id, score FROM scores ORDER BY score, id"
+ordered = true
+expect = "pending"
+documented = "NULLs last: 3, 1, 5, 2, 4"
+
+[[case]]
+name = "desc-default"
+sql = "SELECT id, score FROM scores ORDER BY score DESC, id"
+ordered = true
+expect = "pending"
+documented = "NULLs first: 2, 4, 5, 1, 3"
+
+[[case]]
+name = "asc-nulls-first"
+sql = "SELECT id FROM scores ORDER BY score ASC NULLS FIRST, id"
+ordered = true
+expect = "pending"
+
+[[case]]
+name = "desc-nulls-last"
+sql = "SELECT id FROM scores ORDER BY score DESC NULLS LAST, id"
+ordered = true
+expect = "pending"
+
+[[case]]
+name = "session-nulls-first-asc"
+sql = "SELECT id FROM scores ORDER BY score, id"
+session = { DEFAULT_NULL_ORDERING = "FIRST" }
+ordered = true
+expect = "pending"
+documented = "NULLs first ascending"
+
+[[case]]
+name = "session-nulls-first-desc"
+sql = "SELECT id FROM scores ORDER BY score DESC, id"
+session = { DEFAULT_NULL_ORDERING = "FIRST" }
+ordered = true
+expect = "pending"
+documented = "NULLs last descending"
+
+[[case]]
+name = "window-rank-desc"
+sql = "SELECT id, RANK() OVER (ORDER BY score DESC) AS r FROM scores"
+expect = "pending"
+documented = "NULL scores rank first"
+
+[[case]]
+name = "min-max-ignore-nulls"
+sql = "SELECT MIN(score) AS lo, MAX(score) AS hi FROM scores"
+expect = "pending"

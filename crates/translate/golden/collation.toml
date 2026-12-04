@@ -1,0 +1,62 @@
+area = "Collation"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/collation",
+    "https://duckdb.org/docs/2.0/sql/expressions/collations",
+]
+
+[[table]]
+name = "PEOPLE"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "NAME", type = "VARCHAR", collation = "en-ci" },
+    { name = "CODE", type = "VARCHAR" },
+]
+rows = [["1", "alice", "A"], ["2", "ALICE", "a"], ["3", "Bob", "b"]]
+
+[[case]]
+name = "collated-column-equality"
+sql = "SELECT id FROM people WHERE name = 'alice'"
+expect = "live"
+
+[[case]]
+name = "collated-column-join"
+sql = "SELECT COUNT(*) AS n FROM people a JOIN people b ON a.name = b.name"
+expect = "live"
+
+[[case]]
+name = "collated-column-group-by"
+sql = "SELECT COUNT(DISTINCT name) AS n FROM people"
+expect = "live"
+
+[[case]]
+name = "collated-column-order-by"
+sql = "SELECT id FROM people ORDER BY name, id"
+expect = "live"
+
+[[case]]
+name = "collated-column-min"
+sql = "SELECT MIN(name) AS m FROM people"
+expect = "live"
+
+[[case]]
+name = "collate-expression"
+sql = "SELECT id FROM people WHERE code COLLATE 'en-ci' = 'a'"
+expect = "live"
+
+[[case]]
+name = "collate-function"
+sql = "SELECT COLLATE(code, 'en-ci') AS c FROM people"
+expect = "live"
+
+[[case]]
+name = "binary-varchar-comparison"
+sql = "SELECT id FROM people WHERE code = 'a'"
+expect = "pending"
+documented = "id 2 only: default comparison is case-sensitive"
+
+[[case]]
+name = "binary-varchar-order"
+sql = "SELECT code FROM people ORDER BY code"
+ordered = true
+expect = "pending"
+documented = "code-point order: A, a, b"

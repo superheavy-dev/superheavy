@@ -3758,6 +3758,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "superheavy-translate"
+version = "0.0.0"
+dependencies = [
+ "duckdb",
+ "serde",
+ "sqlparser",
+ "superheavy-core",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"

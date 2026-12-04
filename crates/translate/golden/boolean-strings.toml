@@ -1,0 +1,36 @@
+area = "String to boolean"
+sources = ["https://docs.snowflake.com/en/sql-reference/data-types-logical"]
+
+[[case]]
+name = "true-spellings"
+sql = "SELECT 'true'::BOOLEAN AS a, 'T'::BOOLEAN AS b, 'yes'::BOOLEAN AS c, 'Y'::BOOLEAN AS d, 'on'::BOOLEAN AS e, '1'::BOOLEAN AS f"
+expect = "pending"
+documented = "all TRUE"
+
+[[case]]
+name = "false-spellings"
+sql = "SELECT 'false'::BOOLEAN AS a, 'F'::BOOLEAN AS b, 'no'::BOOLEAN AS c, 'N'::BOOLEAN AS d, 'OFF'::BOOLEAN AS e, '0'::BOOLEAN AS f"
+expect = "pending"
+documented = "all FALSE"
+
+[[case]]
+name = "unrecognized"
+sql = "SELECT 'maybe'::BOOLEAN AS a"
+expect = "pending"
+documented = "error"
+
+[[case]]
+name = "surrounding-spaces"
+sql = "SELECT ' true '::BOOLEAN AS a"
+expect = "pending"
+
+[[case]]
+name = "try-cast"
+sql = "SELECT TRY_CAST('maybe' AS BOOLEAN) AS a, TRY_CAST('yes' AS BOOLEAN) AS b"
+expect = "pending"
+documented = "NULL, TRUE"
+
+[[case]]
+name = "number-to-boolean"
+sql = "SELECT 0::BOOLEAN AS a, 2::BOOLEAN AS b, 0.5::BOOLEAN AS c"
+expect = "pending"

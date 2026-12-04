@@ -1,0 +1,33 @@
+area = "ROUND"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/functions/round",
+    "https://duckdb.org/docs/2.0/sql/functions/numeric",
+]
+
+[[case]]
+name = "half-away-from-zero"
+sql = "SELECT ROUND(2.5) AS a, ROUND(-2.5) AS b, ROUND(0.5) AS c"
+expect = "pending"
+documented = "3, -3, 1"
+
+[[case]]
+name = "half-to-even"
+sql = "SELECT ROUND(2.5, 0, 'HALF_TO_EVEN') AS a, ROUND(3.5, 0, 'HALF_TO_EVEN') AS b, ROUND(-2.5, 0, 'HALF_TO_EVEN') AS c"
+expect = "pending"
+documented = "2, 4, -2"
+
+[[case]]
+name = "scale-argument"
+sql = "SELECT ROUND(1.255, 2) AS a, ROUND(123.45, -1) AS b, ROUND(123.45, 5) AS c"
+expect = "pending"
+documented = "1.26, 120, 123.45"
+
+[[case]]
+name = "float-argument"
+sql = "SELECT ROUND(2.5::FLOAT) AS a, ROUND(0.125::FLOAT, 2) AS b"
+expect = "pending"
+
+[[case]]
+name = "floor-and-ceil"
+sql = "SELECT FLOOR(-2.5) AS a, CEIL(-2.5) AS b, FLOOR(2.5::FLOAT) AS c"
+expect = "pending"
