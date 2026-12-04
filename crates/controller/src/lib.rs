@@ -11,7 +11,10 @@
 //! until a poll timeout after its first publish, then gives up on those polls the same way.
 //!
 //! Besides the catalog, the controller writes these objects:
-//! - `_superheavy/staging/<key>/<uuid>/`: a copy's staged files, deleted once the copy ends;
+//! - `_superheavy/staging/<key>/<attempt>/`: a copy attempt's staged files, deleted once the
+//!   copy ends. A committed snapshot never refers to them, so at the start of each copy round
+//!   the controller holding the epoch deletes every staging directory that is not the table's
+//!   latest attempt, such as those of a controller that stopped mid-copy;
 //! - `_superheavy/copies/<key>/<instant>-<attempt>.json`: one [`CopyRecord`] per copy attempt;
 //! - `_superheavy/pending-copies/<key>/<instant>-<attempt>.json`: the record of a copy whose
 //!   state commit is in flight. If the controller stopped before it learned the outcome, the
@@ -628,6 +631,7 @@ where
             return Ok(());
         }
         self.settle_pending_copies().await?;
+        self.remove_abandoned_staging().await?;
         let mut failed = None;
         for table in self.approved.keys() {
             let polled = self
@@ -856,11 +860,7 @@ where
             Err(e) => return Err(e.into()),
         };
 
-        let staging = ObjectPath(format!(
-            "_superheavy/staging/{}/{}/",
-            table.key(),
-            uuid::Uuid::new_v4()
-        ));
+        let staging = ObjectPath(format!("{STAGING}{}/{id}/", table.key()));
         let attempt = Attempt {
             id,
             polled: polled.clone(),
@@ -1172,6 +1172,33 @@ where
         Ok(())
     }
 
+    async fn remove_abandoned_staging(&self) -> Result<(), ControllerError> {
+        let mut latest: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+        for path in self.store.list(&ObjectPath(STAGING.into())).await? {
+            let mut parts = path.0[STAGING.len()..].splitn(3, '/');
+            let (Some(key), Some(attempt)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let current = match latest.get(key) {
+                Some(current) => current.clone(),
+                None => {
+                    let attempt_file = ObjectPath(format!("{ATTEMPTS}{key}.json"));
+                    let current = match self.store.get(&attempt_file).await {
+                        Ok(object) => Some(object.bytes),
+                        Err(StoreError::NotFound(_)) => None,
+                        Err(e) => return Err(e.into()),
+                    };
+                    latest.insert(key.to_owned(), current.clone());
+                    current
+                }
+            };
+            if current.as_deref() != Some(attempt.as_bytes()) {
+                self.delete(&path).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn record_guard(
         &self,
         table: &TableRef,
@@ -1318,7 +1345,7 @@ fn guard_event(
 }
 
 fn attempt_path(table: &TableRef) -> ObjectPath {
-    ObjectPath(format!("_superheavy/attempts/{}.json", table.key()))
+    ObjectPath(format!("{ATTEMPTS}{}.json", table.key()))
 }
 
 fn verdict_path(table: &TableRef) -> ObjectPath {
@@ -1327,6 +1354,8 @@ fn verdict_path(table: &TableRef) -> ObjectPath {
 
 const COPIES: &str = "_superheavy/copies/";
 const PENDING_COPIES: &str = "_superheavy/pending-copies/";
+const STAGING: &str = "_superheavy/staging/";
+const ATTEMPTS: &str = "_superheavy/attempts/";
 
 fn record_path(prefix: &str, table: &TableRef, instant: i64, attempt: &str) -> ObjectPath {
     ObjectPath(format!("{prefix}{}/{instant}-{attempt}.json", table.key()))

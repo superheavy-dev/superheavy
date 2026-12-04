@@ -617,7 +617,7 @@ mod tests {
 
     use arrow_array::{ArrayRef, Decimal128Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
-    use superheavy_core::{Ident, ObjectStore, PutMode, SourceId};
+    use superheavy_core::{Ident, ObjectStore, PutMode, SourceId, StoreError};
     use superheavy_snowflake::{Rows, Stage, StageKind};
 
     use super::*;
@@ -818,7 +818,11 @@ mod tests {
         fail_copy: Arc<AtomicBool>,
         /// Tables in D.S besides T, each like T.
         others: &'static [&'static str],
+        /// Writes an unloaded file to its store key, instead of the directory store.
+        unload_to: Option<Unload>,
     }
+
+    type Unload = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
     impl Knobs {
         fn new() -> Self {
@@ -828,6 +832,7 @@ mod tests {
                 renamed: Arc::default(),
                 fail_copy: Arc::default(),
                 others: &[],
+                unload_to: None,
             }
         }
     }
@@ -930,14 +935,18 @@ mod tests {
                 if knobs.fail_copy.load(Ordering::SeqCst) {
                     return Err("000604".into());
                 }
-                let dir = store.join("objects").join(target);
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join(".unloading"), file).unwrap();
-                std::fs::rename(
-                    dir.join(".unloading"),
-                    dir.join("data_0_0_0.snappy.parquet"),
-                )
-                .unwrap();
+                if let Some(unload_to) = &knobs.unload_to {
+                    unload_to(&format!("{target}/data_0_0_0.snappy.parquet"), file);
+                } else {
+                    let dir = store.join("objects").join(target);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(".unloading"), file).unwrap();
+                    std::fs::rename(
+                        dir.join(".unloading"),
+                        dir.join("data_0_0_0.snappy.parquet"),
+                    )
+                    .unwrap();
+                }
                 let size = file.len().to_string();
                 rows(
                     &["FILE_NAME", "FILE_SIZE", "ROW_COUNT"],
@@ -2019,6 +2028,199 @@ mod tests {
             assert_eq!(polled["confirmed_now"], false, "{poll}");
             assert!(polled["confirmed_at"].as_i64() <= Some(newest), "{poll}");
         }
+    }
+
+    /// The S3 store of a daemon whose copies stop, once their files are unloaded, until
+    /// `released` holds.
+    #[derive(Clone)]
+    struct HeldAfterUnload {
+        store: S3Store,
+        unloaded: Arc<Notify>,
+        released: watch::Receiver<bool>,
+    }
+
+    impl ObjectStore for HeldAfterUnload {
+        async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+            self.store.get(path).await
+        }
+
+        async fn put(
+            &self,
+            path: &ObjectPath,
+            bytes: Vec<u8>,
+            mode: PutMode,
+        ) -> Result<superheavy_core::ETag, StoreError> {
+            self.store.put(path, bytes, mode).await
+        }
+
+        async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+            if prefix.0.starts_with("_superheavy/staging/") && prefix.0 != "_superheavy/staging/" {
+                self.unloaded.notify_one();
+                let _ = self.released.clone().wait_for(|r| *r).await;
+            }
+            self.store.list(prefix).await
+        }
+
+        async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+            self.store.delete(path).await
+        }
+    }
+
+    impl MirrorStore for HeldAfterUnload {
+        fn url(&self) -> String {
+            self.store.url()
+        }
+    }
+
+    async fn s3_daemon<S: MirrorStore>(
+        root: &Path,
+        store: S,
+        client: superheavy_snowflake::Client,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), Box<dyn Error>> {
+        run(
+            root,
+            approved_table(),
+            store,
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(2),
+            },
+            stop,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_second_daemon_on_the_same_s3_prefix_takes_over_mid_copy() {
+        takeover_mid_copy(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_dies_mid_copy_leaves_no_staged_files_once_another_takes_over() {
+        takeover_mid_copy(true).await;
+    }
+
+    /// Runs a second daemon on the S3 prefix of a first one whose copy has unloaded its files,
+    /// until the second commits and confirms a copy. The first then finishes its copy, or
+    /// dies mid-copy when FIRST_DIES holds.
+    async fn takeover_mid_copy(first_dies: bool) {
+        use futures_util::FutureExt as _;
+        use object_store::ObjectStoreExt as _;
+
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store = S3Store::with_client(bucket.clone(), "bucket", "mirror/dev").unwrap();
+        let unloaded = Arc::new(Notify::new());
+        let (release, released) = watch::channel(false);
+        let held = HeldAfterUnload {
+            store: store.clone(),
+            unloaded: unloaded.clone(),
+            released,
+        };
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (first, second) = (first.path(), second.path());
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let unload_to = move |key: &str, file: &[u8]| {
+            bucket
+                .put(
+                    &object_store::path::Path::from(format!("mirror/dev/{key}")),
+                    file.to_vec().into(),
+                )
+                .now_or_never()
+                .expect("an in-memory write completes at once")
+                .unwrap();
+        };
+        let knobs = Knobs {
+            unload_to: Some(Arc::new(unload_to)),
+            ..Knobs::new()
+        };
+        let first_client = account_with(PathBuf::new(), unexpected.clone(), knobs.clone()).await;
+        let second_client = account_with(PathBuf::new(), unexpected.clone(), knobs).await;
+
+        let dies = Notify::new();
+        let (first_outcome, second_outcome) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(
+                async {
+                    tokio::select! {
+                        outcome = s3_daemon(first, held, first_client, std::future::pending()) => {
+                            Some(outcome)
+                        }
+                        () = dies.notified() => None,
+                    }
+                },
+                async {
+                    unloaded.notified().await;
+                    s3_daemon(second, store.clone(), second_client, async {
+                        wait_for(second, |log| confirmed_after_commit(log, 1)).await;
+                        if first_dies {
+                            dies.notify_one();
+                        } else {
+                            release.send_replace(true);
+                            wait_for(first, |log| !kind(log, "stopped").is_empty()).await;
+                        }
+                        let polls = kind(&events(second), "poll").len();
+                        wait_for(second, |log| kind(log, "poll").len() > polls + 3).await;
+                    })
+                    .await
+                },
+            )
+        })
+        .await
+        .expect("both daemons stop in time");
+
+        match first_outcome {
+            None => assert!(first_dies),
+            Some(outcome) => {
+                let error = outcome.unwrap_err().to_string();
+                assert!(error.contains("another poller"), "{error}");
+            }
+        }
+        second_outcome.unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+
+        let first_log = events(first);
+        assert!(kind(&first_log, "commit").is_empty(), "{first_log:?}");
+        assert!(
+            kind(&first_log, "copy")
+                .iter()
+                .all(|copy| copy["result"] != "committed"),
+            "{first_log:?}"
+        );
+        let second_log = events(second);
+        let committed = kind(&second_log, "commit").last().unwrap()["snapshot"]
+            .as_i64()
+            .unwrap();
+        let state = FileCatalog::new(store.clone())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(
+            state.copy.as_ref().map(|copy| copy.mirror.snapshot.0),
+            Some(committed)
+        );
+        assert!(state.copying.is_none());
+        let local = kind(&second_log, "local_copy");
+        assert!(
+            local
+                .iter()
+                .any(|l| l["snapshot"] == committed && l["error"].is_null()),
+            "{local:?}"
+        );
+        assert_eq!(
+            store
+                .list(&ObjectPath("_superheavy/staging/".into()))
+                .await
+                .unwrap(),
+            Vec::new()
+        );
     }
 
     #[tokio::test]

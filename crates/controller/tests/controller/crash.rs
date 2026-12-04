@@ -134,6 +134,33 @@ async fn a_crash_at_any_write_leaves_a_readable_snapshot_and_a_restart_converges
 }
 
 #[tokio::test]
+async fn a_restart_removes_the_files_staged_by_a_copy_that_crashed() {
+    let baseline = scenario();
+    let mut ctl = baseline.controller(&baseline.store).await;
+    run_to_end(&baseline, &mut ctl).await;
+    let writes = baseline.store.writes().len() as u64;
+    let mut left_behind = 0;
+    for n in 1..=writes {
+        let env = scenario();
+        let failing = env.store.failing(n, false, true);
+        let ctl = env.controller(&failing).await;
+        while !failing.failed() && env.sim.now() <= QUIET {
+            let _ = ctl.cycle().await;
+        }
+        if !env.objects("_superheavy/staging/").await.is_empty() {
+            left_behind += 1;
+        }
+        let mut restarted = env.controller(&env.store.healthy()).await;
+        run_to_end(&env, &mut restarted).await;
+        let staged = env.objects("_superheavy/staging/").await;
+        assert!(staged.is_empty(), "killed at write {n}: {staged:?}");
+        restarted.cycle().await.unwrap();
+        assert!(env.objects("_superheavy/staging/").await.is_empty());
+    }
+    assert!(left_behind > 0, "no crash left staged files behind");
+}
+
+#[tokio::test]
 async fn a_controller_rides_out_one_failed_write_at_any_point() {
     let baseline = scenario();
     let mut ctl = baseline.controller(&baseline.store).await;
