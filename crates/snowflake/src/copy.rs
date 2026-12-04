@@ -6,7 +6,7 @@ use superheavy_core::{
 };
 
 use crate::siblings::{self, Census, Standing};
-use crate::source::{SnowflakeSource, SourceError, quote, server_now};
+use crate::source::{SnowflakeSource, SourceError, case_stable, quote, server_now};
 use crate::stage::{Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
@@ -94,6 +94,11 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             Err(reasons) => return self.verdict(table, &before, reasons).await,
         };
         let time_travel = before.facts.table.retention_days > 0;
+        let stage = [&self.stage.database, &self.stage.schema, &self.stage.name];
+        let check_case = !case_stable(named(&columns).chain(stage));
+        if check_case {
+            self.require_case_sensitive_identifiers().await?;
+        }
         let read_at = server_now(&self.client).await?;
         let mut from = path.map(quote).join(".");
         if time_travel {
@@ -125,6 +130,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             Err(_) => Ok(Vec::new()),
         };
         let cleared = self.stage.clear(&self.client, &prefix).await;
+        if check_case {
+            self.require_case_sensitive_identifiers().await?;
+        }
         let unloaded = unloaded?;
         let rows = unloaded.iter().map(|f| f.rows).sum();
         let bytes = unloaded.iter().map(|f| f.size).sum();
@@ -256,6 +264,16 @@ fn precision_reasons(
         }
     }
     Ok(reasons)
+}
+
+fn named(columns: &[MirrorColumn]) -> impl Iterator<Item = &Ident> {
+    columns.iter().flat_map(|c| {
+        let of = match &c.mirror_type {
+            MirrorType::OffsetMinutes { of } => Some(of),
+            _ => None,
+        };
+        std::iter::once(&c.name).chain(of)
+    })
 }
 
 fn staged_expression(column: &MirrorColumn) -> String {
