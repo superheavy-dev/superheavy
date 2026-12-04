@@ -75,7 +75,7 @@ jobs:
       - name: Build on macOS
         if: runner.os == 'macOS'
         env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'x86_64-apple-darwin' && '10.12' || '11.0' }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add "$TARGET"
@@ -89,7 +89,7 @@ jobs:
             "rust:$toolchain-alpine" \
             sh -euc 'apk add --no-cache build-base cmake perl linux-headers && cargo build --release --locked -p superheavy --target "$TARGET"'
           sudo chown -R "$(id -u):$(id -g)" target
-          file "target/$TARGET/release/superheavy" | tee /dev/stderr | grep -q 'statically linked'
+          file "target/$TARGET/release/superheavy" | tee /dev/stderr | grep -qE 'statically linked|static-pie linked'
       - name: Package
         run: |
           mkdir -p stage dist
