@@ -14,6 +14,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+## Estimate your savings
+
+`superheavy-estimate` reads your account's usage logs with a read-only role and prints what
+Superheavy would save a month, as a conservative range, with every figure's formula in a CSV file.
+See [docs/estimate.md](docs/estimate.md) for the setup SQL, how the numbers are built and a worked
+example.
+
 ## Run a front door
 
 The front door speaks the Snowflake driver protocol on its own address and forwards every request

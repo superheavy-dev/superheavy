@@ -17,6 +17,8 @@ pub enum Error {
     Key(String),
     #[error("account identifier {0:?} is not of the form <org>-<account>")]
     Account(String),
+    #[error("host {0:?} is not a host name under snowflakecomputing.com")]
+    Host(String),
     #[error("signing the login token: {0}")]
     Token(#[from] jsonwebtoken::errors::Error),
     #[error("HTTP: {0}")]
@@ -80,6 +82,16 @@ impl KeyPair {
     }
 }
 
+/// How the client proves who it is to the SQL API.
+pub enum Credential {
+    /// Signs a short-lived JWT with the user's registered key.
+    KeyPair(KeyPair),
+    /// An OAuth access token, such as one from a browser sign-in.
+    OAuth(String),
+    /// A programmatic access token the user created.
+    ProgrammaticAccessToken(String),
+}
+
 pub struct Connection {
     /// The account identifier in organization-account form, such as `myorg-myaccount`.
     pub account: String,
@@ -102,7 +114,7 @@ pub struct Client {
     http: reqwest::Client,
     base_url: String,
     connection: Connection,
-    key: KeyPair,
+    credential: Credential,
     query_tag: String,
 }
 
@@ -154,13 +166,18 @@ struct RowType {
 
 impl Client {
     pub fn new(connection: Connection, key: KeyPair) -> Result<Self, Error> {
+        Self::with_credential(connection, Credential::KeyPair(key))
+    }
+
+    pub fn with_credential(connection: Connection, credential: Credential) -> Result<Self, Error> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .user_agent(concat!("superheavy/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             base_url: account_url(&connection.account)?,
             connection,
-            key,
+            credential,
             query_tag: "superheavy".to_string(),
         })
     }
@@ -170,6 +187,13 @@ impl Client {
     pub fn with_query_tag(mut self, tag: impl Into<String>) -> Self {
         self.query_tag = tag.into();
         self
+    }
+
+    /// Sends every request to HOST instead of the account's public host, for accounts reached
+    /// through a private endpoint such as `myorg-myaccount.privatelink.snowflakecomputing.com`.
+    pub fn with_host(mut self, host: &str) -> Result<Self, Error> {
+        self.base_url = account_host_url(&self.connection.account, Some(host))?;
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -316,9 +340,10 @@ impl Client {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<StatementResponse, Error> {
+        let (token, kind) = self.token()?;
         let response = request
-            .bearer_auth(self.token()?)
-            .header("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT")
+            .bearer_auth(token)
+            .header("X-Snowflake-Authorization-Token-Type", kind)
             .header("Accept", "application/json")
             .send()
             .await?;
@@ -344,7 +369,14 @@ impl Client {
         }
     }
 
-    fn token(&self) -> Result<String, Error> {
+    fn token(&self) -> Result<(String, &'static str), Error> {
+        let key = match &self.credential {
+            Credential::KeyPair(key) => key,
+            Credential::OAuth(token) => return Ok((token.clone(), "OAUTH")),
+            Credential::ProgrammaticAccessToken(token) => {
+                return Ok((token.clone(), "PROGRAMMATIC_ACCESS_TOKEN"));
+            }
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -352,20 +384,43 @@ impl Client {
         let account = self.connection.account.to_ascii_uppercase();
         let user = self.connection.user.to_ascii_uppercase();
         let claims = json!({
-            "iss": format!("{account}.{user}.{}", self.key.public_key_fingerprint),
+            "iss": format!("{account}.{user}.{}", key.public_key_fingerprint),
             "sub": format!("{account}.{user}"),
             "iat": now,
             "exp": now + TOKEN_LIFETIME_SECS,
         });
-        Ok(jsonwebtoken::encode(
-            &Header::new(Algorithm::RS256),
-            &claims,
-            &self.key.encoding_key,
-        )?)
+        Ok((
+            jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &key.encoding_key)?,
+            "KEYPAIR_JWT",
+        ))
     }
 }
 
-fn account_url(account: &str) -> Result<String, Error> {
+/// The base URL for ACCOUNT, or for HOST when one is given. HOST must be a host name under
+/// snowflakecomputing.com.
+pub(crate) fn account_host_url(account: &str, host: Option<&str>) -> Result<String, Error> {
+    let Some(host) = host else {
+        return account_url(account);
+    };
+    let host = host.to_ascii_lowercase();
+    let valid = host
+        .strip_suffix(".snowflakecomputing.com")
+        .is_some_and(|name| {
+            !name.is_empty()
+                && !name.starts_with('.')
+                && !name.ends_with('.')
+                && !name.contains("..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        });
+    if !valid {
+        return Err(Error::Host(host));
+    }
+    Ok(format!("https://{host}"))
+}
+
+pub(crate) fn account_url(account: &str) -> Result<String, Error> {
     let valid = !account.is_empty()
         && account
             .bytes()
@@ -418,6 +473,28 @@ mod tests {
             assert!(
                 matches!(account_url(bad), Err(Error::Account(_))),
                 "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_must_stay_under_snowflakecomputing_com() {
+        assert_eq!(
+            account_host_url("a-b", Some("A-B.privatelink.snowflakecomputing.com")).unwrap(),
+            "https://a-b.privatelink.snowflakecomputing.com"
+        );
+        for host in [
+            "evil.com",
+            "a.snowflakecomputing.com.evil.com",
+            ".snowflakecomputing.com",
+            "a..snowflakecomputing.com",
+            "a/b.snowflakecomputing.com",
+            "a@b.snowflakecomputing.com",
+            "a:1.snowflakecomputing.com",
+        ] {
+            assert!(
+                matches!(account_host_url("a-b", Some(host)), Err(Error::Host(_))),
+                "{host}"
             );
         }
     }
