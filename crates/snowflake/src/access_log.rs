@@ -7,6 +7,7 @@ use crate::predicates::{BaseColumns, predicate_columns};
 use crate::{Client, Error};
 
 const SHOW_PAGE: usize = 10_000;
+const SCHEMA_DROPPED: &str = "002043";
 const TIMESTAMP: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS.FF3TZH:TZM'"#;
 
 /// The period the access logs were read over. It ends at the newest entry both the access
@@ -380,7 +381,10 @@ async fn show_tables(show: &impl Show, database: &str, limit: usize) -> Result<R
         let schema = text(&schema.into_iter().next().flatten(), "schema name")?;
         all.extend(
             pages(
-                async |from| show.tables(database, Some(&schema), from, limit).await,
+                async |from| match show.tables(database, Some(&schema), from, limit).await {
+                    Err(Error::Statement { code, .. }) if code == SCHEMA_DROPPED => Ok(Vec::new()),
+                    listed => listed,
+                },
                 1,
                 limit,
             )
@@ -902,7 +906,7 @@ mod tests {
         assert_eq!(credits_per_hour("Huge"), None);
     }
 
-    struct Recorded(Vec<(String, String)>);
+    struct Recorded(Vec<(String, String)>, Vec<String>);
 
     impl Show for Recorded {
         async fn tables(
@@ -912,6 +916,13 @@ mod tests {
             from: Option<&str>,
             limit: usize,
         ) -> Result<Rows, Error> {
+            if schema.is_some_and(|schema| self.1.iter().any(|dropped| dropped == schema)) {
+                return Err(Error::Statement {
+                    code: "002043".into(),
+                    sql_state: "02000".into(),
+                    message: "Object does not exist, or operation cannot be performed.".into(),
+                });
+            }
             let mut rows: Vec<&(String, String)> = self
                 .0
                 .iter()
@@ -933,6 +944,7 @@ mod tests {
                 .0
                 .iter()
                 .map(|(s, _)| s)
+                .chain(&self.1)
                 .filter(|s| from.is_none_or(|from| s.as_str() > from))
                 .collect();
             Ok(schemas
@@ -944,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn every_recorded_table_is_listed_at_any_page_size() {
+    fn every_recorded_table_is_listed_at_any_page_size_even_when_a_schema_is_dropped_meanwhile() {
         let recorded: Vec<(String, String)> = include_str!("testdata/show_tables.tsv")
             .lines()
             .map(|line| {
@@ -953,7 +965,10 @@ mod tests {
             })
             .collect();
         assert_eq!(recorded.len(), 148);
-        let show = Recorded(recorded.clone());
+        let show = Recorded(
+            recorded.clone(),
+            vec!["AAA_DROPPED".into(), "ZZZ_DROPPED".into()],
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
