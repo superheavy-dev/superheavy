@@ -15,7 +15,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
         let path = self.path(table)?;
-        let (before_requested_at, observed) = self.observe(std::slice::from_ref(table)).await?;
+        let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
         let Some(Some(before)) = observed.into_iter().next() else {
             return match self.view_kind(path).await? {
                 Some(kind) => Err(SourceError::NotATable {
@@ -31,11 +31,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             Err(reasons) => return self.verdict(table, before_version, reasons).await,
         };
         let time_travel = before.facts.table.retention_days > 0;
-        let read_at = if time_travel {
-            self.server_now().await?
-        } else {
-            before_requested_at
-        };
+        let read_at = self.server_now().await?;
         let mut from = path.map(quote).join(".");
         if time_travel {
             from.push_str(&format!(

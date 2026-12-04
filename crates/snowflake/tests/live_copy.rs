@@ -575,6 +575,49 @@ async fn copies_a_table_without_time_travel_when_it_does_not_change() {
 }
 
 #[tokio::test]
+async fn a_copy_without_time_travel_reads_at_an_instant_after_the_last_commit_it_saw() {
+    let Some(live) = live().await else { return };
+    live.run("CREATE OR REPLACE TABLE {s}.COPY_NO_RETENTION_RACE (X INT) DATA_RETENTION_TIME_IN_DAYS = 0")
+        .await;
+    live.run("INSERT INTO {s}.COPY_NO_RETENTION_RACE VALUES (0)")
+        .await;
+    let table = live.table(&live.schema, "COPY_NO_RETENTION_RACE");
+    let token_sql = format!(
+        "SELECT SYSTEM$LAST_CHANGE_COMMIT_TIME('{}.{}.COPY_NO_RETENTION_RACE')",
+        live.database, live.schema
+    );
+    let staging = ObjectPath("staging/COPY_NO_RETENTION_RACE".into());
+    let mut checked = 0;
+    for delay in (0..8).map(|i| std::time::Duration::from_millis(i * 75)) {
+        let copy = async {
+            tokio::time::sleep(delay).await;
+            live.source.full_copy(&table, &staging).await
+        };
+        let write = live.run("UPDATE {s}.COPY_NO_RETENTION_RACE SET X = X + 1");
+        let (outcome, ()) = tokio::join!(copy, write);
+        let Ok(CopyOutcome::Staged(staged)) = outcome else {
+            continue;
+        };
+        if staged.before != staged.after {
+            continue;
+        }
+        let token: i64 = live.client.query(&token_sql, &[]).await.unwrap()[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            staged.read_at.0 >= token,
+            "read_at {} precedes the commit at {token} that the copy saw",
+            staged.read_at.0
+        );
+        checked += 1;
+    }
+    println!("{checked} of 8 racing copies staged with equal versions");
+    assert!(checked > 0);
+}
+
+#[tokio::test]
 async fn a_write_during_the_copy_changes_the_closing_version_but_not_the_copy() {
     let Some(live) = live().await else { return };
     live.run(
