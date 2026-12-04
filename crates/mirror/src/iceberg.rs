@@ -420,10 +420,18 @@ impl Table<'_> {
         )
     }
 
+    // DuckDB sorts +0 before -0, while Iceberg's identity order puts -0 first, so the advertised
+    // order ends before the first floating-point key.
     fn sort_fields(&self) -> Json {
         Json::Array(
             self.sort_by
                 .iter()
+                .take_while(|c| {
+                    self.columns
+                        .iter()
+                        .find(|column| column.name == **c)
+                        .is_some_and(|column| column.mirror_type != MirrorType::Double)
+                })
                 .map(|c| {
                     json!({
                         "transform": "identity",

@@ -519,3 +519,43 @@ async fn file_bounds_equal_the_generator_extremes() {
         assert_eq!(s.nulls, Some(u64::try_from(nulls).unwrap()), "{}", c.name.0);
     }
 }
+
+#[tokio::test]
+async fn the_advertised_sort_order_stops_before_the_first_floating_point_key() {
+    let table = eligible(&table("TYPE_MATRIX"));
+    for (sort_by, advertised) in [
+        (&["F", "ID"][..], &[][..]),
+        (&["D", "F", "ID"][..], &["D"][..]),
+        (&["D", "ID"][..], &["D", "ID"][..]),
+    ] {
+        let (dir, snapshot) = mirror(&table, sort_by, 1).await;
+        let root = dir.path().canonicalize().unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("store/objects").join(&snapshot.metadata.0)).unwrap(),
+        )
+        .unwrap();
+        let fields = metadata["schemas"][0]["fields"].as_array().unwrap();
+        let id = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap()["id"].clone();
+        let default = metadata["default-sort-order-id"].clone();
+        let order = metadata["sort-orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["order-id"] == default)
+            .unwrap();
+        let sources: Vec<serde_json::Value> = order["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["source-id"].clone())
+            .collect();
+        assert_eq!(
+            sources,
+            advertised.iter().map(|n| id(n)).collect::<Vec<_>>(),
+            "{sort_by:?}"
+        );
+        if advertised.is_empty() {
+            assert_eq!(default, 0, "{sort_by:?}");
+        }
+    }
+}
