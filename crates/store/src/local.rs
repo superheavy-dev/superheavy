@@ -83,7 +83,7 @@ impl DirectoryStore {
     pub fn open(root: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(root)?;
         Ok(Self {
-            root: root.canonicalize()?,
+            root: root.to_owned(),
         })
     }
 

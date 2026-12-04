@@ -410,6 +410,11 @@ fn history(metadata: &ObjectPath) -> ObjectPath {
     )
 }
 
+pub(crate) fn directory_store(root: &Path) -> std::io::Result<DirectoryStore> {
+    std::fs::create_dir_all(root)?;
+    DirectoryStore::open(&root.canonicalize()?.join("store"))
+}
+
 fn location(url: &str, history: &ObjectPath) -> IcebergLocation {
     IcebergLocation(format!("{url}{}", history.0))
 }
@@ -1058,7 +1063,7 @@ mod tests {
         let daemon = run(
             root,
             approved,
-            DirectoryStore::open(&root.join("store")).unwrap(),
+            directory_store(root).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, stage)
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
@@ -1225,7 +1230,7 @@ mod tests {
         run(
             root,
             approved_table(),
-            DirectoryStore::open(&root.join("store")).unwrap(),
+            directory_store(root).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
@@ -1311,7 +1316,7 @@ mod tests {
         let daemon = run(
             root,
             approved_table(),
-            DirectoryStore::open(&root.join("store")).unwrap(),
+            directory_store(root).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
@@ -1400,7 +1405,7 @@ mod tests {
         let daemon = run(
             root,
             approved,
-            DirectoryStore::open(&root.join("store")).unwrap(),
+            directory_store(root).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
@@ -1647,6 +1652,50 @@ mod tests {
         let copies = kind(&all, "copy");
         assert_eq!(copies[1]["result"], "committed", "{all:#?}");
         assert_eq!(kind(&all, "commit")[1]["sequence"], 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_store_keeps_the_committed_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("run");
+        first(&root).await;
+        let store = root.join("store");
+        let volume = dir.path().join("volume");
+        std::fs::rename(&store, &volume).unwrap();
+        std::os::unix::fs::symlink(&volume, &store).unwrap();
+
+        let client = account(store, Arc::new(Mutex::new(Vec::new()))).await;
+        let stop = wait_for(&root, |log| kind(log, "copy").len() == 2);
+        tokio::time::timeout(Duration::from_secs(20), drive(&root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind(&events(&root), "commit")[1]["sequence"], 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_behind_a_repointed_symlink_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let volume_a = dir.path().join("volume-a");
+        let volume_b = dir.path().join("volume-b");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&volume_a).unwrap();
+        std::os::unix::fs::symlink(&volume_a, root.join("store")).unwrap();
+        first(&root).await;
+        std::fs::rename(&volume_a, &volume_b).unwrap();
+        std::fs::remove_file(root.join("store")).unwrap();
+        std::os::unix::fs::symlink(&volume_b, root.join("store")).unwrap();
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let stop = wait_for(&root, |log| kind(log, "copy").len() == 2);
+        tokio::time::timeout(Duration::from_secs(20), drive(&root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(&root);
+        assert_eq!(kind(&all, "copy")[1]["result"], "committed", "{all:#?}");
     }
 
     #[tokio::test]
@@ -2278,7 +2327,7 @@ mod tests {
         let daemon = run(
             &root,
             approved,
-            DirectoryStore::open(&root.join("store")).unwrap(),
+            directory_store(&root).unwrap(),
             |store| SnowflakeSource::new(client(), source, store, stage),
             Timing {
                 poll_every: Duration::from_secs(5),
