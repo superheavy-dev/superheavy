@@ -34,10 +34,14 @@ records the owner's approval of selected tables; nothing is mirrored until it is
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
-logs needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database roles. Reading a
-table's policies needs APPLY MASKING POLICY, APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY,
-APPLY PROJECTION POLICY and APPLY JOIN POLICY on the account, held by the role or a role granted
-to it: Snowflake hides policies from a role without them, so without them every table is blocked.
+logs needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database roles.
+
+Policies are read as the same user in SNOWFLAKE_POLICY_ROLE, or in SNOWFLAKE_ROLE when it is not
+set. That role needs APPLY MASKING POLICY, APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY,
+APPLY PROJECTION POLICY and APPLY JOIN POLICY on the account, held directly or through a granted
+role: Snowflake hides policies from a role without them, so without them every table is blocked.
+It also needs USAGE on each database and schema and a privilege such as REFERENCES on each
+table it checks, or the read fails and the table is blocked. These privileges can also change policies, so keep them on a role used only for reading them.
 SNOWFLAKE_QUERY_TAG replaces the default query tag.";
 
 const DEFAULT_PLAN: &str = "superheavy-plan.json";
@@ -151,19 +155,36 @@ fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} is not set"))
 }
 
-fn connect() -> Result<Client, Box<dyn Error>> {
-    Ok(Client::new(
-        Connection {
-            account: env("SNOWFLAKE_ACCOUNT")?,
-            user: env("SNOWFLAKE_USER")?,
-            role: env("SNOWFLAKE_ROLE")?,
-            warehouse: env("SNOWFLAKE_WAREHOUSE")?,
-            database: env("SNOWFLAKE_DATABASE")?,
+/// The connection everything runs on, and the one policies are read on: the same user in
+/// SNOWFLAKE_POLICY_ROLE when it is set, else in the main role.
+fn connections(var: impl Fn(&str) -> Option<String>) -> Result<(Connection, Connection), String> {
+    let get = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
+    let connection = |role: String| -> Result<Connection, String> {
+        Ok(Connection {
+            account: get("SNOWFLAKE_ACCOUNT")?,
+            user: get("SNOWFLAKE_USER")?,
+            role,
+            warehouse: get("SNOWFLAKE_WAREHOUSE")?,
+            database: get("SNOWFLAKE_DATABASE")?,
             schema: None,
-        },
-        KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH")?.as_ref())?,
-    )?
-    .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(DEFAULT_QUERY_TAG.into())))
+        })
+    };
+    let role = get("SNOWFLAKE_ROLE")?;
+    let policy_role = var("SNOWFLAKE_POLICY_ROLE").unwrap_or_else(|| role.clone());
+    Ok((connection(role)?, connection(policy_role)?))
+}
+
+/// Clients for the main connection and the policy connection.
+fn connect() -> Result<(Client, Client), Box<dyn Error>> {
+    let (main, policy) = connections(|name| std::env::var(name).ok())?;
+    let client = |connection| -> Result<Client, Box<dyn Error>> {
+        Ok(Client::new(
+            connection,
+            KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH")?.as_ref())?,
+        )?
+        .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(DEFAULT_QUERY_TAG.into())))
+    };
+    Ok((client(main)?, client(policy)?))
 }
 
 /// Why the session's role cannot see every policy on a table, or None when it can.
@@ -216,7 +237,7 @@ async fn plan_tables(
 ) -> Result<(), Box<dyn Error>> {
     let _lock = Lock::take(path)?;
     let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
-    let client = connect()?;
+    let (client, policy_client) = connect()?;
     let source = connected_account(&client).await?;
 
     let previous = if path.exists() {
@@ -275,14 +296,14 @@ async fn plan_tables(
         resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
         poll_interval_seconds: POLL_INTERVAL_SECONDS,
     };
-    let blind_spot = policy_blind_spot(&client).await;
+    let blind_spot = policy_blind_spot(&policy_client).await;
     let selection = select_checked(
         &usage.families,
         facts,
         &lists,
         &model,
         f64::from(days),
-        async |table| policy_now(&client, &source, blind_spot.as_deref(), table).await,
+        async |table| policy_now(&policy_client, &source, blind_spot.as_deref(), table).await,
     )
     .await;
     let mut plan = plan::build(
@@ -348,11 +369,11 @@ async fn approve_tables(
     path: &Path,
     revision: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let client = connect()?;
+    let (client, policy_client) = connect()?;
     let account = connected_account(&client).await?;
-    let blind_spot = policy_blind_spot(&client).await;
+    let blind_spot = policy_blind_spot(&policy_client).await;
     approve(tables, path, revision, &account, async |table| {
-        policy_now(&client, &account, blind_spot.as_deref(), table).await
+        policy_now(&policy_client, &account, blind_spot.as_deref(), table).await
     })
     .await
 }
@@ -564,6 +585,37 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn policies_are_read_in_the_policy_role_when_one_is_set() {
+        let env = |policy_role: Option<&'static str>| {
+            let mut vars = std::collections::BTreeMap::from([
+                ("SNOWFLAKE_ACCOUNT", "org-acct"),
+                ("SNOWFLAKE_USER", "SVC"),
+                ("SNOWFLAKE_ROLE", "PLANNER"),
+                ("SNOWFLAKE_WAREHOUSE", "WH"),
+                ("SNOWFLAKE_DATABASE", "DB"),
+            ]);
+            if let Some(role) = policy_role {
+                vars.insert("SNOWFLAKE_POLICY_ROLE", role);
+            }
+            move |name: &str| vars.get(name).map(|v| v.to_string())
+        };
+        let (main, policy) = connections(env(Some("POLICY_READER"))).unwrap();
+        assert_eq!(
+            (main.role.as_str(), policy.role.as_str()),
+            ("PLANNER", "POLICY_READER")
+        );
+        assert_eq!(
+            (policy.user.as_str(), policy.warehouse.as_str()),
+            ("SVC", "WH")
+        );
+        let (main, policy) = connections(env(None)).unwrap();
+        assert_eq!(
+            (main.role.as_str(), policy.role.as_str()),
+            ("PLANNER", "PLANNER")
+        );
     }
 
     #[test]
