@@ -31,15 +31,6 @@ pub(crate) struct Timing {
     pub poll_timeout: Duration,
 }
 
-impl Default for Timing {
-    fn default() -> Self {
-        Self {
-            poll_every: Duration::from_secs(20),
-            poll_timeout: Duration::from_secs(120),
-        }
-    }
-}
-
 /// A store the daemon can keep its catalog and mirror in, and the URL readers find it at.
 pub(crate) trait MirrorStore: ObjectStore + Clone + Send + Sync + 'static {
     /// The URL each key is stored under, followed by the key.
@@ -1543,6 +1534,7 @@ mod tests {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
             },
+            Duration::from_secs(60),
             || Ok(stop),
         );
         tokio::time::timeout(Duration::from_secs(20), daemon)
@@ -2331,7 +2323,7 @@ mod tests {
             |store| SnowflakeSource::new(client(), source, store, stage),
             Timing {
                 poll_every: Duration::from_secs(5),
-                ..Timing::default()
+                poll_timeout: Duration::from_secs(120),
             },
             async {
                 let _ = stopped.await;
