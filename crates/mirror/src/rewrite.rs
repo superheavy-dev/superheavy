@@ -159,10 +159,21 @@ pub(crate) fn connect(
         .with("autoinstall_known_extensions", "false")?
         .with("preserve_insertion_order", "true")?
         .with("temp_directory", spill.to_string_lossy())?;
-    Ok(match database {
+    let connection = match database {
         Some(path) => Connection::open_with_flags(path, config)?,
         None => Connection::open_in_memory_with_flags(config)?,
-    })
+    };
+    // With ICU linked, DuckDB converts TIMESTAMP to TIMESTAMPTZ in the session zone, which defaults
+    // to the host's; without ICU the setting does not exist and the conversion is already UTC.
+    let zoned: bool = connection.query_row(
+        "SELECT count(*) > 0 FROM duckdb_settings() WHERE name = 'TimeZone'",
+        [],
+        |row| row.get(0),
+    )?;
+    if zoned {
+        connection.execute_batch("SET TimeZone = 'UTC'")?;
+    }
+    Ok(connection)
 }
 
 fn cast(column: &MirrorColumn, c: &str, staged: &str) -> String {

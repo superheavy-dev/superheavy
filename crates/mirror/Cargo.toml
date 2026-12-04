@@ -22,7 +22,7 @@ uuid = { workspace = true, features = ["v8"] }
 
 [dev-dependencies]
 bytes = "1"
-duckdb = { version = "1.20001.0", features = ["bundled", "parquet"] }
+duckdb = { version = "1.20001.0", features = ["bundled", "bundled-icu", "parquet"] }
 arrow-array.workspace = true
 arrow-schema = "60.2.0"
 arrow-select = "60.2.0"

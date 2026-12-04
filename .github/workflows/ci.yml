@@ -107,3 +107,5 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo nextest run --workspace --locked --profile ci --no-tests=pass
+        env:
+          TZ: America/Los_Angeles
