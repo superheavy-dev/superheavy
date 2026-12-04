@@ -2740,10 +2740,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_table_swapped_in_under_the_name_waits_for_its_own_policy_state() {
+        assert_policy_state_not_reused_after_swap(empty("B", "0.000000100")).await;
+    }
+
+    #[tokio::test]
+    async fn a_written_clone_swapped_in_under_the_name_keeps_the_table_live() {
+        assert_policy_state_not_reused_after_swap(Tab {
+            token: 1,
+            ..empty("B", "0.000000300")
+        })
+        .await;
+    }
+
+    async fn assert_policy_state_not_reused_after_swap(other: Tab) {
         use superheavy_core::policy::{PolicyStates, TablePolicies};
 
         let (source, requests) = world(
-            vec![empty("A", "0.000000300"), empty("B", "0.000000100")],
+            vec![empty("A", "0.000000300"), other],
             |show, tables| {
                 if show == 3 {
                     tables[0].name = "B";

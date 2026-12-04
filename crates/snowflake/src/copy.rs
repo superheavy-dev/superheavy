@@ -88,6 +88,15 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Err(SourceError::SharedVersion(table.clone()));
         }
         let opening_shared = siblings::shares_created_on(&checked, &owned);
+        let shared_policies = |table: &TableRef| SourceError::Policies {
+            table: table.clone(),
+            reason:
+                "another table shares its created_on, so a policy state cannot tell the two apart"
+                    .into(),
+        };
+        if opening_shared && before.policies.is_some() {
+            return Err(shared_policies(table));
+        }
         let before_version = before.data_version();
         let copied =
             match &before.policies {
@@ -163,6 +172,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         }
         let closing_shared = self.require_unshared(table, &after).await?;
+        if closing_shared && after.policies.is_some() {
+            return Err(shared_policies(table));
+        }
         if (opening_shared || closing_shared) && !unchanged {
             return Err(SourceError::SharedVersion(table.clone()));
         }
