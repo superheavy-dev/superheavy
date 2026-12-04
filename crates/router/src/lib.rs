@@ -357,7 +357,9 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     }
 
     /// Records that a write which may have changed `written` returned at the source's time
-    /// now. A table is then served only at an instant after it.
+    /// now. A table is then served only at an instant after it. A named table matches every
+    /// mirrored table with the same last name part in any letter case, whatever its database
+    /// and schema, so no spelling of the name escapes the fence.
     pub fn wrote(&self, written: &Written) {
         let at = self.clock.now().unwrap_or(SourceInstant(i64::MAX));
         let view = self.view();
@@ -372,12 +374,11 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 .tables
                 .values()
                 .filter(|e| {
+                    let table = e.table.path.last().map(|p| p.0.as_str());
                     names.iter().any(|name| {
-                        name.len() <= e.table.path.len()
-                            && e.table.path[e.table.path.len() - name.len()..]
-                                .iter()
-                                .zip(name)
-                                .all(|(part, name)| part.0 == *name)
+                        name.last()
+                            .zip(table)
+                            .is_some_and(|(name, table)| name.eq_ignore_ascii_case(table))
                     })
                 })
                 .map(|e| e.table.clone())
@@ -390,6 +391,20 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         drop(writes);
         self.results
             .invalidate(&tables.iter().map(TableRef::key).collect());
+        self.metadata.clear();
+        if matches!(written, Written::Any) {
+            self.privileges_changed();
+        }
+    }
+
+    /// Forgets every decision that depends on privileges or role context: describe-only
+    /// decisions, class keys, session parameters and metadata answers. Called after a GRANT,
+    /// REVOKE or role change passed through the front door, so its effect is not hidden by a
+    /// cached decision.
+    pub fn privileges_changed(&self) {
+        self.authorized.clear();
+        self.classes.clear();
+        self.parameters.clear();
         self.metadata.clear();
     }
 
@@ -799,14 +814,16 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         Ok(described)
     }
 
-    /// The identity a SHOW or DESCRIBE statement's answer is cached under: the user, roles,
-    /// current names, session parameters and the statement's exact text.
+    /// The identity a SHOW or DESCRIBE statement's answer is cached under: the session, user,
+    /// roles, warehouse, current names, session parameters and the statement's exact text.
     pub fn metadata_key(&self, sql: &str, cx: &Context<'_>) -> Option<MetadataKey> {
         let first = sql.split_whitespace().next()?.to_ascii_uppercase();
         if !matches!(first.as_str(), "SHOW" | "DESCRIBE" | "DESC") {
             return None;
         }
         Some(MetadataKey(Key::of(&(
+            cx.session,
+            cx.warehouse,
             cx.user,
             cx.role,
             cx.secondary_roles,

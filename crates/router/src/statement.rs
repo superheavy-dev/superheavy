@@ -83,7 +83,12 @@ pub fn written(sql: &str) -> Written {
         named.push(parts(name));
         ControlFlow::<()>::Continue(())
     });
-    if named.is_empty() || named.iter().any(Option::is_none) {
+    if named.is_empty()
+        || named.iter().any(|n| {
+            n.as_ref()
+                .is_none_or(|parts| parts.iter().all(String::is_empty))
+        })
+    {
         return Written::Any;
     }
     Written::Named(named.into_iter().flatten().collect())
@@ -153,5 +158,46 @@ mod tests {
         );
         assert_eq!(written("call refresh()"), Written::Any);
         assert_eq!(written("not sql at all"), Written::Any);
+    }
+
+    #[test]
+    fn every_spelling_of_a_write_to_orders_fences_orders() {
+        for sql in [
+            "insert into orders values (5, 'SOUTH', 1.00)",
+            "insert into SALES..ORDERS values (5, 'SOUTH', 1.00)",
+            "insert into sales.public.orders values (5, 'SOUTH', 1.00)",
+            "insert into \"orders\" values (5, 'SOUTH', 1.00)",
+            "insert into \"ORDERS\" values (5, 'SOUTH', 1.00)",
+            "insert into identifier('orders') values (5, 'SOUTH', 1.00)",
+            "insert overwrite into orders select * from orders",
+            "insert all into orders into regions select 1, 'x', 1",
+            "insert first when 1=1 then into orders select 1, 'x', 1",
+            "/* c */ insert into orders values (5, 'SOUTH', 1.00)",
+            "-- c\ninsert into orders values (5, 'SOUTH', 1.00)",
+            "update orders set amount = 0",
+            "update SALES..orders set amount = 0",
+            "delete from orders",
+            "delete from orders using regions where orders.region = regions.region",
+            "merge into orders o using regions r on o.region = r.region when matched then delete",
+            "truncate orders",
+            "truncate table orders",
+            "truncate table if exists orders",
+            "copy into orders from @s",
+            "with x as (select 1) insert into orders select * from x",
+            "insert into orders with x as (select 1 a, 'x' b, 1 c) select * from x",
+            "insert into orders values (5, 'SOUTH', 1.00);",
+            "insert into orders values (5, 'SOUTH', 1.00) ; -- tail",
+            "insert into \"SALES\".\"PUBLIC\".\"ORDERS\" values (1,'a',1)",
+            "insert into sales.\"PUBLIC\".orders values (1,'a',1)",
+            "insert into $tbl values (1,'a',1)",
+        ] {
+            let fenced = match written(sql) {
+                Written::Any => true,
+                Written::Named(names) => names
+                    .iter()
+                    .any(|n| n.last().is_some_and(|t| t.eq_ignore_ascii_case("ORDERS"))),
+            };
+            assert!(fenced, "{sql} => {:?}", written(sql));
+        }
     }
 }

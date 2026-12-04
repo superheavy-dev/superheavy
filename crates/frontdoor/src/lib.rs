@@ -247,6 +247,8 @@ enum Sent {
     },
     SqlApi {
         request_id: Option<String>,
+        /// The statement may change data, grants or policies.
+        writes: bool,
     },
     Poll {
         session: SessionId,
@@ -826,11 +828,15 @@ impl Shared {
                 let request = serde_json::from_slice::<protocol::SqlApiRequest>(json)
                     .map_err(|_| unreadable())?;
                 let sql_text = text(request.statement)?.ok_or_else(unreadable)?;
-                let kind = statement::classify(&sql_text).kind;
+                let statement = statement::classify(&sql_text);
+                let kind = statement.kind;
                 let event =
                     Event::sql_api_statement(client, request_id.as_deref(), &sql_text, &kind);
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
-                Sent::SqlApi { request_id }
+                Sent::SqlApi {
+                    request_id,
+                    writes: statement.multiple || !matches!(kind, Kind::Query | Kind::Metadata),
+                }
             }
             (Endpoint::RestApi, token) => {
                 let read_only = method == http::Method::GET;
@@ -964,6 +970,12 @@ impl Shared {
                     if let Some(written) = &written {
                         router.wrote(written);
                     }
+                    if matches!(
+                        kind,
+                        Kind::Grant | Kind::UseRole | Kind::UseSecondaryRoles(_)
+                    ) {
+                        router.privileges_changed();
+                    }
                     if let (Some(key), Some(json)) = (metadata, &json) {
                         router.remember_metadata(key, json);
                     }
@@ -999,7 +1011,12 @@ impl Shared {
                     return Err(AfterError::Unreadable);
                 }
             }
-            Sent::SqlApi { request_id } => {
+            Sent::SqlApi { request_id, writes } => {
+                if let Some(router) = &self.router
+                    && writes
+                {
+                    router.wrote(&Written::Any);
+                }
                 let (handle, code) = protocol::sql_api_response(json.as_ref());
                 let outcome = match (sql_api_outcome(status, json.is_some()), &handle) {
                     (Outcome::Running, None) => Outcome::Rejected,
@@ -1019,6 +1036,9 @@ impl Shared {
             Sent::SqlApiPoll { handle } => {
                 let outcome = sql_api_outcome(status, json.is_some());
                 if matches!(outcome, Outcome::Succeeded | Outcome::Failed) {
+                    if let Some(router) = &self.router {
+                        router.wrote(&Written::Any);
+                    }
                     let finished = self.sessions.sql_api_finished(&handle).await;
                     if !matches!(finished, Ok(false)) {
                         let (_, code) = protocol::sql_api_response(json.as_ref());
