@@ -16,9 +16,6 @@ fn column(name: &str, mirror_type: MirrorType) -> MirrorColumn {
     }
 }
 
-/// Measures the rewrite of TPC-H lineitem at the scale factor in
-/// `SUPERHEAVY_MIRROR_BENCH_SF`, staged as the source stages it: 16 MB Snappy files with
-/// integer keys as `DECIMAL(38,0)`. Skipped unless the variable is set.
 #[tokio::test(flavor = "multi_thread")]
 async fn lineitem_rewrite_throughput() {
     let Ok(sf) = std::env::var("SUPERHEAVY_MIRROR_BENCH_SF") else {

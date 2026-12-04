@@ -5,20 +5,15 @@ use crate::{
     StagedCopy, TableRef, Watermark,
 };
 
-/// Observations a copy in progress keeps before it gives up on knowing its version.
 const MAX_SEEN: usize = 256;
 
-/// Confirming reads at or after its in-flight mark that a poll record keeps per table.
 const MAX_PENDING: usize = 64;
 
-/// What the mirror holds for one source table and the source instants it is known to equal.
-///
 /// Every mutation increases `revision`, so a stored state never returns to bytes it held
 /// before and a conditional write against an old version of it always fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableState {
     pub table: TableRef,
-    /// When the mirror started tracking the table.
     pub tracked_since: SourceInstant,
     pub revision: u64,
     pub copy: Option<CommittedCopy>,
@@ -32,11 +27,9 @@ pub struct TableState {
     pub write_fence: Option<SourceInstant>,
 }
 
-/// A committed mirror snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedCopy {
     pub mirror: MirrorTable,
-    /// The snapshot's Iceberg metadata file.
     pub metadata: ObjectPath,
     pub columns: Vec<MirrorColumn>,
     pub rows: u64,
@@ -44,9 +37,7 @@ pub struct CommittedCopy {
     /// closing read, or `None` when any of them differed, so no later read can confirm the
     /// copy.
     pub source_version: Option<SourceVersion>,
-    /// The instant of the copy's opening read.
     pub opened_at: SourceInstant,
-    /// The instant the copy read.
     pub read_at: SourceInstant,
     /// A confirmation a replaced poll record held before a change was seen. The latest poll
     /// record supplies newer ones (see [`Reading::watermark`]).
@@ -80,13 +71,11 @@ pub struct CopyInProgress {
     pub lost_since: Option<SourceInstant>,
 }
 
-/// The latest complete poll of one source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PollRecord {
     pub source: SourceId,
     /// When the poll was sent. Only scheduling uses it; claims use each table's sighting.
     pub requested_at: SourceInstant,
-    /// This poll's read of each table.
     pub tables: BTreeMap<TableRef, Sighting>,
     /// The send instant of the oldest poll of the source that was neither applied nor given up
     /// on when this record was published, or the start of a poller that took over while an
@@ -94,9 +83,6 @@ pub struct PollRecord {
     /// earlier record's mark until those polls have timed out. No confirmation at or after it
     /// is claimed, because an unanswered poll may have read another version before it.
     pub in_flight_since: Option<SourceInstant>,
-    /// For each table in `tables`, the latest confirming read before `in_flight_since` and
-    /// the confirming reads at or after it, carried from earlier records, so a read that may not
-    /// confirm, or an older answer that arrives late, takes back nothing it does not contradict.
     pub(crate) confirmed: BTreeMap<TableRef, Vec<Sighting>>,
 }
 
@@ -149,7 +135,6 @@ impl PollRecord {
             .find(|t| self.in_flight_since.is_none_or(|c| *t < c))
     }
 
-    /// The latest instant before `before` at which this record confirms `copy`.
     fn confirmation(
         &self,
         copy: &CommittedCopy,
@@ -171,7 +156,6 @@ impl PollRecord {
     }
 }
 
-/// What a read changed in a table's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Observation {
     /// Nothing to store.
@@ -180,7 +164,6 @@ pub enum Observation {
     Changed,
 }
 
-/// Why a copy could not be committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CommitRefused {
     #[error("no copy was begun on this state")]
@@ -191,8 +174,7 @@ pub enum CommitRefused {
 
 /// A table's state together with its source's latest poll record, loaded record first. Every
 /// poll applied before that record was published is already in the state, so the pair can name
-/// instants; a state loaded before the record cannot be paired with it. Only a catalog creates
-/// one.
+/// instants; a state loaded before the record cannot be paired with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reading {
     pub(crate) latest: Option<PollRecord>,
@@ -287,8 +269,6 @@ impl TableState {
         self.changed(changed)
     }
 
-    /// Once a change has been seen or a copy is in progress, keeps in the state the latest
-    /// confirmation before it from the record about to be replaced.
     fn keep(&mut self, replaced: Option<&PollRecord>) -> bool {
         let until = self
             .changed_at
@@ -337,8 +317,6 @@ impl TableState {
         Observation::Changed
     }
 
-    /// Records a read that saw another version than the committed copy's. The record about to
-    /// be replaced keeps in the state its latest confirmation before the change.
     fn apply(&mut self, sighting: &Sighting, replaced: Option<&PollRecord>) -> bool {
         let Some(copy) = &mut self.copy else {
             return false;
@@ -450,7 +428,6 @@ impl TableState {
         self.revision += 1;
     }
 
-    /// Whether the table needs a new copy.
     pub fn needs_copy(&self) -> bool {
         self.copy.is_none() || self.changed_at.is_some() || self.fenced()
     }

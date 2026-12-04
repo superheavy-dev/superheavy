@@ -1,10 +1,3 @@
-//! Live change detection against Snowflake.
-//!
-//! Runs only when SNOWFLAKE_ACCOUNT is set, with SNOWFLAKE_USER, SNOWFLAKE_PRIVATE_KEY_PATH,
-//! SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA (a scratch schema the
-//! tests create and fill) and SNOWFLAKE_QUERY_TAG. SUPERHEAVY_POLL_BENCH also times polls of 1,
-//! 10 and 100 tables.
-
 use std::time::Instant;
 
 use superheavy_core::{
@@ -458,8 +451,6 @@ async fn tables_cloned_together_confirm_nothing_until_their_data_moves_apart() {
     }
 }
 
-/// A column added while a poll reads leaves the change token as it was, so a poll that read
-/// the columns before the ALTER and the token after it must not confirm the old version.
 #[tokio::test]
 async fn a_column_added_during_a_poll_never_confirms_the_old_version() {
     let Some(live) = live().await else { return };
@@ -518,9 +509,6 @@ async fn a_column_added_during_a_poll_never_confirms_the_old_version() {
     );
 }
 
-/// A copy of a one-column table is committed, then a poll of that table and tables in six other
-/// schemas races an ADD COLUMN. Through the core's reading, the one-column mirror is never equal
-/// to the source at an instant after the ALTER returned.
 #[tokio::test]
 async fn a_column_added_during_a_poll_of_many_schemas_is_never_equal_after_it() {
     use superheavy_core::{

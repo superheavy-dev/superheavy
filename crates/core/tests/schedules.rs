@@ -1,13 +1,3 @@
-//! Exhaustive schedules over small timelines. A source table is written and swapped; one or
-//! two pollers send, read, apply and publish polls; a copier begins, brackets, reads and commits
-//! a copy; readers pair poll records and table states. At every step, every instant a watermark
-//! names must hold the copy's content, unless the version reads nearest to it, or to the copy's
-//! data read, taken by any statement whether or not its answer ever arrived, both saw the copy's
-//! version: a round trip no statement saw. A poller holds back confirmations at or after the
-//! send of its oldest unanswered poll, and one that takes over publishes a fence holding back
-//! everything from its start or the earlier record's mark, whichever is earlier, and keeps that
-//! hold, since the earlier poller's polls may still be unanswered.
-
 use std::collections::BTreeMap;
 use std::future::Future;
 
@@ -17,8 +7,6 @@ use superheavy_core::{
     SourceId, SourceInstant, SourceVersion, StagedCopy, TableRef, TableState, Watermark,
 };
 
-/// A catalog that answers with one fixed record and one fixed state, so a reading can pair a
-/// record loaded earlier with the state stored now, as a record-first reader does.
 struct View(Option<Record>, TableState);
 
 impl Catalog for View {
@@ -129,9 +117,7 @@ struct Config {
     mode: Mode,
     polls: usize,
     source_events: usize,
-    /// Whether a source event may write to the table, besides swapping it with another.
     writes: bool,
-    /// Whether every poll is sent before anything else happens.
     sends_first: bool,
     copier: bool,
     split_load: bool,
@@ -740,7 +726,6 @@ const CONFIGS: [Config; 7] = [
     },
 ];
 
-/// Polls per poller in each family when SUPERHEAVY_FULL_SWEEP is unset.
 const CI_POLLS: [usize; 7] = [4, 2, 1, 3, 1, 1, 2];
 
 #[test]
@@ -806,10 +791,6 @@ fn claims(state: &TableState, record: &PollRecord) -> Vec<i64> {
     }
 }
 
-/// Copy at v1 read at 0. A poll sent at 1 reads v1 at 1 and is published. The table is swapped
-/// to v2 at 2. A poll is sent at 3. A new copy begins at 4 and its opening read at 5 sees v2.
-/// The table is swapped back to v1 at 6, and the poll sent at 3 reads v1 at 7. Nothing after
-/// the opening read that saw v2 may be claimed.
 #[test]
 fn a_copy_s_opening_read_of_another_version_does_not_stop_confirmation() {
     let mut s = initial();
@@ -825,10 +806,6 @@ fn a_copy_s_opening_read_of_another_version_does_not_stop_confirmation() {
     );
 }
 
-/// Copy at v1 read at 0. The table is swapped to v2 at 1. Poller A sends at 2, poller B (taking
-/// over) sends at 4. A's poll reads v2 at 5; the table is swapped back to v1 at 6; B's poll reads
-/// v1 at 7, is applied (unchanged) and published. A's poll is applied after it and stores the
-/// change. Nothing at or after A's read may be claimed.
 #[test]
 fn a_record_sent_after_the_poll_that_saw_the_change_does_not_confirm() {
     let mut s = initial();

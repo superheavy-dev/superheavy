@@ -1,6 +1,3 @@
-//! Runs against a real bucket only when SUPERHEAVY_S3_TEST_BUCKET is set, with credentials and
-//! region from the standard AWS environment variables.
-
 use superheavy_core::{ObjectPath, ObjectStore, PutMode, StoreError};
 use superheavy_store::S3Store;
 

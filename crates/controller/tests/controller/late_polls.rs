@@ -1,6 +1,3 @@
-//! One controller polling beside its own copy. A poll sent while a copy runs sees
-//! the table swapped away; its answer arrives after the copy committed.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,11 +46,8 @@ impl Gate {
     }
 }
 
-/// A scripted copy's before, read and after instants, and the gate it may wait at.
 type CopyStep = (i64, i64, i64, Option<Gate>);
 
-/// Polls read the log at the scripted instant, or at `now`, and may wait at a gate before
-/// they answer. Copies read before, at and after scripted instants and may wait at a gate.
 struct Gated {
     sim: Arc<Sim>,
     now: Arc<Mutex<i64>>,
@@ -134,9 +128,6 @@ impl SourceAdapter for Gated {
     }
 }
 
-/// T is swapped with U from 100 to 120. The copy reads before at 90, its snapshot at 110 and
-/// after at 130, so its two version reads agree. A poll sent at `poll_at` sees U's content in
-/// T and answers only after the copy committed.
 async fn late_poll_run(poll_at: i64) {
     let mut log = CommitLog::default();
     log.create(0, "T", vec![1], true);

@@ -1,6 +1,5 @@
-//! The append-only audit log (DESIGN §6.7): one JSON line per login, refused request and
-//! forwarded statement. Statements are logged by hash, never by text, because statement text
-//! carries literals that may be sensitive.
+//! The append-only audit log: one JSON line per login, refused request and forwarded statement.
+//! Statements are logged by hash, never by text.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -19,7 +18,7 @@ pub struct AuditLog {
     file: Mutex<File>,
 }
 
-/// One audit record. Every record also carries the time and the front door that wrote it.
+/// Every record also carries the time and the front door that wrote it.
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event<'a> {
@@ -66,8 +65,6 @@ pub enum Event<'a> {
         kind: &'a Kind,
         source: Source,
     },
-    /// A request to Snowflake's REST API. Snowflake runs statements of its own for it, whose
-    /// text the front door never sees, in the session its token names.
     RestApi {
         client_ip: IpAddr,
         request_id: Option<&'a str>,
@@ -76,8 +73,7 @@ pub enum Event<'a> {
         path: &'a str,
         body_sha256: String,
     },
-    /// A request with a body sent to an endpoint the front door does not read, recorded so that
-    /// a statement sent to an endpoint the front door does not know about still leaves a trace.
+    /// A request with a body sent to an endpoint the front door does not read.
     Forwarded {
         client_ip: IpAddr,
         method: &'a str,
@@ -94,7 +90,6 @@ pub enum Event<'a> {
     },
 }
 
-/// How a statement reached the front door.
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum Interface {
@@ -104,7 +99,6 @@ pub enum Interface {
     SqlApi,
 }
 
-/// What became of a forwarded request.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -119,7 +113,6 @@ pub enum Outcome {
     Unknown,
 }
 
-/// Where a statement was answered.
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
@@ -167,8 +160,6 @@ impl<'a> Event<'a> {
         }
     }
 
-    /// A SQL API statement. Each SQL API request carries its own context, which the front door
-    /// does not read.
     pub fn sql_api_statement(
         client_ip: IpAddr,
         request_id: Option<&'a str>,
@@ -217,7 +208,6 @@ impl AuditLog {
         })
     }
 
-    /// Appends one record.
     pub fn write(&self, event: &Event<'_>) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&Record {
             time: jiff::Timestamp::now().to_string(),

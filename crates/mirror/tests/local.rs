@@ -33,7 +33,7 @@ fn open(db: &std::path::Path) -> Connection {
     .unwrap()
 }
 
-// DuckDB picks an index scan when the scan starts, so only EXPLAIN ANALYZE shows it; plain
+// DuckDB: the index scan is picked when the scan starts, so only EXPLAIN ANALYZE shows it; plain
 // EXPLAIN prints "Sequential Scan" for the same query.
 fn explain(db: &Connection, sql: &str) -> String {
     db.prepare(&format!("EXPLAIN ANALYZE {sql}"))

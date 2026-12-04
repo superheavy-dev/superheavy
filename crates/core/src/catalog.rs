@@ -10,7 +10,6 @@ use crate::{
     TableState,
 };
 
-/// Identifies the stored object a conditional write builds on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitToken(pub ETag);
 
@@ -27,7 +26,6 @@ pub enum CatalogError {
     Store(#[from] StoreError),
 }
 
-/// Where each mirrored table's state and each source's latest poll are recorded.
 pub trait Catalog {
     /// Returns the table's state and the token to commit against, or `None` if the table has
     /// never been committed.
@@ -88,8 +86,6 @@ pub trait Catalog {
     ) -> impl Future<Output = Result<CommitToken, CatalogError>> + Send;
 }
 
-/// A catalog kept as JSON objects in an [`ObjectStore`], updated with conditional writes, so
-/// there is no service to run.
 pub struct FileCatalog<S> {
     store: S,
 }

@@ -3,7 +3,6 @@ use superheavy_core::{Ident, ObjectPath, ObjectStore, PutMode};
 use crate::source::{SourceError, literal, quote};
 use crate::{Client, Rows};
 
-/// The Snowflake stage a full copy unloads to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {
     pub database: Ident,
@@ -23,7 +22,6 @@ pub enum StageKind {
     External { url: String, integration: Ident },
 }
 
-/// One file an unload wrote, as COPY INTO reports it.
 pub(crate) struct Unloaded {
     pub name: String,
     pub size: u64,
@@ -52,8 +50,6 @@ impl Stage {
             .join(".")
     }
 
-    /// Where an unload writes, as the target of COPY INTO: the copy's own `prefix`, under
-    /// `staging` on an external stage.
     pub(crate) fn target(&self, prefix: &str, staging: &ObjectPath) -> Result<String, SourceError> {
         Ok(match &self.kind {
             StageKind::Internal => format!("@{}/{prefix}/", self.qualified()),
@@ -77,8 +73,6 @@ impl Stage {
         })
     }
 
-    /// Makes the unloaded files available in `store` under `staging`, in the copy's own
-    /// `prefix`, and returns their paths.
     pub(crate) async fn land<S: ObjectStore + Sync>(
         &self,
         client: &Client,
@@ -175,7 +169,6 @@ impl Stage {
         Ok(paths)
     }
 
-    /// Removes what the unload left on the stage outside the store.
     pub(crate) async fn clear(&self, client: &Client, prefix: &str) -> Result<(), SourceError> {
         if let StageKind::Internal = self.kind {
             client
@@ -186,7 +179,6 @@ impl Stage {
     }
 }
 
-/// Reads the files COPY INTO ... DETAILED_OUTPUT = TRUE reports.
 pub(crate) fn parse_unloaded(result: &Rows) -> Result<Vec<Unloaded>, String> {
     let index = |name: &str| {
         result

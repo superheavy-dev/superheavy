@@ -1,5 +1,3 @@
-//! Loads the generated tables into Snowflake and recomputes their digests there.
-
 use crate::{ColumnType, Digest, Table};
 
 const NTZ: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS.FF9'"#;

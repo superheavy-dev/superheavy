@@ -1,6 +1,5 @@
 //! Superheavy's front door. It speaks the Snowflake driver protocol on its own host name,
-//! forwards every request to Snowflake unchanged, keeps the session map (DESIGN §6.5) and
-//! writes the audit log (DESIGN §6.7).
+//! forwards every request to Snowflake unchanged, keeps the session map and writes the audit log.
 
 pub mod audit;
 pub mod config;
@@ -41,46 +40,26 @@ use superheavy_store::{DirectoryStore, MemoryStore};
 
 type Body = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
-/// How many requests may send a large body at once. Each holds one slot, which covers the
-/// body and the memory to decode it, from before the body is read until it has been sent on.
 const SLOTS: usize = 3;
 
-/// A body larger than this, or one whose JSON decodes larger than this, or one sent without a
-/// declared length, needs a slot.
 const LARGE_BODY_BYTES: usize = 8 << 20;
 
-/// The memory all smaller bodies together may hold, raw as it arrives and while being decoded.
-/// Decoding takes
-/// at most twice the decoded JSON: the decoded copy of gzip, and unescaped copies of its text.
 const SMALL_BODY_BYTES: usize = 512 << 20;
 
-/// The part of the small-body memory one client may hold at once.
 const CLIENT_SMALL_BODY_BYTES: usize = SMALL_BODY_BYTES / 4;
 
-/// How long a request may hold its body, from its first byte until Snowflake has read all of
-/// it. Past this the body is dropped and the request fails.
 const UPLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// How long Snowflake may take to start answering a request. Snowflake answers a statement that
-/// is still running with a handle the driver polls, so only a stalled connection waits this
-/// long.
 const UPSTREAM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// A request body must arrive at this many bytes per second or faster, measured over each
-/// `RATE_WINDOW` in turn.
 const MIN_BODY_RATE: usize = 256 << 10;
 
 const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long a request may go without sending any of its body.
 const BODY_IDLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Request bodies are passed to Snowflake as copies of this size, so that a body can be dropped
-/// at its deadline whatever part of it the connection to Snowflake still holds.
 const UPLOAD_CHUNK: usize = 256 << 10;
 
-/// How long the front door keeps reading and discarding the body of a request it refused, so
-/// the client receives the refusal instead of a reset connection.
 const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 const HOP_BY_HOP: [&str; 9] = [
@@ -167,9 +146,8 @@ impl FrontDoor {
             .expect("a bound listener has an address")
     }
 
-    /// Serves clients until the process ends. Each request is handled in its own task, so a
-    /// client that disconnects does not stop the front door from recording Snowflake's answer
-    /// to a statement it already forwarded.
+    /// Serves clients until the process ends. A client that disconnects does not stop the front
+    /// door from recording Snowflake's answer to a statement it already forwarded.
     pub async fn serve(self) {
         loop {
             let Ok((stream, peer)) = self.listener.accept().await else {
@@ -213,7 +191,6 @@ impl FrontDoor {
     }
 }
 
-/// What the front door noted about a request before forwarding it.
 enum Sent {
     Plain,
     Login {
@@ -248,22 +225,15 @@ enum Sent {
     },
 }
 
-/// Snowflake's answer, as far as the front door could receive it.
 enum Answer {
     Received {
         status: StatusCode,
         json: Option<Json>,
     },
-    /// The request may have reached Snowflake, but no complete answer came back.
     Lost,
 }
 
 impl Shared {
-    /// Reads a request body of at most `limit` bytes into the memory `hold` lends it. With a
-    /// `pool`, the hold grows from it as the body's buffer grows, so a request holds only memory
-    /// for bytes it has sent. The body must keep arriving: a frame at least every
-    /// `BODY_IDLE_DEADLINE`, `MIN_BODY_RATE` over each `RATE_WINDOW`, and all of it before
-    /// `deadline`.
     async fn read_body(
         mut body: Incoming,
         limit: usize,
@@ -337,9 +307,6 @@ impl Shared {
         Ok(Bytes::from_owner(Held { bytes, _hold: hold }))
     }
 
-    /// Sends a request whose body holds a large-body slot on a connection of its own. The
-    /// connection is closed at `deadline` unless Snowflake has started answering, and the body
-    /// and its slot are kept until then, so no copy of a stalled upload outlives the slot.
     async fn send_alone(
         &self,
         mut request: Request<Upload>,
@@ -764,8 +731,6 @@ impl Shared {
         })
     }
 
-    /// Records Snowflake's answer. An answer whose result cannot be audited, or whose effect on
-    /// the session cannot be recorded, is not handed to the client.
     async fn settle(
         &self,
         sent: Sent,
@@ -937,15 +902,12 @@ impl Shared {
     }
 }
 
-/// Reads and discards the rest of a refused request's body for a while, without holding it.
 fn drain(mut body: Incoming) {
     tokio::spawn(tokio::time::timeout(DRAIN_DEADLINE, async move {
         while let Some(Ok(_)) = body.frame().await {}
     }));
 }
 
-/// The client a body is lent memory for: an IPv4 address, or the /64 network of an IPv6 address,
-/// since one IPv6 host is commonly given a whole /64.
 fn holder(client: IpAddr) -> IpAddr {
     match client.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
@@ -953,7 +915,6 @@ fn holder(client: IpAddr) -> IpAddr {
     }
 }
 
-/// Memory lent to request bodies, with a limit on how much of it one client may hold.
 struct Budget {
     pool: Arc<tokio::sync::Semaphore>,
     share: usize,
@@ -969,8 +930,6 @@ impl Budget {
         }
     }
 
-    /// Lends `amount` to `client` at once, or nothing when the pool or the client's share is
-    /// spent.
     fn take(&self, client: IpAddr, amount: usize) -> Option<Hold> {
         let mut held = self.held.lock().expect("lock poisoned");
         let client_held = held.get(&client).copied().unwrap_or(0);
@@ -991,8 +950,6 @@ impl Budget {
         })
     }
 
-    /// Lends `hold`'s client `more` on top of what it holds, or returns false when the pool or
-    /// the client's share is spent.
     fn grow(&self, hold: &mut Hold, more: usize) -> bool {
         let mut held = self.held.lock().expect("lock poisoned");
         let client_held = held.get(&hold.client).copied().unwrap_or(0);
@@ -1012,7 +969,6 @@ impl Budget {
     }
 }
 
-/// Memory lent to one request, returned when the hold is dropped.
 struct Hold {
     held: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
     client: IpAddr,
@@ -1032,7 +988,6 @@ impl Drop for Hold {
     }
 }
 
-/// A request body, which keeps its memory lent until the last copy of it is gone.
 struct Held {
     bytes: Vec<u8>,
     _hold: Hold,
@@ -1044,8 +999,6 @@ impl AsRef<[u8]> for Held {
     }
 }
 
-/// A request body on its way to Snowflake. It is sent as copies, so the body itself is dropped
-/// at its deadline even when the connection to Snowflake has stopped taking it.
 struct Upload {
     bytes: Arc<std::sync::Mutex<Option<Bytes>>>,
     len: usize,
@@ -1139,9 +1092,6 @@ fn audit_outcome(outcome: session::Outcome) -> Outcome {
     }
 }
 
-/// Snowflake's SQL API answers 202 or 429 for a statement still running, 422 for one that
-/// failed, 408 for one cancelled at its timeout, and other client errors, such as an expired
-/// token, for a request it refused without running anything.
 fn sql_api_outcome(status: Option<StatusCode>, readable: bool) -> Outcome {
     match status {
         Some(StatusCode::OK) if readable => Outcome::Succeeded,
@@ -1162,8 +1112,6 @@ enum AfterError {
     Audit(#[from] std::io::Error),
 }
 
-/// Removes the headers that describe one connection rather than the message: the fixed
-/// hop-by-hop set and every header the Connection header names (RFC 9110 §7.6.1).
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let named: Vec<String> = headers
         .get_all(http::header::CONNECTION)

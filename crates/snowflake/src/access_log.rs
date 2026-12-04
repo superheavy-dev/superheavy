@@ -19,7 +19,6 @@ pub struct Window {
     pub days: u32,
 }
 
-/// What reads and writes the account's logs hold for one window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageLog {
     pub window: Window,
@@ -34,7 +33,6 @@ pub struct UsageLog {
     pub other_objects: BTreeMap<TableRef, String>,
 }
 
-/// One table as SHOW TABLES lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListedTable {
     pub table: TableRef,
@@ -43,7 +41,6 @@ pub struct ListedTable {
     pub rows: u64,
     pub bytes: u64,
     pub retention_days: u32,
-    /// Why the table's kind of object is not copied.
     pub ineligible: Vec<Ineligible>,
 }
 
@@ -131,9 +128,6 @@ struct Families {
     unattributed_queries: u64,
 }
 
-/// Builds families from rows of FAMILIES. A family is unsupported when its reads go through
-/// anything but base tables, touch a row or column policy, or, for some reads of its
-/// parameterised hash, have no access-history lineage at all.
 fn families(rows: &[Vec<Option<String>>], source: &SourceId) -> Result<Families, Error> {
     let mut keyed = Vec::new();
     let mut other_objects = BTreeMap::new();
@@ -207,8 +201,7 @@ fn families(rows: &[Vec<Option<String>>], source: &SourceId) -> Result<Families,
     })
 }
 
-/// Lists TABLES with SHOW TABLES, one database at a time. A table the role cannot list, or
-/// that no longer exists, is left out.
+/// A table the role cannot list, or that no longer exists, is left out.
 pub async fn list_tables(
     client: &Client,
     tables: &BTreeSet<TableRef>,
@@ -303,10 +296,7 @@ pub async fn list_tables(
 
 type Rows = Vec<Vec<Option<String>>>;
 
-/// The SHOW commands that list a database's tables.
 trait Show {
-    /// SHOW TABLES IN DATABASE, or IN SCHEMA when SCHEMA is set, of at most LIMIT tables whose
-    /// names follow FROM.
     async fn tables(
         &self,
         database: &str,
@@ -315,7 +305,6 @@ trait Show {
         limit: usize,
     ) -> Result<Rows, Error>;
 
-    /// SHOW SCHEMAS IN DATABASE of at most LIMIT schemas whose names follow FROM.
     async fn schemas(
         &self,
         database: &str,
@@ -362,9 +351,6 @@ impl Show for Client {
     }
 }
 
-/// Every table in DATABASE. Snowflake errors on SHOW TABLES of more than 10,000 rows without
-/// LIMIT, and LIMIT ... FROM resumes after a name, exclusively, across every schema of the
-/// database, so a database with more tables than one page is read schema by schema.
 async fn show_tables(show: &impl Show, database: &str, limit: usize) -> Result<Rows, Error> {
     let all = show.tables(database, None, None, limit).await?;
     if all.len() < limit {
@@ -394,8 +380,6 @@ async fn show_tables(show: &impl Show, database: &str, limit: usize) -> Result<R
     Ok(all)
 }
 
-/// Reads LIST in pages of LIMIT rows, each resuming after the name in column NAME of the
-/// previous page's last row.
 async fn pages(
     mut list: impl AsyncFnMut(Option<&str>) -> Result<Rows, Error>,
     name: usize,
@@ -417,7 +401,6 @@ async fn pages(
     }
 }
 
-/// Reads every row and column policy, and the tags that carry policies.
 pub async fn read_policies(client: &Client) -> Result<Policies, Error> {
     let policy_rows = client.query(POLICY_REFERENCES, &[]).await?;
     let tag_rows = if policy_rows
@@ -506,10 +489,6 @@ pub async fn connected_account(client: &Client) -> Result<SourceId, Error> {
     ))
 }
 
-/// The account privileges a role needs before an empty POLICY_REFERENCES result shows that a
-/// table carries no policy of each kind that can restrict a table or its columns. Without them
-/// Snowflake returns no rows instead of an error. APPLY MASKING POLICY also reveals masking
-/// policies set through tags.
 pub const POLICY_PRIVILEGES: [&str; 5] = [
     "APPLY MASKING POLICY",
     "APPLY ROW ACCESS POLICY",
@@ -579,9 +558,6 @@ fn policy_label(kind: &Option<String>, name: &Option<String>) -> Result<String, 
     ))
 }
 
-/// Builds the policies from rows of POLICY_REFERENCES and TAG_REFERENCES. Policies set on
-/// anything but tables, views, columns and tags, such as network or authentication policies on
-/// the account or a user, restrict no table's data and are left out.
 fn policies(
     policy_rows: &[Vec<Option<String>>],
     tag_rows: &[Vec<Option<String>>],
@@ -663,8 +639,6 @@ pub async fn warehouse_credits_per_hour(client: &Client, warehouse: &str) -> Res
     credits_per_hour(&size).ok_or_else(|| malformed("warehouse size", &size))
 }
 
-/// Standard warehouse credits per hour: one at X-Small, doubling with each size
-/// (https://docs.snowflake.com/en/user-guide/warehouses-overview).
 fn credits_per_hour(size: &str) -> Option<f64> {
     const SIZES: [&str; 10] = [
         "X-Small", "Small", "Medium", "Large", "X-Large", "2X-Large", "3X-Large", "4X-Large",

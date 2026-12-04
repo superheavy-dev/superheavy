@@ -23,26 +23,23 @@ pub enum Endpoint {
     Poll {
         query_id: String,
     },
-    /// A statement submitted through the SQL API.
     SqlApi,
     /// A request for the status or result of a SQL API statement.
     SqlApiPoll {
         handle: String,
     },
     /// A request to Snowflake's REST API for an object such as a database, a table or a
-    /// procedure. Snowflake runs statements of its own for it, in the session its token names.
+    /// procedure.
     RestApi,
     Other,
 }
 
-/// Whether a path is in a form Snowflake's drivers send: a plain path, or one of the two other
-/// forms below. Anything else could reach a Snowflake endpoint under a name the front door does
-/// not recognise, after Snowflake normalises it.
+/// Whether a path is in a form Snowflake's drivers send.
 pub fn driver_path(method: &http::Method, path: &str) -> bool {
     if plain_path(path) {
         return true;
     }
-    // Python connector 5.x asks for a query's status at /monitoring/queries//<query id>.
+    // Snowflake: Python connector 5.x asks for a query's status at /monitoring/queries//<query id>.
     if let Some(query_id) = path.strip_prefix("/monitoring/queries//") {
         return method == http::Method::GET
             && !query_id.is_empty()
@@ -50,13 +47,12 @@ pub fn driver_path(method: &http::Method, path: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-');
     }
-    // Snowflake CLI and the Python connector address REST API collections with a trailing slash.
+    // Snowflake: the CLI and the Python connector address REST API collections with a trailing
+    // slash.
     path.strip_suffix('/')
         .is_some_and(|path| plain_path(path) && rest_api(&path.to_ascii_lowercase()))
 }
 
-/// Whether a path has no dot segments, empty segments (so no trailing slash), percent escapes,
-/// semicolons or backslashes.
 fn plain_path(path: &str) -> bool {
     path == "/"
         || path.strip_prefix('/').is_some_and(|rest| {
@@ -68,8 +64,7 @@ fn plain_path(path: &str) -> bool {
 }
 
 impl Endpoint {
-    /// The endpoint a request is for. Paths are compared without regard to ASCII case, because
-    /// a server may route them that way.
+    /// Paths are compared without regard to ASCII case.
     pub fn of(method: &http::Method, path: &str, query: Option<&str>) -> Self {
         let post = method == http::Method::POST;
         let original = path;
@@ -106,7 +101,6 @@ impl Endpoint {
     }
 }
 
-/// Whether a lower-case path is in Snowflake's REST API but not in its SQL API.
 fn rest_api(path: &str) -> bool {
     path.strip_prefix("/api/v2/")
         .is_some_and(|rest| rest != "statements" && !rest.starts_with("statements/"))
@@ -134,9 +128,7 @@ pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> 
 }
 
 /// The largest request body the front door reads, and the most JSON it decodes from one gzip
-/// body. Snowflake stores text and semi-structured values of up to 128 MB and binary values of up
-/// to 64 MB, which drivers send as 128 MB of hex; twice that leaves room for JSON escapes and
-/// the rest of the request.
+/// body.
 pub const MAX_BODY_BYTES: usize = 256 << 20;
 
 fn gzip(content_encoding: Option<&http::HeaderValue>, bytes: &[u8]) -> bool {
@@ -170,7 +162,6 @@ pub fn json_body<T: for<'de> Deserialize<'de>>(
     json_body_within(content_encoding, bytes, MAX_BODY_BYTES)
 }
 
-/// Decodes a body as JSON when it holds at most `limit` bytes of JSON and nothing after it.
 fn json_body_within<T: for<'de> Deserialize<'de>>(
     content_encoding: Option<&http::HeaderValue>,
     bytes: &[u8],
@@ -317,7 +308,6 @@ fn parameters(list: Vec<Parameter>) -> BTreeMap<String, Json> {
     list.into_iter().map(|p| (p.name, p.value)).collect()
 }
 
-/// A successful login.
 pub struct LoginResponse {
     pub session: SessionId,
     pub token: String,
@@ -402,7 +392,7 @@ pub fn query_response(json: Json) -> Option<QueryResponse> {
     let outcome = match (&envelope.code, envelope.success) {
         (Some(code), true) if RUNNING.contains(&code.as_str()) => Outcome::Running,
         (_, true) => Outcome::Succeeded,
-        // Snowflake's 390xxx codes refuse the request itself, such as an expired session
+        // Snowflake: 390xxx codes refuse the request itself, such as an expired session
         // token, before any statement runs or finishes; the driver renews and asks again.
         (Some(code), false) if code.starts_with("390") => Outcome::Rejected,
         (_, false) => Outcome::Failed,
@@ -450,7 +440,6 @@ struct RenewalData {
     session_token: String,
 }
 
-/// The new session token from a successful renewal.
 pub fn renewed_token(json: Json) -> Option<String> {
     let envelope: Envelope<RenewalData> = serde_json::from_value(json).ok()?;
     envelope

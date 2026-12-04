@@ -1,9 +1,3 @@
-//! The controller's host clock is off from the source's clock by five minutes either way. The
-//! source's instants start from the host's wall clock plus the skew, and the controller runs
-//! on its own interval timer. Every instant the controller compares or claims must come from
-//! the source, so its claims hold, its polls keep their interval and its re-judgement of an
-//! ineligible table keeps its period whichever way the host clock is off.
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,8 +15,6 @@ const COPY_TAKES: Duration = Duration::from_secs(30);
 const REJUDGE_AFTER: Duration = Duration::from_secs(60);
 const RUN: i64 = 600;
 
-/// The source's clock: the host's wall clock at the start, plus the skew, plus the time the
-/// runtime's timer has advanced since.
 #[derive(Clone)]
 struct SourceClock {
     origin: i64,

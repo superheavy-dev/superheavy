@@ -162,8 +162,6 @@ fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} is not set"))
 }
 
-/// The connection everything runs on, and the one policies are read on: the same user in
-/// SNOWFLAKE_POLICY_ROLE when it is set, else in the main role.
 fn connections(var: impl Fn(&str) -> Option<String>) -> Result<(Connection, Connection), String> {
     let get = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
     let connection = |role: String| -> Result<Connection, String> {
@@ -181,7 +179,6 @@ fn connections(var: impl Fn(&str) -> Option<String>) -> Result<(Connection, Conn
     Ok((connection(role)?, connection(policy_role)?))
 }
 
-/// Clients for the main connection and the policy connection.
 fn connect() -> Result<(Client, Client), Box<dyn Error>> {
     let (main, policy) = connections(|name| std::env::var(name).ok())?;
     let client = |connection| -> Result<Client, Box<dyn Error>> {
@@ -194,7 +191,6 @@ fn connect() -> Result<(Client, Client), Box<dyn Error>> {
     Ok((client(main)?, client(policy)?))
 }
 
-/// Why the session's role cannot see every policy on a table, or None when it can.
 async fn policy_blind_spot(client: &Client) -> Option<String> {
     match missing_policy_privileges(client).await {
         Ok(missing) if missing.is_empty() => None,
@@ -221,8 +217,6 @@ async fn policy_now(
     policy_seen(blind_spot, read)
 }
 
-/// The policy a live read shows. An empty read proves no policy only when the role has no
-/// BLIND_SPOT.
 fn policy_seen(
     blind_spot: Option<&str>,
     read: Result<Vec<String>, superheavy_snowflake::Error>,
@@ -346,8 +340,6 @@ async fn plan_tables(
     Ok(())
 }
 
-/// Selects as `select` does, then re-reads the policies of every selected table with LIVE and
-/// selects again without the tables that carry one, until every selected table is checked.
 async fn select_checked(
     families: &[Family],
     mut facts: Vec<TableFacts>,
@@ -396,9 +388,6 @@ async fn approve_tables(
     .await
 }
 
-/// Records the approval of TABLES in the plan at PATH, refusing all of them if the file is no
-/// longer at REVISION, the plan is for another account than ACCOUNT, or LIVE finds a policy on
-/// any.
 async fn approve(
     tables: &[String],
     path: &Path,
@@ -461,7 +450,6 @@ fn read_plan(path: &Path) -> Result<Plan, Box<dyn Error>> {
     Ok(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
-/// Writes PLAN to PATH and returns its revision.
 fn write_plan(path: &Path, plan: &Plan) -> Result<String, Box<dyn Error>> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
@@ -471,7 +459,6 @@ fn write_plan(path: &Path, plan: &Plan) -> Result<String, Box<dyn Error>> {
     Ok(revision_of(text.as_bytes()))
 }
 
-/// The revision of a plan file: the SHA-256 of its bytes.
 fn revision_of(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -479,7 +466,6 @@ fn revision_of(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Holds PLAN.lock while a command updates the plan file, so updates never interleave.
 struct Lock(PathBuf);
 
 impl Lock {

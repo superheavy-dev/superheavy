@@ -1,5 +1,5 @@
 //! The session map: what Snowflake holds for each client session, as far as later statements
-//! depend on it (DESIGN §6.5).
+//! depend on it.
 //!
 //! Every front door writes the map to one shared [`ObjectStore`], so a session whose requests
 //! alternate between front doors has one state. Context (role, warehouse, database, schema and
@@ -262,8 +262,6 @@ impl Session {
         }
     }
 
-    /// Whether an answer to a statement sent at `generation` describes the session as it is: no
-    /// REST API change was sent or answered since, and none is in flight.
     fn current(&self, generation: u64) -> bool {
         self.generation == generation && self.rest_changes_in_flight == 0
     }
@@ -293,10 +291,6 @@ impl Session {
         self.parameters.extend(response.parameters.clone());
     }
 
-    /// A statement that failed while running may already have changed the transaction:
-    /// with AUTOCOMMIT off a failed INSERT still opens one, and a DDL statement that fails at
-    /// run time has already committed the open one. Only a syntax or compilation error (codes
-    /// 001000 to 002999) is known to have done nothing.
     fn failed(&mut self, kind: &Kind, code: Option<&str>) {
         let compile_error = code
             .and_then(|c| c.parse::<u32>().ok())
@@ -346,7 +340,6 @@ impl Session {
     }
 }
 
-/// Snowflake's verdict on a statement in one response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Succeeded,
@@ -402,7 +395,6 @@ impl<S: ObjectStore> Sessions<S> {
         }
     }
 
-    /// Finds the session a token belongs to.
     pub async fn find(&self, token: &TokenHash) -> Result<Option<SessionId>, Error> {
         match self.store.get(&token_path(token)).await {
             Ok(object) => Ok(Some(SessionId(
@@ -413,7 +405,6 @@ impl<S: ObjectStore> Sessions<S> {
         }
     }
 
-    /// Stores a new session reachable through `token`.
     pub async fn create(&self, mut session: Session, token: TokenHash) -> Result<(), Error> {
         session.tokens.insert(token.clone());
         self.store

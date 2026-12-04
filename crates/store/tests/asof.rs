@@ -1,10 +1,3 @@
-//! Simulated source with a ground-truth commit log, driven through random schedules of writes,
-//! swaps and swaps back, up to three overlapping polls whose send, read and answer are separate
-//! events (answers arrive in any order and some never arrive), copies whose opening read, data
-//! read and closing read span other events and that some copiers abandon, and readers holding
-//! stale readings taken from a catalog. Every instant a watermark names must be one at which the
-//! source's content equalled the copy's content.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use superheavy_core::{
@@ -25,13 +18,6 @@ impl Rng {
     }
 }
 
-/// The source's history: at each change time, the content id and the version token. A write
-/// that changes nothing still moves the version, as Snowflake's token does. A swap back (SWAP
-/// WITH twice) returns both the content and the version to an earlier pair, at any time, copies
-/// included, but only once some statement read the change it undoes while that change was
-/// current, whether or not its answer has arrived or ever will: a round trip no statement saw is
-/// the one limit the model keeps. Records hold back confirmations from the oldest unanswered
-/// poll's send, and a poll that never answers is given up on with `TableState::lose`.
 struct Source {
     changes: Vec<(i64, u64, u64)>,
 }
@@ -61,8 +47,6 @@ fn version(n: u64) -> SourceVersion {
     SourceVersion::new(n.to_be_bytes().to_vec())
 }
 
-/// The catalog readers go through: the simulation's current state and poll record are written
-/// to it, and every reader takes a `Reading` from it.
 struct Published {
     catalog: FileCatalog<MemoryStore>,
     state: Option<CommitToken>,

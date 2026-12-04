@@ -31,7 +31,6 @@ pub enum Error {
     Response { status: u16, body: String },
 }
 
-/// An RSA key pair registered on a Snowflake user, used for key-pair authentication.
 pub struct KeyPair {
     encoding_key: EncodingKey,
     public_key_fingerprint: String,
@@ -81,7 +80,6 @@ impl KeyPair {
     }
 }
 
-/// Where and as whom statements run.
 pub struct Connection {
     /// The account identifier in organization-account form, such as `myorg-myaccount`.
     pub account: String,
@@ -89,7 +87,6 @@ pub struct Connection {
     pub role: String,
     pub warehouse: String,
     pub database: String,
-    /// The schema unqualified names resolve in, if any.
     pub schema: Option<String>,
 }
 
@@ -101,7 +98,6 @@ pub struct Rows {
     pub rows: Vec<Vec<Option<String>>>,
 }
 
-/// A client for Snowflake's SQL API (`/api/v2/statements`).
 pub struct Client {
     http: reqwest::Client,
     base_url: String,
@@ -182,7 +178,6 @@ impl Client {
         self
     }
 
-    /// The user statements run as.
     pub fn user(&self) -> &str {
         &self.connection.user
     }

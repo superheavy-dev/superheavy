@@ -34,7 +34,6 @@ pub fn table(name: &str) -> Table {
         .expect("generated table")
 }
 
-/// Keeps the columns whose values all fit in microseconds, the ones a mirror can hold.
 pub fn eligible(table: &Table) -> Table {
     let keep: Vec<usize> = (0..table.columns.len())
         .filter(|&i| {
@@ -66,7 +65,6 @@ pub fn offset_name(name: &str) -> String {
     format!("{name}_OFFSET")
 }
 
-/// The mirror columns of a source table, staged as the source adapter stages them.
 pub fn mirror_columns(table: &Table) -> Vec<MirrorColumn> {
     table
         .columns
@@ -171,9 +169,6 @@ fn nanos_array(values: impl Iterator<Item = Option<i128>>) -> ArrayRef {
     )
 }
 
-/// Encodes rows the way the source stages them: temporal values as exact integers of
-/// nanoseconds in `DECIMAL(38,0)`, an offset column beside each zoned timestamp, and
-/// semi-structured values as JSON text.
 pub fn staged_batch(table: &Table, rows: &[Vec<Value>]) -> RecordBatch {
     let mut fields = Vec::new();
     let mut arrays: Vec<ArrayRef> = Vec::new();
@@ -279,7 +274,6 @@ pub fn parquet_bytes(batch: &RecordBatch) -> Vec<u8> {
 
 static STAGED: AtomicUsize = AtomicUsize::new(0);
 
-/// Writes one staged file and returns its path.
 pub async fn put_staged<S: ObjectStore>(store: &S, batch: &RecordBatch) -> ObjectPath {
     let n = STAGED.fetch_add(1, Ordering::Relaxed);
     let path = ObjectPath(format!("staging/{n}.parquet"));
@@ -313,7 +307,6 @@ pub async fn copy_of<S: ObjectStore>(
     }
 }
 
-/// Stages `table` in `parts` files and describes the copy.
 pub async fn stage<S: ObjectStore>(store: &S, table: &Table, parts: usize) -> StagedCopy {
     let chunk = table.rows.len().div_ceil(parts.max(1)).max(1);
     let mut files = Vec::new();
@@ -351,8 +344,6 @@ pub async fn read_parquet<S: ObjectStore>(store: &S, path: &ObjectPath) -> Vec<R
         .unwrap()
 }
 
-/// Rebuilds each source column's values from mirror batches and renders them as canonical
-/// text, keyed by the `ID` column.
 pub fn canonical_rows(table: &Table, batches: &[RecordBatch]) -> Vec<Vec<Option<String>>> {
     let mut out = Vec::new();
     for batch in batches {
@@ -435,7 +426,6 @@ pub fn cell(batch: &RecordBatch, name: &str, ty: ColumnType, row: usize) -> Valu
     }
 }
 
-/// The generator's rows as canonical text, the oracle every read is compared with.
 pub fn expected_rows(table: &Table) -> Vec<Vec<Option<String>>> {
     table
         .rows
@@ -444,7 +434,6 @@ pub fn expected_rows(table: &Table) -> Vec<Vec<Option<String>>> {
         .collect()
 }
 
-/// Sorts canonical rows by the `ID` column, which is the first column of every test table.
 pub fn by_id(mut rows: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<String>>> {
     rows.sort_by_key(|r| r[0].as_deref().map(|s| s.parse::<i128>().unwrap()));
     rows

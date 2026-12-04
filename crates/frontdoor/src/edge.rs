@@ -1,6 +1,3 @@
-//! Everything about how clients reach the front door and how the front door reaches Snowflake:
-//! listening, TLS, which client a request comes from, and the upstream address.
-
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -27,12 +24,9 @@ pub enum Error {
     Tls(String),
 }
 
-/// Why a request's client could not be identified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unidentified {
-    /// The listener serves plain HTTP for a TLS-terminating proxy, and the peer is not one.
     NotAProxy,
-    /// A trusted proxy sent no X-Forwarded-For address outside the trusted proxies.
     NoForwardedClient,
 }
 
@@ -49,7 +43,6 @@ pub struct Edge {
     pub tls: Option<TlsAcceptor>,
     allow: Vec<IpNet>,
     trusted_proxies: Vec<IpNet>,
-    /// The listener serves plain HTTP off loopback, so only trusted proxies may connect.
     proxies_only: bool,
     upstream: (Scheme, Authority),
 }
@@ -99,8 +92,6 @@ impl Edge {
         self.trusted_proxies.iter().any(|n| n.contains(ip))
     }
 
-    /// The client a request came from: the peer, or, when the peer is a trusted proxy, the
-    /// nearest address in X-Forwarded-For that is not one.
     pub fn client(&self, peer: IpAddr, headers: &http::HeaderMap) -> Result<IpAddr, Unidentified> {
         let peer = peer.to_canonical();
         if !self.trusted(&peer) {
@@ -139,8 +130,6 @@ impl Edge {
         self.allow.iter().any(|n| n.contains(&client))
     }
 
-    /// The Snowflake address for a request the client sent to `path_and_query`, which is kept
-    /// exactly as received.
     pub fn upstream(&self, path_and_query: PathAndQuery) -> Uri {
         Uri::builder()
             .scheme(self.upstream.0.clone())

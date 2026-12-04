@@ -4,7 +4,6 @@ use std::future::Future;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectPath(pub String);
 
-/// The store's entity tag for one version of an object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ETag(pub String);
 
@@ -14,7 +13,6 @@ pub struct Object {
     pub etag: ETag,
 }
 
-/// The condition a write must meet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PutMode {
     /// Write only if no object exists at the path.
@@ -35,7 +33,6 @@ pub enum StoreError {
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// Object storage with conditional writes, the only shared state Superheavy keeps.
 pub trait ObjectStore {
     fn get(&self, path: &ObjectPath) -> impl Future<Output = Result<Object, StoreError>> + Send;
 

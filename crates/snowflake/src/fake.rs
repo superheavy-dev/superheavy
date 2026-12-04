@@ -10,7 +10,6 @@ use crate::{Client, Connection, KeyPair, Rows};
 
 type Answer = dyn Fn(&str) -> Result<Rows, String> + Send + Sync;
 
-/// Every statement a fake account received, in order, with its bindings inlined.
 pub(crate) type Requests = Arc<Mutex<Vec<String>>>;
 
 struct State {
@@ -19,8 +18,6 @@ struct State {
     results: Mutex<HashMap<String, Json>>,
 }
 
-/// A client for a local stand-in for the SQL API that answers each statement with `answer`.
-/// An `Err` fails the statement with that Snowflake error code.
 pub(crate) async fn fake_account(
     answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
 ) -> (Client, Requests) {

@@ -9,31 +9,25 @@ use superheavy_core::{
 use crate::Rows;
 use crate::siblings::ListedTable;
 
-/// One row of SHOW TABLES.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShowTable {
     pub name: Ident,
-    /// Nanoseconds since the Unix epoch.
     pub created_on: i64,
     pub rows: u64,
     pub retention_days: u32,
     pub change_tracking: bool,
-    /// The kind of object when it is not a permanent or transient standard table.
     pub unsupported_kind: Option<String>,
 }
 
-/// One row of SHOW COLUMNS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShowColumn {
     pub table: Ident,
     pub name: Ident,
-    /// The `data_type` JSON exactly as Snowflake returned it.
     pub data_type: String,
     pub ty: ColumnType,
     pub nullable: bool,
 }
 
-/// A column type as SHOW COLUMNS describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ColumnType {
     Fixed {
@@ -65,11 +59,9 @@ pub(crate) enum ColumnType {
     Variant,
     Object,
     Array,
-    /// A type with no exact mirror type, as the plan names it.
     Other(String),
 }
 
-/// A table as one SHOW TABLES and SHOW COLUMNS read described it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TableFacts {
     pub table: ShowTable,
@@ -171,7 +163,6 @@ pub(crate) fn parse_show_columns(result: &Rows) -> Parse<Vec<ShowColumn>> {
         .collect()
 }
 
-/// Every table SHOW TABLES HISTORY lists, live or dropped.
 pub(crate) fn parse_show_tables_history(result: &Rows) -> Parse<Vec<ListedTable>> {
     let database = column_index(result, "database_name")?;
     let schema = column_index(result, "schema_name")?;
@@ -196,7 +187,6 @@ pub(crate) fn parse_show_tables_history(result: &Rows) -> Parse<Vec<ListedTable>
         .collect()
 }
 
-/// Every schema SHOW SCHEMAS lists, by database and name.
 pub(crate) fn parse_show_schemas(result: &Rows) -> Parse<Vec<[Ident; 2]>> {
     let database = column_index(result, "database_name")?;
     let name = column_index(result, "name")?;
@@ -212,7 +202,6 @@ pub(crate) fn parse_show_schemas(result: &Rows) -> Parse<Vec<[Ident; 2]>> {
         .collect()
 }
 
-/// The value SHOW PARAMETERS lists for `key`.
 pub(crate) fn parse_show_parameter(result: &Rows, key: &str) -> Parse<String> {
     let keys = column_index(result, "key")?;
     let values = column_index(result, "value")?;
@@ -224,7 +213,6 @@ pub(crate) fn parse_show_parameter(result: &Rows, key: &str) -> Parse<String> {
     Err(format!("SHOW PARAMETERS does not list {key}"))
 }
 
-/// The kind of view SHOW VIEWS lists under exactly `name`, if any.
 pub(crate) fn parse_show_views(result: &Rows, name: &Ident) -> Parse<Option<String>> {
     let names = column_index(result, "name")?;
     let materialized = column_index(result, "is_materialized")?;
@@ -290,7 +278,6 @@ fn column_type(json: &Json) -> Parse<ColumnType> {
     })
 }
 
-/// Parses an epoch time as the SQL API renders it, such as `1796344995.933`.
 pub(crate) fn parse_epoch_nanos(text: &str) -> Parse<i64> {
     let invalid = || format!("{text:?} is not an epoch time");
     let (seconds, fraction) = text.split_once('.').unwrap_or((text, "0"));
@@ -315,9 +302,6 @@ pub(crate) fn parse_number<T: std::str::FromStr>(text: &str) -> Parse<T> {
 }
 
 impl TableFacts {
-    /// The table's version: its change token, created_on, column fingerprint and whether
-    /// change tracking is on, so a recreation, a schema change or a change-tracking toggle
-    /// changes it even when the token does not move.
     pub(crate) fn version(&self, token: &str) -> SourceVersion {
         let mut fingerprint = Sha256::new();
         for column in &self.columns {
@@ -341,7 +325,6 @@ impl TableFacts {
         )
     }
 
-    /// The table's columns as the mirror stages them, or every reason it cannot be mirrored.
     pub(crate) fn mirror_columns(&self) -> Result<Vec<MirrorColumn>, Vec<Ineligible>> {
         let mut ineligible: Vec<Ineligible> = self
             .table

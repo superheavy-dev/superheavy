@@ -1,5 +1,3 @@
-//! Object stores behind [`superheavy_core::ObjectStore`].
-
 mod local;
 mod s3;
 

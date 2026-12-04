@@ -153,8 +153,9 @@ pub(crate) fn connect(
         Some(path) => Connection::open_with_flags(path, config)?,
         None => Connection::open_in_memory_with_flags(config)?,
     };
-    // With ICU linked, DuckDB converts TIMESTAMP to TIMESTAMPTZ in the session zone, which defaults
-    // to the host's; without ICU the setting does not exist and the conversion is already UTC.
+    // DuckDB: with ICU linked, TIMESTAMP converts to TIMESTAMPTZ in the session zone, which
+    // defaults to the host's; without ICU the setting does not exist and the conversion is
+    // already UTC.
     let zoned: bool = connection.query_row(
         "SELECT count(*) > 0 FROM duckdb_settings() WHERE name = 'TimeZone'",
         [],

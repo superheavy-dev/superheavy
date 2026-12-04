@@ -16,11 +16,6 @@ pub enum Json {
 /// A JSON number in plain decimal form: an optional `-`, integer digits without leading zeros,
 /// and optionally `.` with fraction digits that do not end in `0`, at most 38 digits in all,
 /// and never `-0`.
-///
-/// These are the numbers Snowflake parses as exact INTEGER or DECIMAL values and prints back
-/// unchanged. It rewrites other spellings (`12.50` as `12.5`, `-0` as `0`) and parses
-/// exponent forms as DOUBLE, printed with 16 significant digits, so a digest over those
-/// spellings could not be reproduced from Snowflake's copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonNumber(String);
 
@@ -48,7 +43,6 @@ impl JsonNumber {
     }
 }
 
-/// A number whose text is not in [`JsonNumber`]'s plain decimal form.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0} is not a plain decimal JSON number")]
 pub struct NotPlainDecimal(pub String);
@@ -92,9 +86,6 @@ impl From<&str> for Json {
     }
 }
 
-/// Writes compact JSON: no whitespace, keys in byte order, numbers as written, and strings with
-/// only `"`, `\\`, U+0000 to U+001F and U+007F escaped (`\\b`, `\\f`, `\\n`, `\\r`, `\\t`, otherwise
-/// `\\u00xx` in lowercase hex), the same bytes Snowflake's `TO_JSON` writes.
 impl fmt::Display for Json {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -1,6 +1,3 @@
-//! Object stores on the local host: in memory for one process, or a directory shared by
-//! several processes.
-
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};

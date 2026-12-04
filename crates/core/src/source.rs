@@ -2,7 +2,6 @@ use std::future::Future;
 
 use crate::{Ident, MirrorColumn, ObjectPath, SourceInstant, SourceVersion, TableRef};
 
-/// One table as one poll saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Poll {
     pub table: TableRef,
@@ -27,7 +26,6 @@ pub enum Observed {
     Missing,
 }
 
-/// A full copy of one table, staged as files in object storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedCopy {
     /// The fixed source instant the copy reads.
@@ -49,7 +47,6 @@ pub struct StagedCopy {
     pub files: Vec<ObjectPath>,
 }
 
-/// Why a table cannot be mirrored and stays live.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ineligible {
     /// A column holds values the mirror's types cannot hold exactly.
@@ -78,12 +75,9 @@ pub enum CopyOutcome {
     },
 }
 
-/// The interface between the core and one kind of source.
 pub trait SourceAdapter {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Reads the current version of every table in `tables`.
-    ///
     /// Returns one [`Poll`] per requested table, in request order, or an error. A failed,
     /// partial, paginated or unexpected response is an error, so a poll never renews coverage
     /// for a table it did not fully read.

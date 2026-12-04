@@ -1,7 +1,3 @@
-//! Fixed source histories with polls whose send, read and arrival are apart, readers pairing
-//! older poll records with newer table states, and a catalog that advances between a reading's
-//! two loads. Expected equality comes from the history, never from the watermark.
-
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 

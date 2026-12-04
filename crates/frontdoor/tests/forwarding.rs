@@ -1,6 +1,3 @@
-//! Drives front doors against a scripted stand-in for Snowflake. Every expected value is a
-//! constant of the script or a byte the client sent, never something the front door computed.
-
 use std::collections::VecDeque;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -16,11 +13,8 @@ use superheavy_frontdoor::config::Config;
 
 type Reply = (Vec<(&'static str, &'static str)>, Bytes);
 
-/// A reply header that makes the stand-in drop the connection instead of answering, after it
-/// has received the request.
 const DROP: (&str, &str) = ("x-test", "drop");
 
-/// A reply header that makes the stand-in wait before answering.
 const SLOW: (&str, &str) = ("x-test", "slow");
 
 #[derive(Clone, Debug)]
@@ -31,8 +25,6 @@ struct Received {
     body: Bytes,
 }
 
-/// A stand-in for Snowflake that records every request and answers from a queue of scripted
-/// response bodies.
 #[derive(Clone, Default)]
 struct Upstream {
     received: Arc<Mutex<Vec<Received>>>,
@@ -159,8 +151,6 @@ async fn door_with(
     }
 }
 
-/// Sends one HTTP/1.1 request exactly as written, without any client-side URL normalisation,
-/// and returns the status and the raw response.
 async fn raw(
     door: &Door,
     method: &str,
@@ -1452,8 +1442,6 @@ async fn a_statement_carrying_a_128_mb_value_is_forwarded_whole() {
     assert_eq!(statements(&door), 1);
 }
 
-/// Sends a request head that declares a body of `length` bytes, sends none of it, and returns
-/// the status of the answer, or 0 if none came within ten seconds.
 async fn head_only(door: &Door, target: &str, length: u64) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
@@ -1609,7 +1597,6 @@ async fn requests_that_send_only_their_headers_hold_back_no_one() {
     assert_eq!(answer["success"], true);
 }
 
-/// A reply header that makes the stand-in never answer.
 const HANG: (&str, &str) = ("x-test", "hang");
 
 #[tokio::test]
@@ -1755,7 +1742,6 @@ async fn a_body_that_grows_past_the_limit_is_refused_without_a_reset() {
     assert!(upstream.received().is_empty());
 }
 
-/// Opens a request that sends a chunked body of `mib` MiB and never finishes it.
 async fn unfinished_body(door: &Door, client: &str, mib: usize) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
@@ -1842,7 +1828,6 @@ async fn a_body_that_trickles_in_below_the_minimum_rate_is_refused() {
     assert!(upstream.received().is_empty());
 }
 
-/// Opens a request from `client` that declares a body of `length` bytes and sends none of it.
 async fn declared_body(door: &Door, client: &str, length: u64) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(door.addr).await.unwrap();
@@ -1854,7 +1839,6 @@ async fn declared_body(door: &Door, client: &str, length: u64) -> tokio::net::Tc
     stream
 }
 
-/// The status a request is answered with within five seconds, or 0 if it is not.
 async fn answered(stream: &mut tokio::net::TcpStream) -> u16 {
     use tokio::io::AsyncReadExt;
     let mut response = [0; 12];
@@ -1971,7 +1955,6 @@ async fn a_large_body_is_given_up_at_its_deadline_however_steadily_it_arrives() 
     assert!(upstream.received().is_empty());
 }
 
-/// Sends a REST API request that can change the session, and returns its status once answered.
 fn rest_change(door: &Door) -> tokio::task::JoinHandle<reqwest::StatusCode> {
     let addr = door.addr;
     tokio::spawn(async move {

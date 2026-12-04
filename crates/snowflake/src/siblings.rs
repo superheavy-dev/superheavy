@@ -3,24 +3,18 @@ use std::time::Duration;
 
 use superheavy_core::{Ident, SourceInstant};
 
-/// A table SHOW TABLES HISTORY lists: live, or dropped and still inside retention, so it can be
-/// undropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListedTable {
     pub path: [Ident; 3],
-    /// Nanoseconds since the Unix epoch.
     pub created_on: i64,
     pub dropped: bool,
 }
 
-/// What one sibling check found for each table it checked.
 pub(crate) struct Census {
-    /// A server instant taken before the check's first read.
     pub at: SourceInstant,
     pub tables: HashMap<[Ident; 3], Checked>,
 }
 
-/// A live table as a sibling check saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Checked {
     pub created_on: i64,
@@ -29,27 +23,17 @@ pub(crate) struct Checked {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Shared {
-    /// No other table, live or dropped, has this created_on.
     No,
-    /// Other tables have this created_on. `token` is this table's change token as the check
-    /// read it, and `collides` holds when a live one had the same token or a dropped one exists,
-    /// whose token cannot be read.
     Yes { token: String, collides: bool },
 }
 
-/// How a reading of a table's created_on and change token stands against a check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Standing {
-    /// The check saw this pair and no other table sharing it.
     Clean,
-    /// The check saw another table sharing this pair.
     Collides,
-    /// The check did not see this pair.
     Unchecked,
 }
 
-/// The tables whose change tokens a check of `checked` must read: each checked table that
-/// shares its created_on with another listed table, and every live table sharing it.
 pub(crate) fn tokens_to_read(checked: &[[Ident; 3]], listed: &[ListedTable]) -> Vec<[Ident; 3]> {
     let mut wanted: Vec<[Ident; 3]> = Vec::new();
     for path in checked {
@@ -72,7 +56,6 @@ pub(crate) fn tokens_to_read(checked: &[[Ident; 3]], listed: &[ListedTable]) -> 
     wanted
 }
 
-/// What a check found for each of `checked`, from the listed tables and the tokens it read.
 pub(crate) fn census(
     at: SourceInstant,
     checked: &[[Ident; 3]],
@@ -109,7 +92,6 @@ fn live_created_on(listed: &[ListedTable], path: &[Ident; 3]) -> Option<i64> {
         .map(|t| t.created_on)
 }
 
-/// How a reading of `path` with `created_on` and `token` stands against `census`.
 pub(crate) fn standing(
     census: &Census,
     path: &[Ident; 3],
@@ -129,7 +111,6 @@ pub(crate) fn standing(
     }
 }
 
-/// Whether `census` found another table, live or dropped, with `path`'s created_on.
 pub(crate) fn shares_created_on(census: &Census, path: &[Ident; 3]) -> bool {
     matches!(
         census.tables.get(path),
@@ -140,8 +121,6 @@ pub(crate) fn shares_created_on(census: &Census, path: &[Ident; 3]) -> bool {
     )
 }
 
-/// Whether a poll that started at `at` falls in the cycle of `census`: from the check until one
-/// interval after it.
 pub(crate) fn in_cycle(census: &Census, every: Duration, at: SourceInstant) -> bool {
     let every = i64::try_from(every.as_nanos()).unwrap_or(i64::MAX);
     census.at <= at && at.0 <= census.at.0.saturating_add(every)
