@@ -303,12 +303,12 @@ async fn a_warm_query_reads_no_data_file_from_the_store() {
     for path in &committed.files {
         mirror.store.delete(path).await.unwrap();
     }
-    let gets = mirror.store.gets.lock().unwrap().len();
+    let before = mirror.store.data_gets();
     assert_eq!(
         rows(&worker, &table, &committed.pin).await,
         by_id(expected_rows(&table))
     );
-    assert_eq!(mirror.store.gets.lock().unwrap().len(), gets);
+    assert_eq!(mirror.store.data_gets(), before);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -419,4 +419,132 @@ async fn only_one_select_statement_runs() {
     }
     assert!(!written.exists());
     assert!(run(&worker, "UTC", "SELECT 1", &[]).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_pins_still_require_valid_catalog_state() {
+    let mirror = Mirror::new();
+    let committed = mirror.commit(&eligible(&table("PRECISION_PAIRS"))).await;
+    let worker = mirror.worker(1 << 30);
+    let table = &committed.pin.table;
+    let pins = std::slice::from_ref(&committed.pin);
+    let sql = format!("SELECT count(*) FROM {}", relation(table));
+    run(&worker, "UTC", &sql, pins).await.unwrap();
+
+    let (mut state, token) = mirror.catalog.load(table).await.unwrap().unwrap();
+    let mut relocated = state.clone();
+    relocated.revision += 1;
+    relocated.copy.as_mut().unwrap().mirror.iceberg.0 += "-relocated";
+    let token = mirror
+        .catalog
+        .commit(&relocated, Some(&token))
+        .await
+        .unwrap();
+    let cold_at = |name: &str| {
+        DuckDbEngine::open(
+            FileCatalog::new(mirror.store.clone()),
+            mirror.store.clone(),
+            &Resources {
+                local_dir: mirror.root.join(name),
+                cache_bytes: 1 << 30,
+                memory_limit_bytes: 1 << 30,
+                threads: 2,
+            },
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        run(&cold_at("relocated"), "UTC", &sql, pins).await,
+        Err(Error::Relocated { .. })
+    ));
+    let warm_relocated = run(&worker, "UTC", &sql, pins).await;
+
+    state.copy = None;
+    state.revision = relocated.revision + 1;
+    mirror.catalog.commit(&state, Some(&token)).await.unwrap();
+    assert!(matches!(
+        run(&cold_at("uncommitted"), "UTC", &sql, pins).await,
+        Err(Error::NotMirrored(_))
+    ));
+    let warm_uncommitted = run(&worker, "UTC", &sql, pins).await;
+
+    let prefix = ObjectPath("_superheavy/tables/".into());
+    let paths = mirror.store.list(&prefix).await.unwrap();
+    assert_eq!(paths.len(), 1);
+    mirror
+        .store
+        .put(&paths[0], b"{".to_vec(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    assert!(matches!(
+        run(&cold_at("corrupt"), "UTC", &sql, pins).await,
+        Err(Error::Catalog(
+            superheavy_core::CatalogError::Corrupt { .. }
+        ))
+    ));
+    let warm_corrupt = run(&worker, "UTC", &sql, pins).await;
+
+    let summary = format!(
+        "relocated={}, uncommitted={}, corrupt={}",
+        warm_relocated.is_ok(),
+        warm_uncommitted.is_ok(),
+        warm_corrupt.is_ok()
+    );
+    assert!(
+        matches!(warm_relocated, Err(Error::Relocated { .. }))
+            && matches!(warm_uncommitted, Err(Error::NotMirrored(_)))
+            && matches!(
+                warm_corrupt,
+                Err(Error::Catalog(
+                    superheavy_core::CatalogError::Corrupt { .. }
+                ))
+            ),
+        "warm pin returned rows instead of failing closed ({summary}; true means rows)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_reads_only_its_pinned_tables() {
+    let mirror = Mirror::new();
+    let a = mirror.commit(&eligible(&table("PRECISION_PAIRS"))).await;
+    let b = mirror.commit(&eligible(&table("SEMI_STRUCTURED"))).await;
+    let worker = mirror.worker(1 << 30);
+    let (ra, rb) = (relation(&a.pin.table), relation(&b.pin.table));
+    let pins = std::slice::from_ref(&a.pin);
+    run(
+        &worker,
+        "UTC",
+        &format!("SELECT count(*) FROM {rb}"),
+        std::slice::from_ref(&b.pin),
+    )
+    .await
+    .unwrap();
+    let cached = files_in(&mirror.root.join("worker/files"));
+    for sql in [
+        format!("SELECT count(*) FROM {rb}"),
+        format!("SELECT count(*) FROM {ra} WHERE EXISTS (SELECT 1 FROM {rb})"),
+        format!(
+            "SELECT count(*) FROM read_parquet('{}')",
+            cached[0].display()
+        ),
+        "SELECT * FROM read_text('/etc/hosts')".to_owned(),
+        "SELECT (SELECT count(*) FROM duckdb_settings())".to_owned(),
+        format!("SELECT count(*) FROM temp.main.{ra}"),
+        format!("WITH x AS (SELECT * FROM read_csv('/etc/hosts')) SELECT * FROM {ra}, x"),
+    ] {
+        assert!(
+            matches!(
+                run(&worker, "UTC", &sql, pins).await,
+                Err(Error::Unpinned(_))
+            ),
+            "{sql}"
+        );
+    }
+    for sql in [
+        format!("SELECT count(*) FROM {ra}"),
+        format!("WITH x AS (SELECT * FROM {ra}) SELECT count(*) FROM x"),
+        format!("SELECT count(*) FROM {} t", ra.to_ascii_uppercase()),
+    ] {
+        run(&worker, "UTC", &sql, pins).await.unwrap();
+    }
 }

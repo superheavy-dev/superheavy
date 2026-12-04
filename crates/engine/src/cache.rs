@@ -28,6 +28,14 @@ struct Entry {
     bytes: u64,
     last_used: u64,
     leases: usize,
+    /// Whether the file is in place. A lease on an entry that is not yet in place belongs to a
+    /// reader downloading it.
+    ready: bool,
+}
+
+enum Leased {
+    Ready,
+    Download,
 }
 
 /// A cached file that is not evicted while the lease is held.
@@ -47,6 +55,11 @@ impl Drop for Lease {
         let mut state = self.cache.state.lock().expect("not poisoned");
         if let Some(entry) = state.entries.get_mut(&self.name) {
             entry.leases -= 1;
+            if entry.leases == 0 && !entry.ready {
+                let bytes = entry.bytes;
+                state.entries.remove(&self.name);
+                state.used -= bytes;
+            }
         }
         self.cache.evict(&mut state);
     }
@@ -80,6 +93,7 @@ impl FileCache {
                     bytes,
                     last_used,
                     leases: 0,
+                    ready: true,
                 },
             );
         }
@@ -102,11 +116,13 @@ impl FileCache {
         bytes: u64,
     ) -> Result<Lease, Error> {
         let name = cache_name(path);
-        if self.lease(&name, bytes) {
-            return Ok(Lease {
-                cache: self.clone(),
-                name,
-            });
+        let leased = self.lease(&name, path, bytes)?;
+        let lease = Lease {
+            cache: self.clone(),
+            name,
+        };
+        if let Leased::Ready = leased {
+            return Ok(lease);
         }
         let object = store.get(path).await?;
         let found = u64::try_from(object.bytes.len()).expect("fits in u64");
@@ -117,57 +133,81 @@ impl FileCache {
                 found,
             });
         }
+        let cache = self.clone();
+        let name = lease.name.clone();
+        tokio::task::spawn_blocking(move || cache.install(&name, &object.bytes))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(lease)
+    }
+
+    /// Writes `contents` as the file for `name` and marks its entry in place. It runs to the
+    /// end even when the reader that started it is cancelled, so no partial file is left, and
+    /// a file whose entry was given up meanwhile is removed again.
+    fn install(&self, name: &str, contents: &[u8]) -> std::io::Result<()> {
         let partial = self
             .dir
             .join(format!("{name}.{}.partial", uuid::Uuid::new_v4()));
-        tokio::fs::write(&partial, &object.bytes).await?;
-        tokio::fs::rename(&partial, self.dir.join(&name)).await?;
+        let path = self.dir.join(name);
+        if let Err(e) =
+            std::fs::write(&partial, contents).and_then(|()| std::fs::rename(&partial, &path))
+        {
+            remove(&partial);
+            return Err(e);
+        }
         let mut state = self.state.lock().expect("not poisoned");
         state.tick += 1;
         let tick = state.tick;
-        match state.entries.get_mut(&name) {
+        match state.entries.get_mut(name) {
             Some(entry) => {
-                entry.leases += 1;
+                entry.ready = true;
                 entry.last_used = tick;
+                self.evict(&mut state);
             }
-            None => {
-                state.used += bytes;
-                state.entries.insert(
-                    name.clone(),
-                    Entry {
-                        bytes,
-                        last_used: tick,
-                        leases: 1,
-                    },
-                );
-            }
+            None => remove(&path),
         }
-        self.evict(&mut state);
-        Ok(Lease {
-            cache: self.clone(),
-            name,
-        })
+        Ok(())
     }
 
-    fn lease(&self, name: &str, bytes: u64) -> bool {
+    /// Takes a lease on the entry for `name`, creating it if there is none, and says whether
+    /// the file is in place or the caller must download it.
+    fn lease(&self, name: &str, path: &ObjectPath, bytes: u64) -> Result<Leased, Error> {
         let mut state = self.state.lock().expect("not poisoned");
         state.tick += 1;
         let tick = state.tick;
-        let Some(entry) = state.entries.get_mut(name) else {
-            return false;
-        };
-        if entry.bytes == bytes {
-            entry.leases += 1;
-            entry.last_used = tick;
-            return true;
-        }
-        if entry.leases == 0 {
+        if let Some(entry) = state.entries.get_mut(name) {
+            if entry.bytes == bytes {
+                entry.leases += 1;
+                entry.last_used = tick;
+                return Ok(if entry.ready {
+                    Leased::Ready
+                } else {
+                    Leased::Download
+                });
+            }
+            if entry.leases > 0 {
+                return Err(Error::FileSize {
+                    path: path.clone(),
+                    expected: bytes,
+                    found: entry.bytes,
+                });
+            }
             let stale = entry.bytes;
             state.entries.remove(name);
             state.used -= stale;
             remove(&self.dir.join(name));
         }
-        false
+        state.used += bytes;
+        state.entries.insert(
+            name.to_owned(),
+            Entry {
+                bytes,
+                last_used: tick,
+                leases: 1,
+                ready: false,
+            },
+        );
+        Ok(Leased::Download)
     }
 
     fn evict(&self, state: &mut State) {

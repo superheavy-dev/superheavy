@@ -48,6 +48,9 @@ pub enum Error {
     /// DuckDB's parser found something other than exactly one SELECT statement.
     #[error("the query is not exactly one SELECT statement: {0}")]
     NotOneSelect(String),
+    /// The query reads something other than its pinned tables and its own CTEs.
+    #[error("the query reads {0}, which no pin names")]
+    Unpinned(String),
     #[error("{0:?} is pinned more than once")]
     PinnedTwice(TableRef),
     #[error("{path:?}: {message}")]
@@ -122,9 +125,6 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
     }
 
     async fn resolve(&self, pin: &MirrorTable) -> Result<Arc<Resolved>, Error> {
-        if let Some(resolved) = self.resolved.lock().expect("not poisoned").get(pin) {
-            return Ok(resolved.clone());
-        }
         let copy = self
             .catalog
             .load(&pin.table)
@@ -137,6 +137,9 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
                 committed: copy.mirror.iceberg,
                 pinned: pin.iceberg.clone(),
             });
+        }
+        if let Some(resolved) = self.resolved.lock().expect("not poisoned").get(pin) {
+            return Ok(resolved.clone());
         }
         let resolved = Arc::new(snapshot::resolve(&self.store, &copy.metadata, pin).await?);
         let mut memo = self.resolved.lock().expect("not poisoned");
@@ -186,8 +189,9 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> Engine for Session<'_, C, S> {
             views.join(" ")
         );
         let sql = sql.to_owned();
+        let relations: HashSet<String> = pins.iter().map(|p| relation(&p.table)).collect();
         let batches = tokio::task::spawn_blocking(move || -> Result<Vec<RecordBatch>, Error> {
-            one_select(&connection, &sql)?;
+            one_select(&connection, &sql, &relations)?;
             connection.execute_batch(&setup)?;
             let mut statement = connection.prepare(&sql)?;
             let batches = statement.query_arrow([])?.collect();
@@ -202,7 +206,11 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> Engine for Session<'_, C, S> {
     }
 }
 
-fn one_select(connection: &duckdb::Connection, sql: &str) -> Result<(), Error> {
+fn one_select(
+    connection: &duckdb::Connection,
+    sql: &str,
+    relations: &HashSet<String>,
+) -> Result<(), Error> {
     let parsed: String =
         connection.query_row("SELECT json_serialize_sql(?::VARCHAR)", [sql], |row| {
             row.get(0)
@@ -210,13 +218,73 @@ fn one_select(connection: &duckdb::Connection, sql: &str) -> Result<(), Error> {
     let parsed: serde_json::Value =
         serde_json::from_str(&parsed).map_err(|e| Error::NotOneSelect(e.to_string()))?;
     match parsed["statements"].as_array() {
-        Some(statements) if parsed["error"] == false && statements.len() == 1 => Ok(()),
+        Some(statements) if parsed["error"] == false && statements.len() == 1 => {
+            let mut ctes = HashSet::new();
+            cte_names(&statements[0], &mut ctes);
+            reads_only(&statements[0], relations, &ctes)
+        }
         _ => Err(Error::NotOneSelect(
             parsed["error_message"]
                 .as_str()
                 .unwrap_or("more than one statement")
                 .to_owned(),
         )),
+    }
+}
+
+fn cte_names(node: &serde_json::Value, names: &mut HashSet<String>) {
+    match node {
+        serde_json::Value::Object(fields) => {
+            if let Some(map) = fields.get("cte_map").and_then(|m| m["map"].as_array()) {
+                names.extend(
+                    map.iter()
+                        .filter_map(|e| e["key"].as_str())
+                        .map(str::to_ascii_lowercase),
+                );
+            }
+            fields.values().for_each(|v| cte_names(v, names));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| cte_names(v, names)),
+        _ => {}
+    }
+}
+
+/// DuckDB: a SELECT can call table functions that read any file or setting the process can
+/// reach, so the parsed statement may name only the pinned relations and its own CTEs.
+fn reads_only(
+    node: &serde_json::Value,
+    relations: &HashSet<String>,
+    ctes: &HashSet<String>,
+) -> Result<(), Error> {
+    match node {
+        serde_json::Value::Object(fields) => {
+            match fields.get("type").and_then(serde_json::Value::as_str) {
+                Some("TABLE_FUNCTION") => {
+                    return Err(Error::Unpinned(format!(
+                        "table function {}",
+                        node["function"]["function_name"]
+                    )));
+                }
+                Some("BASE_TABLE") => {
+                    let name = node["table_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let qualified = node["schema_name"] != "" || node["catalog_name"] != "";
+                    if qualified || !(relations.contains(&name) || ctes.contains(&name)) {
+                        return Err(Error::Unpinned(format!("table {}", node["qualified_name"])));
+                    }
+                }
+                _ => {}
+            }
+            fields
+                .values()
+                .try_for_each(|v| reads_only(v, relations, ctes))
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .try_for_each(|v| reads_only(v, relations, ctes)),
+        _ => Ok(()),
     }
 }
 
