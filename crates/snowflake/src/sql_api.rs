@@ -182,6 +182,11 @@ impl Client {
         self
     }
 
+    /// The user statements run as.
+    pub fn user(&self) -> &str {
+        &self.connection.user
+    }
+
     /// Runs one statement with `?` placeholders bound to `bindings` as text, in a session with
     /// the UTC time zone, and returns every row of the result as text (`None` for SQL NULL).
     pub async fn query(

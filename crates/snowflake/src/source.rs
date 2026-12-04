@@ -27,6 +27,11 @@ pub enum SourceError {
     ChangedDuringCopy(TableRef),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(
+        "QUOTED_IDENTIFIERS_IGNORE_CASE is TRUE for {user}, so quoted names that differ only in \
+         case read as one table; run ALTER USER {user} SET QUOTED_IDENTIFIERS_IGNORE_CASE = FALSE"
+    )]
+    IdentifiersIgnoreCase { user: String },
 }
 
 /// Mirrors tables of one Snowflake account.
@@ -71,6 +76,7 @@ impl<S> SnowflakeSource<S> {
         tables: &[TableRef],
     ) -> Result<(SourceInstant, Vec<Option<Observation>>), SourceError> {
         let requested_at = self.server_now().await?;
+        self.require_case_sensitive_identifiers().await?;
         let mut schemas: BTreeMap<(&Ident, &Ident), BTreeSet<&Ident>> = BTreeMap::new();
         for table in tables {
             let [database, schema, name] = self.path(table)?;
@@ -105,6 +111,7 @@ impl<S> SnowflakeSource<S> {
                 })
             })
             .collect();
+        self.require_case_sensitive_identifiers().await?;
         Ok((requested_at, observed))
     }
 
@@ -233,6 +240,32 @@ impl<S> SnowflakeSource<S> {
             _ => None,
         }
         .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
+    }
+
+    /// With QUOTED_IDENTIFIERS_IGNORE_CASE set for the user or account, Snowflake resolves a
+    /// quoted name to any table whose name differs only in case. The SQL API refuses the
+    /// parameter per request (error 391917), and setting it in a request of several statements
+    /// needs a warehouse, so reads are bracketed by this check instead.
+    async fn require_case_sensitive_identifiers(&self) -> Result<(), SourceError> {
+        let rows = self
+            .client
+            .query_rows(
+                "SHOW PARAMETERS LIKE 'QUOTED_IDENTIFIERS_IGNORE_CASE' IN SESSION",
+                &[],
+            )
+            .await?;
+        match metadata::parse_show_parameter(&rows, "QUOTED_IDENTIFIERS_IGNORE_CASE")
+            .map_err(SourceError::Unexpected)?
+            .as_str()
+        {
+            "false" => Ok(()),
+            "true" => Err(SourceError::IdentifiersIgnoreCase {
+                user: self.client.user().to_string(),
+            }),
+            other => Err(SourceError::Unexpected(format!(
+                "QUOTED_IDENTIFIERS_IGNORE_CASE is {other:?}"
+            ))),
+        }
     }
 
     async fn show_columns(&self, sql: &str) -> Result<Rows, SourceError> {
@@ -406,6 +439,7 @@ mod tests {
 
     struct Account {
         schema_tables: Result<Rows, String>,
+        ignore_case: Vec<&'static str>,
         token_read_at: i64,
     }
 
@@ -415,12 +449,14 @@ mod tests {
                 schema_tables: Ok(recorded(include_str!(
                     "../tests/recorded/show_tables_kinds.json"
                 ))),
+                ignore_case: Vec::new(),
                 token_read_at: 1_001,
             }
         }
     }
 
     const CLOCK: &str = "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
+    const CASE: &str = "SHOW PARAMETERS LIKE 'QUOTED_IDENTIFIERS_IGNORE_CASE' IN SESSION";
 
     async fn source(
         account: Account,
@@ -429,10 +465,22 @@ mod tests {
         crate::fake::Requests,
     ) {
         let clock = std::sync::atomic::AtomicI64::new(1_000);
+        let ignore_case = std::sync::Mutex::new(account.ignore_case);
         let (client, requests) = crate::fake::fake_account(move |sql| {
             Ok(if sql == CLOCK {
                 let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 rows(&["NOW"], &[&[&now.to_string()]])
+            } else if sql == CASE {
+                let mut values = ignore_case.lock().unwrap();
+                let value = if values.is_empty() {
+                    "false"
+                } else {
+                    values.remove(0)
+                };
+                rows(
+                    &["key", "value"],
+                    &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", value]],
+                )
             } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
                 account.schema_tables.clone()?
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
@@ -480,9 +528,10 @@ mod tests {
         assert_eq!(polls[0].requested_at, SourceInstant(1_000));
         assert!(matches!(polls[0].observed, Observed::Present { .. }));
         let requests = requests.lock().unwrap();
-        assert_eq!(requests[0], CLOCK);
-        assert!(requests[1].starts_with("SHOW TABLES"), "{requests:?}");
-        assert!(requests[3].starts_with(&format!("{CLOCK}, SYSTEM$LAST_CHANGE_COMMIT_TIME(")));
+        assert_eq!(requests[..2], [CLOCK, CASE]);
+        assert!(requests[2].starts_with("SHOW TABLES"), "{requests:?}");
+        assert!(requests[4].starts_with(&format!("{CLOCK}, SYSTEM$LAST_CHANGE_COMMIT_TIME(")));
+        assert_eq!(requests[5..], [CASE]);
     }
 
     #[tokio::test]
@@ -508,5 +557,23 @@ mod tests {
             source.poll(&[table("M2_ADAPTER", "P_KINDS")]).await,
             Err(SourceError::Unexpected(m)) if m.contains("change tokens read at")
         ));
+    }
+
+    #[tokio::test]
+    async fn a_poll_fails_closed_when_quoted_identifiers_ignore_case_at_either_end() {
+        for ignore_case in [vec!["true"], vec!["false", "true"]] {
+            let (source, _) = source(Account {
+                ignore_case: ignore_case.clone(),
+                ..Account::default()
+            })
+            .await;
+            assert!(
+                matches!(
+                    source.poll(&[table("M2_ADAPTER", "P_KINDS")]).await,
+                    Err(SourceError::IdentifiersIgnoreCase { user }) if user == "U"
+                ),
+                "{ignore_case:?}"
+            );
+        }
     }
 }

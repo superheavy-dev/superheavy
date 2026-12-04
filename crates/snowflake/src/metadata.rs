@@ -170,6 +170,18 @@ pub(crate) fn parse_show_columns(result: &Rows) -> Parse<Vec<ShowColumn>> {
         .collect()
 }
 
+/// The value SHOW PARAMETERS lists for `key`.
+pub(crate) fn parse_show_parameter(result: &Rows, key: &str) -> Parse<String> {
+    let keys = column_index(result, "key")?;
+    let values = column_index(result, "value")?;
+    for row in &result.rows {
+        if cell(row, keys, "key")? == key {
+            return Ok(cell(row, values, "value")?.to_string());
+        }
+    }
+    Err(format!("SHOW PARAMETERS does not list {key}"))
+}
+
 /// The kind of view SHOW VIEWS lists under exactly `name`, if any.
 pub(crate) fn parse_show_views(result: &Rows, name: &Ident) -> Parse<Option<String>> {
     let names = column_index(result, "name")?;
