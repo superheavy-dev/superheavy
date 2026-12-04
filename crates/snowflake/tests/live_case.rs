@@ -120,7 +120,10 @@ async fn a_poll_fails_closed_only_for_names_the_user_default_ignoring_case_would
     first_upper.unwrap();
     let upper_polled = upper_polled.unwrap();
     assert!(
-        matches!(upper_polled[0].observed, Observed::Present { rows: Some(2), .. }),
+        matches!(
+            upper_polled[0].observed,
+            Observed::Present { rows: Some(2), .. }
+        ),
         "{upper_polled:?}"
     );
 }
