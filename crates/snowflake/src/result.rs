@@ -35,7 +35,7 @@ pub struct RowType {
 
 /// Snowflake: an Arrow response gives a semi-structured column this character and byte length
 /// in its field metadata although the column's `rowtype` gives none.
-const SEMI_STRUCTURED_LENGTH: u64 = 16_777_216;
+const SEMI_STRUCTURED_LENGTH: u64 = 134_217_728;
 
 const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
@@ -161,9 +161,11 @@ pub fn arrow_rowset(columns: &[RowType], batches: &[RecordBatch]) -> Result<Vec<
     for ((column, kind), cells) in columns.iter().zip(&kinds).zip(&all) {
         let (array, byte_length) = arrow_column(*kind, cells);
         let metadata = metadata(column, *kind, byte_length);
-        let array = with_child_metadata(array, &metadata);
+        let nullable =
+            physical(*kind, byte_length).is_some() || column.nullable || array.null_count() > 0;
+        let array = with_children(array, &metadata, nullable);
         fields.push(
-            Field::new(&column.name, array.data_type().clone(), true).with_metadata(metadata),
+            Field::new(&column.name, array.data_type().clone(), nullable).with_metadata(metadata),
         );
         arrays.push(array);
     }
@@ -410,7 +412,40 @@ fn real_text(f: f64) -> String {
     } else if f.is_infinite() {
         if f > 0.0 { "inf" } else { "-inf" }.to_owned()
     } else {
-        format!("{f:?}")
+        significant(f)
+    }
+}
+
+/// Snowflake prints a finite REAL the way C's `%.<p>g` does, with `p` significant digits: 10,
+/// plus one for each digit of the integer part after the first, up to 15.
+fn significant(f: f64) -> String {
+    let exponent = |text: &str| -> i32 {
+        text.rsplit_once('e')
+            .and_then(|(_, e)| e.parse().ok())
+            .expect("scientific notation has an exponent")
+    };
+    let digits = (exponent(&format!("{f:e}")) + 10).clamp(10, 15);
+    let rounded = format!("{f:.*e}", usize::try_from(digits - 1).expect("positive"));
+    let shown = exponent(&rounded);
+    let trim = |number: &str| -> String {
+        if number.contains('.') {
+            number
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned()
+        } else {
+            number.to_owned()
+        }
+    };
+    if (-4..digits).contains(&shown) {
+        trim(&format!(
+            "{f:.*}",
+            usize::try_from(digits - 1 - shown).expect("non-negative")
+        ))
+    } else {
+        let (mantissa, _) = rounded.split_once('e').expect("scientific notation");
+        let sign = if shown < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa), shown.abs())
     }
 }
 
@@ -550,14 +585,19 @@ fn arrow_column(kind: Kind, cells: &[Option<Cell>]) -> (ArrayRef, u64) {
     }
 }
 
-fn with_child_metadata(array: ArrayRef, metadata: &HashMap<String, String>) -> ArrayRef {
+fn with_children(array: ArrayRef, metadata: &HashMap<String, String>, nullable: bool) -> ArrayRef {
     let Some(parts) = array.as_struct_opt() else {
         return array;
     };
     let (fields, columns, nulls) = parts.clone().into_parts();
     let fields: Fields = fields
         .iter()
-        .map(|f| f.as_ref().clone().with_metadata(metadata.clone()))
+        .map(|f| {
+            f.as_ref()
+                .clone()
+                .with_nullable(nullable)
+                .with_metadata(metadata.clone())
+        })
         .collect();
     Arc::new(StructArray::new(fields, columns, nulls))
 }
@@ -636,6 +676,18 @@ fn split(values: &[Option<i128>], scale: u32) -> (Int64Array, Int32Array) {
     (epoch, fraction)
 }
 
+/// Snowflake: TEXT, BINARY, BOOLEAN, TIME and TIMESTAMP_LTZ fields carry a `physicalType`
+/// and only the lengths or the precision and scale that type needs; their fields and struct
+/// children are always nullable. Other types carry the full set of keys, and their
+/// nullability follows the row type.
+fn physical(kind: Kind, byte_length: u64) -> Option<String> {
+    match kind {
+        Kind::Text | Kind::Binary => Some("LOB".to_owned()),
+        Kind::Boolean | Kind::Time { .. } | Kind::Ltz { .. } => Some(format!("SB{byte_length}")),
+        _ => None,
+    }
+}
+
 fn metadata(column: &RowType, kind: Kind, byte_length: u64) -> HashMap<String, String> {
     let logical = match kind {
         Kind::Fixed { .. } => "FIXED".to_owned(),
@@ -653,25 +705,51 @@ fn metadata(column: &RowType, kind: Kind, byte_length: u64) -> HashMap<String, S
         | Kind::Tz { scale } => scale,
         _ => column.scale.unwrap_or(0),
     };
-    let (char_length, byte_length) = match kind {
-        Kind::Text | Kind::Binary => (column.length.unwrap_or(0), column.byte_length.unwrap_or(0)),
-        Kind::SemiStructured => (
-            column.length.unwrap_or(SEMI_STRUCTURED_LENGTH),
-            column.byte_length.unwrap_or(SEMI_STRUCTURED_LENGTH),
-        ),
-        _ => (column.length.unwrap_or(0), byte_length),
-    };
-    HashMap::from([
-        ("logicalType".to_owned(), logical),
-        (
-            "precision".to_owned(),
-            column.precision.unwrap_or(38).to_string(),
-        ),
-        ("scale".to_owned(), scale.to_string()),
-        ("charLength".to_owned(), char_length.to_string()),
-        ("byteLength".to_owned(), byte_length.to_string()),
-        ("finalType".to_owned(), "T".to_owned()),
-    ])
+    let mut metadata = HashMap::from([("logicalType".to_owned(), logical)]);
+    match (physical(kind, byte_length), kind) {
+        (Some(physical), Kind::Text | Kind::Binary) => metadata.extend([
+            ("physicalType".to_owned(), physical),
+            (
+                "charLength".to_owned(),
+                column.length.unwrap_or(0).to_string(),
+            ),
+            (
+                "byteLength".to_owned(),
+                column.byte_length.unwrap_or(0).to_string(),
+            ),
+        ]),
+        (Some(physical), Kind::Boolean) => {
+            metadata.insert("physicalType".to_owned(), physical);
+        }
+        (Some(physical), _) => metadata.extend([
+            ("physicalType".to_owned(), physical),
+            (
+                "precision".to_owned(),
+                column.precision.unwrap_or(0).to_string(),
+            ),
+            ("scale".to_owned(), scale.to_string()),
+        ]),
+        (None, _) => {
+            let (char_length, byte_length) = match kind {
+                Kind::SemiStructured => (
+                    column.length.unwrap_or(SEMI_STRUCTURED_LENGTH),
+                    column.byte_length.unwrap_or(SEMI_STRUCTURED_LENGTH),
+                ),
+                _ => (column.length.unwrap_or(0), byte_length),
+            };
+            metadata.extend([
+                (
+                    "precision".to_owned(),
+                    column.precision.unwrap_or(38).to_string(),
+                ),
+                ("scale".to_owned(), scale.to_string()),
+                ("charLength".to_owned(), char_length.to_string()),
+                ("byteLength".to_owned(), byte_length.to_string()),
+                ("finalType".to_owned(), "T".to_owned()),
+            ]);
+        }
+    }
+    metadata
 }
 
 /// Re-indents JSON text the way Snowflake prints semi-structured values: two spaces per

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["snowflake-connector-python==5.2.0"]
+# dependencies = ["snowflake-connector-python==4.1.0"]
 # ///
 """Records Snowflake's own query responses for the result-format tests.
 
@@ -45,7 +45,8 @@ def response(connection, result_format, sql):
     connection.cursor().execute(
         f"alter session set python_connector_query_result_format = '{result_format}'"
     )
-    # The connector's cursor decodes the rowset; cmd_query returns the response as sent.
+    # The connector's cursor decodes the rowset; cmd_query, which 5.x no longer has, returns the
+    # response as sent.
     reply = connection.cmd_query(sql, connection._next_sequence_counter(), uuid.uuid4())
     if not reply.get("success"):
         raise SystemExit(f"{result_format} {sql}: {reply.get('message')}")

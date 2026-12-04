@@ -12,21 +12,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 use superheavy_snowflake::{RowType, arrow_rowset, json_rowset};
 
-const PENDING: &[&str] = &[
-    "binary",
-    "boolean",
-    "date",
-    "empty",
-    "fixed",
-    "fixed_widths",
-    "real",
-    "semi_structured",
-    "text",
-    "time",
-    "timestamp_ltz",
-    "timestamp_ntz",
-    "timestamp_tz",
-];
+const PENDING: &[&str] = &[];
 
 #[derive(Deserialize)]
 struct Case {
@@ -101,35 +87,54 @@ fn every_case_runs_in_duckdb() {
 
 #[test]
 fn json_rowsets_equal_the_recorded_snowflake_rowsets() {
-    for (case, recorded) in recorded() {
-        let ours = json_rowset(&recorded.json.rowtype, &duckdb(&case.duckdb)).unwrap();
-        assert_eq!(
-            ours,
-            recorded.json.rowset.unwrap_or_default(),
-            "{}",
-            case.name
-        );
-    }
+    let mismatched: Vec<String> = recorded()
+        .into_iter()
+        .filter_map(|(case, recorded)| {
+            let ours = json_rowset(&recorded.json.rowtype, &duckdb(&case.duckdb)).unwrap();
+            let theirs = recorded.json.rowset.unwrap_or_default();
+            (ours != theirs)
+                .then(|| format!("{}:\n  ours   {ours:?}\n  theirs {theirs:?}", case.name))
+        })
+        .collect();
+    assert!(mismatched.is_empty(), "{}", mismatched.join("\n"));
 }
 
 #[test]
 fn arrow_rowsets_decode_like_the_recorded_snowflake_rowsets() {
-    for (case, recorded) in recorded() {
-        let rowtype = &recorded.arrow.rowtype;
-        let ours = arrow_rowset(rowtype, &duckdb(&case.duckdb)).unwrap();
-        let theirs = base64::engine::general_purpose::STANDARD
-            .decode(recorded.arrow.rowset_base64.unwrap_or_default())
-            .unwrap();
-        assert_eq!(decoded(&ours), decoded(&theirs), "{}", case.name);
-    }
+    let mismatched: Vec<String> = recorded()
+        .into_iter()
+        .flat_map(|(case, recorded)| {
+            let rowtype = &recorded.arrow.rowtype;
+            let ours = decoded(&arrow_rowset(rowtype, &duckdb(&case.duckdb)).unwrap());
+            let theirs = decoded(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(recorded.arrow.rowset_base64.unwrap_or_default())
+                    .unwrap(),
+            );
+            let columns = ours.len().max(theirs.len());
+            (0..columns)
+                .filter(|&i| ours.get(i) != theirs.get(i))
+                .map(|i| {
+                    format!(
+                        "{} column {i}:\n  ours   {:?}\n  theirs {:?}",
+                        case.name,
+                        ours.get(i),
+                        theirs.get(i)
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(mismatched.is_empty(), "{}", mismatched.join("\n"));
 }
 
-/// A column as a Snowflake driver reads it: its name, its field metadata apart from the
-/// width a `FIXED` column happens to use, its Arrow type where Snowflake's type alone decides
-/// it, and each value in the driver's units.
+/// A column as a Snowflake driver reads it: its name and nullability, its field metadata apart
+/// from the width a `FIXED` column happens to use, its Arrow type with its children where
+/// Snowflake's type alone decides it, and each value in the driver's units.
 #[derive(Debug, PartialEq)]
 struct Decoded {
     name: String,
+    nullable: bool,
     metadata: Vec<(String, String)>,
     data_type: Option<DataType>,
     values: Vec<Option<String>>,
@@ -149,9 +154,10 @@ fn decoded(ipc: &[u8]) -> Vec<Decoded> {
         .map(|(i, field)| {
             let md = field.metadata();
             let logical = md["logicalType"].as_str();
-            let scale: u32 = md["scale"].parse().unwrap();
+            let scale: u32 = md.get("scale").map_or(0, |s| s.parse().unwrap());
             Decoded {
                 name: field.name().clone(),
+                nullable: field.is_nullable(),
                 metadata: {
                     let mut m: Vec<_> = md
                         .iter()
@@ -161,7 +167,7 @@ fn decoded(ipc: &[u8]) -> Vec<Decoded> {
                     m.sort();
                     m
                 },
-                data_type: (logical != "FIXED").then(|| strip_metadata(field.data_type())),
+                data_type: (logical != "FIXED").then(|| field.data_type().clone()),
                 values: batches
                     .iter()
                     .flat_map(|b| {
@@ -174,18 +180,6 @@ fn decoded(ipc: &[u8]) -> Vec<Decoded> {
             }
         })
         .collect()
-}
-
-fn strip_metadata(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Field::new(f.name(), f.data_type().clone(), f.is_nullable()))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
 }
 
 fn int(array: &ArrayRef, row: usize) -> i128 {
@@ -299,19 +293,13 @@ fn semi_structured_text_is_printed_as_snowflake_prints_it() {
 #[test]
 fn field_metadata_and_layout_match_a_snowflake_arrow_response() {
     let columns = [
-        row_type("SF_BOOLEAN", "boolean", None, None, None),
-        row_type("SF_VARCHAR", "text", None, None, Some(16_777_216)),
         row_type("SF_INTEGER", "fixed", Some(38), Some(0), None),
         row_type("SF_FLOAT", "real", None, None, None),
         row_type("SF_DECIMAL_38_2", "fixed", Some(38), Some(2), None),
         row_type("SF_TIMESTAMP_NTZ", "timestamp_ntz", Some(0), Some(9), None),
         row_type("SF_DATE", "date", None, None, None),
-        row_type("SF_VARIANT_JSON", "variant", None, None, None),
-        row_type("SF_HEX_BINARY", "binary", None, None, Some(8_388_608)),
     ];
     let arrays: Vec<ArrayRef> = vec![
-        Arc::new(arrow_array::BooleanArray::from(vec![Some(true)])),
-        text_column(&[Some("oOHlCC3Gu9B0c2kh1lsg")]),
         Arc::new(
             arrow_array::Decimal128Array::from(vec![Some(5_121_339_214)])
                 .with_precision_and_scale(38, 0)
@@ -329,8 +317,6 @@ fn field_metadata_and_layout_match_a_snowflake_arrow_response() {
             1_664_925_328_064_000_000,
         )])),
         Arc::new(arrow_array::Date32Array::from(vec![Some(19_548)])),
-        text_column(&[Some(r#"{"k":true}"#)]),
-        Arc::new(arrow_array::BinaryArray::from(vec![Some(&b"rust"[..])])),
     ];
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(
@@ -362,11 +348,6 @@ fn field_metadata_and_layout_match_a_snowflake_arrow_response() {
     };
     let ntz = metadata("TIMESTAMP_NTZ", "0", "9", "0", "16");
     let expected = [
-        (DataType::Boolean, metadata("BOOLEAN", "38", "0", "0", "1")),
-        (
-            DataType::Utf8,
-            metadata("TEXT", "38", "0", "16777216", "16777216"),
-        ),
         (DataType::Int64, metadata("FIXED", "38", "0", "0", "8")),
         (DataType::Float64, metadata("REAL", "38", "0", "0", "8")),
         (DataType::Int32, metadata("FIXED", "38", "2", "0", "4")),
@@ -378,14 +359,6 @@ fn field_metadata_and_layout_match_a_snowflake_arrow_response() {
             ntz,
         ),
         (DataType::Date32, metadata("DATE", "38", "0", "0", "4")),
-        (
-            DataType::Utf8,
-            metadata("VARIANT", "38", "0", "16777216", "16777216"),
-        ),
-        (
-            DataType::Binary,
-            metadata("BINARY", "38", "0", "8388608", "8388608"),
-        ),
     ];
     for (field, (data_type, metadata)) in schema.fields().iter().zip(expected) {
         assert_eq!(
@@ -402,7 +375,7 @@ fn field_metadata_and_layout_match_a_snowflake_arrow_response() {
         );
         assert!(field.is_nullable(), "{} {PUBLIC_RESPONSE}", field.name());
     }
-    let ntz = batches[0].column(5).as_struct();
+    let ntz = batches[0].column(3).as_struct();
     assert_eq!(
         ntz.column(0).as_primitive::<Int64Type>().value(0),
         1_664_925_328
@@ -412,7 +385,7 @@ fn field_metadata_and_layout_match_a_snowflake_arrow_response() {
         64_000_000
     );
     assert_eq!(
-        batches[0].column(4).as_primitive::<Int32Type>().value(0),
+        batches[0].column(2).as_primitive::<Int32Type>().value(0),
         339_360
     );
 }
