@@ -39,11 +39,14 @@ select or approve, so a policy set since the access logs were last refreshed blo
 records the owner's approval of selected tables; nothing is mirrored until it is approved.
 run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
 copy, row-count check and commit to <dir>/events.jsonl. On a stop the poll and copy in flight
-finish first; a run started on the same <dir> resumes from its state. It polls every 60 s and
-lists the account for cloned siblings every 600 s; SUPERHEAVY_POLL_EVERY_SECONDS and
-SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers of seconds from 1 to 86400. Each poll and
-listing runs metadata statements that count as Snowflake cloud-services usage, so these
-intervals set the fixed cost of keeping the mirror fresh. plan prices copies on the same poll interval.
+finish first; a run started on the same <dir> resumes from its state. It polls every 60 s, or
+every third of the tightest tolerance_seconds of an approved table in the plan file when that
+is shorter (300 by default, at least 60), and lists the account for cloned siblings every
+600 s; SUPERHEAVY_POLL_EVERY_SECONDS and SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers
+of seconds from 1 to 86400. Each poll and listing runs metadata statements that count as
+Snowflake cloud-services usage, so these intervals set the fixed cost of keeping the mirror
+fresh. plan prices copies at the interval run would poll at with the previous plan's approved
+tolerances.
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
@@ -328,10 +331,34 @@ async fn plan_tables(
     path: &Path,
     finished: &mut Option<Event>,
 ) -> Result<(), Box<dyn Error>> {
+    plan_with(
+        credit_price_usd,
+        days,
+        include,
+        exclude,
+        path,
+        finished,
+        || {
+            let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
+            let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
+            Ok((warehouse, client, policy_client))
+        },
+    )
+    .await
+}
+
+async fn plan_with(
+    credit_price_usd: f64,
+    days: u32,
+    include: &[String],
+    exclude: &[String],
+    path: &Path,
+    finished: &mut Option<Event>,
+    open: impl FnOnce() -> Result<(String, Client, Client), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let every = intervals(&|name: &str| std::env::var(name))?;
     let _lock = Lock::take(path)?;
-    let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
-    let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
+    let (warehouse, client, policy_client) = open()?;
     let source = connected_account(&client).await?;
 
     let previous = if path.exists() {
@@ -388,7 +415,12 @@ async fn plan_tables(
         credits_per_hour,
         unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
         resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
-        poll_interval_seconds: every.poll.as_secs_f64(),
+        poll_interval_seconds: previous
+            .as_ref()
+            .map_or(every.poll, |previous| {
+                previous.poll_every_ignoring_refused(every.poll)
+            })
+            .as_secs_f64(),
     };
     let blind_spot = policy_blind_spot(&policy_client).await;
     let selection = select_checked(
@@ -570,6 +602,10 @@ async fn daemon<S: Future<Output = ()>>(
 ) -> Result<(), Box<dyn Error>> {
     let plan = read_plan(path)?;
     let approved = plan.approved()?;
+    let timing = run::Timing {
+        poll_every: plan.poll_every(timing.poll_every)?,
+        ..timing
+    };
     let (client, policy_client) = connect()?;
     let account = connected_account(&client).await?;
     if plan.source != account.0 {
@@ -842,6 +878,101 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn replanning_with_the_suggested_exclude_recovers_from_a_refused_tolerance() {
+        use superheavy_snowflake::Rows;
+
+        let path = plan_file("exclude-recovery");
+        let mut plan = read_plan(&path).unwrap();
+        plan.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+        plan.tables[0].tolerance_seconds = 0;
+        write_plan(&path, &plan).unwrap();
+
+        let (client, _) = superheavy_snowflake::fake::fake_account(|sql| {
+            let rows: Vec<Vec<&str>> = if sql.starts_with("select current_organization_name()") {
+                vec![vec!["acct"]]
+            } else if sql.starts_with("select to_varchar(dateadd(day,") {
+                vec![vec!["2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"]]
+            } else if sql.starts_with("show warehouses like") {
+                vec![vec!["X-Small"]]
+            } else {
+                vec![]
+            };
+            Ok(Rows {
+                columns: (0..rows.first().map_or(0, Vec::len))
+                    .map(|i| i.to_string())
+                    .collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|r| r.into_iter().map(|v| Some(v.to_string())).collect())
+                    .collect(),
+            })
+        })
+        .await;
+        let (policy_client, _) = superheavy_snowflake::fake::fake_account(|sql| {
+            Ok(
+                if sql == "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())" {
+                    Rows {
+                        columns: vec!["NOW".into()],
+                        rows: vec![vec![Some("1000".into())]],
+                    }
+                } else {
+                    Rows {
+                        columns: [
+                            "created_on",
+                            "name",
+                            "database_name",
+                            "schema_name",
+                            "dropped_on",
+                        ]
+                        .map(String::from)
+                        .to_vec(),
+                        rows: vec![],
+                    }
+                },
+            )
+        })
+        .await;
+        let result = plan_with(1.0, 1, &[], &["DB.S.A".into()], &path, &mut None, || {
+            Ok(("W".into(), client, policy_client))
+        })
+        .await;
+        let recovered = read_plan(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(recovered.exclude, ["DB.S.A"]);
+        assert!(recovered.approved().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_refuses_an_approved_tolerance_under_a_minute_before_connecting() {
+        let path = plan_file("tolerance");
+        let mut plan = read_plan(&path).unwrap();
+        plan.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+        plan.tables[0].tolerance_seconds = 59;
+        write_plan(&path, &plan).unwrap();
+        let error = daemon(
+            &path,
+            &std::env::temp_dir(),
+            |_| None,
+            || -> Result<(Client, Client), Box<dyn Error>> { panic!("connected") },
+            run::Timing {
+                poll_every: Duration::from_secs(60),
+                poll_timeout: POLL_TIMEOUT,
+            },
+            Duration::from_secs(600),
+            || -> std::io::Result<std::future::Pending<()>> { panic!("started") },
+        )
+        .await
+        .unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            error.to_string(),
+            "DB.S.A: tolerance_seconds is 59; set it to at least 60, or plan again with --exclude DB.S.A to serve it from Snowflake only"
+        );
     }
 
     #[test]
