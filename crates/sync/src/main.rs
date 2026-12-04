@@ -11,7 +11,7 @@ use superheavy_core::selection::{
 use superheavy_core::{Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
     Client, Connection, KeyPair, list_tables, live_policies, parse_table_name, read_policies,
-    read_usage, warehouse_credits_per_hour,
+    read_usage, table_name, warehouse_credits_per_hour,
 };
 
 #[cfg(test)]
@@ -337,9 +337,13 @@ async fn approve(
     let mut plan: Plan =
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let at = now();
-    plan.approve(tables, &at)?;
     let source = SourceId(plan.source.clone());
-    for name in tables {
+    let tables = tables
+        .iter()
+        .map(|name| parse_table_name(&source, name).map(|table| table_name(&table)))
+        .collect::<Result<Vec<_>, _>>()?;
+    plan.approve(&tables, &at)?;
+    for name in &tables {
         match live(&parse_table_name(&source, name)?).await {
             Policy::None => {}
             Policy::Protected(policies) => {
@@ -351,7 +355,7 @@ async fn approve(
         }
     }
     let revision = write_plan(path, &plan)?;
-    for table in tables {
+    for table in &tables {
         println!("approved {table} at {at}");
     }
     println!("{} is now at revision {revision}", path.display());
@@ -571,6 +575,23 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(refused.is_err());
         assert_eq!(after, replaced);
+    }
+
+    #[test]
+    fn approve_names_tables_the_way_snowflake_resolves_them() {
+        let path = plan_file("typed");
+        let revision = revision_of(&std::fs::read(&path).unwrap());
+        runtime()
+            .block_on(approve(
+                &["db.s.b".into()],
+                &path,
+                &revision,
+                async |_: &TableRef| Policy::None,
+            ))
+            .unwrap();
+        let plan = read_plan(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(plan.tables[1].approved.is_some());
     }
 
     #[test]

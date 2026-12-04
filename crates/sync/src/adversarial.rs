@@ -118,3 +118,17 @@ fn a_replan_drops_the_approval_of_a_row_that_is_no_longer_selected() {
     assert_eq!(replan.carry_approvals(&first), ["DB.S.A"]);
     assert!(replan.tables[0].approved.is_none());
 }
+#[test]
+fn an_excluded_table_written_the_way_snowflake_users_type_it_is_excluded() {
+    let mut lists = Lists::default();
+    lists
+        .exclude
+        .insert(parse_table_name(&source(), "db.s.a").unwrap());
+    let plan = plan_with(Policy::None, &lists);
+    assert_ne!(
+        a(&plan).decision,
+        TableDecision::Selected,
+        "--exclude db.s.a names DB.S.A in Snowflake, but the plan still selects it; exclude list = {:?}",
+        plan.exclude
+    );
+}

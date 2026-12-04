@@ -592,19 +592,10 @@ fn unique_ids(mut families: Vec<Family>) -> Vec<Family> {
     families
 }
 
-/// Splits a qualified name written the way Snowflake prints it, such as `DB."My Schema".T`,
-/// into identifiers.
+/// Splits a qualified name, such as `DB."My Schema".T`, into identifiers the way Snowflake
+/// resolves it: unquoted identifiers are upper-cased and quoted ones are kept exactly. Names
+/// Snowflake prints quote every identifier that is not upper case, so they parse unchanged.
 pub fn parse_table_name(source: &SourceId, name: &str) -> Result<TableRef, Error> {
-    parse_name(source, name, false)
-}
-
-/// Parses a table name as a Snowflake user types it: unquoted identifiers are upper-cased, as
-/// Snowflake resolves them, and quoted ones are kept exactly.
-pub fn parse_typed_table_name(source: &SourceId, name: &str) -> Result<TableRef, Error> {
-    parse_name(source, name, true)
-}
-
-fn parse_name(source: &SourceId, name: &str, fold_unquoted: bool) -> Result<TableRef, Error> {
     let mut path = Vec::new();
     let mut chars = name.chars().peekable();
     loop {
@@ -630,9 +621,7 @@ fn parse_name(source: &SourceId, name: &str, fold_unquoted: bool) -> Result<Tabl
                 part.push(c);
                 chars.next();
             }
-            if fold_unquoted {
-                part = part.to_uppercase();
-            }
+            part = part.to_uppercase();
         }
         if part.is_empty() {
             return Err(malformed("object name", name));
@@ -820,6 +809,10 @@ mod tests {
         assert_eq!(
             path(&parse_table_name(&source(), "GENERATOR").unwrap()),
             ["GENERATOR"]
+        );
+        assert_eq!(
+            path(&parse_table_name(&source(), r#"db."Mixed".t_1"#).unwrap()),
+            ["DB", "Mixed", "T_1"]
         );
         for name in [
             "DB.S.T_1$",
