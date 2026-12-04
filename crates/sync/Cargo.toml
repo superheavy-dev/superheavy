@@ -17,9 +17,22 @@ humantime = "2.4.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+superheavy-controller.workspace = true
 superheavy-core.workspace = true
+superheavy-mirror.workspace = true
 superheavy-snowflake.workspace = true
-tokio.workspace = true
+superheavy-store.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal", "sync"] }
+
+[dev-dependencies]
+arrow-array.workspace = true
+arrow-schema = "60.2.0"
+duckdb = { version = "1.20001.0", features = ["bundled", "parquet"] }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow"] }
+superheavy-snowflake = { workspace = true, features = ["fake"] }
+superheavy-testdata.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

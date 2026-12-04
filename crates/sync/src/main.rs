@@ -8,22 +8,24 @@ use sha2::{Digest, Sha256};
 use superheavy_core::selection::{
     CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
 };
-use superheavy_core::{Ineligible, SourceId, TableRef};
+use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, SourceError, connected_account, created_on_siblings, list_tables,
-    live_policies, missing_policy_privileges, parse_table_name, read_policies, read_usage,
-    table_name, warehouse_credits_per_hour,
+    Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind, connected_account,
+    created_on_siblings, list_tables, live_policies, missing_policy_privileges, parse_table_name,
+    read_policies, read_usage, table_name, warehouse_credits_per_hour,
 };
 
 #[cfg(test)]
 mod adversarial;
 mod plan;
+mod run;
 
 use plan::{Inputs, Plan};
 
 const USAGE: &str = "usage:
   superheavy-sync plan --credit-price <usd> [--days <n>] [--include <table>]... [--exclude <table>]... [--plan <file>]
   superheavy-sync approve --revision <revision> [--plan <file>] <table>...
+  superheavy-sync run --root <dir> [--plan <file>]
 
 plan reads the Snowflake account's access logs for the last <n> days (default 7), picks the
 tables worth mirroring and writes them to the plan file (superheavy-plan.json by default). A
@@ -31,6 +33,9 @@ re-plan keeps the include and exclude lists, and the approvals of tables that we
 recreated and are still selected. plan and approve re-read the policies of each table they
 select or approve, so a policy set since the access logs were last refreshed blocks it. approve
 records the owner's approval of selected tables; nothing is mirrored until it is approved.
+run mirrors the approved tables into <dir> until SIGTERM or SIGINT, polling every 20 s, and
+appends every poll, copy, row-count check and commit to <dir>/events.jsonl. On a stop the poll
+and copy in flight finish first; a run started on the same <dir> resumes from its state.
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
@@ -49,11 +54,16 @@ dropped one stops the table from mirroring until it is purged, and so does a liv
 token equals the table's (a clone neither has written since) or cannot be read, until a write
 separates the two. With any other live one, only a copy the table is written to during is refused
 and retried. The list is read in the policy role and shows only the tables that role can see.
-SNOWFLAKE_QUERY_TAG replaces the default query tag.";
+SNOWFLAKE_QUERY_TAG replaces the default query tag.
+
+run also needs SNOWFLAKE_SCHEMA, the schema of the internal stage SYNC_STAGE that copies unload
+to; run creates the stage when it is missing.";
 
 const DEFAULT_PLAN: &str = "superheavy-plan.json";
 const DEFAULT_DAYS: u32 = 7;
-const DEFAULT_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"plan"}"#;
+const PLAN_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"plan"}"#;
+const SYNC_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"sync"}"#;
+const STAGE: &str = "SYNC_STAGE";
 const POLL_INTERVAL_SECONDS: f64 = 20.0;
 const RESUME_MINIMUM_SECONDS: f64 = 60.0;
 const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
@@ -71,6 +81,10 @@ enum Command {
         plan: PathBuf,
         revision: String,
     },
+    Run {
+        plan: PathBuf,
+        root: PathBuf,
+    },
 }
 
 fn parse(args: &[String]) -> Option<Command> {
@@ -79,12 +93,14 @@ fn parse(args: &[String]) -> Option<Command> {
     let mut credit_price_usd = None;
     let mut days = DEFAULT_DAYS;
     let mut revision = None;
+    let mut root = None;
     let (mut include, mut exclude, mut tables) = (Vec::new(), Vec::new(), Vec::new());
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--plan" => plan = rest.next()?.into(),
             "--revision" if command == "approve" => revision = Some(rest.next()?.clone()),
+            "--root" if command == "run" => root = Some(PathBuf::from(rest.next()?)),
             "--credit-price" if command == "plan" => {
                 credit_price_usd = Some(rest.next()?.parse().ok().filter(|p: &f64| *p > 0.0)?)
             }
@@ -112,6 +128,7 @@ fn parse(args: &[String]) -> Option<Command> {
             plan,
             revision: revision?,
         }),
+        "run" => Some(Command::Run { plan, root: root? }),
         _ => None,
     }
 }
@@ -141,6 +158,7 @@ fn main() -> ExitCode {
             plan,
             revision,
         } => runtime().block_on(approve_tables(&tables, &plan, &revision)),
+        Command::Run { plan, root } => runtime().block_on(run_daemon(&plan, &root)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -179,14 +197,14 @@ fn connections(var: impl Fn(&str) -> Option<String>) -> Result<(Connection, Conn
     Ok((connection(role)?, connection(policy_role)?))
 }
 
-fn connect() -> Result<(Client, Client), Box<dyn Error>> {
+fn connect(default_query_tag: &str) -> Result<(Client, Client), Box<dyn Error>> {
     let (main, policy) = connections(|name| std::env::var(name).ok())?;
     let client = |connection| -> Result<Client, Box<dyn Error>> {
         Ok(Client::new(
             connection,
             KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH")?.as_ref())?,
         )?
-        .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(DEFAULT_QUERY_TAG.into())))
+        .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(default_query_tag.into())))
     };
     Ok((client(main)?, client(policy)?))
 }
@@ -238,7 +256,7 @@ async fn plan_tables(
 ) -> Result<(), Box<dyn Error>> {
     let _lock = Lock::take(path)?;
     let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
-    let (client, policy_client) = connect()?;
+    let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
     let source = connected_account(&client).await?;
 
     let previous = if path.exists() {
@@ -379,7 +397,7 @@ async fn approve_tables(
     path: &Path,
     revision: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let (client, policy_client) = connect()?;
+    let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
     let account = connected_account(&client).await?;
     let blind_spot = policy_blind_spot(&policy_client).await;
     approve(tables, path, revision, &account, async |table| {
@@ -439,6 +457,38 @@ async fn approve(
     }
     println!("{} is now at revision {revision}", path.display());
     Ok(())
+}
+
+async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
+    let plan = read_plan(path)?;
+    let approved = plan.approved()?;
+    let (client, _) = connect(SYNC_QUERY_TAG)?;
+    let account = connected_account(&client).await?;
+    if plan.source != account.0 {
+        return Err(format!(
+            "{} plans account {}, but the connection is to account {}",
+            path.display(),
+            plan.source,
+            account.0
+        )
+        .into());
+    }
+    let stage = Stage {
+        database: Ident(env("SNOWFLAKE_DATABASE")?),
+        schema: Ident(env("SNOWFLAKE_SCHEMA")?),
+        name: Ident(STAGE.into()),
+        kind: StageKind::Internal,
+    };
+    client.query(&stage.create_statement(), &[]).await?;
+    let stop = run::shutdown()?;
+    run::run(
+        root,
+        approved,
+        |store| SnowflakeSource::new(client, account, store, stage),
+        run::Timing::default(),
+        stop,
+    )
+    .await
 }
 
 fn now() -> String {
