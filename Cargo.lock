@@ -2940,8 +2940,6 @@ name = "superheavy-lint"
 version = "0.0.0"
 dependencies = [
  "proc-macro2",
- "serde_json",
- "syn 2.0.119",
 ]
 
 [[package]]
