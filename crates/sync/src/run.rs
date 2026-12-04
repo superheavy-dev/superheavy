@@ -311,7 +311,7 @@ pub(crate) async fn run<S: MirrorStore>(
         }
     };
 
-    let policy_states = PolicyStates::new(store.clone());
+    let policy_states = PolicyStates::new(&store);
     let policies = async {
         let Some(poller) = &policies else {
             return std::future::pending().await;

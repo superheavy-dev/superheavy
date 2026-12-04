@@ -13,7 +13,7 @@ pub(crate) const POLICY_EVERY: Duration = Duration::from_secs(60);
 /// reports it.
 pub(crate) async fn poll<S: ObjectStore + Sync>(
     poller: &PolicyPoller,
-    states: &PolicyStates<S>,
+    states: &PolicyStates<'_, S>,
     tables: &[TableRef],
 ) -> Json {
     let read = match poller.cycle(tables).await {

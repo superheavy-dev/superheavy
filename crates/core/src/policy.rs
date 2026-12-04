@@ -115,12 +115,12 @@ pub enum PolicyStoreError {
 
 /// Where the policy poller keeps one [`PolicyState`] per table, at
 /// `_superheavy/policies/<table key>.json`.
-pub struct PolicyStates<S> {
-    store: S,
+pub struct PolicyStates<'a, S> {
+    store: &'a S,
 }
 
-impl<S: ObjectStore + Sync> PolicyStates<S> {
-    pub fn new(store: S) -> Self {
+impl<'a, S: ObjectStore + Sync> PolicyStates<'a, S> {
+    pub fn new(store: &'a S) -> Self {
         Self { store }
     }
 
