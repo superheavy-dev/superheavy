@@ -334,10 +334,37 @@ async fn show_tables(client: &Client, database: &str) -> Result<Vec<Vec<Option<S
 
 /// Reads every row and column policy, and the tags that carry policies.
 pub async fn read_policies(client: &Client) -> Result<Policies, Error> {
+    let policy_rows = client.query(POLICY_REFERENCES, &[]).await?;
+    let tag_rows = if policy_rows
+        .iter()
+        .any(|row| row.get(3).is_some_and(|d| d.as_deref() == Some("TAG")))
+    {
+        client.query(TAG_REFERENCES, &[]).await?
+    } else {
+        Vec::new()
+    };
+    policies(&policy_rows, &tag_rows)
+}
+
+/// Builds the policies from rows of POLICY_REFERENCES and TAG_REFERENCES. Policies set on
+/// anything but tables, views, columns and tags, such as network or authentication policies on
+/// the account or a user, restrict no table's data and are left out.
+fn policies(
+    policy_rows: &[Vec<Option<String>>],
+    tag_rows: &[Vec<Option<String>>],
+) -> Result<Policies, Error> {
     let mut policies = Policies::default();
     let mut by_tag: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
-    for row in &client.query(POLICY_REFERENCES, &[]).await? {
+    for row in policy_rows {
         let [database, schema, entity, domain, kind, name] = fixed::<6>(row, "policies")?;
+        let domain = text(domain, "ref_entity_domain")?;
+        if !(domain == "TAG"
+            || domain == "COLUMN"
+            || domain.ends_with("TABLE")
+            || domain.ends_with("VIEW"))
+        {
+            continue;
+        }
         let path = vec![
             text(database, "ref_database_name")?,
             text(schema, "ref_schema_name")?,
@@ -348,17 +375,14 @@ pub async fn read_policies(client: &Client) -> Result<Policies, Error> {
             text(kind, "policy_kind")?.to_lowercase().replace('_', " "),
             text(name, "policy_name")?
         );
-        let target = if domain.as_deref() == Some("TAG") {
+        let target = if domain == "TAG" {
             &mut by_tag
         } else {
             &mut policies.by_prefix
         };
         target.entry(path).or_default().insert(label);
     }
-    if by_tag.is_empty() {
-        return Ok(policies);
-    }
-    for row in &client.query(TAG_REFERENCES, &[]).await? {
+    for row in tag_rows {
         let [
             tag_database,
             tag_schema,
@@ -673,6 +697,65 @@ mod tests {
         assert_eq!(credits_per_hour("Medium"), Some(4.0));
         assert_eq!(credits_per_hour("6X-Large"), Some(512.0));
         assert_eq!(credits_per_hour("Huge"), None);
+    }
+
+    #[test]
+    fn account_and_user_policies_restrict_no_table() {
+        let t = |p: &str| parse_table_name(&source(), p).unwrap();
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(String::from)).collect();
+        let policy_rows = vec![
+            row(&[
+                None,
+                None,
+                Some("ACCT"),
+                Some("ACCOUNT"),
+                Some("NETWORK_POLICY"),
+                Some("NP"),
+            ]),
+            row(&[
+                None,
+                None,
+                Some("SVC"),
+                Some("USER"),
+                Some("AUTHENTICATION_POLICY"),
+                Some("AP"),
+            ]),
+            row(&[
+                Some("DB"),
+                Some("S"),
+                Some("T"),
+                Some("TABLE"),
+                Some("MASKING_POLICY"),
+                Some("DB.S.MP"),
+            ]),
+            row(&[
+                Some("DB"),
+                Some("GOV"),
+                Some("PII"),
+                Some("TAG"),
+                Some("MASKING_POLICY"),
+                Some("DB.GOV.MP_TAG"),
+            ]),
+        ];
+        let tag_rows = vec![row(&[
+            Some("DB"),
+            Some("GOV"),
+            Some("PII"),
+            Some("SCHEMA"),
+            Some("DB"),
+            None,
+            Some("TAGGED"),
+        ])];
+        let policies = policies(&policy_rows, &tag_rows).unwrap();
+        assert_eq!(
+            policies.of(&t("DB.S.T")),
+            Policy::Protected(vec!["masking policy DB.S.MP".into()])
+        );
+        assert_eq!(
+            policies.of(&t("DB.TAGGED.X")),
+            Policy::Protected(vec!["masking policy DB.GOV.MP_TAG".into()])
+        );
+        assert_eq!(policies.of(&t("DB.S.OTHER")), Policy::None);
     }
 
     #[test]
