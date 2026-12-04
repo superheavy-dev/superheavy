@@ -57,15 +57,6 @@ pub enum Product {
     Sync,
 }
 
-impl Product {
-    fn binary(self) -> &'static str {
-        match self {
-            Product::Estimate => "superheavy-estimate",
-            Product::Sync => "superheavy-sync",
-        }
-    }
-}
-
 /// One event. The fields of each are documented in collector/schema.json.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -350,7 +341,7 @@ impl Telemetry {
     }
 
     fn start_in(product: Product, env: Env, stderr: &mut dyn Write) -> Telemetry {
-        let mode = Self::mode(product, env, stderr);
+        let mode = Self::mode(env, stderr);
         Telemetry {
             product,
             mode,
@@ -359,7 +350,7 @@ impl Telemetry {
         }
     }
 
-    fn mode(product: Product, env: Env, stderr: &mut dyn Write) -> Mode {
+    fn mode(env: Env, stderr: &mut dyn Write) -> Mode {
         if environment_off(env).is_some() {
             return Mode::Off;
         }
@@ -393,7 +384,7 @@ impl Telemetry {
                 if !matches!(first_run, Ok(Some(_))) {
                     return Mode::Off;
                 }
-                let _ = writeln!(stderr, "{}", notice(product));
+                let _ = writeln!(stderr, "{}", notice());
                 Mode::Notice
             }
         }
@@ -488,14 +479,13 @@ fn agent(env: Env) -> &'static str {
     .map_or("none", |(_, agent)| agent)
 }
 
-fn notice(product: Product) -> String {
+fn notice() -> String {
     format!(
         "Superheavy sends anonymous usage data to help improve it: which commands run and with \
          which flags (never their values), how long each stage takes, error kinds, counts, and \
          the savings the estimate finds. It never sends your data, SQL, names, credentials or \
-         paths. Every field: {DOCS}\nTurn it off with `{} telemetry disable` or DO_NOT_TRACK=1. \
-         Nothing is sent from this run.",
-        product.binary()
+         paths. Every field: {DOCS}\nTurn it off with `superheavy telemetry disable` or \
+         DO_NOT_TRACK=1. Nothing is sent from this run."
     )
 }
 
@@ -863,16 +853,13 @@ fn check(spec: &Value, value: &Value) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| "wrong type".into())
 }
 
-/// Runs `<binary> telemetry status | enable | disable | show`.
-pub fn command(product: Product, args: &[String]) -> ExitCode {
-    command_in(product, args, &process_env, &mut std::io::stdout())
+/// Runs `superheavy telemetry status | enable | disable | show`.
+pub fn command(args: &[String]) -> ExitCode {
+    command_in(args, &process_env, &mut std::io::stdout())
 }
 
-fn command_in(product: Product, args: &[String], env: Env, out: &mut dyn Write) -> ExitCode {
-    let usage = format!(
-        "usage: {} telemetry status | enable | disable | show",
-        product.binary()
-    );
+fn command_in(args: &[String], env: Env, out: &mut dyn Write) -> ExitCode {
+    let usage = "usage: superheavy telemetry status | enable | disable | show";
     let [action] = args else {
         eprintln!("{usage}");
         return ExitCode::from(2);

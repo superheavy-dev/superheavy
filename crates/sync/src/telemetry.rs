@@ -1,4 +1,4 @@
-//! What superheavy-sync reports to telemetry.
+//! What superheavy sync reports to telemetry.
 
 use std::collections::BTreeSet;
 

@@ -2,14 +2,14 @@
 title: "Estimate your savings"
 ---
 
-`superheavy-estimate` reads your Snowflake account's own usage logs and prints what Superheavy would
+`superheavy estimate` reads your Snowflake account's own usage logs and prints what Superheavy would
 save on your bill, in dollars a month, as a conservative range. It changes nothing in the account,
 and writes no SQL text or literal to its output: the text of one query per query shape is checked
 in memory and dropped. It connects only to your account's `snowflakecomputing.com` host and, unless
 telemetry is off, to `tel.superheavy.dev`, which receives anonymous usage data and nothing
 read from the account: the flags given (not their values), how long each stage took, error kinds,
 counts and the savings figures. [TELEMETRY.md](https://github.com/superheavy-dev/superheavy/blob/main/TELEMETRY.md) lists every field. Turn it off with
-`superheavy-estimate telemetry disable` or `DO_NOT_TRACK=1`.
+`superheavy telemetry disable` or `DO_NOT_TRACK=1`.
 
 ## Set up a read-only role
 
@@ -48,8 +48,16 @@ a figure based on the real setting. The estimate's own queries run on the wareho
 ## Run it
 
 ```sh
-cargo build --release -p superheavy-estimate
-target/release/superheavy-estimate --credit-price 2.60
+uvx superheavy estimate --credit-price 2.60
+```
+
+`uvx` runs it without installing anything. To keep the `superheavy` command, install it with the
+script, Homebrew, or Cargo:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/superheavy-dev/superheavy/main/install.sh | sh
+brew install superheavy-dev/tap/superheavy
+cargo install --locked --git https://github.com/superheavy-dev/superheavy superheavy
 ```
 
 The estimate signs in with a connection from the Snowflake CLI's `~/.snowflake/connections.toml`

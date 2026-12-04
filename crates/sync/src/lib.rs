@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
@@ -24,13 +23,10 @@ mod run;
 mod telemetry;
 
 use plan::{Inputs, Plan};
-use superheavy_telemetry::{Event, Exit, Product, Telemetry};
+use superheavy_telemetry::Event;
 
-const USAGE: &str = "usage:
-  superheavy-sync plan --credit-price <usd> [--days <n>] [--include <table>]... [--exclude <table>]... [--plan <file>]
-  superheavy-sync approve --revision <revision> [--plan <file>] <table>...
-  superheavy-sync run --root <dir> [--plan <file>]
-  superheavy-sync telemetry status | enable | disable | show
+/// The full description of `superheavy sync` for --help.
+pub const LONG_ABOUT: &str = "Plan, approve and run the mirror of the Snowflake tables Superheavy serves.
 
 plan reads the Snowflake account's access logs for the last <n> days (default 7), picks the
 tables worth mirroring and writes them to the plan file (superheavy-plan.json by default). A
@@ -76,10 +72,10 @@ SNOWFLAKE_QUERY_TAG replaces the default query tag.
 run also needs SNOWFLAKE_SCHEMA, the schema of the internal stage SYNC_STAGE that copies unload
 to; run creates the stage when it is missing.
 
-superheavy-sync sends anonymous usage telemetry to tel.superheavy.dev: the command and the
+superheavy sync sends anonymous usage telemetry to tel.superheavy.dev: the command and the
 names of its flags, durations, error kinds, and counts of tables, query shapes, copies and their
 results. It never sends names, SQL, data or credentials; every field is listed in TELEMETRY.md.
-superheavy-sync telemetry disable, SUPERHEAVY_TELEMETRY=off or DO_NOT_TRACK=1 turns it off, and
+superheavy telemetry disable, SUPERHEAVY_TELEMETRY=off or DO_NOT_TRACK=1 turns it off, and
 it is off in CI.";
 
 const DEFAULT_PLAN: &str = "superheavy-plan.json";
@@ -94,161 +90,83 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const RESUME_MINIMUM_SECONDS: f64 = 60.0;
 const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
 
-enum Command {
+/// The subcommands of `superheavy sync`.
+#[derive(clap::Subcommand, Debug)]
+pub enum Command {
+    /// Pick the tables worth mirroring from the access logs and write them to the plan file
     Plan {
+        /// Your price per credit in US dollars
+        #[arg(id = "credit_price", long = "credit-price", value_name = "USD", value_parser = positive)]
         credit_price_usd: f64,
+        /// Days of access logs to read
+        #[arg(long, default_value_t = DEFAULT_DAYS, value_parser = clap::value_parser!(u32).range(1..))]
         days: u32,
+        /// Mirror this table whenever it is eligible, even when it does not pay for itself
+        #[arg(long, value_name = "TABLE")]
         include: Vec<String>,
+        /// Never mirror this table
+        #[arg(long, value_name = "TABLE")]
         exclude: Vec<String>,
+        /// The plan file
+        #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
         plan: PathBuf,
     },
+    /// Record the owner's approval of selected tables at a reviewed revision of the plan
     Approve {
-        tables: Vec<String>,
-        plan: PathBuf,
+        /// The revision of the plan that was reviewed, as plan and approve print it
+        #[arg(long)]
         revision: String,
-    },
-    Run {
+        /// The plan file
+        #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
         plan: PathBuf,
+        /// The tables to approve
+        #[arg(value_name = "TABLE", required = true)]
+        tables: Vec<String>,
+    },
+    /// Mirror the approved tables into a directory until SIGTERM or SIGINT
+    Run {
+        /// The directory the mirror and its event log live in
+        #[arg(long, value_name = "DIR")]
         root: PathBuf,
+        /// The plan file
+        #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
+        plan: PathBuf,
     },
 }
 
-/// Parses ARGS, adding to FLAGS each option it reads, even when it then finds an error.
-fn parse(args: &[String], flags: &mut Vec<String>) -> Option<Command> {
-    let (command, rest) = args.split_first()?;
-    let mut plan = PathBuf::from(DEFAULT_PLAN);
-    let mut credit_price_usd = None;
-    let mut days = DEFAULT_DAYS;
-    let mut revision = None;
-    let mut root = None;
-    let (mut include, mut exclude, mut tables) = (Vec::new(), Vec::new(), Vec::new());
-    let mut rest = rest.iter();
-    while let Some(arg) = rest.next() {
-        if let Some(flag) = arg.strip_prefix("--").map(|f| f.replace('-', "_"))
-            && superheavy_telemetry::FLAGS.contains(&flag.as_str())
-            && !flags.contains(&flag)
-        {
-            flags.push(flag);
-        }
-        match arg.as_str() {
-            "--plan" => plan = rest.next()?.into(),
-            "--revision" if command == "approve" => revision = Some(rest.next()?.clone()),
-            "--root" if command == "run" => root = Some(PathBuf::from(rest.next()?)),
-            "--credit-price" if command == "plan" => {
-                credit_price_usd = Some(rest.next()?.parse().ok().filter(|p: &f64| *p > 0.0)?)
-            }
-            "--days" if command == "plan" => {
-                days = rest.next()?.parse().ok().filter(|d: &u32| *d > 0)?
-            }
-            "--include" if command == "plan" => include.push(rest.next()?.clone()),
-            "--exclude" if command == "plan" => exclude.push(rest.next()?.clone()),
-            table if command == "approve" && !table.starts_with("--") => {
-                tables.push(table.to_string())
-            }
-            _ => return None,
-        }
-    }
-    match command.as_str() {
-        "plan" => Some(Command::Plan {
-            credit_price_usd: credit_price_usd?,
-            days,
-            include,
-            exclude,
-            plan,
-        }),
-        "approve" if !tables.is_empty() => Some(Command::Approve {
-            tables,
-            plan,
-            revision: revision?,
-        }),
-        "run" => Some(Command::Run { plan, root: root? }),
-        _ => None,
-    }
+fn positive(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| format!("{value} is not a positive number"))
 }
 
-fn main() -> ExitCode {
-    superheavy_telemetry::serve_sender();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("telemetry") {
-        return superheavy_telemetry::command(Product::Sync, &args[1..]);
-    }
-    let mut telemetry = Telemetry::start(Product::Sync);
-    let name = match args.first().map(String::as_str) {
-        Some("plan") => Some("sync_plan"),
-        Some("approve") => Some("sync_approve"),
-        Some("run") => Some("sync_run"),
-        _ => None,
-    };
-    let mut flags: Vec<String> = Vec::new();
-    let parsed = parse(&args, &mut flags);
-    let command_event = |telemetry: &Telemetry, days, exit, error_kind| {
-        name.map(|command| {
-            Event::Command(superheavy_telemetry::Command {
-                command,
-                flags: flags.clone(),
-                days,
-                duration_ms: telemetry.elapsed_ms(),
-                exit,
-                error_kind,
-            })
-        })
-    };
-    let Some(command) = parsed else {
-        eprintln!("{USAGE}");
-        if let Some(event) = command_event(&telemetry, None, Exit::UsageError, None) {
-            telemetry.record(event);
-        }
-        telemetry.finish();
-        return ExitCode::from(2);
-    };
-    let mut finished = None;
-    let (days, result) = match command {
+/// Runs one `superheavy sync` subcommand to completion. A finished plan or approval leaves its
+/// telemetry event in FINISHED.
+pub fn run(command: Command, finished: &mut Option<Event>) -> Result<(), Box<dyn Error>> {
+    match command {
         Command::Plan {
             credit_price_usd,
             days,
             include,
             exclude,
             plan,
-        } => (
-            Some(days),
-            runtime().block_on(plan_tables(
-                credit_price_usd,
-                days,
-                &include,
-                &exclude,
-                &plan,
-                &mut finished,
-            )),
-        ),
+        } => runtime().block_on(plan_tables(
+            credit_price_usd,
+            days,
+            &include,
+            &exclude,
+            &plan,
+            finished,
+        )),
         Command::Approve {
             tables,
             plan,
             revision,
-        } => (
-            None,
-            runtime().block_on(approve_tables(&tables, &plan, &revision, &mut finished)),
-        ),
-        Command::Run { plan, root } => (None, runtime().block_on(run_daemon(&plan, &root))),
-    };
-    let (code, exit, error_kind) = match &result {
-        Ok(()) => (ExitCode::SUCCESS, Exit::Ok, None),
-        Err(e) => {
-            eprintln!("error: {e}");
-            (
-                ExitCode::FAILURE,
-                Exit::Failed,
-                Some(superheavy_telemetry::error_kind(e.as_ref())),
-            )
-        }
-    };
-    if let Some(event) = command_event(&telemetry, days, exit, error_kind) {
-        telemetry.record(event);
+        } => runtime().block_on(approve_tables(&tables, &plan, &revision, finished)),
+        Command::Run { plan, root } => runtime().block_on(run_daemon(&plan, &root)),
     }
-    if let Some(event) = finished {
-        telemetry.record(event);
-    }
-    telemetry.finish();
-    code
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -1311,10 +1229,24 @@ mod tests {
         assert!(lock_kept);
     }
 
+    #[derive(clap::Parser)]
+    struct Sync {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    fn parse(args: &[String]) -> Option<Command> {
+        clap::Parser::try_parse_from(
+            std::iter::once("sync".to_string()).chain(args.iter().cloned()),
+        )
+        .ok()
+        .map(|sync: Sync| sync.command)
+    }
+
     #[test]
     fn plan_needs_a_positive_credit_price_and_approve_needs_tables() {
         assert!(matches!(
-            parse(&args("plan --credit-price 4.05 --days 3 --include DB.S.T --plan p.json"), &mut Vec::new()),
+            parse(&args("plan --credit-price 4.05 --days 3 --include DB.S.T --plan p.json")),
             Some(Command::Plan { days: 3, ref include, .. }) if include == &["DB.S.T"]
         ));
         for bad in [
@@ -1328,25 +1260,12 @@ mod tests {
             "approve --revision DB.S.T",
             "mirror DB.S.T",
         ] {
-            assert!(parse(&args(bad), &mut Vec::new()).is_none(), "{bad}");
+            assert!(parse(&args(bad)).is_none(), "{bad}");
         }
         assert!(matches!(
-            parse(&args("approve --revision 0f DB.S.A DB.S.B"), &mut Vec::new()),
+            parse(&args("approve --revision 0f DB.S.A DB.S.B")),
             Some(Command::Approve { ref tables, ref revision, .. })
                 if tables.len() == 2 && revision == "0f"
         ));
-    }
-
-    #[test]
-    fn the_flags_sent_are_the_options_parsed_not_their_values() {
-        let mut flags = Vec::new();
-        let parsed = parse(
-            &args("plan --credit-price 1 --days 366 --plan --root"),
-            &mut flags,
-        );
-        assert!(
-            matches!(parsed, Some(Command::Plan { ref plan, .. }) if plan == Path::new("--root"))
-        );
-        assert_eq!(flags, ["credit_price", "days", "plan"]);
     }
 }

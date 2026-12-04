@@ -640,7 +640,7 @@ impl Plan {
         }
         let _ = writeln!(
             out,
-            "\nNothing is mirrored until approved: superheavy-sync approve --revision <revision> <table>..."
+            "\nNothing is mirrored until approved: superheavy sync approve --revision <revision> <table>..."
         );
         let _ = writeln!(
             out,
