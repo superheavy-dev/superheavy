@@ -4,6 +4,9 @@
 //! Besides the catalog, the controller writes these objects:
 //! - `_superheavy/staging/<key>/<uuid>/`: a copy's staged files, deleted once the copy ends;
 //! - `_superheavy/copies/<key>/<instant>.json`: one [`CopyRecord`] per copy;
+//! - `_superheavy/pending-copies/<key>/<instant>.json`: the record of a copy whose state commit
+//!   is in flight, settled into `copies/` by the next cycle if the controller stopped before it
+//!   learned the outcome;
 //! - `_superheavy/guard/<key>/<instant>-<check>.json`: one [`GuardEvent`] per guard fire;
 //! - `_superheavy/ineligible/<key>.json`: why a table cannot be mirrored, at which version,
 //!   under which revision of the adapter's eligibility rules, and when it was judged.
@@ -94,6 +97,11 @@ pub enum CopyResult {
     Refused,
     /// The table's stored state disappeared after the copy began.
     Conflict,
+    /// The state commit is in flight; only pending records hold this result.
+    Pending,
+    /// The controller stopped during the state commit, and the table's state does not hold the
+    /// copy's snapshot.
+    Interrupted,
 }
 
 /// What one copy cost and how it ended, kept for the cost model.
@@ -109,6 +117,8 @@ pub struct CopyRecord {
     pub copy_seconds: f64,
     /// Wall seconds of the writer.
     pub write_seconds: Option<f64>,
+    /// The Iceberg snapshot the copy wrote, once the writer finished.
+    pub snapshot: Option<i64>,
     pub result: CopyResult,
     pub error: Option<String>,
 }
@@ -254,6 +264,7 @@ where
         }
         self.unsure_publish = None;
         let latest = latest.map(|(record, _)| record);
+        self.settle_pending_copies().await?;
 
         let tables: Vec<TableRef> = self.approved.keys().cloned().collect();
         let polls = self
@@ -386,6 +397,7 @@ where
             staged_bytes: None,
             copy_seconds: 0.0,
             write_seconds: None,
+            snapshot: None,
             result: CopyResult::SourceFailed,
             error: None,
         };
@@ -403,10 +415,77 @@ where
         finished?;
         cleaned?;
         let instant = record.read_at.unwrap_or(polled_at.0);
-        let path = ObjectPath(format!("_superheavy/copies/{}/{instant}.json", table.key()));
-        let bytes = serde_json::to_vec(&record).expect("copy records always serialize");
-        self.store.put(&path, bytes, PutMode::Overwrite).await?;
+        self.put_record(COPIES, &record, instant).await?;
+        if record.snapshot.is_some() {
+            self.delete(&record_path(PENDING_COPIES, table, instant))
+                .await?;
+        }
         Ok(())
+    }
+
+    async fn put_record(
+        &self,
+        prefix: &str,
+        record: &CopyRecord,
+        instant: i64,
+    ) -> Result<(), ControllerError> {
+        let table = TableRef {
+            source: SourceId(record.source.clone()),
+            path: record.table.iter().cloned().map(Ident).collect(),
+        };
+        let bytes = serde_json::to_vec(record).expect("copy records always serialize");
+        self.store
+            .put(
+                &record_path(prefix, &table, instant),
+                bytes,
+                PutMode::Overwrite,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn settle_pending_copies(&self) -> Result<(), ControllerError> {
+        for path in self.store.list(&ObjectPath(PENDING_COPIES.into())).await? {
+            let object = match self.store.get(&path).await {
+                Ok(object) => object,
+                Err(StoreError::NotFound(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let Ok(mut record) = serde_json::from_slice::<CopyRecord>(&object.bytes) else {
+                continue;
+            };
+            let (Some(read_at), Some(snapshot)) = (record.read_at, record.snapshot) else {
+                continue;
+            };
+            if record.source != self.source.0 {
+                continue;
+            }
+            let table = TableRef {
+                source: self.source.clone(),
+                path: record.table.iter().cloned().map(Ident).collect(),
+            };
+            let committed = self
+                .catalog
+                .load(&table)
+                .await?
+                .and_then(|(state, _)| state.copy)
+                .is_some_and(|copy| copy.mirror.snapshot.0 == snapshot);
+            record.result = if committed {
+                CopyResult::Committed
+            } else {
+                CopyResult::Interrupted
+            };
+            self.put_record(COPIES, &record, read_at).await?;
+            self.delete(&path).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, path: &ObjectPath) -> Result<(), ControllerError> {
+        match self.store.delete(path).await {
+            Ok(()) | Err(StoreError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn copy_staged(
@@ -474,6 +553,11 @@ where
             );
             return self.record_guard(table, &event).await;
         }
+        let snapshot = written.mirror.snapshot;
+        record.snapshot = Some(snapshot.0);
+        record.result = CopyResult::Pending;
+        self.put_record(PENDING_COPIES, record, staged.read_at.0)
+            .await?;
         let mut token = token.clone();
         loop {
             if let Err(refused) =
@@ -495,6 +579,15 @@ where
                 record.result = CopyResult::Conflict;
                 return Ok(());
             };
+            if reloaded
+                .0
+                .copy
+                .as_ref()
+                .is_some_and(|copy| copy.mirror.snapshot == snapshot)
+            {
+                record.result = CopyResult::Committed;
+                return Ok(());
+            }
             (state, token) = reloaded;
         }
     }
@@ -619,13 +712,17 @@ where
 
     async fn delete_prefix(&self, prefix: &ObjectPath) -> Result<(), ControllerError> {
         for path in self.store.list(prefix).await? {
-            match self.store.delete(&path).await {
-                Ok(()) | Err(StoreError::NotFound(_)) => {}
-                Err(e) => return Err(e.into()),
-            }
+            self.delete(&path).await?;
         }
         Ok(())
     }
+}
+
+const COPIES: &str = "_superheavy/copies/";
+const PENDING_COPIES: &str = "_superheavy/pending-copies/";
+
+fn record_path(prefix: &str, table: &TableRef, instant: i64) -> ObjectPath {
+    ObjectPath(format!("{prefix}{}/{instant}.json", table.key()))
 }
 
 fn seen(poll: &Poll) -> Option<&SourceVersion> {

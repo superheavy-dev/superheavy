@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use superheavy_controller::ControllerError;
+use superheavy_controller::{ControllerError, CopyRecord, CopyResult};
+use superheavy_core::ObjectStore;
 use superheavy_core::SourceVersion;
 
 use crate::sim::{CommitLog, Ctl, Env, Faults};
@@ -27,6 +28,33 @@ fn scenario() -> Env {
 
 type Final = Vec<(Option<SourceVersion>, Vec<i64>, bool)>;
 
+async fn snapshots(env: &Env) -> BTreeSet<i64> {
+    let mut snapshots = BTreeSet::new();
+    for name in &env.names {
+        if let Some(copy) = env.state(name).await.and_then(|s| s.copy) {
+            snapshots.insert(copy.mirror.snapshot.0);
+        }
+    }
+    snapshots
+}
+
+/// Every snapshot in `committed` has a settled cost record that says it committed.
+async fn assert_recorded(env: &Env, committed: &BTreeSet<i64>) {
+    let mut recorded = BTreeSet::new();
+    for path in env.objects("_superheavy/copies/").await {
+        let object = env.store.healthy().get(&path).await.unwrap();
+        let record: CopyRecord = serde_json::from_slice(&object.bytes).unwrap();
+        if record.result == CopyResult::Committed {
+            recorded.extend(record.snapshot);
+        }
+    }
+    assert!(
+        committed.is_subset(&recorded),
+        "committed {committed:?}, recorded {recorded:?}"
+    );
+    assert!(env.objects("_superheavy/pending-copies/").await.is_empty());
+}
+
 async fn run_to_end(env: &Env, ctl: &mut Ctl) -> Final {
     while env.sim.now() <= QUIET {
         ctl.cycle().await.unwrap();
@@ -37,6 +65,7 @@ async fn run_to_end(env: &Env, ctl: &mut Ctl) -> Final {
         env.assert_claims_hold().await;
     }
     env.assert_converged().await;
+    assert_recorded(env, &snapshots(env).await).await;
     let mut end = Vec::new();
     for name in &env.names {
         let state = env.state(name).await.unwrap();
@@ -90,12 +119,14 @@ async fn a_crash_at_any_write_leaves_a_readable_snapshot_and_a_restart_converges
             }
             crashed_at.insert(kind(&failing.writes()[n as usize - 1]));
             env.assert_claims_hold().await;
+            let at_crash = snapshots(&env).await;
             let mut restarted = env.controller(&env.store.healthy()).await;
             assert_eq!(
                 run_to_end(&env, &mut restarted).await,
                 expected,
                 "killed at write {n}, lost response {lost}"
             );
+            assert_recorded(&env, &at_crash).await;
         }
         for k in ["unload", "data", "metadata", "state", "poll"] {
             assert!(
