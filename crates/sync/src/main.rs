@@ -39,8 +39,8 @@ copy, row-count check and commit to <dir>/events.jsonl. On a stop the poll and c
 finish first; a run started on the same <dir> resumes from its state. It polls every 60 s and
 lists the account for cloned siblings every 600 s; SUPERHEAVY_POLL_EVERY_SECONDS and
 SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers of seconds from 1 to 86400. Each poll and
-listing runs metadata statements that Snowflake bills as cloud services, so these intervals set
-the fixed cost of keeping the mirror fresh. plan prices copies on the same poll interval.
+listing runs metadata statements that count as Snowflake cloud-services usage, so these
+intervals set the fixed cost of keeping the mirror fresh. plan prices copies on the same poll interval.
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
@@ -262,8 +262,8 @@ async fn plan_tables(
     exclude: &[String],
     path: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    let every = intervals(&|name: &str| std::env::var(name))?;
     let _lock = Lock::take(path)?;
-    let every = intervals(&|name: &str| std::env::var(name).ok())?;
     let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
     let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
     let source = connected_account(&client).await?;
@@ -469,7 +469,7 @@ async fn approve(
 }
 
 async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
-    let every = intervals(&|name: &str| std::env::var(name).ok())?;
+    let every = intervals(&|name: &str| std::env::var(name))?;
     daemon(
         path,
         root,
@@ -592,19 +592,26 @@ struct Intervals {
     census: Duration,
 }
 
-fn intervals(var: &impl Fn(&str) -> Option<String>) -> Result<Intervals, String> {
+fn intervals(
+    var: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Intervals, String> {
     let seconds = |name: &str, default: u64| {
-        let Some(value) = var(name) else {
-            return Ok(Duration::from_secs(default));
+        let refused = |value: &dyn std::fmt::Debug| {
+            format!(
+                "{name} must be a whole number of seconds from 1 to {LONGEST_INTERVAL_SECONDS}, \
+                 not {value:?}"
+            )
+        };
+        let value = match var(name) {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => return Ok(Duration::from_secs(default)),
+            Err(std::env::VarError::NotUnicode(value)) => return Err(refused(&value)),
         };
         match value.parse::<u64>() {
             Ok(seconds) if (1..=LONGEST_INTERVAL_SECONDS).contains(&seconds) => {
                 Ok(Duration::from_secs(seconds))
             }
-            _ => Err(format!(
-                "{name} must be a whole number of seconds from 1 to {LONGEST_INTERVAL_SECONDS}, \
-                 not {value:?}"
-            )),
+            _ => Err(refused(&value)),
         }
     };
     Ok(Intervals {
@@ -766,7 +773,7 @@ mod tests {
     #[test]
     fn unset_intervals_poll_every_minute_and_list_siblings_every_ten_minutes() {
         assert_eq!(
-            intervals(&|_: &str| None),
+            intervals(&|_: &str| Err(std::env::VarError::NotPresent)),
             Ok(Intervals {
                 poll: Duration::from_secs(60),
                 census: Duration::from_secs(600),
@@ -778,9 +785,9 @@ mod tests {
     fn intervals_are_read_in_whole_seconds_from_the_environment() {
         let set = |poll: &'static str, census: &'static str| {
             intervals(&move |name: &str| match name {
-                "SUPERHEAVY_POLL_EVERY_SECONDS" => Some(poll.into()),
-                "SUPERHEAVY_CENSUS_EVERY_SECONDS" => Some(census.into()),
-                _ => None,
+                "SUPERHEAVY_POLL_EVERY_SECONDS" => Ok(poll.into()),
+                "SUPERHEAVY_CENSUS_EVERY_SECONDS" => Ok(census.into()),
+                _ => Err(std::env::VarError::NotPresent),
             })
         };
         assert_eq!(
@@ -823,8 +830,12 @@ mod tests {
                 "86401",
                 "18446744073709551616",
             ] {
-                let error = intervals(&|asked: &str| (asked == name).then(|| value.to_string()))
-                    .unwrap_err();
+                let error = intervals(&|asked: &str| {
+                    (asked == name)
+                        .then(|| value.to_string())
+                        .ok_or(std::env::VarError::NotPresent)
+                })
+                .unwrap_err();
                 assert!(
                     error.starts_with(name) && error.contains(&format!("{value:?}")),
                     "{name}={value:?}: {error}"
