@@ -1,0 +1,23 @@
+[package]
+name = "superheavy-controller"
+description = "Superheavy's sync controller: polls the source, copies changed tables into the mirror and advances their watermarks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+superheavy-core.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+superheavy-store.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
