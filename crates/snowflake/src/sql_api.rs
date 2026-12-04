@@ -171,6 +171,7 @@ impl Client {
         Ok(Self {
             http: reqwest::Client::builder()
                 .user_agent(concat!("superheavy/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             base_url: account_url(&connection.account)?,
             connection,
@@ -184,6 +185,13 @@ impl Client {
     pub fn with_query_tag(mut self, tag: impl Into<String>) -> Self {
         self.query_tag = tag.into();
         self
+    }
+
+    /// Sends every request to HOST instead of the account's public host, for accounts reached
+    /// through a private endpoint such as `myorg-myaccount.privatelink.snowflakecomputing.com`.
+    pub fn with_host(mut self, host: &str) -> Result<Self, Error> {
+        self.base_url = account_host_url(&self.connection.account, Some(host))?;
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -386,6 +394,30 @@ impl Client {
     }
 }
 
+/// The base URL for ACCOUNT, or for HOST when one is given. HOST must be a host name under
+/// snowflakecomputing.com.
+pub(crate) fn account_host_url(account: &str, host: Option<&str>) -> Result<String, Error> {
+    let Some(host) = host else {
+        return account_url(account);
+    };
+    let host = host.to_ascii_lowercase();
+    let valid = host
+        .strip_suffix(".snowflakecomputing.com")
+        .is_some_and(|name| {
+            !name.is_empty()
+                && !name.starts_with('.')
+                && !name.ends_with('.')
+                && !name.contains("..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        });
+    if !valid {
+        return Err(Error::Account(host));
+    }
+    Ok(format!("https://{host}"))
+}
+
 pub(crate) fn account_url(account: &str) -> Result<String, Error> {
     let valid = !account.is_empty()
         && account
@@ -440,6 +472,25 @@ mod tests {
                 matches!(account_url(bad), Err(Error::Account(_))),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_host_must_stay_under_snowflakecomputing_com() {
+        assert_eq!(
+            account_host_url("a-b", Some("A-B.privatelink.snowflakecomputing.com")).unwrap(),
+            "https://a-b.privatelink.snowflakecomputing.com"
+        );
+        for host in [
+            "evil.com",
+            "a.snowflakecomputing.com.evil.com",
+            ".snowflakecomputing.com",
+            "a..snowflakecomputing.com",
+            "a/b.snowflakecomputing.com",
+            "a@b.snowflakecomputing.com",
+            "a:1.snowflakecomputing.com",
+        ] {
+            assert!(account_host_url("a-b", Some(host)).is_err(), "{host}");
         }
     }
 

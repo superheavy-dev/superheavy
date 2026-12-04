@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::sql_api::{Error, account_url};
+use crate::sql_api::{Error, account_host_url};
 
 const CLIENT_ID: &str = "LOCAL_APPLICATION";
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -18,14 +18,16 @@ struct TokenResponse {
     access_token: String,
 }
 
-/// Signs in through the browser and returns an OAuth access token for ROLE. OPEN receives the
-/// authorization URL and is expected to show it to the person, for example by opening a browser.
+/// Signs in through the browser and returns an OAuth access token for ROLE. HOST replaces the
+/// account's public host, as for a private endpoint. OPEN receives the authorization URL and is
+/// expected to show it to the person, for example by opening a browser.
 pub async fn sign_in_with_browser(
     account: &str,
+    host: Option<&str>,
     role: &str,
     open: impl FnOnce(&str),
 ) -> Result<String, Error> {
-    sign_in(&account_url(account)?, role, open).await
+    sign_in(&account_host_url(account, host)?, role, open).await
 }
 
 pub(crate) async fn sign_in(
@@ -68,7 +70,7 @@ pub(crate) async fn sign_in(
         let page = match &callback {
             Some(Ok(_)) => "Signed in. You can close this tab and return to the terminal.",
             Some(Err(_)) => "Sign-in failed. The terminal shows why.",
-            None => "Waiting for the Snowflake sign-in.",
+            None => "This is not the Snowflake sign-in this terminal is waiting for.",
         };
         let _ = stream
             .write_all(
@@ -93,6 +95,7 @@ pub(crate) async fn sign_in(
     );
     let response = reqwest::Client::builder()
         .user_agent(concat!("superheavy/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?
         .post(format!("{base_url}/oauth/token-request"))
         .header("content-type", "application/x-www-form-urlencoded")
@@ -108,7 +111,8 @@ pub(crate) async fn sign_in(
 }
 
 /// The authorization code from the redirect request, an error the authorization server
-/// reported, or None for a request that is not the redirect (such as a favicon).
+/// reported, or None for any other request, such as a favicon or one without this sign-in's
+/// state, which must not be able to cancel it.
 fn callback(request: &str, state: &str) -> Option<Result<String, Error>> {
     let target = request.lines().next()?.split(' ').nth(1)?;
     let (path, query) = target.split_once('?')?;
@@ -123,10 +127,7 @@ fn callback(request: &str, state: &str) -> Option<Result<String, Error>> {
             .map(|(_, value)| decode(value))
     };
     if param("state").as_deref() != Some(state) {
-        return Some(Err(Error::Response {
-            status: 400,
-            body: "the sign-in redirect carried the wrong state".into(),
-        }));
+        return None;
     }
     if let Some(code) = param("code") {
         return Some(Ok(code));
@@ -219,10 +220,8 @@ mod tests {
     fn the_redirect_needs_the_matching_state() {
         let ok = callback("GET /?code=abc%2F1&state=s1 HTTP/1.1\r\n", "s1");
         assert_eq!(ok.map(|r| r.ok()), Some(Some("abc/1".into())));
-        assert!(matches!(
-            callback("GET /?code=abc&state=s2 HTTP/1.1", "s1"),
-            Some(Err(_))
-        ));
+        assert!(callback("GET /?code=abc&state=s2 HTTP/1.1", "s1").is_none());
+        assert!(callback("GET /?error=access_denied&state=s2 HTTP/1.1", "s1").is_none());
         assert!(matches!(
             callback("GET /?error=access_denied&state=s1 HTTP/1.1", "s1"),
             Some(Err(_))
@@ -291,11 +290,14 @@ mod tests {
                     .trim_start_matches("http://")
                     .trim_end_matches('/')
                     .to_string();
-                let mut favicon = std::net::TcpStream::connect(&address).unwrap();
-                favicon
-                    .write_all(b"GET /favicon.ico HTTP/1.1\r\n\r\n")
-                    .unwrap();
-                let _ = favicon.read_to_end(&mut Vec::new());
+                for decoy in [
+                    "GET /favicon.ico HTTP/1.1\r\n\r\n".to_string(),
+                    "GET /?code=forged&state=guess HTTP/1.1\r\n\r\n".to_string(),
+                ] {
+                    let mut stream = std::net::TcpStream::connect(&address).unwrap();
+                    stream.write_all(decoy.as_bytes()).unwrap();
+                    let _ = stream.read_to_end(&mut Vec::new());
+                }
                 let mut stream = std::net::TcpStream::connect(&address).unwrap();
                 stream
                     .write_all(

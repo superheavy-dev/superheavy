@@ -31,8 +31,9 @@ pub const LAG_HOURS: u32 = 8;
 pub struct WarehouseCredits {
     pub warehouse: String,
     pub compute: f64,
-    /// Compute Snowflake attributes to the warehouse's queries; the rest is its idle time.
-    pub attributed_compute: f64,
+    /// Compute Snowflake attributes to the warehouse's queries; the rest is its idle time. None
+    /// where Snowflake reports no attribution, such as adaptive warehouses.
+    pub attributed_compute: Option<f64>,
     pub cloud_services: f64,
 }
 
@@ -139,16 +140,18 @@ pub async fn lookback(client: &Client, days: u32) -> Result<Lookback, Error> {
 fn lookback_sql() -> String {
     format!(
         "select to_varchar(f, {TIMESTAMP}), to_varchar(t, {TIMESTAMP}), datediff(second, f, t) \
-         from (select greatest(dateadd(day, -(?::int), w.t), coalesce(m.first, w.t)) as f, w.t \
-         from (select date_trunc(hour, coalesce(least( \
-             (select max(start_time) from snowflake.account_usage.query_attribution_history \
-              where start_time > dateadd(day, -3, current_timestamp())), \
-             (select max(start_time) from snowflake.account_usage.query_history \
-              where start_time > dateadd(day, -3, current_timestamp())), \
-             (select max(query_start_time) from snowflake.account_usage.access_history \
-              where query_start_time > dateadd(day, -3, current_timestamp())), \
-             dateadd(hour, -{LAG_HOURS}, current_timestamp())), \
-             current_timestamp())) as t) w, \
+         from (select least(greatest(iff(w.s = date_trunc(day, w.s), w.s, \
+                   dateadd(day, 1, date_trunc(day, w.s))), coalesce(m.first, w.t)), w.t) as f, w.t \
+         from (select c.t, dateadd(day, -(?::int), c.t) as s \
+         from (select date_trunc(hour, least( \
+             dateadd(hour, -{LAG_HOURS}, current_timestamp()), \
+             coalesce((select max(start_time) from snowflake.account_usage.query_attribution_history \
+              where start_time > dateadd(day, -3, current_timestamp())), current_timestamp()), \
+             coalesce((select max(start_time) from snowflake.account_usage.query_history \
+              where start_time > dateadd(day, -3, current_timestamp())), current_timestamp()), \
+             coalesce((select max(query_start_time) from snowflake.account_usage.access_history \
+              where query_start_time > dateadd(day, -3, current_timestamp())), current_timestamp()) \
+             )) as t) c) w, \
          (select min(start_time) as first from snowflake.account_usage.metering_history \
           where start_time >= dateadd(day, -(?::int) - 4, current_timestamp())) m)"
     )
@@ -163,7 +166,10 @@ pub async fn metering(client: &Client, lookback: &Lookback) -> Result<Metering, 
         warehouses.push(WarehouseCredits {
             warehouse: text(warehouse, "warehouse_name")?,
             compute: number(compute, "credits_used_compute")?,
-            attributed_compute: number(attributed, "credits_attributed_compute_queries")?,
+            attributed_compute: attributed
+                .as_ref()
+                .map(|_| number(attributed, "credits_attributed_compute_queries"))
+                .transpose()?,
             cloud_services: number(cloud, "credits_used_cloud_services")?,
         });
     }
@@ -505,7 +511,7 @@ const SHOW_WAREHOUSES: &str = r#"show warehouses ->> select "name", "auto_suspen
 
 const WAREHOUSE_METERING: &str = r#"
 select warehouse_name, sum(credits_used_compute),
-       coalesce(sum(credits_attributed_compute_queries), 0), sum(credits_used_cloud_services)
+       sum(credits_attributed_compute_queries), sum(credits_used_cloud_services)
 from snowflake.account_usage.warehouse_metering_history
 where start_time >= ?::timestamp_tz and start_time < ?::timestamp_tz
 group by 1

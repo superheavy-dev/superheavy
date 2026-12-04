@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Warehouse};
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
-use superheavy_estimate::report::{csv, rows, text};
+use superheavy_estimate::report::{csv, rows, statements, text};
 use superheavy_estimate::{Commitment, CreditPrice, Inputs, Share, estimate, plan};
 use superheavy_snowflake::account_usage::{
     DayCredits, Exclusion, Lookback, Metering, QueryGroup, ReadFamily, WarehouseCredits, Workload,
@@ -73,13 +73,13 @@ fn inputs(commitment: Option<Commitment>) -> Inputs {
                 WarehouseCredits {
                     warehouse: "BI_WH".into(),
                     compute: 4.0,
-                    attributed_compute: 2.6,
+                    attributed_compute: Some(2.6),
                     cloud_services: 0.3,
                 },
                 WarehouseCredits {
                     warehouse: "ETL_WH".into(),
                     compute: 6.0,
-                    attributed_compute: 3.5,
+                    attributed_compute: Some(3.5),
                     cloud_services: 0.1,
                 },
             ],
@@ -144,16 +144,19 @@ fn s(start: i64, end: i64, served: bool) -> Stretch {
         served,
         start_ms: start * 1000,
         end_ms: end * 1000,
-        credits_per_hour: 1.0,
+        credits_per_hour: BI_RATE,
     }
 }
+
+/// The rate at which BI_WH's replay with every query bills exactly its 4 metered credits.
+const BI_RATE: f64 = 4.0 * 3600.0 / 435.0;
 
 fn warehouses() -> Vec<Warehouse> {
     vec![
         Warehouse {
             name: "BI_WH".into(),
             metered_compute: 4.0,
-            attributed_compute: 2.5,
+            attributed_compute: Some(2.5),
             auto_suspend: AutoSuspend::Seconds(60),
             billing: Billing::Uptime,
             stretches: vec![s(0, 100, false), s(1000, 1010, true), s(2000, 2100, false)],
@@ -161,7 +164,7 @@ fn warehouses() -> Vec<Warehouse> {
         Warehouse {
             name: "ETL_WH".into(),
             metered_compute: 6.0,
-            attributed_compute: 3.5,
+            attributed_compute: Some(3.5),
             auto_suspend: AutoSuspend::Seconds(60),
             billing: Billing::Uptime,
             stretches: vec![s(0, 3600, false)],
@@ -199,7 +202,9 @@ fn net_savings_follow_the_documented_formula() {
 
     approx(e.spend.reads, 2.0);
     approx(e.spend.other_queries, 4.0);
-    approx(e.spend.unattributed, 0.1);
+    approx(e.spend.reconciliation, 0.1);
+    approx(e.spend.not_split, 0.0);
+    approx(e.spend.cloud_services_provisional, 0.0);
     approx(e.spend.idle, 10.0 - 6.1);
     approx(e.spend.cloud_services, 0.5);
     approx(e.spend.other_services, 1.0);
@@ -218,8 +223,8 @@ fn net_savings_follow_the_documented_formula() {
     approx(e.sync_credits_per_month, sync_per_month);
     let infrastructure = (2.0 * 0.196 + 0.0225) * 730.0 + 10.0 * 0.023;
     approx(e.infrastructure_usd_per_month, infrastructure);
-    let low = 4.0 * (1.0 - 320.0 / 390.0);
-    let high = 4.0 * (1.0 - 380.0 / 480.0);
+    let low = 70.0 * BI_RATE / 3600.0;
+    let high = 100.0 * BI_RATE / 3600.0;
     approx(e.avoided_compute_range.low, low);
     approx(e.avoided_compute_range.high, high);
     let net = e.net_usd_per_month(3.0);
@@ -290,9 +295,11 @@ fn the_csv_sums_back_to_its_total_and_quotes_its_fields() {
     let parts: f64 = [
         "reads",
         "other_queries",
-        "unattributed",
+        "reconciliation",
+        "not_split",
         "idle",
         "cloud_services",
+        "cloud_services_provisional",
         "other_services",
     ]
     .iter()
@@ -309,4 +316,97 @@ fn the_csv_sums_back_to_its_total_and_quotes_its_fields() {
     let out = csv(&rows);
     assert!(out.starts_with("section,item,value,unit,formula\n"));
     assert!(out.contains("\"reads a view or other non-table object, or has no lineage\""));
+}
+
+#[test]
+fn a_partly_covered_last_day_is_provisional_not_billed() {
+    let mut inputs = inputs(None);
+    inputs.lookback = Lookback {
+        from: "2026-12-03T00:00:00.000Z".into(),
+        to: "2026-12-03T16:00:00.000Z".into(),
+        days: 16.0 / 24.0,
+    };
+    inputs.metering.days = vec![DayCredits {
+        day: "2026-12-03".into(),
+        warehouse_compute: 0.0,
+        other_compute: 0.0,
+        cloud_services: 1.0,
+    }];
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &[]);
+    approx(e.spend.cloud_services, 0.0);
+    approx(e.spend.cloud_services_provisional, 1.0);
+    let report = text(&inputs, &plan, &e);
+    assert!(report.contains("partly covered last day"), "{report}");
+    assert!(
+        report.contains("partly covered; allowance provisional"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Warning: only 0.7 days of history"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_warehouse_without_attribution_is_not_counted_as_idle() {
+    let mut inputs = inputs(None);
+    inputs.metering.warehouses = vec![WarehouseCredits {
+        warehouse: "ADAPTIVE_WH".into(),
+        compute: 4.0,
+        attributed_compute: None,
+        cloud_services: 0.0,
+    }];
+    inputs.workload.attributed_by_warehouse = BTreeMap::from([("ADAPTIVE_WH".into(), 1.0)]);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &[]);
+    approx(e.spend.idle, 0.0);
+    approx(e.spend.not_split, 3.0);
+    approx(e.spend.reconciliation, 0.0);
+    let rows = rows(&inputs, &plan, &e);
+    assert!(!rows.iter().any(|r| r.item == "ADAPTIVE_WH.idle_credits"));
+}
+
+#[test]
+fn attribution_that_straddles_the_window_is_reconciliation_not_spend_on_no_query() {
+    let mut inputs = inputs(None);
+    inputs.metering.warehouses = vec![WarehouseCredits {
+        warehouse: "STANDARD_WH".into(),
+        compute: 4.0,
+        attributed_compute: Some(4.0),
+        cloud_services: 0.0,
+    }];
+    inputs.workload.attributed_by_warehouse = BTreeMap::from([("STANDARD_WH".into(), 6.0)]);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &[]);
+    approx(e.spend.reconciliation, -2.0);
+    let report = text(&inputs, &plan, &e);
+    assert!(!report.contains("to no query"), "{report}");
+    assert!(
+        report.contains("Metering vs per-query attribution"),
+        "{report}"
+    );
+}
+
+#[test]
+fn no_cluster_count_change_is_ever_proposed() {
+    let fewer = superheavy_core::rightsizing::assess(&Warehouse {
+        name: "BI_WH".into(),
+        metered_compute: 1.0,
+        attributed_compute: Some(1.0),
+        auto_suspend: AutoSuspend::Seconds(60),
+        billing: Billing::Uptime,
+        stretches: vec![
+            Stretch {
+                cluster: 1,
+                ..s(0, 600, false)
+            },
+            Stretch {
+                cluster: 2,
+                ..s(0, 600, true)
+            },
+        ],
+    });
+    assert!(matches!(fewer.verdict, Verdict::FewerClusters { .. }));
+    assert!(statements(&fewer).iter().all(|s| !s.contains("CLUSTER")));
 }

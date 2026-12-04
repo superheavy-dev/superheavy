@@ -3,7 +3,10 @@ use std::fmt::Write as _;
 
 use superheavy_core::rightsizing::{Assessment, Verdict};
 
-use crate::{DAYS_PER_MONTH, Estimate, Inputs, Plan, Range, Share, Tier, billed_cloud_services};
+use crate::{
+    DAYS_PER_MONTH, Estimate, Inputs, Plan, Range, SHORT_LOOKBACK_DAYS, Share, Tier,
+    billed_cloud_services, partial_day,
+};
 
 const TOP: usize = 10;
 
@@ -52,6 +55,9 @@ fn verdict_label(verdict: &Verdict) -> String {
         Verdict::FewerClusters { from, to } => format!("shrinks: peak clusters {from} to {to}"),
         Verdict::RunsLess => "splits: served reads leave, it runs for the rest".into(),
         Verdict::StaysUp => "stays up: other work keeps it running".into(),
+        Verdict::CostsMore => {
+            "costs more: without the reads its other work resumes more often".into()
+        }
         Verdict::NeverSuspends => "stays up: AUTO_SUSPEND is off".into(),
         Verdict::Unchanged => "unchanged: no served reads".into(),
         Verdict::NotModelled(kind) => format!("not modelled: {} warehouse", kind.to_lowercase()),
@@ -67,11 +73,6 @@ pub fn statements(assessment: &Assessment) -> Vec<String> {
         statements.push(format!(
             "ALTER WAREHOUSE {name} SET AUTO_SUSPEND = {};",
             tune.auto_suspend_seconds
-        ));
-    }
-    if let Verdict::FewerClusters { to, .. } = assessment.verdict {
-        statements.push(format!(
-            "ALTER WAREHOUSE {name} SET MAX_CLUSTER_COUNT = {to};"
         ));
     }
     statements
@@ -90,7 +91,7 @@ fn identifier(name: &str) -> String {
     }
 }
 
-fn spend_lines(estimate: &Estimate) -> [(&'static str, &'static str, f64, &'static str); 6] {
+fn spend_lines(estimate: &Estimate) -> [(&'static str, &'static str, f64, &'static str); 8] {
     let spend = &estimate.spend;
     [
         (
@@ -106,10 +107,16 @@ fn spend_lines(estimate: &Estimate) -> [(&'static str, &'static str, f64, &'stat
             "QUERY_ATTRIBUTION_HISTORY compute of every query, minus reads",
         ),
         (
-            "unattributed",
-            "Attributed to warehouses but to no query",
-            spend.unattributed,
-            "WAREHOUSE_METERING_HISTORY credits_attributed_compute_queries minus QUERY_ATTRIBUTION_HISTORY compute",
+            "reconciliation",
+            "Metering vs per-query attribution (edges, lag)",
+            spend.reconciliation,
+            "WAREHOUSE_METERING_HISTORY credits_attributed_compute_queries minus QUERY_ATTRIBUTION_HISTORY compute, per warehouse that reports attribution",
+        ),
+        (
+            "not_split",
+            "Warehouses without an idle split (e.g. adaptive)",
+            spend.not_split,
+            "credits_used_compute minus QUERY_ATTRIBUTION_HISTORY compute, for warehouses whose credits_attributed_compute_queries is NULL",
         ),
         (
             "idle",
@@ -121,7 +128,13 @@ fn spend_lines(estimate: &Estimate) -> [(&'static str, &'static str, f64, &'stat
             "cloud_services",
             "Cloud services above the daily 10% allowance",
             spend.cloud_services,
-            "sum over days of max(0, cloud services - 0.1 x warehouse compute), METERING_HISTORY",
+            "sum over UTC days covered in full of max(0, cloud services - 0.1 x warehouse compute), METERING_HISTORY",
+        ),
+        (
+            "cloud_services_provisional",
+            "Cloud services, partly covered last day (estimate)",
+            spend.cloud_services_provisional,
+            "the same for the last UTC day, which the lookback covers only in part, so its allowance is provisional",
         ),
         (
             "other_services",
@@ -201,7 +214,7 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         "total_usd_per_month",
         estimate.spend.total() * m * price,
         "USD/month",
-        "sum of the six spend lines",
+        "sum of the spend lines",
     ));
 
     for w in &inputs.metering.warehouses {
@@ -212,13 +225,15 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
             "credits",
             "WAREHOUSE_METERING_HISTORY credits_used_compute",
         ));
-        rows.push(row(
-            "by_warehouse",
-            format!("{}.idle_credits", w.warehouse),
-            w.compute - w.attributed_compute,
-            "credits",
-            "credits_used_compute minus credits_attributed_compute_queries",
-        ));
+        if let Some(attributed) = w.attributed_compute {
+            rows.push(row(
+                "by_warehouse",
+                format!("{}.idle_credits", w.warehouse),
+                w.compute - attributed,
+                "credits",
+                "credits_used_compute minus credits_attributed_compute_queries",
+            ));
+        }
         rows.push(row(
             "by_warehouse",
             format!("{}.cloud_services_credits", w.warehouse),
@@ -471,7 +486,7 @@ fn usd_range(range: Range) -> String {
 
 fn percent(part: f64, whole: f64) -> String {
     if whole > 0.0 {
-        format!("{:.0}%", 100.0 * part / whole)
+        format!("{:.0}%", 100.0 * part / whole + 0.0)
     } else {
         "-".into()
     }
@@ -499,6 +514,13 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
         out,
         "The newest 8 hours are left out because the attribution views lag by up to 8 hours."
     );
+    if inputs.lookback.days < SHORT_LOOKBACK_DAYS {
+        let _ = writeln!(
+            out,
+            "Warning: only {:.1} days of history, so every monthly figure is that history scaled {:.0}x. Run again once the account has a week or more.",
+            inputs.lookback.days, m
+        );
+    }
     let _ = writeln!(
         out,
         "Credit price: ${price:.2}{}.",
@@ -573,7 +595,8 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
             "   {:<32} {:>12} {:>12} {:>16}",
             w.warehouse,
             month(w.compute),
-            month(w.compute - w.attributed_compute),
+            w.attributed_compute
+                .map_or("n/a".into(), |attributed| month(w.compute - attributed)),
             month(w.cloud_services)
         );
     }
@@ -593,15 +616,21 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
             month(*credits)
         );
     }
-    let _ = writeln!(out, "   Billed by day (actual, not scaled to a month):");
+    let _ = writeln!(out, "   Billed by day (not scaled to a month):");
+    let partial = partial_day(&inputs.lookback);
     for d in &inputs.metering.days {
         let billed = day_billed(d);
         let _ = writeln!(
             out,
-            "     {}  {:>10.3} credits  {:>10}",
+            "     {}  {:>10.3} credits  {:>10}{}",
             d.day,
             billed,
-            usd(billed * price)
+            usd(billed * price),
+            if partial == Some(d.day.as_str()) {
+                "  (partly covered; allowance provisional)"
+            } else {
+                ""
+            }
         );
     }
 
@@ -750,7 +779,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
             "   {:<28} {:>10} {:>10} {:>18}  {}{assumed}",
             a.name,
             month(a.metered_compute),
-            month(a.idle_compute),
+            a.idle_compute.map_or("n/a".into(), month),
             month_range(a.avoided_compute_low, a.avoided_compute_high),
             verdict_label(&a.verdict)
         );

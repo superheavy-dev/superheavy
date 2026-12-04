@@ -21,6 +21,8 @@ pub enum Auth {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Settings {
     pub account: String,
+    /// A host name that replaces the account's public host, such as a private endpoint.
+    pub host: Option<String>,
     pub user: String,
     pub role: String,
     pub warehouse: String,
@@ -64,7 +66,7 @@ pub fn load(home: &Path) -> Result<Connections, String> {
             Ok(text) => text
                 .parse::<Table>()
                 .map(|table| Some((path.clone(), table)))
-                .map_err(|e| format!("{}: {e}", path.display())),
+                .map_err(|e| parse_error(&path, &text, &e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
@@ -104,6 +106,24 @@ pub fn load(home: &Path) -> Result<Connections, String> {
             })
             .collect(),
     })
+}
+
+/// Where and why PATH failed to parse, without the source line: a broken line can hold a
+/// password or token.
+fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    match error.span() {
+        Some(span) => {
+            let before = &text[..span.start.min(text.len())];
+            let line = before.matches('\n').count() + 1;
+            let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+            format!(
+                "{}: line {line}, column {column}: {message}",
+                path.display()
+            )
+        }
+        None => format!("{}: {message}", path.display()),
+    }
 }
 
 /// The connection to use when none is named: SNOWFLAKE_DEFAULT_CONNECTION_NAME, the files'
@@ -155,6 +175,7 @@ pub fn resolve(
     let role = required("role")?;
     let warehouse = required("warehouse")?;
     let user = field(&["user"]).unwrap_or_default();
+    let host = field(&["host"]);
 
     if field(&["private_key_file_pwd", "private_key_passphrase"]).is_some() {
         return Err(
@@ -221,6 +242,7 @@ pub fn resolve(
     }
     Ok(Settings {
         account,
+        host,
         user,
         role,
         warehouse,
@@ -258,6 +280,7 @@ mod tests {
             resolve(Some(&t), env(&[])),
             Ok(Settings {
                 account: "myorg-myaccount".into(),
+                host: None,
                 user: "alice@example.com".into(),
                 role: "SUPERHEAVY_ESTIMATE".into(),
                 warehouse: "XS_WH".into(),
@@ -340,5 +363,51 @@ mod tests {
             Some("dev".into())
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_line_is_located_without_echoing_its_secret() {
+        let dir = std::env::temp_dir().join(format!("estimate-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in [
+            (
+                "connections.toml",
+                "[default]\naccount = \"a-b\"\ntoken = \"FAKEPAT-0123456789abcdef\n",
+            ),
+            (
+                "connections.toml",
+                "[prod]\naccount = \"a-b\"\n[legacy]\npassword = \"FAKEPASSWORD-1\"\npassword = \"FAKEPASSWORD-2\"\n",
+            ),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+            let error = load(&dir).unwrap_err();
+            assert!(!error.contains("FAKE"), "{error}");
+            assert!(error.contains("line "), "{error}");
+        }
+        std::fs::remove_file(dir.join("connections.toml")).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[connections.prod]\naccount = FAKESECRET-unquoted\n",
+        )
+        .unwrap();
+        let error = load(&dir).unwrap_err();
+        assert!(!error.contains("FAKE"), "{error}");
+        assert!(error.contains("line 2"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_private_endpoint_host_comes_from_the_connection() {
+        let t = table(
+            r#"account = "a-b"
+               host = "a-b.privatelink.snowflakecomputing.com"
+               role = "R"
+               warehouse = "W"
+               authenticator = "externalbrowser""#,
+        );
+        assert_eq!(
+            resolve(Some(&t), env(&[])).unwrap().host.as_deref(),
+            Some("a-b.privatelink.snowflakecomputing.com")
+        );
     }
 }

@@ -331,14 +331,21 @@ pub struct Spend {
     pub reads: f64,
     /// Warehouse compute attributed to every other query.
     pub other_queries: f64,
-    /// Compute Snowflake attributes to warehouses' queries but to no query in the attribution
-    /// history over the lookback.
-    pub unattributed: f64,
+    /// The difference between the attribution warehouse metering reports and the per-query
+    /// attribution history: queries that straddle the window's edges, and lag between the two
+    /// views. Either sign.
+    pub reconciliation: f64,
+    /// Compute of warehouses whose metering reports no attribution (such as adaptive
+    /// warehouses), less their queries' attributed compute: not split into idle and work.
+    pub not_split: f64,
     /// Warehouse compute with no query running, by Snowflake's formula: metered compute minus
     /// compute attributed to queries.
     pub idle: f64,
-    /// Cloud services above the daily allowance.
+    /// Cloud services above the daily allowance, on UTC days the lookback covers in full.
     pub cloud_services: f64,
+    /// The same on the last UTC day when the lookback covers it only in part, so its allowance
+    /// is provisional.
+    pub cloud_services_provisional: f64,
     /// Compute of every other service.
     pub other_services: f64,
 }
@@ -347,12 +354,25 @@ impl Spend {
     pub fn total(&self) -> f64 {
         self.reads
             + self.other_queries
-            + self.unattributed
+            + self.reconciliation
+            + self.not_split
             + self.idle
             + self.cloud_services
+            + self.cloud_services_provisional
             + self.other_services
     }
 }
+
+/// The last UTC day of LOOKBACK when the lookback ends during it.
+pub fn partial_day(lookback: &Lookback) -> Option<&str> {
+    let day = lookback.to.get(..10)?;
+    let time = lookback.to.get(11..19)?;
+    (time != "00:00:00").then_some(day)
+}
+
+/// Lookbacks shorter than this get a note that their monthly figures are scaled from little
+/// history.
+pub const SHORT_LOOKBACK_DAYS: f64 = 7.0;
 
 /// Cloud services billed on one day: usage above [CLOUD_SERVICES_ALLOWANCE] of the day's
 /// warehouse compute.
@@ -441,14 +461,30 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         0.0
     };
     let warehouses: Vec<Assessment> = warehouses.iter().map(rightsizing::assess).collect();
-    let metered: f64 = inputs.metering.warehouses.iter().map(|w| w.compute).sum();
-    let attributed_to_warehouses: f64 = inputs
-        .metering
-        .warehouses
+    let by_query = &inputs.workload.attributed_by_warehouse;
+    let attributed: f64 = by_query.values().sum();
+    let (mut idle, mut reconciliation, mut not_split) = (0.0, 0.0, 0.0);
+    for w in &inputs.metering.warehouses {
+        let queries = by_query.get(&w.warehouse).copied().unwrap_or(0.0);
+        match w.attributed_compute {
+            Some(metered_attribution) => {
+                idle += w.compute - metered_attribution;
+                reconciliation += metered_attribution - queries;
+            }
+            None => not_split += w.compute - queries,
+        }
+    }
+    reconciliation -= by_query
         .iter()
-        .map(|w| w.attributed_compute)
-        .sum();
-    let attributed: f64 = inputs.workload.attributed_by_warehouse.values().sum();
+        .filter(|(name, _)| {
+            !inputs
+                .metering
+                .warehouses
+                .iter()
+                .any(|w| &w.warehouse == *name)
+        })
+        .map(|(_, credits)| credits)
+        .sum::<f64>();
     let reads: f64 = inputs
         .workload
         .groups
@@ -457,16 +493,22 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         .map(|g| g.compute)
         .sum();
     let days = &inputs.metering.days;
-    let cloud_services_billed: f64 = days
-        .iter()
-        .map(|d| billed_cloud_services(d.cloud_services, d.warehouse_compute))
-        .sum();
+    let partial = partial_day(&inputs.lookback);
+    let billed_on = |provisional: bool| -> f64 {
+        days.iter()
+            .filter(|d| (partial == Some(d.day.as_str())) == provisional)
+            .map(|d| billed_cloud_services(d.cloud_services, d.warehouse_compute))
+            .sum()
+    };
+    let cloud_services_billed = billed_on(false) + billed_on(true);
     let spend = Spend {
         reads,
         other_queries: attributed - reads,
-        unattributed: attributed_to_warehouses - attributed,
-        idle: metered - attributed_to_warehouses,
-        cloud_services: cloud_services_billed,
+        reconciliation,
+        not_split,
+        idle,
+        cloud_services: billed_on(false),
+        cloud_services_provisional: billed_on(true),
         other_services: days.iter().map(|d| d.other_compute).sum(),
     };
 

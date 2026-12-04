@@ -28,7 +28,7 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 pub const ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.";
 
 /// The full description for --help.
-pub const LONG_ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.\n\nReads the account's usage logs for the last --days days and prints the savings in dollars a\nmonth as a conservative range, with every figure and its formula in a CSV file. It runs only\nSELECTs on SNOWFLAKE.ACCOUNT_USAGE and SHOW WAREHOUSES, connects to nothing but the account's\nsnowflakecomputing.com host, and writes no SQL text or literal anywhere.\n\nThe connection comes from the Snowflake CLI's connections.toml (--connection, else its\ndefault), with SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE,\nSNOWFLAKE_AUTHENTICATOR and SNOWFLAKE_PRIVATE_KEY_PATH taking precedence. authenticator =\n\"externalbrowser\" signs in through the browser; a key pair or a programmatic access token\nworks too. The role needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database\nroles and USAGE on the warehouse.";
+pub const LONG_ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.\n\nReads the account's usage logs for the last --days days and prints the savings in dollars a\nmonth as a conservative range, with every figure and its formula in a CSV file. It runs only\nSELECTs on SNOWFLAKE.ACCOUNT_USAGE and SHOW WAREHOUSES, connects to nothing but the account's\nsnowflakecomputing.com host (or the connection's host), follows no redirects, and writes no SQL\ntext or literal anywhere. HTTPS_PROXY is honoured, with TLS end to end.\n\nThe connection comes from the Snowflake CLI's connections.toml (--connection, else its\ndefault), with SNOWFLAKE_ACCOUNT, SNOWFLAKE_HOST, SNOWFLAKE_USER, SNOWFLAKE_ROLE,\nSNOWFLAKE_WAREHOUSE, SNOWFLAKE_AUTHENTICATOR and SNOWFLAKE_PRIVATE_KEY_PATH taking precedence.\nauthenticator = \"externalbrowser\" signs in through the browser, which needs a terminal and\nno --yes or --json; a key pair or a programmatic access token works unattended. The role needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database\nroles and USAGE on the warehouse.";
 
 /// The arguments of `estimate`.
 #[derive(clap::Args, Debug)]
@@ -187,12 +187,24 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
     };
     let Settings {
         account,
+        host,
         user,
         role,
         warehouse,
         auth,
     } = connection::resolve(table, env)?;
 
+    if auth == Auth::Browser && !ui.interactive {
+        return Err(
+            "this connection signs in through the browser, which needs a terminal and \
+                    no --yes or --json. To run unattended, give the connection a key pair \
+                    (authenticator = \"snowflake_jwt\" with private_key_file, or \
+                    SNOWFLAKE_AUTHENTICATOR=snowflake_jwt with SNOWFLAKE_PRIVATE_KEY_PATH) or a \
+                    programmatic access token (authenticator = \"programmatic_access_token\" \
+                    with token_file_path), or pick another connection with --connection"
+                .into(),
+        );
+    }
     if ui.interactive
         && !cliclack::confirm(format!(
             "Run read-only queries on {account} as role {role}, on warehouse {warehouse}?"
@@ -219,7 +231,7 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
                 .step("Waiting for the browser sign-in", async {
                     tokio::time::timeout(
                         SIGN_IN_TIMEOUT,
-                        sign_in_with_browser(&account, &role, open),
+                        sign_in_with_browser(&account, host.as_deref(), &role, open),
                     )
                     .await
                     .map_err(|_| "the browser sign-in took longer than 5 minutes".to_string())?
@@ -229,7 +241,7 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
             Credential::OAuth(token)
         }
     };
-    let client = Client::with_credential(
+    let mut client = Client::with_credential(
         Connection {
             account,
             user,
@@ -241,6 +253,9 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
         credential,
     )?
     .with_query_tag(QUERY_TAG);
+    if let Some(host) = &host {
+        client = client.with_host(host)?;
+    }
 
     let source = ui.step("Connecting", connected_account(&client)).await?;
     let lookback = ui
@@ -380,7 +395,7 @@ fn open_browser(url: &str) {
     let command = if cfg!(target_os = "macos") {
         ("open", vec![url])
     } else if cfg!(windows) {
-        ("cmd", vec!["/C", "start", "", url])
+        ("rundll32", vec!["url.dll,FileProtocolHandler", url])
     } else {
         ("xdg-open", vec![url])
     };
