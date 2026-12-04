@@ -317,7 +317,7 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         plan.daemon_cloud_services_per_day,
         "credits/day",
         format!(
-            "polls/day x ({POLL_CREDITS:e} + {POLL_CREDITS_PER_EXTRA_SCHEMA:e} x (schemas - 1) + {POLL_CREDITS_PER_TABLE:e} x tables) + censuses/day x {CENSUS_CREDITS:e} + copies/day x {COPY_METADATA_CREDITS:e}, with a poll every {POLL_INTERVAL_SECONDS} s and a census every {CENSUS_INTERVAL_SECONDS} s; estimated from one short daemon run"
+            "0 when no table is mirrored, else polls/day x ({POLL_CREDITS:e} + {POLL_CREDITS_PER_EXTRA_SCHEMA:e} x (schemas - 1) + {POLL_CREDITS_PER_TABLE:e} x tables) + censuses/day x {CENSUS_CREDITS:e} + copies/day x {COPY_METADATA_CREDITS:e}, with a poll every {POLL_INTERVAL_SECONDS} s and a census every {CENSUS_INTERVAL_SECONDS} s; estimated from one short daemon run"
         ),
     ));
 
