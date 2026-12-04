@@ -15,7 +15,9 @@ use superheavy_core::{
     CopyOutcome, Ident, Ineligible, MirrorColumn, MirrorType, ObjectPath, ObjectStore, Observed,
     SourceAdapter, SourceId, StagedCopy, TableRef,
 };
-use superheavy_snowflake::{Client, Connection, KeyPair, SnowflakeSource, Stage, StageKind};
+use superheavy_snowflake::{
+    Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind,
+};
 use superheavy_store::{MemoryStore, S3Store};
 use superheavy_testdata::{ColumnType, Date, DateTime, Digest, Table, Time, Value, digest};
 
@@ -678,24 +680,31 @@ async fn a_copy_without_time_travel_reads_at_an_instant_after_the_last_commit_it
 #[tokio::test]
 async fn a_write_during_the_copy_changes_the_closing_version_but_not_the_copy() {
     let Some(live) = live().await else { return };
-    live.run(
-        "CREATE OR REPLACE TABLE {s}.COPY_RACE (X INT, S VARCHAR) \
-         AS SELECT SEQ4(), RANDSTR(64, RANDOM(11)) FROM TABLE(GENERATOR(ROWCOUNT => 200000))",
-    )
-    .await;
+    let create = "CREATE OR REPLACE TABLE {s}.COPY_RACE (X INT, S VARCHAR) \
+         AS SELECT SEQ4(), RANDSTR(64, RANDOM(11)) FROM TABLE(GENERATOR(ROWCOUNT => 200000))";
+    live.run(create).await;
+    let table_ref = live.table(&live.schema, "COPY_RACE");
+    let staging = ObjectPath("staging/COPY_RACE".into());
     let token_sql = format!(
         "SELECT SYSTEM$LAST_CHANGE_COMMIT_TIME('{}.{}.COPY_RACE')",
         live.database, live.schema
     );
     let mut raced = None;
     for delay in [2_000, 3_000, 4_000, 5_000, 6_000, 7_500] {
-        let copy = live.staged("COPY_RACE", "staging/COPY_RACE");
+        let copy = live.source.full_copy(&table_ref, &staging);
         let write = async {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             live.run("INSERT INTO {s}.COPY_RACE VALUES (-1, 'during the copy')")
                 .await;
         };
-        let (staged, ()) = tokio::join!(copy, write);
+        let staged = match tokio::join!(copy, write).0 {
+            Ok(CopyOutcome::Staged(staged)) => staged,
+            Err(SourceError::SharedVersion(_)) => {
+                live.run(create).await;
+                continue;
+            }
+            other => panic!("{other:?}"),
+        };
         let token: i64 = live.client.query(&token_sql, &[]).await.unwrap()[0][0]
             .as_deref()
             .unwrap()
