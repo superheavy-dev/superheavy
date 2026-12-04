@@ -5,7 +5,8 @@
 //! data read, taken by any statement whether or not its answer ever arrived, both saw the copy's
 //! version: a round trip no statement saw. A poller holds back confirmations at or after the
 //! send of its oldest unanswered poll, and one that takes over publishes a fence holding back
-//! everything from its start, since the earlier poller's polls may still be unanswered.
+//! everything from its start or the earlier record's mark, whichever is earlier, and keeps that
+//! hold, since the earlier poller's polls may still be unanswered.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -330,7 +331,12 @@ impl World {
             }
             Act::Start(p) => {
                 self.pollers[p].started = true;
-                self.pollers[p].floor = Some(now);
+                self.pollers[p].floor = Some(
+                    self.latest
+                        .as_ref()
+                        .and_then(|(r, _)| r.in_flight_since)
+                        .map_or(now, |c| c.0.min(now)),
+                );
                 if let Some((previous, _)) = &self.latest {
                     let fence = PollRecord::new(
                         previous.source.clone(),

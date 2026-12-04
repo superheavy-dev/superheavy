@@ -270,6 +270,81 @@ async fn a_confirmation_survives_a_read_that_may_not_confirm() {
 }
 
 #[tokio::test]
+async fn a_confirmation_before_a_change_survives_later_reads() {
+    let h = &[(0, 1), (85, 2), (95, 1)];
+    let mut s = state();
+    copy(&mut s, h, 5, 10, 15);
+    let changed = sighted(&mut s, h, 89, 90, false, None, None);
+    assert_eq!(s.changed_at, Some(SourceInstant(90)));
+    let delayed = poll(&mut s, h, 79, 80, Some(&changed));
+    assert_eq!(claims(&s, Some(&delayed)).await, [10, 80]);
+    let later = poll(&mut s, h, 99, 100, Some(&delayed));
+    assert_eq!(claims(&s, Some(&later)).await, [10, 80]);
+    assert_truth(&s, &later, h, 10).await;
+}
+
+#[tokio::test]
+async fn a_poller_that_takes_over_keeps_the_inherited_hold() {
+    let h = &[(0, 1), (100, 2), (120, 1)];
+    let mut s = state();
+    copy(&mut s, h, 90, 110, 130);
+    let catalog = FileCatalog::new(MemoryStore::default());
+    catalog.commit(&s, None).await.unwrap();
+    assert_eq!(actual(h, 105), 2);
+    let old = sighted(&mut s, h, 139, 140, true, Some(95), None);
+    let old_token = catalog.publish_poll(&old, None).await.unwrap();
+    assert_eq!(
+        equal_at(&catalog.reading(&s.table).await.unwrap().unwrap()),
+        [110]
+    );
+    let inherited = old
+        .in_flight_since
+        .into_iter()
+        .chain([SourceInstant(150)])
+        .min();
+    let fence = PollRecord::new(
+        old.source.clone(),
+        old.requested_at,
+        inherited,
+        old.tables.clone(),
+        Some(&old),
+    );
+    let fence_token = catalog
+        .publish_poll(&fence, Some(&old_token))
+        .await
+        .unwrap();
+    let next = sighted(
+        &mut s,
+        h,
+        159,
+        160,
+        false,
+        inherited.map(|t| t.0),
+        Some(&fence),
+    );
+    catalog
+        .publish_poll(&next, Some(&fence_token))
+        .await
+        .unwrap();
+    let result = catalog.reading(&s.table).await.unwrap().unwrap();
+    assert_eq!(equal_at(&result), [110]);
+}
+
+#[tokio::test]
+async fn a_matching_poll_after_a_change_keeps_an_earlier_visible_confirmation() {
+    let h = &[(0, 1), (85, 2), (95, 1)];
+    let mut s = state();
+    copy(&mut s, h, 5, 10, 15);
+    let mismatch = sighted(&mut s, h, 86, 90, false, Some(70), None);
+    assert_eq!(s.changed_at, Some(SourceInstant(90)));
+    let historical = poll(&mut s, h, 70, 80, Some(&mismatch));
+    assert_eq!(claims(&s, Some(&historical)).await, [10, 80]);
+    let returned = poll(&mut s, h, 99, 100, Some(&historical));
+    assert_eq!(s.changed_at, Some(SourceInstant(90)));
+    assert_eq!(claims(&s, Some(&returned)).await, [10, 80]);
+}
+
+#[tokio::test]
 async fn a_newer_confirmation_survives_an_older_matching_answer() {
     let h = &[(0, 1)];
     let mut s = state();

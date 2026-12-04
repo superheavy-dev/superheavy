@@ -90,8 +90,9 @@ pub struct PollRecord {
     pub tables: BTreeMap<TableRef, Sighting>,
     /// The send instant of the oldest poll of the source that was neither applied nor given up
     /// on when this record was published, or the start of a poller that took over while an
-    /// earlier poller's polls may still be unanswered. No confirmation at or after it is
-    /// claimed, because an unanswered poll may have read another version before it.
+    /// earlier poller's polls may still be unanswered; a poller that takes over keeps the
+    /// earlier record's mark until those polls have timed out. No confirmation at or after it
+    /// is claimed, because an unanswered poll may have read another version before it.
     pub in_flight_since: Option<SourceInstant>,
     /// For each table in `tables`, the latest confirming read before `in_flight_since` and
     /// the confirming reads at or after it, carried from earlier records, so a read that may not
@@ -260,7 +261,8 @@ impl TableState {
     }
 
     /// Applies one poll of this table, by the instant it read the table rather than the order
-    /// polls arrive in. `latest` is the source's last published poll record, which this poll's
+    /// polls arrive in. Once a change has been seen or a copy is in progress, the replaced
+    /// record's latest confirmation before it is kept in the state. `latest` is the source's last published poll record, which this poll's
     /// record will replace.
     pub fn observe(&mut self, poll: &Poll, latest: Option<&PollRecord>) -> Observation {
         debug_assert_eq!(poll.table, self.table);
@@ -279,17 +281,21 @@ impl TableState {
             } else {
                 copying.overflowed = true;
             }
-            let until = self
-                .changed_at
-                .map_or(copying.begun_at, |c| c.min(copying.begun_at));
-            if let Some(copy) = &mut self.copy {
-                copy.confirmed_at = copy
-                    .confirmed_at
-                    .into_iter()
-                    .chain(latest.and_then(|r| r.confirmation(copy, &self.table, Some(until))))
-                    .max();
-            }
             changed = true;
+        }
+        let until = self
+            .changed_at
+            .into_iter()
+            .chain(self.copying.as_ref().map(|c| c.begun_at))
+            .min();
+        if let (Some(until), Some(copy)) = (until, &mut self.copy) {
+            let kept = copy
+                .confirmed_at
+                .into_iter()
+                .chain(latest.and_then(|r| r.confirmation(copy, &self.table, Some(until))))
+                .max();
+            changed |= kept != copy.confirmed_at;
+            copy.confirmed_at = kept;
         }
         changed |= self.apply(&sighting, latest);
         self.changed(changed)
