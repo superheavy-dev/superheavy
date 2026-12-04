@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
@@ -102,6 +102,7 @@ pub(crate) async fn run(
     std::fs::create_dir_all(&dirs.work)?;
     let open = || DirectoryStore::open(&dirs.store);
     let (log, truncated) = Log::open(&dirs.log)?;
+    let reported = Mutex::new(reported_copies(&dirs.log)?);
     let log = Arc::new(log);
     if let Some(bytes) = truncated {
         log.write(json!({ "event": "log_truncated", "bytes": bytes }));
@@ -161,6 +162,16 @@ pub(crate) async fn run(
         let (log, written, committed) = (log.clone(), written.clone(), committed.clone());
         move |event| {
             let mut line = serde_json::to_value(event).expect("events always serialize");
+            if let Event::Copy { record, recovered } = event {
+                let new = reported
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert(record.attempt.clone());
+                if new || !recovered {
+                    log.write_synced(line);
+                }
+                return;
+            }
             if let Event::Commit { snapshot, .. } = event {
                 line["sequence"] = json!(
                     written
@@ -431,12 +442,24 @@ impl Log {
         ))
     }
 
-    fn write(&self, mut line: Json) {
+    fn write(&self, line: Json) {
+        self.append(line, false);
+    }
+
+    /// Writes LINE and returns once it is on disk.
+    fn write_synced(&self, line: Json) {
+        self.append(line, true);
+    }
+
+    fn append(&self, mut line: Json, sync: bool) {
         line["logged_at"] = json!(humantime::format_rfc3339_millis(SystemTime::now()).to_string());
         let mut bytes = line.to_string().into_bytes();
         bytes.push(b'\n');
         let mut file = self.file.lock().expect("lock poisoned");
-        if let Err(e) = file.write_all(&bytes) {
+        let written = file
+            .write_all(&bytes)
+            .and_then(|()| if sync { file.sync_data() } else { Ok(()) });
+        if let Err(e) = written {
             let mut failed = self.failed.lock().expect("lock poisoned");
             if failed.is_none() {
                 *failed = Some(e.to_string());
@@ -454,6 +477,20 @@ impl Log {
     fn failure(&self) -> Option<String> {
         self.failed.lock().expect("lock poisoned").clone()
     }
+}
+
+/// The attempts of the copies the log at PATH reports, if it is a regular file.
+fn reported_copies(path: &Path) -> std::io::Result<HashSet<String>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(HashSet::new());
+    }
+    let text = std::fs::read(path)?;
+    Ok(text
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Json>(line).ok())
+        .filter(|line| line["event"] == "copy")
+        .filter_map(|line| line["attempt"].as_str().map(String::from))
+        .collect())
 }
 
 /// The length of FILE, LEN bytes long, up to the end of its last complete line.
@@ -1477,6 +1514,68 @@ mod tests {
             .collect();
         assert_eq!(same.len(), 1, "{same:#?}");
         assert_eq!(same[0]["recovered"], false);
+    }
+
+    #[tokio::test]
+    async fn a_recovered_copy_whose_event_was_cut_from_the_log_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        let files = store
+            .list(&ObjectPath("_superheavy/copies/".into()))
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let mut pending: Json =
+            serde_json::from_slice(&store.get(&files[0]).await.unwrap().bytes).unwrap();
+        let attempt = pending["attempt"].clone();
+        let snapshot = pending["snapshot"].clone();
+        assert_eq!(pending["result"], "committed");
+        pending["result"] = json!("pending");
+        let pending_path = ObjectPath(files[0].0.replacen("/copies/", "/pending-copies/", 1));
+        store
+            .put(
+                &pending_path,
+                serde_json::to_vec(&pending).unwrap(),
+                PutMode::Create,
+            )
+            .await
+            .unwrap();
+        let mut prior: String = events(root)
+            .into_iter()
+            .filter(|line| {
+                line["event"] != "stopped"
+                    && line["event"] != "stopping"
+                    && !(line["event"] == "copy" && line["attempt"] == attempt)
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        prior.push_str(r#"{"event":"copy","recovered":"#);
+        std::fs::write(root.join("events.jsonl"), prior).unwrap();
+        let client = account(root.join("store"), Arc::default()).await;
+        let stop = async {
+            while store.get(&pending_path).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        assert_eq!(kind(&all, "log_truncated").len(), 1);
+        assert_eq!(kind(&all, "commit")[0]["snapshot"], snapshot);
+        assert_eq!(kind(&all, "stopped").last().unwrap()["error"], Json::Null);
+        assert!(store.get(&files[0]).await.is_ok());
+        let copies: Vec<_> = kind(&all, "copy")
+            .into_iter()
+            .filter(|line| line["attempt"] == attempt)
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0]["recovered"], true);
+        assert_eq!(copies[0]["result"], "committed");
+        assert_eq!(copies[0]["snapshot"], snapshot);
     }
 
     #[tokio::test]

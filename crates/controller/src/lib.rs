@@ -199,10 +199,11 @@ pub enum Event {
         check: GuardEvent,
         fired: bool,
     },
-    /// A copy attempt ended, or the pending record of one was settled after a restart. The
-    /// record's `attempt` names the copy: a copy is reported once when it ends, and again,
-    /// marked `recovered`, only if no copy record was stored for it before its controller
-    /// stopped.
+    /// A copy attempt ended, or the pending record of one was settled after a restart, marked
+    /// `recovered`. Either is reported before its copy record is stored and its pending record is
+    /// deleted, so a controller that stops at any point leaves the report or the pending record
+    /// that reports it again. The record's `attempt` names the copy, so a sink that keeps one
+    /// report per attempt drops a recovered one for an attempt it already holds.
     Copy {
         #[serde(flatten)]
         record: CopyRecord,
@@ -1158,16 +1159,11 @@ where
             };
             let bytes = serde_json::to_vec(&record).expect("copy records always serialize");
             let settled = record_path(COPIES, &table, read_at, &record.attempt);
-            let reported = match self.store.get(&settled).await {
-                Ok(_) => true,
-                Err(StoreError::NotFound(_)) => false,
-                Err(e) => return Err(e.into()),
-            };
+            (self.events)(&Event::Copy {
+                record,
+                recovered: true,
+            });
             match self.store.put(&settled, bytes, mode).await {
-                Ok(_) if !reported => (self.events)(&Event::Copy {
-                    record,
-                    recovered: true,
-                }),
                 Ok(_) | Err(StoreError::PreconditionFailed(_)) => {}
                 Err(e) => return Err(e.into()),
             }
