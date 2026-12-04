@@ -220,9 +220,7 @@ fn one_select(
         serde_json::from_str(&parsed).map_err(|e| Error::NotOneSelect(e.to_string()))?;
     match parsed["statements"].as_array() {
         Some(statements) if parsed["error"] == false && statements.len() == 1 => {
-            let mut ctes = HashSet::new();
-            cte_names(&statements[0], &mut ctes);
-            reads_only(&statements[0], relations, &ctes)
+            reads_only(&statements[0], relations, &HashSet::new())
         }
         _ => Err(Error::NotOneSelect(
             parsed["error_message"]
@@ -233,25 +231,10 @@ fn one_select(
     }
 }
 
-fn cte_names(node: &serde_json::Value, names: &mut HashSet<String>) {
-    match node {
-        serde_json::Value::Object(fields) => {
-            if let Some(map) = fields.get("cte_map").and_then(|m| m["map"].as_array()) {
-                names.extend(
-                    map.iter()
-                        .filter_map(|e| e["key"].as_str())
-                        .map(str::to_ascii_lowercase),
-                );
-            }
-            fields.values().for_each(|v| cte_names(v, names));
-        }
-        serde_json::Value::Array(items) => items.iter().for_each(|v| cte_names(v, names)),
-        _ => {}
-    }
-}
-
 /// DuckDB: a SELECT can call table functions that read any file or setting the process can
-/// reach, so the parsed statement may name only the pinned relations and its own CTEs.
+/// reach, so the parsed statement may name only the pinned relations and the CTEs in scope. A
+/// CTE body sees the CTEs before it, and itself only when recursive; a non-recursive CTE that
+/// names itself reads the catalog object of that name.
 fn reads_only(
     node: &serde_json::Value,
     relations: &HashSet<String>,
@@ -278,9 +261,30 @@ fn reads_only(
                 }
                 _ => {}
             }
+            let Some(map) = fields.get("cte_map").and_then(|m| m["map"].as_array()) else {
+                return fields
+                    .values()
+                    .try_for_each(|v| reads_only(v, relations, ctes));
+            };
+            let mut scope = ctes.clone();
+            for entry in map {
+                let name = entry["key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let query = &entry["value"]["query_node"];
+                if query["type"] == "RECURSIVE_CTE_NODE" {
+                    scope.insert(name);
+                    reads_only(query, relations, &scope)?;
+                } else {
+                    reads_only(query, relations, &scope)?;
+                    scope.insert(name);
+                }
+            }
             fields
-                .values()
-                .try_for_each(|v| reads_only(v, relations, ctes))
+                .iter()
+                .filter(|(key, _)| key.as_str() != "cte_map")
+                .try_for_each(|(_, v)| reads_only(v, relations, &scope))
         }
         serde_json::Value::Array(items) => items
             .iter()

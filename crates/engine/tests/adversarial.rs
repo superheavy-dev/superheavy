@@ -567,3 +567,65 @@ async fn concurrent_pins_of_two_snapshots_see_their_own_rows() {
     assert_eq!(wrong, 0);
     assert!(errors.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cte_name_does_not_admit_the_same_name_outside_its_scope() {
+    let mirror = Mirror::new();
+    let pin = mirror.commit(&eligible(&table("TYPE_MATRIX"))).await;
+    let worker = mirror.worker(1 << 30);
+    let pins = std::slice::from_ref(&pin);
+    let mut leaked = Vec::new();
+    for view in [
+        "duckdb_views",
+        "sqlite_master",
+        "duckdb_columns",
+        "duckdb_tables",
+    ] {
+        for sql in [
+            format!(
+                "SELECT count(*)::VARCHAR FROM (WITH {view} AS (SELECT 1) SELECT * FROM {view}) x, {view} v"
+            ),
+            format!("WITH {view} AS (SELECT * FROM {view}) SELECT count(*)::VARCHAR FROM {view}"),
+            format!(
+                "WITH a AS (SELECT * FROM {view}), {view} AS (SELECT 1) SELECT count(*)::VARCHAR FROM a"
+            ),
+        ] {
+            match run(&worker, "UTC", &sql, pins).await {
+                Err(Error::Unpinned(_)) => {}
+                other => {
+                    println!(
+                        "{sql}: {:?}",
+                        other.map(|b| strings(&b)).map_err(|e| e.to_string())
+                    );
+                    leaked.push(sql);
+                }
+            }
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "system views read through a CTE name: {leaked:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctes_in_scope_still_run() {
+    let mirror = Mirror::new();
+    let pin = mirror.commit(&eligible(&table("TYPE_MATRIX"))).await;
+    let worker = mirror.worker(1 << 30);
+    let sql = format!(
+        "WITH RECURSIVE n AS (SELECT 1 x UNION ALL SELECT x + 1 FROM n WHERE x < 3), \
+         t AS (SELECT count(*) c FROM {}), m AS (SELECT max(x) x FROM n) \
+         SELECT (SELECT x FROM m)::VARCHAR || '/' || (SELECT c FROM t)::VARCHAR",
+        relation(&pin.table)
+    );
+    let rows = strings(
+        &run(&worker, "UTC", &sql, std::slice::from_ref(&pin))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        rows[0].as_deref().is_some_and(|r| r.starts_with("3/")),
+        "{rows:?}"
+    );
+}
