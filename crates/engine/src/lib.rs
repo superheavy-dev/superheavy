@@ -236,9 +236,16 @@ fn one_select(
 /// catalog entry.
 const PURE_TABLE_FUNCTIONS: [&str; 3] = ["unnest", "range", "generate_series"];
 
-/// DuckDB: these scalar functions return the process's settings and variables, such as the
-/// local spill directory.
-const SETTING_FUNCTIONS: [&str; 2] = ["current_setting", "getvariable"];
+/// DuckDB: these scalar functions read or write the process's settings, variables or log, or
+/// parse and bind SQL text that neither the parsed statement nor its plan shows.
+const PROCESS_FUNCTIONS: [&str; 6] = [
+    "current_setting",
+    "getvariable",
+    "json_serialize_plan",
+    "json_serialize_sql",
+    "json_deserialize_sql",
+    "write_log",
+];
 
 /// DuckDB: a SELECT can call table functions that read any file or setting the process can
 /// reach, so the parsed statement may name only the pinned relations, the CTEs in scope and
@@ -272,8 +279,8 @@ fn reads_only(
                         .as_str()
                         .unwrap_or_default()
                         .to_ascii_lowercase();
-                    if SETTING_FUNCTIONS.contains(&name.as_str()) {
-                        return Err(Error::Unpinned(format!("setting function {name}")));
+                    if PROCESS_FUNCTIONS.contains(&name.as_str()) {
+                        return Err(Error::Unpinned(format!("function {name}")));
                     }
                 }
                 Some("BASE_TABLE") => {
@@ -288,37 +295,12 @@ fn reads_only(
                 }
                 _ => {}
             }
-            let Some(map) = fields.get("cte_map").and_then(|m| m["map"].as_array()) else {
-                return fields
-                    .values()
-                    .try_for_each(|v| reads_only(v, relations, ctes));
-            };
-            let mut scope = ctes.clone();
-            for entry in map {
-                let name = entry["key"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let query = &entry["value"]["query_node"];
-                if query["type"] == "RECURSIVE_CTE_NODE" {
-                    reads_only(&query["left"], relations, &scope)?;
-                    let mut recursive = scope.clone();
-                    recursive.insert(name.clone());
-                    query
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .filter(|(key, _)| key.as_str() != "left")
-                        .try_for_each(|(_, v)| reads_only(v, relations, &recursive))?;
-                } else {
-                    reads_only(query, relations, &scope)?;
-                }
-                scope.insert(name);
-            }
+            let scope = with_ctes(fields, relations, ctes)?;
+            let scope = scope.as_ref().unwrap_or(ctes);
             fields
                 .iter()
                 .filter(|(key, _)| key.as_str() != "cte_map")
-                .try_for_each(|(_, v)| reads_only(v, relations, &scope))
+                .try_for_each(|(_, v)| reads_only(v, relations, scope))
         }
         serde_json::Value::Array(items) => items
             .iter()
@@ -327,11 +309,48 @@ fn reads_only(
     }
 }
 
+/// The CTEs in scope after `node`'s own WITH clause, or `None` when it has none. DuckDB moves
+/// the WITH clause of a recursive CTE's body onto the recursive node and binds it before both
+/// terms.
+fn with_ctes(
+    node: &serde_json::Map<String, serde_json::Value>,
+    relations: &HashSet<String>,
+    ctes: &HashSet<String>,
+) -> Result<Option<HashSet<String>>, Error> {
+    let Some(map) = node.get("cte_map").and_then(|m| m["map"].as_array()) else {
+        return Ok(None);
+    };
+    let mut scope = ctes.clone();
+    for entry in map {
+        let name = entry["key"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let query = &entry["value"]["query_node"];
+        match query.as_object() {
+            Some(recursive) if query["type"] == "RECURSIVE_CTE_NODE" => {
+                let local = with_ctes(recursive, relations, &scope)?;
+                let mut local = local.unwrap_or_else(|| scope.clone());
+                reads_only(&recursive["left"], relations, &local)?;
+                local.insert(name.clone());
+                recursive
+                    .iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), "left" | "cte_map"))
+                    .try_for_each(|(_, v)| reads_only(v, relations, &local))?;
+            }
+            _ => reads_only(query, relations, &scope)?,
+        }
+        scope.insert(name);
+    }
+    Ok(Some(scope))
+}
+
 /// DuckDB: a name the parsed statement shows as a CTE can still bind to a catalog view or a
 /// replacement scan of a file, and a catalog macro expands into catalog scans, so the plan
 /// DuckDB binds is checked as well. Its scans may be the `read_parquet` of the pinned views and
 /// [`PURE_TABLE_FUNCTIONS`]; a file named in the FROM clause binds to `parquet_scan` or another
-/// reader and is refused.
+/// reader and is refused. A table function whose arguments read a column shows no function name
+/// in the plan, so only [`reads_only`] refuses it.
 fn binds_only_pinned_scans(connection: &duckdb::Connection, sql: &str) -> Result<(), Error> {
     let plan: String =
         connection.query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {
