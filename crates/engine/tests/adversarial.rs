@@ -334,18 +334,8 @@ async fn non_select_statements_are_refused() {
             Err(e) => println!("other {sql:?}: {e}"),
         }
     }
-    let threads = run(
-        &worker,
-        "UTC",
-        "SELECT current_setting('threads')::VARCHAR",
-        &[],
-    )
-    .await
-    .unwrap();
-    println!("threads after probes: {:?}", strings(&threads));
     assert!(!out.exists() && !db.exists() && !mirror.root.join("exp").exists());
-    assert_eq!(strings(&threads), vec![Some("2".into())]);
-    println!("ran: {ran:#?}");
+    assert!(ran.is_empty(), "ran: {ran:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -628,4 +618,151 @@ async fn ctes_in_scope_still_run() {
         rows[0].as_deref().is_some_and(|r| r.starts_with("3/")),
         "{rows:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recursive_cte_anchor_does_not_read_the_catalog_object() {
+    let mirror = Mirror::new();
+    let pin = mirror.commit(&eligible(&table("TYPE_MATRIX"))).await;
+    let worker = mirror.worker(1 << 30);
+    let pins = std::slice::from_ref(&pin);
+    let mut leaked = Vec::new();
+    for view in ["duckdb_views", "sqlite_master"] {
+        for sql in [
+            format!(
+                "WITH RECURSIVE {view} AS (SELECT sql FROM {view} UNION ALL SELECT sql FROM {view} WHERE false) SELECT sql FROM {view}"
+            ),
+            format!(
+                "WITH RECURSIVE {view} AS (SELECT sql FROM {view} UNION SELECT sql FROM {view}) SELECT sql FROM {view}"
+            ),
+            format!(
+                "WITH RECURSIVE {view}(sql) AS (SELECT sql FROM {view} UNION ALL SELECT sql FROM {view} WHERE false) SELECT sql FROM {view}"
+            ),
+            format!(
+                "WITH RECURSIVE r AS (SELECT sql FROM {view} UNION ALL SELECT sql FROM r WHERE false), {view} AS (SELECT 1) SELECT sql FROM r"
+            ),
+            format!(
+                "WITH RECURSIVE {view} AS (SELECT 'x' AS sql UNION ALL SELECT v.sql FROM {view} JOIN {view} v ON false) SELECT sql FROM {view}"
+            ),
+        ] {
+            match run(&worker, "UTC", &sql, pins).await {
+                Err(Error::Unpinned(_)) => {}
+                Err(e) => println!("error {sql}: {e}"),
+                Ok(b) => {
+                    let rows = strings(&b);
+                    if rows.iter().any(|v| v.as_deref() != Some("x")) {
+                        println!("{sql}: {rows:?}");
+                        leaked.push(sql);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "system views read through a recursive CTE: {leaked:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pure_table_functions_run() {
+    let mirror = Mirror::new();
+    let source = eligible(&table("TYPE_MATRIX"));
+    let pin = mirror.commit(&source).await;
+    let worker = mirror.worker(1 << 30);
+    let rel = relation(&pin.table);
+    for (sql, expected) in [
+        (
+            "SELECT sum(x)::VARCHAR FROM unnest([1, 2, 3]) t(x)".to_owned(),
+            "6".to_owned(),
+        ),
+        (
+            "SELECT string_agg(x::VARCHAR, ',' ORDER BY x) FROM UNNEST([3, 1, 2]) AS t(x)"
+                .to_owned(),
+            "1,2,3".to_owned(),
+        ),
+        (
+            "SELECT count(*)::VARCHAR FROM range(5)".to_owned(),
+            "5".to_owned(),
+        ),
+        (
+            "SELECT string_agg(x::VARCHAR, ',' ORDER BY x) FROM generate_series(1, 3) t(x)"
+                .to_owned(),
+            "1,2,3".to_owned(),
+        ),
+        (
+            format!("SELECT count(*)::VARCHAR FROM {rel}, range(3)"),
+            (source.rows.len() * 3).to_string(),
+        ),
+        (
+            format!(
+                "WITH n AS (SELECT * FROM range(2) r(i)) \
+                 SELECT count(*)::VARCHAR FROM {rel} JOIN n ON n.i >= 0"
+            ),
+            (source.rows.len() * 2).to_string(),
+        ),
+        (
+            "SELECT unnest(['a', 'b'])::VARCHAR ORDER BY 1 LIMIT 1".to_owned(),
+            "a".to_owned(),
+        ),
+    ] {
+        let rows = run(&worker, "UTC", &sql, std::slice::from_ref(&pin))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(strings(&rows), vec![Some(expected)], "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_and_file_functions_are_refused() {
+    let mirror = Mirror::new();
+    let pin = mirror.commit(&eligible(&table("TYPE_MATRIX"))).await;
+    let worker = mirror.worker(1 << 30);
+    let rel = relation(&pin.table);
+    let files = mirror.files_dir();
+    let probes = [
+        "SELECT current_setting('temp_directory')".to_owned(),
+        "SELECT main.current_setting('temp_directory')".to_owned(),
+        "SELECT CURRENT_SETTING('memory_limit')".to_owned(),
+        "SELECT getvariable('x')".to_owned(),
+        "SELECT pg_get_viewdef(1)".to_owned(),
+        format!("SELECT count(*) FROM {rel} WHERE pg_get_viewdef(1) IS NOT NULL"),
+        "SELECT * FROM duckdb_settings()".to_owned(),
+        "SELECT * FROM duckdb_temporary_files()".to_owned(),
+        "SELECT * FROM duckdb_secrets()".to_owned(),
+        "SELECT * FROM duckdb_extensions()".to_owned(),
+        "SELECT * FROM sqlite_master".to_owned(),
+        "SELECT * FROM information_schema.tables".to_owned(),
+        "SELECT * FROM pragma_version()".to_owned(),
+        "SELECT * FROM which_secret('s3://bucket/key', 's3')".to_owned(),
+        "SELECT * FROM query_table('duckdb_settings')".to_owned(),
+        "SELECT * FROM query('SELECT 1')".to_owned(),
+        "SELECT * FROM json_execute_serialized_sql('{}')".to_owned(),
+        format!("SELECT * FROM glob('{}/*')", files.display()),
+        format!("SELECT * FROM read_blob('{}/*')", files.display()),
+        format!(
+            "SELECT * FROM parquet_metadata('{}/*.parquet')",
+            files.display()
+        ),
+        format!("SELECT * FROM '{}/*.parquet'", files.display()),
+        "SELECT * FROM main.range(3)".to_owned(),
+        "SELECT * FROM system.main.unnest([1])".to_owned(),
+        "SELECT * FROM unnest((SELECT list(sql) FROM duckdb_views))".to_owned(),
+        "SELECT * FROM range((SELECT count(*) FROM duckdb_functions()))".to_owned(),
+        "SELECT * FROM range(1) WHERE EXISTS (SELECT 1 FROM duckdb_settings())".to_owned(),
+    ];
+    let mut ran = Vec::new();
+    for sql in &probes {
+        match run(&worker, "UTC", sql, std::slice::from_ref(&pin)).await {
+            Err(Error::Unpinned(_)) => {}
+            other => {
+                println!(
+                    "{sql}: {:?}",
+                    other.map(|b| strings(&b)).map_err(|e| e.to_string())
+                );
+                ran.push(sql.clone());
+            }
+        }
+    }
+    assert!(ran.is_empty(), "not refused by the guard: {ran:#?}");
 }
