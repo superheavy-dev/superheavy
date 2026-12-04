@@ -3,8 +3,8 @@ mod common;
 use arrow_array::RecordBatch;
 use common::*;
 use duckdb::Connection;
-use superheavy_core::{Ident, ObjectStore};
-use superheavy_mirror::{Layout, Resources, Snapshot, write_snapshot};
+use superheavy_core::{Ident, MirrorColumn, MirrorType, ObjectStore};
+use superheavy_mirror::{Layout, Resources, Snapshot, build_local_copy, write_snapshot};
 use superheavy_store::DirectoryStore;
 use superheavy_testdata::Table;
 
@@ -558,4 +558,308 @@ async fn the_advertised_sort_order_stops_before_the_first_floating_point_key() {
             assert_eq!(default, 0, "{sort_by:?}");
         }
     }
+}
+
+fn extreme_matrix(low: &str, high: &str) -> (Vec<MirrorColumn>, RecordBatch) {
+    use arrow_array::{
+        ArrayRef, BinaryArray, Date32Array, Decimal128Array, Float64Array, StringArray,
+    };
+    use arrow_schema::{Field, Schema};
+    let dec = |values: [Option<i128>; 4], p: u8, s: i8| -> ArrayRef {
+        std::sync::Arc::new(
+            values
+                .into_iter()
+                .collect::<Decimal128Array>()
+                .with_precision_and_scale(p, s)
+                .unwrap(),
+        )
+    };
+    let nines = 10_i128.pow(38) - 1;
+    let day = |y, m, d| {
+        i32::try_from(days_from_civil(superheavy_testdata::Date {
+            year: y,
+            month: m,
+            day: d,
+        }))
+        .unwrap()
+    };
+    let mut fields = Vec::new();
+    let mut arrays: Vec<ArrayRef> = Vec::new();
+    let mut columns = Vec::new();
+    let mut push = |name: &str, ty: MirrorType, array: ArrayRef| {
+        fields.push(Field::new(name, array.data_type().clone(), true));
+        arrays.push(array);
+        columns.push(MirrorColumn {
+            name: Ident(name.into()),
+            mirror_type: ty,
+            source: None,
+        });
+    };
+    let decimal = |precision, scale| MirrorType::Decimal { precision, scale };
+    push(
+        "I",
+        decimal(10, 0),
+        dec([Some(1), Some(2), Some(3), Some(4)], 10, 0),
+    );
+    push(
+        low,
+        decimal(38, 0),
+        dec([Some(11), Some(12), Some(13), None], 38, 0),
+    );
+    push(
+        high,
+        decimal(38, 0),
+        dec([Some(23), Some(24), Some(25), None], 38, 0),
+    );
+    push(
+        "D",
+        decimal(38, 18),
+        dec([Some(nines), Some(-nines), Some(0), None], 38, 18),
+    );
+    push(
+        "F",
+        MirrorType::Double,
+        std::sync::Arc::new(Float64Array::from(vec![
+            Some(f64::NAN),
+            Some(-0.0),
+            Some(0.0),
+            None,
+        ])),
+    );
+    push(
+        "B",
+        MirrorType::Binary,
+        std::sync::Arc::new(BinaryArray::from(vec![
+            Some(&[0x00, 0x80, 0xff][..]),
+            Some(&[][..]),
+            None,
+            None,
+        ])),
+    );
+    push(
+        "S",
+        MirrorType::String,
+        std::sync::Arc::new(StringArray::from(vec![
+            Some("a  "),
+            Some("\u{3042}\u{301}\u{1fae0}"),
+            None,
+            None,
+        ])),
+    );
+    push(
+        "DAY",
+        MirrorType::Date,
+        std::sync::Arc::new(Date32Array::from(vec![
+            Some(day(1500, 3, 1)),
+            Some(day(9999, 12, 31)),
+            None,
+            None,
+        ])),
+    );
+    push(
+        "TM",
+        MirrorType::Time,
+        dec([Some(86_399_999_999_000), Some(1_000), None, None], 38, 0),
+    );
+    push(
+        "N",
+        MirrorType::Timestamp,
+        dec(
+            [
+                Some(-876_544_000),
+                Some(-62_135_596_799_999_999_000),
+                None,
+                None,
+            ],
+            38,
+            0,
+        ),
+    );
+    push(
+        "L",
+        MirrorType::TimestampUtc,
+        dec(
+            [Some(1_000), Some(-2_208_977_754_876_544_000), None, None],
+            38,
+            0,
+        ),
+    );
+    push(
+        "Z",
+        MirrorType::TimestampUtc,
+        dec(
+            [
+                Some(1_767_335_645_123_456_000),
+                Some(1_767_302_345_123_456_000),
+                None,
+                None,
+            ],
+            38,
+            0,
+        ),
+    );
+    push(
+        "Z$offset",
+        MirrorType::OffsetMinutes {
+            of: Ident("Z".into()),
+        },
+        dec([Some(-210), Some(345), None, None], 38, 0),
+    );
+    let batch = RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), arrays).unwrap();
+    (columns, batch)
+}
+
+#[tokio::test]
+async fn extreme_values_survive_and_an_emptied_table_is_the_next_snapshot() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{
+        Decimal128Type, Int32Type, Time64MicrosecondType, TimestampMicrosecondType,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let (columns, batch) = extreme_matrix("a", "A");
+    let copy = copy_of(&store, columns, 4, vec![put_staged(&store, &batch).await]).await;
+    let dest = destination(&root.join("store"), "CASE_DISTINCT");
+    let err = write_snapshot(
+        &store,
+        &copy,
+        &Layout::default(),
+        &dest,
+        &root,
+        None,
+        Resources::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, superheavy_mirror::Error::CaseCollision(..)),
+        "{err}"
+    );
+
+    let (columns, batch) = extreme_matrix("A_LOW", "A_UPPER");
+    let copy = copy_of(&store, columns, 4, vec![put_staged(&store, &batch).await]).await;
+    let dest = destination(&root.join("store"), "TYPE_MATRIX");
+    let layout = Layout {
+        sort_by: vec![Ident("I".into())],
+        index_on: vec![Ident("I".into())],
+    };
+    let first = write_snapshot(
+        &store,
+        &copy,
+        &layout,
+        &dest,
+        &root,
+        None,
+        Resources::default(),
+    )
+    .await
+    .unwrap();
+    let installed = build_local_copy(
+        &store,
+        &first,
+        &layout,
+        &root.join("matrix.duckdb"),
+        &root,
+        Resources::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(installed, first.mirror.snapshot);
+    let mut empty = copy.clone();
+    empty.rows = 0;
+    empty.bytes = 0;
+    empty.files.clear();
+    let second = write_snapshot(
+        &store,
+        &empty,
+        &layout,
+        &dest,
+        &root,
+        Some(&first.metadata),
+        Resources::default(),
+    )
+    .await
+    .unwrap();
+
+    let objects = root.join("store/objects");
+    let read = |s: &Snapshot| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(objects.join(&s.metadata.0)).unwrap()).unwrap()
+    };
+    let (m1, m2) = (read(&first), read(&second));
+    assert_eq!(m1["table-uuid"], m2["table-uuid"]);
+    assert_eq!(m2["last-sequence-number"], 2);
+    assert_eq!(m2["snapshots"][1]["summary"]["total-records"], "0");
+    assert_eq!(m2["snapshots"][1]["summary"]["deleted-records"], "4");
+
+    let db = duckdb();
+    let latest = objects.join(&second.metadata.0);
+    let rows = |snapshot| {
+        scan_at(&db, &latest, snapshot)
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>()
+    };
+    assert_eq!(rows(None), 0);
+    assert_eq!(rows(Some(first.mirror.snapshot.0)), 4);
+
+    let batches = scan_at(&db, &latest, Some(first.mirror.snapshot.0));
+    let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+    let column = |name: &str| batch.column_by_name(name).unwrap();
+    let decimals = |name: &str| -> Vec<Option<i128>> {
+        column(name)
+            .as_primitive::<Decimal128Type>()
+            .iter()
+            .collect()
+    };
+    let micros = |name: &str| -> Vec<Option<i64>> {
+        match column(name).data_type() {
+            arrow_schema::DataType::Time64(_) => column(name)
+                .as_primitive::<Time64MicrosecondType>()
+                .iter()
+                .collect(),
+            _ => column(name)
+                .as_primitive::<TimestampMicrosecondType>()
+                .iter()
+                .collect(),
+        }
+    };
+    let nines = 10_i128.pow(38) - 1;
+    assert_eq!(decimals("I"), [Some(1), Some(2), Some(3), Some(4)]);
+    assert_eq!(decimals("D"), [Some(nines), Some(-nines), Some(0), None]);
+    assert_eq!(micros("TM"), [Some(86_399_999_999), Some(1), None, None]);
+    assert_eq!(
+        micros("N"),
+        [Some(-876_544), Some(-62_135_596_799_999_999), None, None]
+    );
+    assert_eq!(
+        micros("L"),
+        [Some(1), Some(-2_208_977_754_876_544), None, None]
+    );
+    assert_eq!(
+        micros("Z"),
+        [
+            Some(1_767_335_645_123_456),
+            Some(1_767_302_345_123_456),
+            None,
+            None
+        ]
+    );
+    assert_eq!(
+        column("Z$offset")
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(-210), Some(345), None, None]
+    );
+    let floats: Vec<Option<u64>> = column("F")
+        .as_primitive::<arrow_array::types::Float64Type>()
+        .iter()
+        .map(|f| f.map(f64::to_bits))
+        .collect();
+    assert!(f64::from_bits(floats[0].unwrap()).is_nan());
+    assert_eq!(
+        floats[1..],
+        [Some((-0.0_f64).to_bits()), Some(0.0_f64.to_bits()), None]
+    );
 }

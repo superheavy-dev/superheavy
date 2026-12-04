@@ -2922,6 +2922,7 @@ dependencies = [
  "apache-avro",
  "arrow-array",
  "arrow-schema",
+ "arrow-select",
  "bytes",
  "duckdb",
  "parquet",

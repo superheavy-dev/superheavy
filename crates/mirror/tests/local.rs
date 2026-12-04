@@ -308,3 +308,44 @@ async fn racing_builders_install_one_whole_snapshot_and_report_it() {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }
+
+#[tokio::test]
+async fn an_abandoned_build_beside_the_copy_does_not_disturb_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let table = table("SEMI_STRUCTURED");
+    let copy = stage(&store, &table, 1).await;
+    let dest = destination(&root.join("store"), &table.name);
+    let layout = layout(&["ID"], &["ID"]);
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
+        .await
+        .unwrap();
+    let path = root.join("mirror.duckdb");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch("CREATE TABLE \"SEMI_STRUCTURED\" AS SELECT 'old' AS DOC; CHECKPOINT;")
+        .unwrap();
+    drop(old);
+    for name in ["mirror.duckdb.building", "mirror.duckdb.0.building"] {
+        let abandoned = Connection::open(root.join(name)).unwrap();
+        abandoned
+            .execute_batch("BEGIN; CREATE TABLE \"SEMI_STRUCTURED\" AS SELECT 'abandoned' AS DOC;")
+            .unwrap();
+        std::mem::forget(abandoned);
+    }
+    let installed = build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
+        .await
+        .unwrap();
+    assert_eq!(installed, snapshot.mirror.snapshot);
+    let db = open(&path);
+    let batches: Vec<RecordBatch> = db
+        .prepare("SELECT * FROM \"SEMI_STRUCTURED\"")
+        .unwrap()
+        .query_arrow([])
+        .unwrap()
+        .collect();
+    assert_eq!(
+        by_id(canonical_rows(&table, &batches)),
+        by_id(expected_rows(&table))
+    );
+}

@@ -594,3 +594,80 @@ async fn staged_columns_are_read_by_position_and_must_carry_the_declared_names()
         ]
     );
 }
+
+#[tokio::test]
+async fn long_string_and_binary_bounds_stay_bounds_and_strings_stay_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let strings = [
+        Some(format!("{}{}", "a".repeat(63), "\u{1fae0}".repeat(100))),
+        Some("z".repeat(200)),
+        None,
+    ];
+    let blobs = [
+        Some([b"a".repeat(63), (128..=255).collect()].concat()),
+        Some(b"z".repeat(200)),
+        None,
+    ];
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("S", DataType::Utf8, true),
+            Field::new("B", DataType::Binary, true),
+        ])),
+        vec![
+            Arc::new(
+                strings
+                    .iter()
+                    .map(Option::as_deref)
+                    .collect::<StringArray>(),
+            ),
+            Arc::new(
+                blobs
+                    .iter()
+                    .map(Option::as_deref)
+                    .collect::<arrow_array::BinaryArray>(),
+            ),
+        ],
+    )
+    .unwrap();
+    let columns = vec![
+        MirrorColumn {
+            name: Ident("S".into()),
+            mirror_type: MirrorType::String,
+            source: None,
+        },
+        MirrorColumn {
+            name: Ident("B".into()),
+            mirror_type: MirrorType::Binary,
+            source: None,
+        },
+    ];
+    let copy = copy_of(&store, columns, 3, vec![put_staged(&store, &batch).await]).await;
+    let dest = destination(&root.join("store"), "BOUNDS");
+    let snapshot = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
+        .await
+        .unwrap();
+    let [file] = snapshot.files.as_slice() else {
+        panic!("one file")
+    };
+    let values: [Vec<Vec<u8>>; 2] = [
+        strings
+            .iter()
+            .flatten()
+            .map(|s| s.clone().into_bytes())
+            .collect(),
+        blobs.iter().flatten().cloned().collect(),
+    ];
+    for (stats, values) in file.columns.iter().zip(&values) {
+        let lower = stats.lower.as_ref().expect("a lower bound");
+        assert!(values.iter().all(|v| lower <= v), "{lower:?}");
+        if let Some(upper) = &stats.upper {
+            assert!(values.iter().all(|v| v <= upper), "{upper:?}");
+        }
+    }
+    assert!(std::str::from_utf8(file.columns[0].lower.as_ref().unwrap()).is_ok());
+    if let Some(upper) = &file.columns[0].upper {
+        assert!(std::str::from_utf8(upper).is_ok());
+    }
+}
