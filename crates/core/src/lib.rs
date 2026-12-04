@@ -2,19 +2,24 @@
 //!
 //! The core never sees a source's type names, SQL dialect or credentials. A source adapter
 //! implements [`SourceAdapter`]; mirrored data lives behind [`ObjectStore`] and [`Catalog`];
+//! each table's [`TableState`] records which snapshot equals the source over which interval;
 //! queries run through an [`Engine`].
 
 mod catalog;
 mod engine;
 mod source;
+mod state;
 mod store;
 mod table;
 
-pub use catalog::{Catalog, CatalogEntry, CatalogError, CommitToken};
+pub use catalog::{Catalog, CatalogError, CommitToken, FileCatalog};
 pub use engine::Engine;
-pub use source::{Poll, SourceAdapter, StagedCopy};
+pub use source::{CopyOutcome, Ineligible, Observed, Poll, SourceAdapter, StagedCopy};
+pub use state::{
+    CommitRefused, CommittedCopy, CopyInProgress, Observation, PollRecord, TableState,
+};
 pub use store::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
 pub use table::{
-    ColumnSpec, IcebergLocation, Ident, MirrorTable, SnapshotId, SourceId, SourceInstant,
-    SourceType, SourceVersion, TableRef, Watermark,
+    ColumnSpec, IcebergLocation, Ident, MirrorColumn, MirrorTable, MirrorType, SnapshotId,
+    SourceId, SourceInstant, SourceType, SourceVersion, TableRef, Watermark,
 };

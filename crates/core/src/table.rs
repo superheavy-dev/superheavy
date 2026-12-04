@@ -1,3 +1,7 @@
+use std::collections::BTreeSet;
+
+use sha2::{Digest, Sha256};
+
 /// Names one configured source, such as one Snowflake account.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceId(pub String);
@@ -11,6 +15,24 @@ pub struct Ident(pub String);
 pub struct TableRef {
     pub source: SourceId,
     pub path: Vec<Ident>,
+}
+
+impl TableRef {
+    /// A stable object-store key for the table: 32 lowercase hex digits of the SHA-256 of the
+    /// source and each identifier, each framed by its length. Keys never collide for tables
+    /// that differ only in case, fit any file-name limit, and are valid S3 and object_store
+    /// paths. Whoever reads an object by key checks the table recorded inside it.
+    pub fn key(&self) -> String {
+        let mut hasher = Sha256::new();
+        for part in std::iter::once(&self.source.0).chain(self.path.iter().map(|i| &i.0)) {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hasher.finalize()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
 }
 
 /// An Iceberg snapshot id.
@@ -30,12 +52,18 @@ pub struct MirrorTable {
 }
 
 /// A point in time on the source's clock, in nanoseconds since the Unix epoch, UTC.
+///
+/// A poll's send time and a copy's read time are taken so they are not later than the source
+/// evaluated them; a write fence is taken so it is not earlier than the write committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceInstant(pub i64);
 
 /// A source-defined token for a table's content and shape.
 ///
 /// Two equal versions mean the source reports no change to the table between the two reads.
+/// A source's change signal can miss a change that is undone between two reads, such as a
+/// table swapped with another and swapped back; coverage built from versions is only as
+/// strong as that signal.
 /// The core only compares versions for equality; it never orders them or reads time from them.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SourceVersion(Vec<u8>);
@@ -43,6 +71,10 @@ pub struct SourceVersion(Vec<u8>);
 impl SourceVersion {
     pub fn new(token: Vec<u8>) -> Self {
         Self(token)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -57,13 +89,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn table_keys_are_unambiguous_path_segments() {
+        let table = |parts: &[&str]| TableRef {
+            source: SourceId("acct".into()),
+            path: parts.iter().map(|p| Ident((*p).into())).collect(),
+        };
+        let key = table(&["DB", "S", "T"]).key();
+        assert_eq!(key.len(), 32);
+        assert!(
+            key.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(key, table(&["DB", "S", "T"]).key());
+        assert_ne!(table(&["ORDERS"]).key(), table(&["orders"]).key());
+        assert_ne!(table(&["a/b", "c"]).key(), table(&["a", "b", "c"]).key());
+        assert_ne!(table(&["ab", "c"]).key(), table(&["a", "bc"]).key());
+        assert_eq!(table(&[&"X".repeat(255)]).key().len(), 32);
+    }
+
+    #[test]
     fn debug_output_hides_the_source_version_token() {
         let version = SourceVersion::new(vec![7, 42]);
         assert_eq!(format!("{version:?}"), "SourceVersion(..)");
-        let watermark = Watermark::Covered {
-            source_version: version,
-            from: SourceInstant(1),
-            to: SourceInstant(2),
+        let watermark = Watermark::Copied {
+            source_version: Some(version),
+            equal_at: BTreeSet::from([SourceInstant(1)]),
         };
         assert!(!format!("{watermark:?}").contains("42"));
     }
@@ -72,12 +122,16 @@ mod tests {
 /// What the mirror knows about a table's equality with its source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Watermark {
-    /// The mirror equals the source at every instant in `[from, to]`, during which the source
-    /// reported `source_version`.
-    Covered {
-        source_version: SourceVersion,
-        from: SourceInstant,
-        to: SourceInstant,
+    Copied {
+        /// The version the source reported before and after the copy's read, if they agreed.
+        source_version: Option<SourceVersion>,
+        /// The source instants at which the mirror equals the source: the copy's read, and
+        /// the send times of polls that saw `source_version`. Nothing is claimed between them.
+        /// Confirmation assumes the source never takes a table from one version to another
+        /// and back to the same version between two reads, including during a copy's own
+        /// reads or while a poll is in flight: such a round trip (a swap or rename and back)
+        /// restores the same version and is undetectable.
+        equal_at: BTreeSet<SourceInstant>,
     },
     /// Equality is not established. Never treated as current.
     Unknown { since: SourceInstant },
@@ -87,6 +141,49 @@ pub enum Watermark {
 /// encoded exactly as the source would encode them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SourceType(pub String);
+
+/// The type a column has in the mirror, and how the source stages its values.
+///
+/// Temporal values are staged as exact integers, because the source's own file export may
+/// round them; the mirror stores microseconds, so a staged value below a microsecond is never
+/// mirrored.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MirrorType {
+    Boolean,
+    /// A decimal with exactly this precision and scale. Staged as any exact integer or decimal.
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
+    Double,
+    String,
+    Binary,
+    Date,
+    /// A time of day. Staged as nanoseconds since midnight.
+    Time,
+    /// A wall-clock date and time with no zone. Staged as nanoseconds since the Unix epoch.
+    Timestamp,
+    /// An instant. Staged as nanoseconds since the Unix epoch, UTC.
+    TimestampUtc,
+    /// The per-value offset from UTC in minutes of the instant in column `of`, kept so the
+    /// source's wall-clock value can be rebuilt. Staged as an integer.
+    OffsetMinutes {
+        of: Ident,
+    },
+    /// Semi-structured data as JSON text.
+    Json,
+}
+
+/// One column of a staged copy and of the mirror table built from it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MirrorColumn {
+    /// The column as the staged files and the mirror name it.
+    pub name: Ident,
+    pub mirror_type: MirrorType,
+    /// The source column this one carries, `None` for a column the mirror adds, such as an
+    /// offset.
+    pub source: Option<ColumnSpec>,
+}
 
 /// One column of a source table or result.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

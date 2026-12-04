@@ -36,7 +36,8 @@ use crate::edge::Edge;
 use crate::protocol::{Endpoint, MAX_BODY_BYTES};
 use crate::session::{Session, SessionId, Sessions, TokenHash};
 use crate::statement::Kind;
-use crate::store::{DirectoryStore, MemoryStore, SessionStore};
+use crate::store::SessionStore;
+use superheavy_store::{DirectoryStore, MemoryStore};
 
 type Body = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 

@@ -1,0 +1,23 @@
+[package]
+name = "superheavy-store"
+description = "Object stores for Superheavy: S3, a directory shared by processes on one host, and memory."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-util = "0.3"
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
+sha2.workspace = true
+superheavy-core.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

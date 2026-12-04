@@ -1,14 +1,25 @@
 use std::future::Future;
 
-use crate::{ColumnSpec, ObjectPath, SourceInstant, SourceVersion, TableRef};
+use crate::{Ident, MirrorColumn, ObjectPath, SourceInstant, SourceVersion, TableRef};
 
-/// One table's version as read by a poll.
+/// One table as one poll saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Poll {
     pub table: TableRef,
     /// Taken before the request was sent, so coverage never extends past what the source saw.
     pub requested_at: SourceInstant,
-    pub version: SourceVersion,
+    pub observed: Observed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observed {
+    Present {
+        version: SourceVersion,
+        /// The row count the source keeps in its metadata, read without scanning the table.
+        rows: u64,
+    },
+    /// The source has no table at this path, or the poll's role cannot see it.
+    Missing,
 }
 
 /// A full copy of one table, staged as files in object storage.
@@ -23,8 +34,30 @@ pub struct StagedCopy {
     /// Taken before the request for `after` was sent. When `before` equals `after`, the copy
     /// equals the source from `read_at` through this instant.
     pub after_requested_at: SourceInstant,
-    pub columns: Vec<ColumnSpec>,
+    /// The columns of every staged file, in file order, with how each is staged.
+    pub columns: Vec<MirrorColumn>,
+    /// The number of rows the source reports writing across all files.
+    pub rows: u64,
     pub files: Vec<ObjectPath>,
+}
+
+/// Why a table cannot be mirrored and stays live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ineligible {
+    /// A column holds values the mirror's types cannot hold exactly.
+    Precision { column: Ident, detail: String },
+    /// A column compares text under rules other than binary comparison.
+    Collation { column: Ident, collation: String },
+    /// A column's type has no exact mirror type.
+    UnsupportedType { column: Ident, source_type: String },
+    /// The table is a kind of object the mirror does not copy.
+    UnsupportedObject { kind: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyOutcome {
+    Staged(StagedCopy),
+    Ineligible(Vec<Ineligible>),
 }
 
 /// The interface between the core and one kind of source.
@@ -41,10 +74,11 @@ pub trait SourceAdapter {
         tables: &[TableRef],
     ) -> impl Future<Output = Result<Vec<Poll>, Self::Error>> + Send;
 
-    /// Copies `table` at one fixed source instant into files under `staging`.
+    /// Copies `table` at one fixed source instant into files under `staging`, or reports why
+    /// the table cannot be mirrored.
     fn full_copy(
         &self,
         table: &TableRef,
         staging: &ObjectPath,
-    ) -> impl Future<Output = Result<StagedCopy, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<CopyOutcome, Self::Error>> + Send;
 }
