@@ -249,7 +249,7 @@ def cleanup(cur, schema, warehouse: str) -> None:
     try:
         cur.execute(f'ALTER WAREHOUSE "{warehouse}" SUSPEND')
     except Exception as e:
-        if "already suspended" not in str(e):
+        if "already suspended" not in str(e) and "cannot be suspended" not in str(e):
             failures.append(e)
     if failures:
         raise HarnessError(f"cleanup failed: {failures}") from failures[0]

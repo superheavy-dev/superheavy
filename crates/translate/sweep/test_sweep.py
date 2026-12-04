@@ -105,6 +105,33 @@ class RunGroupTest(unittest.TestCase):
         self.assertEqual(record["rows"], [["50000000094999999.990000000000"]])
         self.assertNotIn("error", record)
 
+    def test_answers_come_through_the_cursor_api_the_runner_calls(self):
+        from snowflake.connector.cursor import ResultMetadataV2, SnowflakeCursor
+        from snowflake.connector.result_batch import ArrowResultBatch
+        from snowflake.connector.result_set import ResultSet
+        from snowflake.connector.arrow_context import ArrowConverterContext
+
+        metadata = [ResultMetadataV2("A", 0, True, precision=38, scale=0)]
+        for values, rows in (([7], [["7"]]), ([], [])):
+            schema = pa.schema([field("A", pa.int64(), "FIXED", precision=38, scale=0)])
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_stream(sink, schema) as writer:
+                writer.write_batch(pa.record_batch([values], schema=schema))
+            ipc = sink.getvalue().to_pybytes() if values else b""
+            batch = ArrowResultBatch.from_data(ipc, len(values), ArrowConverterContext({"TIMEZONE": "UTC"}), False, True, metadata, True)
+            cursor = mock.Mock(
+                _query_result_format="arrow",
+                _prefetch_hook=None,
+                _first_chunk_time=None,
+                description=metadata,
+                connection=SimpleNamespace(check_arrow_conversion_error_on_every_column=True),
+            )
+            cursor._result_set = ResultSet(cursor, [batch], 1, False)
+            cursor.fetch_arrow_all.side_effect = lambda **kw: SnowflakeCursor.fetch_arrow_all(cursor, **kw)
+            [record] = self.run_one(cursor)
+            self.assertEqual(record["columns"], [["A", "NUMBER(38,0)"]])
+            self.assertEqual(record["rows"], rows)
+
     def test_a_decoding_failure_fails_the_batch(self):
         cursor = mock.Mock()
         cursor.description = [SimpleNamespace(name="N", type_code=0, precision=38, scale=6)]
@@ -150,7 +177,7 @@ class SweepTest(unittest.TestCase):
     def test_a_failed_work_unit_cancels_the_units_not_yet_started(self):
         import threading
 
-        lock, ran = threading.Lock(), []
+        lock, ran, release = threading.Lock(), [], threading.Event()
         queries = [{"id": f"q{i}", "seed": 1, "index": i, "variant": "v", "session": {}, "sql": "SELECT 1"} for i in range(64)]
 
         def run_group(schema, session, qs):
@@ -159,6 +186,7 @@ class SweepTest(unittest.TestCase):
                 first = len(ran) == 1
             if first:
                 raise RuntimeError("390114 (08001): Authentication token has expired")
+            release.wait(1)
             return [{"id": q["id"], "seed": 1, "index": q["index"], "sql": q["sql"], "columns": [], "rows": []} for q in qs]
 
         env = {key: "dummy" for key in sweep.VARIABLES} | {sweep.GATE: "1"}
@@ -172,7 +200,7 @@ class SweepTest(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 sweep.sweep(SimpleNamespace(start=0, count=0, out=out))
-        self.assertLess(len(ran), len(sweep.groups(queries)))
+        self.assertLessEqual(len(ran), sweep.SESSIONS + 1)
         compare.assert_not_called()
 
     def test_schema_names_are_unique(self):

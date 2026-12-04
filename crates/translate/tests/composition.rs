@@ -747,6 +747,22 @@ fn a_bind_error_is_never_a_runtime_error_class() {
     assert_eq!(error_class(&bind), None);
     let volatile = "Binder Error: ORDER BY window expressions cannot be volatile\n\nLINE 1: ... error('Division by zero') ...";
     assert_eq!(error_class(volatile), None);
+    let unimplemented = run_engine(&conn, "SELECT CAST(DATE '2024-02-29' AS INTEGER) AS \"X\"")
+        .err()
+        .expect("an unsupported cast");
+    assert!(
+        unimplemented.starts_with("Conversion Error: Unimplemented type for cast"),
+        "{unimplemented}"
+    );
+    assert_eq!(error_class(&unimplemented), None);
+    let unparsable = run_engine(&conn, "SELECT CAST('no' AS INTEGER) AS \"X\"")
+        .err()
+        .expect("a string that is not a number");
+    assert_eq!(
+        error_class(&unparsable),
+        Some(ErrorClass::Conversion),
+        "{unparsable}"
+    );
     let expected = Expected {
         columns: Vec::new(),
         rows: Vec::new(),
