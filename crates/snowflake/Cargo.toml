@@ -11,7 +11,6 @@ publish.workspace = true
 [dependencies]
 arrow-array.workspace = true
 arrow-buffer = "60.2.0"
-arrow-cast = { version = "60.2.0", default-features = false }
 arrow-ipc = { version = "60.2.0", default-features = false }
 arrow-schema = "60.2.0"
 base64.workspace = true

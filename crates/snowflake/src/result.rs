@@ -37,6 +37,8 @@ pub struct RowType {
 /// in its field metadata although the column's `rowtype` gives none.
 const SEMI_STRUCTURED_LENGTH: u64 = 16_777_216;
 
+const NANOS_PER_DAY: i128 = 86_400_000_000_000;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResultError {
     #[error("the result has {found} columns, but the row type has {expected}")]
@@ -140,46 +142,38 @@ pub fn json_rowset(
 }
 
 /// Encodes `batches` as the Arrow IPC stream of an Arrow-format query response, which the
-/// response carries base64-encoded as `rowsetBase64`. A result with no batches encodes as no
-/// bytes. The batches follow the contract of [`json_rowset`].
+/// response carries base64-encoded as `rowsetBase64`: one record batch per non-empty input
+/// batch under one schema, so each column has one Arrow type for the whole result. A result
+/// with no rows encodes as no bytes. The batches follow the contract of [`json_rowset`].
 pub fn arrow_rowset(columns: &[RowType], batches: &[RecordBatch]) -> Result<Vec<u8>, ResultError> {
     let kinds = kinds(columns)?;
-    let mut encoded = Vec::with_capacity(batches.len());
+    let mut all: Vec<Vec<Option<Cell>>> = vec![Vec::new(); columns.len()];
     for batch in batches {
-        let cells = cells(columns, &kinds, batch)?;
-        let mut fields = Vec::with_capacity(columns.len());
-        let mut arrays = Vec::with_capacity(columns.len());
-        for ((column, kind), cells) in columns.iter().zip(&kinds).zip(&cells) {
-            let (array, byte_length) = arrow_column(*kind, cells);
-            let metadata = metadata(column, *kind, byte_length);
-            let array = with_child_metadata(array, &metadata);
-            fields.push(
-                Field::new(&column.name, array.data_type().clone(), true).with_metadata(metadata),
-            );
-            arrays.push(array);
+        for (column, cells) in all.iter_mut().zip(cells(columns, &kinds, batch)?) {
+            column.extend(cells);
         }
-        encoded.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?);
     }
-    let Some(first) = encoded.first() else {
+    if all.first().is_none_or(Vec::is_empty) {
         return Ok(Vec::new());
-    };
-    let schema = first.schema();
+    }
+    let mut fields = Vec::with_capacity(columns.len());
+    let mut arrays = Vec::with_capacity(columns.len());
+    for ((column, kind), cells) in columns.iter().zip(&kinds).zip(&all) {
+        let (array, byte_length) = arrow_column(*kind, cells);
+        let metadata = metadata(column, *kind, byte_length);
+        let array = with_child_metadata(array, &metadata);
+        fields.push(
+            Field::new(&column.name, array.data_type().clone(), true).with_metadata(metadata),
+        );
+        arrays.push(array);
+    }
+    let all = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?;
     let mut out = Vec::new();
-    let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut out, &schema)?;
-    for batch in &encoded {
-        if batch.schema() == schema {
-            writer.write(batch)?;
-        } else {
-            writer.write(&RecordBatch::try_new(
-                schema.clone(),
-                batch
-                    .columns()
-                    .iter()
-                    .zip(schema.fields())
-                    .map(|(a, f)| arrow_cast::cast(a, f.data_type()))
-                    .collect::<Result<_, _>>()?,
-            )?)?;
-        }
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut out, &all.schema())?;
+    let mut offset = 0;
+    for rows in batches.iter().map(RecordBatch::num_rows).filter(|&n| n > 0) {
+        writer.write(&all.slice(offset, rows))?;
+        offset += rows;
     }
     writer.finish()?;
     drop(writer);
@@ -269,6 +263,9 @@ fn column_cells(
                 },
                 Kind::Time { scale } => {
                     let nanos = time_nanos(array, row).ok_or_else(wrong)?;
+                    if !(0..NANOS_PER_DAY).contains(&nanos) {
+                        return Err(inexact(row));
+                    }
                     Cell::Scaled(rescale(nanos, 9, scale).ok_or_else(|| inexact(row))?)
                 }
                 Kind::Ntz { scale } | Kind::Ltz { scale } => {
@@ -648,6 +645,14 @@ fn metadata(column: &RowType, kind: Kind, byte_length: u64) -> HashMap<String, S
         Kind::Tz { .. } => "TIMESTAMP_TZ".to_owned(),
         _ => column.kind.to_ascii_uppercase(),
     };
+    let scale = match kind {
+        Kind::Fixed { scale, .. }
+        | Kind::Time { scale }
+        | Kind::Ntz { scale }
+        | Kind::Ltz { scale }
+        | Kind::Tz { scale } => scale,
+        _ => column.scale.unwrap_or(0),
+    };
     let (char_length, byte_length) = match kind {
         Kind::Text | Kind::Binary => (column.length.unwrap_or(0), column.byte_length.unwrap_or(0)),
         Kind::SemiStructured => (
@@ -662,7 +667,7 @@ fn metadata(column: &RowType, kind: Kind, byte_length: u64) -> HashMap<String, S
             "precision".to_owned(),
             column.precision.unwrap_or(38).to_string(),
         ),
-        ("scale".to_owned(), column.scale.unwrap_or(0).to_string()),
+        ("scale".to_owned(), scale.to_string()),
         ("charLength".to_owned(), char_length.to_string()),
         ("byteLength".to_owned(), byte_length.to_string()),
         ("finalType".to_owned(), "T".to_owned()),
