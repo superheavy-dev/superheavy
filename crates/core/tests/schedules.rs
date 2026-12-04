@@ -20,7 +20,7 @@ impl Catalog for View {
     ) -> Result<CommitToken, CatalogError> {
         unreachable!()
     }
-    async fn tables(&self) -> Result<Vec<TableRef>, CatalogError> {
+    async fn tables(&self) -> Result<Vec<superheavy_core::TableEntry>, CatalogError> {
         unreachable!()
     }
     async fn latest_poll(

@@ -7,7 +7,7 @@ mod state;
 mod store;
 mod table;
 
-pub use catalog::{Catalog, CatalogError, CommitToken, FileCatalog};
+pub use catalog::{Catalog, CatalogError, CommitToken, FileCatalog, TableEntry};
 pub use engine::Engine;
 pub use source::{CopyOutcome, Ineligible, Observed, Poll, SourceAdapter, StagedCopy};
 pub use state::{

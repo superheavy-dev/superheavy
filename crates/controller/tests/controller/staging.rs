@@ -491,3 +491,41 @@ async fn a_copier_deposed_mid_round_leaves_the_next_table_to_the_new_holder() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn an_unreadable_table_state_does_not_stop_the_sweep_or_the_rounds() {
+    let baseline = static_env(&["A", "C"]);
+    let ctl = baseline.controller(&baseline.store).await;
+    for _ in 0..10 {
+        ctl.cycle().await.unwrap();
+    }
+    let staging = staging_of("C");
+    let first = baseline
+        .store
+        .writes()
+        .iter()
+        .position(|p| p.starts_with(&staging))
+        .expect("C was staged") as u64
+        + 2;
+    let env = static_env(&["A", "C"]);
+    let failing = env.store.failing(first, false, true);
+    let ctl = env.controller(&failing).await;
+    while !failing.failed() {
+        let _ = ctl.cycle().await;
+    }
+    assert!(!env.objects(&staging).await.is_empty());
+    env.store
+        .healthy()
+        .put(
+            &ObjectPath("_superheavy/tables/0123456789abcdef0123456789abcdef.json".into()),
+            b"{not json".to_vec(),
+            PutMode::Create,
+        )
+        .await
+        .unwrap();
+    let restarted = env.controller(&env.store.healthy()).await;
+    for _ in 0..50 {
+        restarted.cycle().await.unwrap();
+    }
+    assert_eq!(env.objects(&staging).await, Vec::<ObjectPath>::new());
+}

@@ -124,7 +124,17 @@ async fn states_round_trip_and_commits_are_conditional() {
     );
 
     catalog.commit(&committed("a/b"), None).await.unwrap();
-    let mut tables = catalog.tables().await.unwrap();
+    let mut tables: Vec<_> = catalog
+        .tables()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(key, table)| {
+            let table = table.unwrap();
+            assert_eq!(key, table.key());
+            table
+        })
+        .collect();
     tables.sort();
     let mut expected = vec![table("T"), table("a/b")];
     expected.sort();

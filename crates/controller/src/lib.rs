@@ -13,9 +13,9 @@
 //! Besides the catalog, the controller writes these objects:
 //! - `_superheavy/staging/<key>/<attempt>/`: a copy attempt's staged files, deleted once the
 //!   copy ends. A committed snapshot never refers to them. After each copy round the controller
-//!   deletes every staging directory of the source that no live attempt owns: one whose table's
-//!   state names no copy in progress by that attempt, or names it under a poller that no
-//!   longer holds the epoch, such as a controller that stopped mid-copy;
+//!   that holds the epoch deletes every staging directory of its source, since none of its own
+//!   copies is running then and no other poller may copy, except those of a table whose state
+//!   it cannot read;
 //! - `_superheavy/copies/<key>/<instant>-<attempt>.json`: one [`CopyRecord`] per copy attempt;
 //! - `_superheavy/pending-copies/<key>/<instant>-<attempt>.json`: the record of a copy whose
 //!   state commit is in flight. If the controller stopped before it learned the outcome, the
@@ -216,6 +216,14 @@ pub enum Event {
         table: Vec<String>,
         snapshot: i64,
         read_at: i64,
+    },
+    /// The staging sweep kept the staged files of the table with this key because its state
+    /// could not be read, or, with no key, skipped this round because the stored tables could
+    /// not be listed.
+    StagingKept {
+        source: String,
+        key: Option<String>,
+        error: String,
     },
 }
 
@@ -1187,43 +1195,43 @@ where
         if holder.as_deref() != Some(self.publisher.as_bytes()) {
             return Ok(());
         }
-        let mut kept = BTreeMap::new();
-        for table in self.catalog.tables().await? {
-            let owner = self
-                .catalog
-                .load(&table)
-                .await?
-                .and_then(|(state, _)| state.copying)
-                .and_then(|copying| copying.owner);
-            let live = if table.source != self.source {
-                Kept::Everything
-            } else {
-                match owner {
-                    Some(owner)
-                        if owner.publisher != self.publisher
-                            && holder
-                                .as_deref()
-                                .is_none_or(|h| h == owner.publisher.as_bytes()) =>
-                    {
-                        Kept::Attempt(owner.attempt)
-                    }
-                    _ => Kept::Nothing,
+        let tables = match self.catalog.tables().await {
+            Ok(tables) => tables,
+            Err(e) => {
+                (self.events)(&Event::StagingKept {
+                    source: self.source.0.clone(),
+                    key: None,
+                    error: e.to_string(),
+                });
+                return Ok(());
+            }
+        };
+        let mut kept = BTreeSet::new();
+        for (key, table) in tables {
+            match table {
+                Ok(table) if table.source == self.source => {}
+                Ok(_) => {
+                    kept.insert(key);
                 }
-            };
-            kept.insert(table.key(), live);
+                Err(e) => {
+                    (self.events)(&Event::StagingKept {
+                        source: self.source.0.clone(),
+                        key: Some(key.clone()),
+                        error: e.to_string(),
+                    });
+                    kept.insert(key);
+                }
+            }
         }
         let mut failed = None;
         for path in staged {
             let mut parts = path.0[STAGING.len()..].splitn(3, '/');
-            let (Some(key), Some(attempt)) = (parts.next(), parts.next()) else {
+            let (Some(key), Some(_)) = (parts.next(), parts.next()) else {
                 continue;
             };
-            let keep = match kept.get(key) {
-                Some(Kept::Everything) => true,
-                Some(Kept::Attempt(live)) => live == attempt,
-                Some(Kept::Nothing) | None => false,
-            };
-            if !keep && let Err(e) = self.delete(&path).await {
+            if !kept.contains(key)
+                && let Err(e) = self.delete(&path).await
+            {
                 failed.get_or_insert(e);
             }
         }
@@ -1350,12 +1358,6 @@ impl<A: SourceAdapter> Drop for CopyEnded<'_, A> {
     fn drop(&mut self) {
         self.adapter.copy_ended(self.table, self.committed);
     }
-}
-
-enum Kept {
-    Everything,
-    Attempt(String),
-    Nothing,
 }
 
 struct Attempt {
