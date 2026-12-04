@@ -1,0 +1,65 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "Superheavy",
+  "logo": {
+    "light": "/logo/light.svg",
+    "dark": "/logo/dark.svg",
+    "href": "https://superheavy.dev"
+  },
+  "favicon": "/favicon.svg",
+  "colors": {
+    "primary": "#FF4D00",
+    "light": "#FF4D00",
+    "dark": "#FF4D00"
+  },
+  "background": {
+    "color": {
+      "light": "#F2F0EB",
+      "dark": "#0E0E0D"
+    }
+  },
+  "fonts": {
+    "heading": {
+      "family": "Inter Tight",
+      "weight": 800
+    },
+    "body": {
+      "family": "Inter",
+      "weight": 400
+    }
+  },
+  "icons": {
+    "library": "lucide"
+  },
+  "appearance": {
+    "default": "light"
+  },
+  "styling": {
+    "eyebrows": "section",
+    "codeblocks": "dark"
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Get started",
+        "pages": [
+          "index",
+          "estimate"
+        ]
+      },
+      {
+        "group": "Run",
+        "pages": [
+          "front-door",
+          "telemetry"
+        ]
+      }
+    ]
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/superheavy-dev/superheavy"
+    }
+  },
+  "theme": "luma"
+}
