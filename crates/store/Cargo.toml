@@ -1,6 +1,6 @@
 [package]
 name = "superheavy-store"
-description = "Object stores for Superheavy: S3 and a local directory, both with conditional writes."
+description = "Object stores for Superheavy: S3, a directory shared by processes on one host, and memory."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ futures-util = "0.3"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 sha2.workspace = true
 superheavy-core.workspace = true
-tokio = { workspace = true, features = ["fs", "sync"] }
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

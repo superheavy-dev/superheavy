@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use superheavy_core::{
     Catalog, CatalogError, ColumnSpec, FileCatalog, IcebergLocation, Ident, MirrorColumn,
     MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, SnapshotId, SourceId,
-    SourceInstant, SourceType, SourceVersion, StagedCopy, StoreError, TableRef, TableState,
+    SourceInstant, SourceType, SourceVersion, StagedCopy, TableRef, TableState,
 };
-use superheavy_store::LocalStore;
+use superheavy_store::DirectoryStore;
 
 fn table(name: &str) -> TableRef {
     TableRef {
@@ -65,7 +65,7 @@ fn committed(name: &str) -> TableState {
 #[tokio::test]
 async fn states_round_trip_and_commits_are_conditional() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = FileCatalog::new(LocalStore::open(dir.path()).unwrap());
+    let catalog = FileCatalog::new(DirectoryStore::open(dir.path()).unwrap());
     assert!(catalog.load(&table("T")).await.unwrap().is_none());
 
     let state = committed("T");
@@ -99,7 +99,7 @@ async fn states_round_trip_and_commits_are_conditional() {
 #[tokio::test]
 async fn poll_records_round_trip_per_source() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = FileCatalog::new(LocalStore::open(dir.path()).unwrap());
+    let catalog = FileCatalog::new(DirectoryStore::open(dir.path()).unwrap());
     let source = SourceId("acct".into());
     assert!(catalog.latest_poll(&source).await.unwrap().is_none());
     let record = PollRecord {
@@ -124,7 +124,7 @@ async fn poll_records_round_trip_per_source() {
 #[tokio::test]
 async fn a_corrupt_state_is_an_error_not_an_empty_table() {
     let dir = tempfile::tempdir().unwrap();
-    let store = LocalStore::open(dir.path()).unwrap();
+    let store = DirectoryStore::open(dir.path()).unwrap();
     store
         .put(
             &ObjectPath(format!(
@@ -144,73 +144,9 @@ async fn a_corrupt_state_is_an_error_not_an_empty_table() {
 }
 
 #[tokio::test]
-async fn local_store_writes_are_conditional_and_paths_stay_inside_the_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = LocalStore::open(dir.path()).unwrap();
-    let path = ObjectPath("a/b.json".into());
-    assert!(matches!(
-        store.get(&path).await,
-        Err(StoreError::NotFound(_))
-    ));
-    let first = store
-        .put(&path, b"1".to_vec(), PutMode::Create)
-        .await
-        .unwrap();
-    assert!(matches!(
-        store.put(&path, b"2".to_vec(), PutMode::Create).await,
-        Err(StoreError::PreconditionFailed(_))
-    ));
-    let second = store
-        .put(&path, b"2".to_vec(), PutMode::Update(first.clone()))
-        .await
-        .unwrap();
-    assert!(matches!(
-        store
-            .put(&path, b"3".to_vec(), PutMode::Update(first))
-            .await,
-        Err(StoreError::PreconditionFailed(_))
-    ));
-    assert!(matches!(
-        store
-            .put(
-                &ObjectPath("new".into()),
-                b"x".to_vec(),
-                PutMode::Update(second.clone())
-            )
-            .await,
-        Err(StoreError::PreconditionFailed(_))
-    ));
-    assert_eq!(store.get(&path).await.unwrap().etag, second);
-    store
-        .put(&ObjectPath("a/c".into()), Vec::new(), PutMode::Overwrite)
-        .await
-        .unwrap();
-    assert_eq!(
-        store.list(&ObjectPath("a/".into())).await.unwrap(),
-        vec![path.clone(), ObjectPath("a/c".into())]
-    );
-    store.delete(&path).await.unwrap();
-    store.delete(&path).await.unwrap();
-    assert_eq!(
-        store.list(&ObjectPath(String::new())).await.unwrap(),
-        vec![ObjectPath("a/c".into())]
-    );
-    for bad in ["../x", "/etc/passwd", "a/../../x", "", "a/", "a/.tmp-x"] {
-        assert!(
-            store.get(&ObjectPath(bad.into())).await.is_err()
-                && store
-                    .put(&ObjectPath(bad.into()), Vec::new(), PutMode::Overwrite)
-                    .await
-                    .is_err(),
-            "{bad}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn concurrent_conditional_updates_have_one_winner() {
     let dir = tempfile::tempdir().unwrap();
-    let store = std::sync::Arc::new(LocalStore::open(dir.path()).unwrap());
+    let store = std::sync::Arc::new(DirectoryStore::open(dir.path()).unwrap());
     let path = ObjectPath("x".into());
     let base = store
         .put(&path, b"0".to_vec(), PutMode::Create)

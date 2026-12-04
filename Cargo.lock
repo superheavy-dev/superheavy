@@ -2192,6 +2192,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "superheavy-core",
+ "superheavy-store",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2228,6 +2229,7 @@ dependencies = [
  "superheavy-core",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
