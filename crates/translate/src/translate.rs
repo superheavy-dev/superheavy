@@ -11,6 +11,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 use superheavy_core::{Ident, TableRef};
 
 use crate::catalog::{Catalog, Lookup, NullOrdering, Session, TableDef, ViewDef};
@@ -138,6 +139,9 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         columns: ColumnSet::Incomplete(BTreeSet::new()),
         outcome: Err(vec![Refusal::Unsupported(what.into())]),
     };
+    if !escapes_agree(sql) {
+        return refused("string escape");
+    }
     let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, sql) else {
         return refused("parse");
     };
@@ -160,6 +164,7 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         constructs: BTreeSet::new(),
         next: 0,
         views: Vec::new(),
+        query_depth: 0,
     };
     let bound = binder.query(query, Naming::Output);
     let columns = if binder.complete {
@@ -265,6 +270,7 @@ struct Rel {
 struct UsingCol {
     name: Ident,
     start: usize,
+    end: usize,
     e: E,
 }
 
@@ -315,6 +321,7 @@ struct Binder<'a> {
     constructs: BTreeSet<String>,
     next: usize,
     views: Vec<TableRef>,
+    query_depth: usize,
 }
 
 const MAX_VIEW_DEPTH: usize = 16;
@@ -332,6 +339,90 @@ const TIES_PICKING: [&str; 8] = [
 
 fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// Whether the parser reads every single-quoted literal of `sql` as Snowflake does. Snowflake
+/// decodes `\ooo`, `\xhh` and `\uhhhh` and drops the backslash of any other unknown escape
+/// (https://docs.snowflake.com/en/sql-reference/data-types-text#escape-sequences-in-single-quoted-string-constants);
+/// the parser follows other dialects for some of these, so a statement using them is not
+/// translated.
+fn escapes_agree(sql: &str) -> bool {
+    let dialect = SnowflakeDialect {};
+    let tokens = |unescape: bool| {
+        Tokenizer::new(&dialect, sql)
+            .with_unescape(unescape)
+            .tokenize()
+            .ok()
+    };
+    let (Some(raw), Some(parsed)) = (tokens(false), tokens(true)) else {
+        return true;
+    };
+    if raw.len() != parsed.len() {
+        return false;
+    }
+    raw.iter().zip(&parsed).all(|pair| match pair {
+        (Token::SingleQuotedString(raw), Token::SingleQuotedString(parsed)) => {
+            snowflake_unescape(raw).as_deref() == Some(parsed.as_str())
+        }
+        (Token::SingleQuotedString(_), _) | (_, Token::SingleQuotedString(_)) => false,
+        _ => true,
+    })
+}
+
+fn snowflake_unescape(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push(match chars.next()? {
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '0'..='9' | 'x' | 'X' | 'u' | 'U' | 'Z' | '%' | '_' => return None,
+                other => other,
+            }),
+            '\'' => {
+                if chars.next() != Some('\'') {
+                    return None;
+                }
+                out.push('\'');
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// Whether a value converted to `ty` keeps the digits Snowflake keeps. The mirror holds
+/// microseconds, so a TIMESTAMP_NTZ below precision 6 would need truncation, and above it only
+/// a literal without sub-microsecond digits is known to fit. `text` is the source literal, if any.
+fn ntz_value_fits(ty: SqlType, text: Option<&str>) -> bool {
+    let SqlType::TimestampNtz { precision } = ty else {
+        return true;
+    };
+    match text {
+        _ if precision < 6 => false,
+        Some(text) => {
+            let time = text.trim().split_once([' ', 'T']).map_or("", |(_, t)| t);
+            let digits = time.split_once('.').map_or("", |(_, f)| f);
+            digits
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .skip(6)
+                .all(|b| b == b'0')
+        }
+        None => precision == 6,
+    }
+}
+
+/// A Snowflake string position, where 0 means the first character as 1 does
+/// (https://docs.snowflake.com/en/sql-reference/functions/substr,
+/// https://docs.snowflake.com/en/sql-reference/functions/split_part).
+fn one_based(position: &str) -> String {
+    let position = format!("CAST({position} AS BIGINT)");
+    format!("(CASE WHEN {position} = 0 THEN 1 ELSE {position} END)")
 }
 
 fn string_literal(text: &str) -> String {
@@ -382,9 +473,12 @@ fn unify(a: Ty, b: Ty) -> Option<Ty> {
         }
         (Ty::Of(SqlType::Number { .. } | SqlType::Float), Ty::Of(SqlType::Float))
         | (Ty::Of(SqlType::Float), Ty::Of(SqlType::Number { .. })) => Some(Ty::Of(SqlType::Float)),
-        (Ty::Of(SqlType::TimestampNtz { .. }), Ty::Of(SqlType::TimestampNtz { .. })) => {
-            Some(Ty::Of(SqlType::TimestampNtz { precision: 9 }))
-        }
+        (
+            Ty::Of(SqlType::TimestampNtz { precision: p1 }),
+            Ty::Of(SqlType::TimestampNtz { precision: p2 }),
+        ) => Some(Ty::Of(SqlType::TimestampNtz {
+            precision: p1.max(p2),
+        })),
         _ => None,
     }
 }
@@ -477,6 +571,21 @@ impl Binder<'_> {
     }
 
     fn query(&mut self, query: &ast::Query, naming: Naming) -> Bound {
+        self.query_depth += 1;
+        let bound = self.query_body(query, naming);
+        self.query_depth -= 1;
+        bound
+    }
+
+    fn limit_construct(&mut self) {
+        if self.query_depth > 1 {
+            self.construct("clause:LIMIT in subquery");
+        } else {
+            self.construct("clause:LIMIT");
+        }
+    }
+
+    fn query_body(&mut self, query: &ast::Query, naming: Naming) -> Bound {
         if query.fetch.is_some() {
             self.refuse("FETCH");
         }
@@ -575,7 +684,7 @@ impl Binder<'_> {
         if let Some(limit) = limit {
             match integer_literal(limit) {
                 Some(n) if n >= 0 => {
-                    self.construct("clause:LIMIT");
+                    self.limit_construct();
                     sql.push_str(&format!(" LIMIT {n}"));
                 }
                 _ => {
@@ -954,7 +1063,7 @@ impl Binder<'_> {
             };
             match n {
                 Some(n) if !top.percent && !top.with_ties && n >= 0 => {
-                    self.construct("clause:LIMIT");
+                    self.limit_construct();
                     format!(" LIMIT {n}")
                 }
                 _ => {
@@ -1029,6 +1138,11 @@ impl Binder<'_> {
                 renames.push((self.fold(&pair.ident), self.fold(&pair.alias)));
             }
             self.construct("clause:* RENAME");
+        }
+        if let Some(replace) = &options.opt_replace {
+            for item in &replace.items {
+                self.expr(&item.expr);
+            }
         }
         if options.opt_ilike.is_some()
             || options.opt_except.is_some()
@@ -1130,7 +1244,12 @@ impl Binder<'_> {
                         };
                         let frame = self.frame();
                         frame.using.retain(|u| u.name != name || u.start < start);
-                        frame.using.push(UsingCol { name, start, e });
+                        frame.using.push(UsingCol {
+                            name,
+                            start,
+                            end: right_end,
+                            e,
+                        });
                     }
                     self.construct("join:USING");
                     if conditions.is_empty() {
@@ -1453,6 +1572,11 @@ impl Binder<'_> {
             self.complete = false;
             return self.placeholder_rel(alias);
         }
+        if !escapes_agree(&view.query) {
+            self.refuse("string escape");
+            self.complete = false;
+            return self.placeholder_rel(alias);
+        }
         let query = match Parser::parse_sql(&SnowflakeDialect {}, &view.query) {
             Ok(statements) => match <[Statement; 1]>::try_from(statements) {
                 Ok([Statement::Query(query)]) => query,
@@ -1543,14 +1667,26 @@ impl Binder<'_> {
             let frame = &self.ctx.frames[depth];
             let mut hits = Vec::new();
             if qualifier.is_empty() {
-                if let Some(u) = frame.using.iter().rposition(|u| &u.name == name) {
+                let merged: Vec<usize> = frame
+                    .using
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| &u.name == name)
+                    .map(|(i, _)| i)
+                    .collect();
+                for &u in &merged {
                     hits.push(Hit::Using(u));
-                } else {
-                    for (r, rel) in frame.rels.iter().enumerate() {
-                        for (c, col) in rel.cols.iter().enumerate() {
-                            if col.name.as_ref() == Some(name) {
-                                hits.push(Hit::Col(r, c));
-                            }
+                }
+                for (r, rel) in frame.rels.iter().enumerate() {
+                    let covered = merged
+                        .iter()
+                        .any(|&u| (frame.using[u].start..frame.using[u].end).contains(&r));
+                    if covered {
+                        continue;
+                    }
+                    for (c, col) in rel.cols.iter().enumerate() {
+                        if col.name.as_ref() == Some(name) {
+                            hits.push(Hit::Col(r, c));
                         }
                     }
                 }
@@ -1636,7 +1772,9 @@ impl Binder<'_> {
                 let ty =
                     SqlType::parse(&typed.data_type.to_string(), self.session.timestamp_mapping);
                 match (text, ty) {
-                    (Some(text), Some(ty @ (SqlType::Date | SqlType::TimestampNtz { .. }))) => {
+                    (Some(text), Some(ty @ (SqlType::Date | SqlType::TimestampNtz { .. })))
+                        if ntz_value_fits(ty, Some(&text)) =>
+                    {
                         self.construct(format!("literal:{}", ty.class()));
                         E {
                             sql: format!(
@@ -1892,7 +2030,7 @@ impl Binder<'_> {
                         return E::refused();
                     }
                 };
-                self.cast(e, &data_type.to_string(), lenient)
+                self.cast(e, &data_type.to_string(), lenient, string_value(inner))
             }
             Expr::Function(function) => self.function(function),
             Expr::Exists { subquery, negated } => {
@@ -1965,8 +2103,15 @@ impl Binder<'_> {
                 self.refuse("COLLATE");
                 E::refused()
             }
-            Expr::JsonAccess { value, .. } => {
+            Expr::JsonAccess { value, path } => {
                 self.expr(value);
+                for elem in &path.path {
+                    if let ast::JsonPathElem::Bracket { key }
+                    | ast::JsonPathElem::ColonBracket { key } = elem
+                    {
+                        self.expr(key);
+                    }
+                }
                 self.refuse("semi-structured path");
                 E::refused()
             }
@@ -2065,7 +2210,10 @@ impl Binder<'_> {
                 sql: "NULL".into(),
                 ty: Ty::Null,
             },
-            Value::Placeholder(_) => {
+            Value::Placeholder(name) => {
+                if name.starts_with('$') {
+                    self.complete = false;
+                }
                 self.refuse("bind variable");
                 E::refused()
             }
@@ -2240,7 +2388,7 @@ impl Binder<'_> {
         }
     }
 
-    fn cast(&mut self, e: E, target: &str, lenient: bool) -> E {
+    fn cast(&mut self, e: E, target: &str, lenient: bool, literal: Option<&str>) -> E {
         if e.ty == Ty::Refused {
             return E::refused();
         }
@@ -2279,7 +2427,12 @@ impl Binder<'_> {
                 | (Boolean, Boolean)
                 | (Date, Date)
         );
-        if !allowed || (lenient && from != Varchar) {
+        let fits = match from {
+            Date => true,
+            Varchar => ntz_value_fits(to, literal),
+            _ => ntz_value_fits(to, Some("")),
+        };
+        if !allowed || !fits || (lenient && from != Varchar) {
             self.refuse(key);
             return E::refused();
         }
@@ -2333,6 +2486,9 @@ impl Binder<'_> {
             _ => None,
         };
         let display = name.clone().unwrap_or_else(|| function.name.to_string());
+        if name.as_deref() == Some("IDENTIFIER") {
+            self.complete = false;
+        }
         let mut args: Vec<&Expr> = Vec::new();
         let mut star = false;
         let mut distinct = false;
@@ -2365,7 +2521,15 @@ impl Binder<'_> {
                 for arg in &list.args {
                     match arg {
                         FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => args.push(e),
-                        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => star = true,
+                        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {
+                            star = true;
+                            let reads_rows_only = name.as_deref() == Some("COUNT")
+                                && list.duplicate_treatment.is_none();
+                            if !reads_rows_only {
+                                let rels = self.frame().rels.len();
+                                self.record_all(0..rels);
+                            }
+                        }
                         FunctionArg::Named {
                             arg: FunctionArgExpr::Expr(e),
                             ..
@@ -2667,22 +2831,18 @@ impl Binder<'_> {
                 if text(ty(0)) && integer(ty(1)) && (args.len() == 2 || integer(ty(2))) =>
             {
                 let length = if args.len() == 3 {
-                    format!(", CAST({} AS BIGINT)", sql(2))
+                    let length = format!("CAST({} AS BIGINT)", sql(2));
+                    format!(", (CASE WHEN {length} < 0 THEN 0 ELSE {length} END)")
                 } else {
                     String::new()
                 };
                 e(
-                    format!("substring({}, CAST({} AS BIGINT){length})", sql(0), sql(1)),
+                    format!("substring({}, {}{length})", sql(0), one_based(sql(1))),
                     Ty::Of(Varchar),
                 )
             }
             ("SPLIT_PART", 3) if text(ty(0)) && text(ty(1)) && integer(ty(2)) => e(
-                format!(
-                    "split_part({}, {}, CAST({} AS BIGINT))",
-                    sql(0),
-                    sql(1),
-                    sql(2)
-                ),
+                format!("split_part({}, {}, {})", sql(0), sql(1), one_based(sql(2))),
                 Ty::Of(Varchar),
             ),
             ("YEAR" | "MONTH" | "DAY" | "QUARTER", 1) if temporal(ty(0)) => e(

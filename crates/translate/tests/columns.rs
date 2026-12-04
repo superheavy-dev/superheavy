@@ -49,6 +49,10 @@ const READS_EMAIL: &[(&str, &str)] = &[
     ("SELECT *", "select * from customers"),
     ("qualified *", "select c.* from customers c"),
     (
+        "* REPLACE expression",
+        "select o.* replace (c.email as amount) from orders o cross join customers c",
+    ),
+    (
         "CTE",
         "with x as (select email from customers) select count(*) from x",
     ),

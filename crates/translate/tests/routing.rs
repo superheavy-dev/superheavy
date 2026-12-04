@@ -1,6 +1,7 @@
 mod common;
 
 use common::{add_table, col, retail, run, session};
+use duckdb::Connection;
 use superheavy_core::Ident;
 use superheavy_translate::{
     Allowlist, ColumnDef, Lookup, MemoryCatalog, Refusal, Session, translate,
@@ -251,4 +252,40 @@ fn output_names_follow_snowflake_identifier_rules() {
         .map(|c| c.name.clone().unwrap().0)
         .collect();
     assert_eq!(names, ["ORDER_ID", "lower", "AMOUNT"]);
+}
+
+#[test]
+fn a_name_merged_by_two_independent_using_joins_is_ambiguous() {
+    let sql = "select id from a join b using (id), c join d using (id)";
+    let reference = Connection::open_in_memory().unwrap();
+    reference
+        .execute_batch(
+            "create table a(id int); create table b(id int); create table c(id int); create table d(id int);",
+        )
+        .unwrap();
+    let Err(engine_error) = reference.prepare(sql) else {
+        panic!("DuckDB resolves two ID columns");
+    };
+    assert!(
+        engine_error
+            .to_string()
+            .to_lowercase()
+            .contains("ambiguous")
+    );
+
+    let mut catalog = MemoryCatalog::default();
+    for name in ["A", "B", "C", "D"] {
+        add_table(
+            &mut catalog,
+            ["SALES", "PUBLIC", name],
+            vec![col("ID", "NUMBER(10,0)")],
+        );
+    }
+    let refusals = translate(sql, &session(), &catalog)
+        .outcome
+        .expect_err("ID names both the A/B key and the C/D key");
+    assert!(
+        refusals.iter().any(|r| r.to_string().contains("ambiguous")),
+        "{refusals:?}"
+    );
 }

@@ -107,12 +107,13 @@ impl SqlType {
     }
 
     /// The type's spelling in an allowlist key: NUMBER keeps only its scale, because the scale
-    /// is what changes Snowflake's arithmetic, and timestamps drop their precision.
+    /// is what changes Snowflake's arithmetic. TIMESTAMP_NTZ keeps its precision, because a cast
+    /// to it truncates to that precision.
     pub(crate) fn class(self) -> String {
         match self {
             SqlType::Number { scale, .. } => format!("NUMBER(*,{scale})"),
             SqlType::Time { .. } => "TIME".into(),
-            SqlType::TimestampNtz { .. } => "TIMESTAMP_NTZ".into(),
+            SqlType::TimestampNtz { precision } => format!("TIMESTAMP_NTZ({precision})"),
             SqlType::TimestampLtz { .. } => "TIMESTAMP_LTZ".into(),
             SqlType::TimestampTz { .. } => "TIMESTAMP_TZ".into(),
             other => other.to_string(),

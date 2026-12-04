@@ -300,15 +300,61 @@ fn decimal_digits(text: &str) -> Option<(bool, String, String)> {
 
 /// The value in Snowflake's canonical text for \`ty\`, or why DuckDB's value cannot be
 /// encoded in that type without loss.
-fn canonical(value: &str, duck_type: &str, ty: SqlType) -> Result<String, String> {
+/// Whether DuckDB's column type can carry Snowflake's type without loss of meaning, checked
+/// on the column so an all-NULL column of the wrong type still fails.
+fn encodable(duck_type: &str, ty: SqlType) -> Result<(), String> {
     let duck = duck_type.to_ascii_uppercase();
+    let ok = match ty {
+        SqlType::Number { .. } => {
+            ["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"].contains(&duck.as_str())
+                || duck.starts_with("DECIMAL")
+        }
+        SqlType::Float => duck == "DOUBLE",
+        SqlType::Varchar => duck == "VARCHAR",
+        SqlType::Boolean => duck == "BOOLEAN",
+        SqlType::Date => duck == "DATE",
+        SqlType::TimestampNtz { .. } => {
+            duck.starts_with("TIMESTAMP") && !duck.contains("TIME ZONE")
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{duck} where Snowflake returns {ty}"))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ErrorClass {
+    DivisionByZero,
+    Overflow,
+    Conversion,
+}
+
+/// The class of a Snowflake or DuckDB error message; two errors agree only when both have
+/// the same known class. Snowflake's codes are from
+/// https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses.
+fn error_class(message: &str) -> Option<ErrorClass> {
+    let lower = message.to_ascii_lowercase();
+    if lower.starts_with("100051") || lower.contains("division by zero") {
+        Some(ErrorClass::DivisionByZero)
+    } else if lower.contains("overflow") || lower.contains("out of range") {
+        Some(ErrorClass::Overflow)
+    } else if lower.contains("is not recognized")
+        || lower.contains("conversion error")
+        || lower.contains("could not convert")
+    {
+        Some(ErrorClass::Conversion)
+    } else {
+        None
+    }
+}
+
+fn canonical(value: &str, duck_type: &str, ty: SqlType) -> Result<String, String> {
+    encodable(duck_type, ty)?;
     match ty {
         SqlType::Number { scale, .. } => {
-            let integral =
-                ["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"].contains(&duck.as_str());
-            if !(integral || duck.starts_with("DECIMAL")) {
-                return Err(format!("{duck} where Snowflake returns {ty}"));
-            }
             let (negative, int, frac) =
                 decimal_digits(value).ok_or_else(|| format!("not a decimal: {value}"))?;
             let scale = scale as usize;
@@ -328,22 +374,15 @@ fn canonical(value: &str, duck_type: &str, ty: SqlType) -> Result<String, String
             })
         }
         SqlType::Float => {
-            if duck != "DOUBLE" {
-                return Err(format!("{duck} where Snowflake returns 64-bit FLOAT"));
-            }
             let v: f64 = value.parse().map_err(|_| format!("not a float: {value}"))?;
             Ok(float_text(v))
         }
-        SqlType::Varchar if duck == "VARCHAR" => Ok(value.to_string()),
-        SqlType::Boolean if duck == "BOOLEAN" => Ok(value.to_ascii_lowercase()),
-        SqlType::Date if duck == "DATE" => Ok(value.to_string()),
-        SqlType::TimestampNtz { .. }
-            if duck.starts_with("TIMESTAMP") && !duck.contains("TIME ZONE") =>
-        {
+        SqlType::Boolean => Ok(value.to_ascii_lowercase()),
+        SqlType::TimestampNtz { .. } => {
             let (date_time, frac) = value.split_once('.').unwrap_or((value, ""));
             Ok(format!("{date_time}.{frac:0<9}"))
         }
-        _ => Err(format!("{duck} where Snowflake returns {ty}")),
+        _ => Ok(value.to_string()),
     }
 }
 
@@ -374,7 +413,14 @@ fn snowflake_canonical(value: &str, ty: SqlType) -> String {
 
 fn compare(case: &Case, recorded: &Recorded, result: Result<EngineResult, String>) -> Verdict {
     let result = match (&recorded.error, result) {
-        (Some(_), Err(_)) => return Verdict::Equal,
+        (Some(error), Err(e)) => {
+            return match (error_class(error), error_class(&e)) {
+                (Some(a), Some(b)) if a == b => Verdict::Equal,
+                _ => Verdict::Mismatch(format!(
+                    "Snowflake errors ({error}) but DuckDB errors differently ({e})"
+                )),
+            };
+        }
         (Some(error), Ok(_)) => {
             return Verdict::Mismatch(format!(
                 "Snowflake errors ({error}) but DuckDB returned rows"
@@ -395,6 +441,9 @@ fn compare(case: &Case, recorded: &Recorded, result: Result<EngineResult, String
         }
         let ty = SqlType::parse(sf_type, TimestampMapping::Ntz)
             .unwrap_or_else(|| panic!("{}: recorded type {sf_type}", case.name));
+        if let Err(e) = encodable(duck, ty) {
+            return Verdict::Mismatch(format!("column {name}: {e}"));
+        }
         types.push((duck.clone(), ty));
     }
     let mut ours = Vec::new();
@@ -741,5 +790,58 @@ fn recorded_comparison_follows_snowflake_types() {
             SqlType::TimestampNtz { precision: 9 }
         ),
         Ok("2024-02-29 12:00:00.000000000".into())
+    );
+}
+
+#[test]
+fn an_unrelated_engine_error_does_not_match_a_recorded_error() {
+    let input = r#"
+name = "synthetic_error_fixture"
+sql = "SELECT 1 AS v"
+expect = "recorded"
+[snowflake]
+version = "test fixture"
+recorded_at = "test fixture"
+bundles = { test = "test fixture" }
+error = "Division by zero"
+"#;
+    let case: Case = toml::from_str(input).unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    let result = run_engine(&conn, "SELECT v FROM absent_fixture_table");
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .unwrap()
+            .contains("absent_fixture_table")
+    );
+    let verdict = compare(&case, case.snowflake.as_ref().unwrap(), result);
+    assert!(
+        matches!(verdict, Verdict::Mismatch(_)),
+        "catalog error matched division by zero: {verdict:?}"
+    );
+}
+
+#[test]
+fn all_null_rows_still_require_the_recorded_output_type() {
+    let input = r#"
+name = "synthetic_type_fixture"
+sql = "SELECT CAST(NULL AS BOOLEAN) AS V"
+expect = "recorded"
+[snowflake]
+version = "test fixture"
+recorded_at = "test fixture"
+bundles = { test = "test fixture" }
+columns = [["V", "BOOLEAN"]]
+rows = [['\N']]
+"#;
+    let case: Case = toml::from_str(input).unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    let result = run_engine(&conn, "SELECT CAST(NULL AS VARCHAR) AS \"V\"");
+    assert_eq!(result.as_ref().unwrap().columns[0].1, "VARCHAR");
+    let verdict = compare(&case, case.snowflake.as_ref().unwrap(), result);
+    assert!(
+        matches!(verdict, Verdict::Mismatch(_)),
+        "all-NULL VARCHAR matched BOOLEAN: {verdict:?}"
     );
 }
