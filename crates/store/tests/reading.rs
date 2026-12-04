@@ -46,6 +46,7 @@ fn commit(s: &mut TableState, h: History, before: i64, read: i64, after: i64) {
     };
     s.commit(
         &StagedCopy {
+            lost_since: None,
             read_at: SourceInstant(read),
             before: version(actual(h, before)),
             before_at: SourceInstant(before),
@@ -90,6 +91,7 @@ fn sighted(
     let v = version(actual(h, read));
     s.observe(
         &Poll {
+            lost_since: None,
             table: s.table.clone(),
             requested_at: SourceInstant(send),
             observed_at: SourceInstant(read),

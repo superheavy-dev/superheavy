@@ -1,16 +1,66 @@
+use std::sync::Mutex;
+
 use superheavy_core::{
     CopyOutcome, Ident, Ineligible, MirrorColumn, MirrorType, ObjectPath, ObjectStore, StagedCopy,
     TableRef,
 };
 
-use crate::siblings::{self, Standing};
+use crate::siblings::{self, Census, Standing};
 use crate::source::{SnowflakeSource, SourceError, quote, server_now};
 use crate::stage::{Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
 
+/// A copy's hold on its table's loss. A copy that does not stage ends here, when the hold is
+/// dropped; a staged copy ends when its controller reports it with `copy_ended`.
+struct HeldLoss<'a> {
+    census: &'a Mutex<Option<Census>>,
+    path: [Ident; 3],
+    claimed: bool,
+    staged: bool,
+}
+
+impl Drop for HeldLoss<'_> {
+    fn drop(&mut self) {
+        if !self.claimed || self.staged {
+            return;
+        }
+        if let Some(census) = self.census.lock().expect("census lock").as_mut() {
+            siblings::settle(census, &self.path, false);
+        }
+    }
+}
+
 impl<S: ObjectStore + Sync> SnowflakeSource<S> {
+    /// Copies `table`. A copy that stages opened after every check before it and carries the
+    /// table's loss those checks found in [`StagedCopy::lost_since`].
     pub(crate) async fn copy(
+        &self,
+        table: &TableRef,
+        staging: &ObjectPath,
+    ) -> Result<CopyOutcome, SourceError> {
+        let path = self.path(table)?.map(Clone::clone);
+        let claimed = self
+            .census
+            .lock()
+            .expect("census lock")
+            .as_mut()
+            .and_then(|census| siblings::claim(census, &path));
+        let mut held = HeldLoss {
+            census: &self.census,
+            path,
+            claimed: claimed.is_some(),
+            staged: false,
+        };
+        let mut outcome = self.copy_once(table, staging).await;
+        if let Ok(CopyOutcome::Staged(staged)) = &mut outcome {
+            staged.lost_since = claimed.map(|lost| lost.since);
+            held.staged = true;
+        }
+        outcome
+    }
+
+    async fn copy_once(
         &self,
         table: &TableRef,
         staging: &ObjectPath,
@@ -104,6 +154,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             )));
         }
         Ok(CopyOutcome::Staged(StagedCopy {
+            lost_since: None,
             read_at,
             before: before_version,
             before_at: before.at,

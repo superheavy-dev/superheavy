@@ -79,6 +79,7 @@ fn sighting(at: i64, version: u8) -> Sighting {
 
 fn poll(at: i64, version: u8) -> Poll {
     Poll {
+        lost_since: None,
         table: table(),
         requested_at: SourceInstant(at),
         observed_at: SourceInstant(at),
@@ -118,6 +119,7 @@ fn copied(first: &PollRecord) -> TableState {
     s.observe(&poll(95, 1), Some(first));
     s.commit(
         &StagedCopy {
+            lost_since: None,
             read_at: SourceInstant(110),
             before: v(1),
             before_at: SourceInstant(90),

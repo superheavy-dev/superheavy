@@ -7,8 +7,8 @@ use superheavy_core::{
     SourceId, SourceInstant, SourceVersion, StoreError, TableRef,
 };
 
-use crate::metadata::{self, ShowColumn, TableFacts};
-use crate::siblings::{self, Census, ListedTable, Standing};
+use crate::metadata::{self, ListedContainer, ShowColumn, TableFacts};
+use crate::siblings::{self, Census, Container, ListedTable, Standing, Within};
 use crate::{Client, Rows, Stage};
 
 const TOKENS_PER_SELECT: usize = 100;
@@ -69,12 +69,21 @@ pub enum SourceError {
 /// sibling that shares the table's created_on can move other data under the copy's read; such a
 /// copy stages only if the change token is the same at its opening and closing reads.
 ///
+/// SHOW TABLES HISTORY does not list the tables of a dropped schema or database, and UNDROP
+/// brings them back, so a sibling can appear, be swapped in and be hidden again between two
+/// checks. Each check also lists every database and schema, live or dropped. When that listing
+/// shows an undrop since the check before, or cannot be read in full, every checked table is
+/// lost since the check before; so is a table with a sibling the check before did not list with
+/// the same created_on, change token and drop state, or that the check before did not see.
+/// Polls report the loss until a copy of the table that started after the check commits.
+///
 /// SHOW TABLES HISTORY lists only the tables the connection's role can see, so a clone in a
 /// database hidden from that role can be swapped in unseen. The checks need a role that can see
-/// every database a swap could come from: use the policy-reader role with REFERENCES-level
-/// visibility across the account. A narrower role leaves this window open.
+/// every database a swap could come from: give them the policy-reader role's connection with
+/// [`SnowflakeSource::with_census_client`]. A narrower role leaves this window open.
 pub struct SnowflakeSource<S> {
     pub(crate) client: Client,
+    census_client: Option<Client>,
     source: SourceId,
     pub(crate) store: S,
     pub(crate) stage: Stage,
@@ -102,6 +111,7 @@ impl<S> SnowflakeSource<S> {
     pub fn new(client: Client, source: SourceId, store: S, stage: Stage) -> Self {
         Self {
             client,
+            census_client: None,
             source,
             store,
             stage,
@@ -127,6 +137,14 @@ impl<S> SnowflakeSource<S> {
         }
         self.sibling_check_every = every;
         Ok(self)
+    }
+
+    /// Lists the account for sibling checks through `client` instead of the connection that
+    /// reads the tables. Each check fails while QUOTED_IDENTIFIERS_IGNORE_CASE is TRUE for
+    /// either connection.
+    pub fn with_census_client(mut self, client: Client) -> Self {
+        self.census_client = Some(client);
+        self
     }
 
     /// The interval at which [`SnowflakeSource::check_siblings`] must run.
@@ -246,26 +264,45 @@ impl<S> SnowflakeSource<S> {
             .iter()
             .map(|t| self.path(t).map(|p| p.map(Clone::clone)))
             .collect::<Result<_, _>>()?;
-        let census = self.sibling_census(&paths).await?;
-        *self.census.lock().expect("census lock") = Some(census);
+        let mut census = self.sibling_census(&paths).await?;
+        census.containers = account_containers(self.census_client()).await.ok();
+        let mut stored = self.census.lock().expect("census lock");
+        siblings::follow(stored.take(), &mut census);
+        *stored = Some(census);
         Ok(())
     }
 
     pub(crate) async fn sibling_census(&self, paths: &[[Ident; 3]]) -> Result<Census, SourceError> {
-        let (at, ()) = tokio::try_join!(
+        let (at, (), ()) = tokio::try_join!(
             server_now(&self.client),
-            self.require_case_sensitive_identifiers()
+            self.require_case_sensitive_identifiers(),
+            self.require_case_sensitive_census()
         )?;
-        let listed = account_tables(&self.client).await?;
+        let census_client = self.census_client();
+        let listed = account_tables(census_client).await?;
         let wanted = siblings::tokens_to_read(paths, &listed);
         let refs: Vec<[&Ident; 3]> = wanted.iter().map(|p| p.each_ref()).collect();
         let mut tokens = HashMap::new();
         for batch in refs.chunks(TOKENS_PER_SELECT) {
-            let (_, read) = read_tokens(&self.client, at, batch).await?;
+            let (_, read) = read_tokens(census_client, at, batch).await?;
             tokens.extend(batch.iter().map(|p| p.map(Clone::clone)).zip(read));
         }
-        self.require_case_sensitive_identifiers().await?;
+        tokio::try_join!(
+            self.require_case_sensitive_identifiers(),
+            self.require_case_sensitive_census()
+        )?;
         Ok(siblings::census(at, paths, &listed, &tokens))
+    }
+
+    fn census_client(&self) -> &Client {
+        self.census_client.as_ref().unwrap_or(&self.client)
+    }
+
+    async fn require_case_sensitive_census(&self) -> Result<(), SourceError> {
+        match &self.census_client {
+            Some(client) => case_sensitive_identifiers(client).await,
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn path<'a>(&self, table: &'a TableRef) -> Result<[&'a Ident; 3], SourceError> {
@@ -381,25 +418,7 @@ impl<S> SnowflakeSource<S> {
     }
 
     pub(crate) async fn require_case_sensitive_identifiers(&self) -> Result<(), SourceError> {
-        let rows = self
-            .client
-            .query_rows(
-                "SHOW PARAMETERS LIKE 'QUOTED_IDENTIFIERS_IGNORE_CASE' IN SESSION",
-                &[],
-            )
-            .await?;
-        match metadata::parse_show_parameter(&rows, "QUOTED_IDENTIFIERS_IGNORE_CASE")
-            .map_err(SourceError::Unexpected)?
-            .as_str()
-        {
-            "false" => Ok(()),
-            "true" => Err(SourceError::IdentifiersIgnoreCase {
-                user: self.client.user().to_string(),
-            }),
-            other => Err(SourceError::Unexpected(format!(
-                "QUOTED_IDENTIFIERS_IGNORE_CASE is {other:?}"
-            ))),
-        }
+        case_sensitive_identifiers(&self.client).await
     }
 
     async fn show_columns(&self, sql: &str) -> Result<Rows, SourceError> {
@@ -411,6 +430,27 @@ impl<S> SnowflakeSource<S> {
             )));
         }
         Ok(result)
+    }
+}
+
+async fn case_sensitive_identifiers(client: &Client) -> Result<(), SourceError> {
+    let rows = client
+        .query_rows(
+            "SHOW PARAMETERS LIKE 'QUOTED_IDENTIFIERS_IGNORE_CASE' IN SESSION",
+            &[],
+        )
+        .await?;
+    match metadata::parse_show_parameter(&rows, "QUOTED_IDENTIFIERS_IGNORE_CASE")
+        .map_err(SourceError::Unexpected)?
+        .as_str()
+    {
+        "false" => Ok(()),
+        "true" => Err(SourceError::IdentifiersIgnoreCase {
+            user: client.user().to_string(),
+        }),
+        other => Err(SourceError::Unexpected(format!(
+            "QUOTED_IDENTIFIERS_IGNORE_CASE is {other:?}"
+        ))),
     }
 }
 
@@ -535,6 +575,98 @@ pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, 
     Ok(tables)
 }
 
+/// Every database and schema the role sees in the account, live or dropped inside retention.
+/// The schemas of a dropped database are not listed. SHOW SCHEMAS HISTORY IN ACCOUNT cannot
+/// page across databases, so when one page cannot hold the account it is read again database by
+/// database.
+pub(crate) async fn account_containers(client: &Client) -> Result<Vec<Container>, SourceError> {
+    let databases = history_by_name(client, "DATABASES", "").await?;
+    let live: HashMap<&Ident, i64> = databases
+        .iter()
+        .filter(|d| d.dropped_on.is_none())
+        .map(|d| (&d.name, d.created_on))
+        .collect();
+    let account = client
+        .query_rows(
+            &format!("SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT {SHOW_LIMIT}"),
+            &[],
+        )
+        .await?;
+    let schemas = if account.rows.len() < SHOW_LIMIT {
+        metadata::parse_show_containers_history(&account).map_err(SourceError::Unexpected)?
+    } else {
+        let mut schemas = Vec::new();
+        for database in live.keys() {
+            let scope = format!(" IN DATABASE {}", quote(database));
+            schemas.extend(history_by_name(client, "SCHEMAS", &scope).await?);
+        }
+        schemas
+    };
+    let schemas = schemas.iter().map(|s| Container {
+        within: match s.database.as_ref().and_then(|d| live.get(d)) {
+            Some(database) => Within::Database(*database),
+            None => Within::UnlistedDatabase,
+        },
+        created_on: s.created_on,
+        dropped_on: s.dropped_on,
+        retention_days: s.retention_days,
+    });
+    Ok(databases
+        .iter()
+        .map(|d| Container {
+            within: Within::Account,
+            created_on: d.created_on,
+            dropped_on: d.dropped_on,
+            retention_days: d.retention_days,
+        })
+        .chain(schemas)
+        .collect())
+}
+
+/// Every row of SHOW `kind` HISTORY`scope`, paged by name. A page can end between generations of
+/// one name, so every full page is cut before its last name and that name is listed on its own
+/// with LIKE, which ignores case.
+async fn history_by_name(
+    client: &Client,
+    kind: &str,
+    scope: &str,
+) -> Result<Vec<ListedContainer>, SourceError> {
+    let parse = |rows: &Rows| {
+        metadata::parse_show_containers_history(rows).map_err(SourceError::Unexpected)
+    };
+    let mut listed = Vec::new();
+    let mut after: Option<Ident> = None;
+    loop {
+        let from = after
+            .as_ref()
+            .map_or(String::new(), |name| format!(" FROM {}", literal(&name.0)));
+        let show = format!("SHOW {kind} HISTORY{scope} LIMIT {SHOW_LIMIT}{from}");
+        let mut page = parse(&client.query_rows(&show, &[]).await?)?;
+        let full = page.len() >= SHOW_LIMIT;
+        page.retain(|c| Some(&c.name) != after.as_ref());
+        if !full {
+            listed.extend(page);
+            return Ok(listed);
+        }
+        let last = page.last().expect("a full page").name.clone();
+        page.retain(|c| c.name != last);
+        listed.extend(page);
+        let pattern = ["\\", "_", "%"]
+            .iter()
+            .fold(last.0.clone(), |p, c| p.replace(c, &format!("\\{c}")));
+        let like = format!(
+            "SHOW {kind} HISTORY LIKE {}{scope} LIMIT {SHOW_LIMIT}",
+            literal(&pattern)
+        );
+        let named = parse(&client.query_rows(&like, &[]).await?)?;
+        if named.len() >= SHOW_LIMIT {
+            return Err(SourceError::IncompleteCensus { listing: like });
+        }
+        listed.extend(named.into_iter().filter(|c| c.name == last));
+        after = Some(last);
+    }
+}
+
 /// Another table that SHOW TABLES HISTORY lists with a table's created_on: live, or dropped and
 /// still inside retention, so it can be undropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -624,27 +756,36 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
 
     async fn poll(&self, tables: &[TableRef]) -> Result<Vec<Poll>, SourceError> {
         let (requested_at, observed) = self.observe(tables).await?;
+        let census = self.census.lock().expect("census lock");
         Ok(tables
             .iter()
             .zip(observed)
-            .map(|(table, observation)| match observation {
-                Some(o) => Poll {
-                    table: table.clone(),
-                    requested_at,
-                    observed_at: o.at,
-                    confirms: o.confirms,
-                    observed: Observed::Present {
-                        version: o.version,
-                        rows: o.facts.table.rows,
+            .map(|(table, observation)| {
+                let lost_since = census.as_ref().and_then(|census| {
+                    let path = self.path(table).expect("observed above").map(Clone::clone);
+                    siblings::lost_since(census, &path)
+                });
+                match observation {
+                    Some(o) => Poll {
+                        table: table.clone(),
+                        requested_at,
+                        observed_at: o.at,
+                        confirms: o.confirms,
+                        observed: Observed::Present {
+                            version: o.version,
+                            rows: o.facts.table.rows,
+                        },
+                        lost_since,
                     },
-                },
-                None => Poll {
-                    table: table.clone(),
-                    requested_at,
-                    observed_at: requested_at,
-                    confirms: false,
-                    observed: Observed::Missing,
-                },
+                    None => Poll {
+                        table: table.clone(),
+                        requested_at,
+                        observed_at: requested_at,
+                        confirms: false,
+                        observed: Observed::Missing,
+                        lost_since,
+                    },
+                }
             })
             .collect())
     }
@@ -655,6 +796,17 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
         self.copy(table, staging).await
+    }
+
+    /// A committed copy settles the loss it carried in [`StagedCopy::lost_since`]; after any
+    /// other end polls report the loss again.
+    fn copy_ended(&self, table: &TableRef, committed: bool) {
+        let Ok(path) = self.path(table) else {
+            return;
+        };
+        if let Some(census) = self.census.lock().expect("census lock").as_mut() {
+            siblings::settle(census, &path.map(Clone::clone), committed);
+        }
     }
 }
 
@@ -684,6 +836,10 @@ pub(crate) fn literal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use superheavy_core::{
+        Catalog, FileCatalog, IcebergLocation, MirrorTable, PollRecord, Sighting, SnapshotId,
+        TableState, Watermark,
+    };
 
     #[test]
     fn a_verdict_binds_only_to_a_version_read_again_after_judging() {
@@ -733,11 +889,67 @@ mod tests {
     struct Account {
         schema_tables: Result<Rows, String>,
         account_tables: Rows,
+        /// The account listing once the flag is set.
+        later_account_tables: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, Rows)>,
         ignore_case: Vec<&'static str>,
         token_clock: fn(i64) -> i64,
         token: fn(&str) -> &'static str,
         recreated_after_first_read: bool,
         column_added_after_first_read: bool,
+        containers: Containers,
+    }
+
+    /// What SHOW DATABASES HISTORY and SHOW SCHEMAS HISTORY IN ACCOUNT answer, as (databases,
+    /// schemas), changed by a test between checks.
+    type Containers = std::sync::Arc<std::sync::Mutex<Listing>>;
+
+    type Listing = (Result<Rows, String>, Result<Rows, String>);
+
+    /// SHOW DATABASES HISTORY rows of (name, created_on, dropped_on).
+    fn databases(listed: &[(&str, &str, Option<&str>)]) -> Rows {
+        Rows {
+            columns: ["created_on", "name", "dropped_on", "retention_time"]
+                .map(str::to_owned)
+                .to_vec(),
+            rows: listed
+                .iter()
+                .map(|(name, created, dropped)| {
+                    vec![
+                        Some(created.to_string()),
+                        Some(name.to_string()),
+                        dropped.map(str::to_owned),
+                        Some("1".into()),
+                    ]
+                })
+                .collect(),
+        }
+    }
+
+    /// SHOW SCHEMAS HISTORY rows of (database, name, created_on, dropped_on).
+    fn schemas(listed: &[(&str, &str, &str, Option<&str>)]) -> Rows {
+        Rows {
+            columns: [
+                "created_on",
+                "name",
+                "database_name",
+                "dropped_on",
+                "retention_time",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            rows: listed
+                .iter()
+                .map(|(database, name, created, dropped)| {
+                    vec![
+                        Some(created.to_string()),
+                        Some(name.to_string()),
+                        Some(database.to_string()),
+                        dropped.map(str::to_owned),
+                        Some("1".into()),
+                    ]
+                })
+                .collect(),
+        }
     }
 
     fn with_dropped_on(mut rows: Rows) -> Rows {
@@ -757,11 +969,21 @@ mod tests {
                 account_tables: with_dropped_on(recorded(include_str!(
                     "../tests/recorded/show_tables_kinds.json"
                 ))),
+                later_account_tables: None,
                 ignore_case: Vec::new(),
                 token_clock: |now| now,
                 token: |_| "7",
                 recreated_after_first_read: false,
                 column_added_after_first_read: false,
+                containers: std::sync::Arc::new(std::sync::Mutex::new((
+                    Ok(databases(&[("SUPERHEAVY_TEST", "0.000000001", None)])),
+                    Ok(schemas(&[(
+                        "SUPERHEAVY_TEST",
+                        "M2_ADAPTER",
+                        "0.000000001",
+                        None,
+                    )])),
+                ))),
             }
         }
     }
@@ -807,12 +1029,23 @@ mod tests {
             } else if sql.starts_with("SHOW TABLES HISTORY IN SCHEMA") {
                 with_dropped_on(account.schema_tables.clone()?)
             } else if sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000" {
-                account.account_tables.clone()
+                match &account.later_account_tables {
+                    Some((switched, later))
+                        if switched.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        later.clone()
+                    }
+                    _ => account.account_tables.clone(),
+                }
             } else if sql == "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" {
                 rows(
                     &["database_name", "name"],
                     &[&["SUPERHEAVY_TEST", "M2_ADAPTER"]],
                 )
+            } else if sql.starts_with("SHOW DATABASES HISTORY") {
+                account.containers.lock().unwrap().0.clone()?
+            } else if sql == "SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT 10000" {
+                account.containers.lock().unwrap().1.clone()?
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
                 let mut columns =
                     recorded(include_str!("../tests/recorded/show_columns_kinds.json"));
@@ -1197,6 +1430,124 @@ mod tests {
         assert!(unloaded);
     }
 
+    /// The watermark a reader of the catalog sees for `state` under `latest`.
+    async fn watermark(state: &TableState, latest: &PollRecord) -> Watermark {
+        let catalog = FileCatalog::new(superheavy_store::MemoryStore::default());
+        catalog.publish_poll(latest, None).await.unwrap();
+        catalog.commit(state, None).await.unwrap();
+        catalog
+            .reading(&state.table)
+            .await
+            .unwrap()
+            .unwrap()
+            .watermark()
+    }
+
+    fn record(poll: &Poll, previous: Option<&PollRecord>) -> PollRecord {
+        let sighting = Sighting {
+            at: poll.observed_at,
+            version: match &poll.observed {
+                Observed::Present { version, .. } => Some(version.clone()),
+                Observed::Missing => None,
+            },
+            confirms: poll.confirms,
+        };
+        PollRecord::new(
+            poll.table.source.clone(),
+            poll.requested_at,
+            None,
+            BTreeMap::from([(poll.table.clone(), sighting)]),
+            previous,
+        )
+    }
+
+    /// A copy of A is confirmed by polls in the cycle of a check that lists no sibling of A. A
+    /// table with A's created_on and another change token then appears, as through UNDROP
+    /// SCHEMA, so polls in that same cycle still confirm. The next check lists it.
+    #[tokio::test]
+    async fn a_sibling_that_appears_between_checks_withdraws_every_confirmation_since_the_earlier_check()
+     {
+        let switched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut account = one_table_account("A", false);
+        let mut later = account.account_tables.clone();
+        let name = later.columns.iter().position(|c| c == "name").unwrap();
+        let mut twin = later.rows[0].clone();
+        twin[name] = Some("B".into());
+        later.rows.push(twin);
+        account.later_account_tables = Some((switched.clone(), later));
+        account.token = |call| if call.contains("\"B\"") { "5" } else { "7" };
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+
+        source.check_siblings(a_only).await.unwrap();
+        let first_check = source.census.lock().unwrap().as_ref().unwrap().at;
+        let Ok(CopyOutcome::Staged(staged)) =
+            source.full_copy(&a, &ObjectPath("staging".into())).await
+        else {
+            panic!("A has no sibling, so its copy stages");
+        };
+        let mut state = TableState::new(a.clone(), staged.read_at);
+        state.begin_copy(staged.before_at);
+        state
+            .open_copy(Sighting {
+                at: staged.before_at,
+                version: Some(staged.before.clone()),
+                confirms: false,
+            })
+            .unwrap();
+        state
+            .commit(
+                &staged,
+                MirrorTable {
+                    table: a.clone(),
+                    iceberg: IcebergLocation("s3://mirror/a".into()),
+                    snapshot: SnapshotId(1),
+                },
+                ObjectPath("manifest".into()),
+            )
+            .unwrap();
+        let before = source.poll(a_only).await.unwrap().remove(0);
+        assert!(before.confirms && before.lost_since.is_none(), "{before:?}");
+        state.observe(&before, None);
+        let first = record(&before, None);
+
+        switched.store(true, std::sync::atomic::Ordering::SeqCst);
+        let unseen = source.poll(a_only).await.unwrap().remove(0);
+        assert!(unseen.confirms, "the check's cycle still holds: {unseen:?}");
+        state.observe(&unseen, Some(&first));
+        let second = record(&unseen, Some(&first));
+        match watermark(&state, &second).await {
+            Watermark::Copied { equal_at, .. } => {
+                assert!(equal_at.contains(&unseen.observed_at), "{equal_at:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+
+        source.check_siblings(a_only).await.unwrap();
+        let after = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(after.lost_since, Some(first_check), "{after:?}");
+        state.observe(&after, Some(&second));
+        let third = record(&after, Some(&second));
+        match watermark(&state, &third).await {
+            Watermark::Copied { equal_at, .. } => {
+                assert_eq!(
+                    equal_at,
+                    BTreeSet::from([staged.read_at]),
+                    "{first_check:?}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(state.needs_copy(), "{state:?}");
+        let again = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(
+            again.lost_since,
+            Some(first_check),
+            "reported until a copy: {again:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_missing_schema_is_reported_at_the_server_instant() {
         let (source, _) = source(Account {
@@ -1504,6 +1855,508 @@ mod tests {
                 &"SHOW TABLES HISTORY IN SCHEMA \"SUPERHEAVY_TEST\".\"M2_ADAPTER\" LIMIT 10000"
                     .to_string()
             )
+        );
+    }
+
+    /// A state holding the copy `staged` of `table`.
+    fn committed(table: &TableRef, staged: &superheavy_core::StagedCopy) -> TableState {
+        let mut state = TableState::new(table.clone(), staged.read_at);
+        state.begin_copy(staged.before_at);
+        state
+            .open_copy(Sighting {
+                at: staged.before_at,
+                version: Some(staged.before.clone()),
+                confirms: false,
+            })
+            .unwrap();
+        state
+            .commit(
+                staged,
+                MirrorTable {
+                    table: table.clone(),
+                    iceberg: IcebergLocation("s3://mirror/a".into()),
+                    snapshot: SnapshotId(1),
+                },
+                ObjectPath("manifest".into()),
+            )
+            .unwrap();
+        state
+    }
+
+    /// A with a twin B, listed from the first switch on, of A's created_on and with `token`.
+    fn twin_appears(
+        token: fn(&str) -> &'static str,
+    ) -> (Account, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let switched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut account = one_table_account("A", false);
+        let mut later = account.account_tables.clone();
+        let name = later.columns.iter().position(|c| c == "name").unwrap();
+        let mut twin = later.rows[0].clone();
+        twin[name] = Some("B".into());
+        later.rows.push(twin);
+        account.later_account_tables = Some((switched.clone(), later));
+        account.token = token;
+        (account, switched)
+    }
+
+    /// The fake clock starts at 1000 and the first check reads it first, so a loss found by the
+    /// second check dates from 1000. The poll that first carries it is never applied, as when
+    /// the controller fails to store the state; the next poll must still carry it.
+    #[tokio::test]
+    async fn a_loss_whose_poll_is_never_applied_is_reported_again_until_a_copy_commits() {
+        let (account, switched) =
+            twin_appears(|call| if call.contains("\"B\"") { "5" } else { "7" });
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        let Ok(CopyOutcome::Staged(staged)) =
+            source.full_copy(&a, &ObjectPath("staging".into())).await
+        else {
+            panic!("A has no sibling, so its copy stages");
+        };
+        let mut state = committed(&a, &staged);
+        let before = source.poll(a_only).await.unwrap().remove(0);
+        assert!(before.confirms && before.lost_since.is_none(), "{before:?}");
+        state.observe(&before, None);
+        let first = record(&before, None);
+        switched.store(true, std::sync::atomic::Ordering::SeqCst);
+        let unseen = source.poll(a_only).await.unwrap().remove(0);
+        assert!(unseen.confirms, "{unseen:?}");
+        state.observe(&unseen, Some(&first));
+        let second = record(&unseen, Some(&first));
+
+        source.check_siblings(a_only).await.unwrap();
+        let discarded = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(discarded.lost_since, Some(SourceInstant(1_000)));
+        let retried = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(
+            retried.lost_since,
+            Some(SourceInstant(1_000)),
+            "{retried:?}"
+        );
+        state.observe(&retried, Some(&second));
+        let revision = state.revision;
+        state.observe(&retried, Some(&second));
+        assert_eq!(
+            state.revision, revision,
+            "applying the loss again changes nothing"
+        );
+        let third = record(&retried, Some(&second));
+        match watermark(&state, &third).await {
+            Watermark::Copied { equal_at, .. } => {
+                assert_eq!(equal_at, BTreeSet::from([staged.read_at]))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(state.needs_copy());
+
+        source.check_siblings(a_only).await.unwrap();
+        let next_cycle = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(next_cycle.lost_since, Some(SourceInstant(1_000)));
+        let Ok(CopyOutcome::Staged(_)) = source.full_copy(&a, &ObjectPath("recopy".into())).await
+        else {
+            panic!("B has another token, so the copy stages");
+        };
+        let during_copy = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(during_copy.lost_since, None, "{during_copy:?}");
+        SourceAdapter::copy_ended(&source, &a, true);
+        let after_copy = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(after_copy.lost_since, None, "{after_copy:?}");
+    }
+
+    /// The loss found by the second check dates from the first, at 1000. A copy stages with it,
+    /// and the store that would record the copy fails, so the copy ends uncommitted.
+    #[tokio::test]
+    async fn a_staged_copy_whose_store_fails_leaves_the_loss_to_the_polls() {
+        let (account, switched) =
+            twin_appears(|call| if call.contains("\"B\"") { "5" } else { "7" });
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        let Ok(CopyOutcome::Staged(staged)) =
+            source.full_copy(&a, &ObjectPath("staging".into())).await
+        else {
+            panic!("A has no sibling, so its copy stages");
+        };
+        let mut state = committed(&a, &staged);
+        let before = source.poll(a_only).await.unwrap().remove(0);
+        state.observe(&before, None);
+        let first = record(&before, None);
+        switched.store(true, std::sync::atomic::Ordering::SeqCst);
+        let unseen = source.poll(a_only).await.unwrap().remove(0);
+        assert!(unseen.confirms, "{unseen:?}");
+        state.observe(&unseen, Some(&first));
+        let second = record(&unseen, Some(&first));
+        source.check_siblings(a_only).await.unwrap();
+
+        let Ok(CopyOutcome::Staged(recopy)) =
+            source.full_copy(&a, &ObjectPath("recopy".into())).await
+        else {
+            panic!("B has another token, so the copy stages");
+        };
+        assert_eq!(recopy.lost_since, Some(SourceInstant(1_000)));
+        SourceAdapter::copy_ended(&source, &a, false);
+        let next = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(next.lost_since, Some(SourceInstant(1_000)), "{next:?}");
+        state.observe(&next, Some(&second));
+        match watermark(&state, &record(&next, Some(&second))).await {
+            Watermark::Copied { equal_at, .. } => {
+                assert_eq!(equal_at, BTreeSet::from([staged.read_at]))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_does_not_stage_leaves_the_loss_reported() {
+        let (account, switched) = twin_appears(|_| "7");
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        switched.store(true, std::sync::atomic::Ordering::SeqCst);
+        source.check_siblings(a_only).await.unwrap();
+        let discarded = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(discarded.lost_since, Some(SourceInstant(1_000)));
+        let refused = source.full_copy(&a, &ObjectPath("staging".into())).await;
+        assert!(
+            matches!(refused, Err(SourceError::SharedVersion(_))),
+            "{refused:?}"
+        );
+        let after = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(after.lost_since, Some(SourceInstant(1_000)), "{after:?}");
+    }
+
+    /// Databases SUPERHEAVY_TEST (live) and OLD_DB (dropped); schemas M2_ADAPTER and SPARE
+    /// (live) and OTHER (dropped), every one created before the first check at 1000.
+    fn baseline() -> Listing {
+        (
+            Ok(databases(&[
+                ("SUPERHEAVY_TEST", "0.000000001", None),
+                ("OLD_DB", "0.000000050", Some("0.000000060")),
+            ])),
+            Ok(schemas(&[
+                ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+                (
+                    "SUPERHEAVY_TEST",
+                    "OTHER",
+                    "0.000000080",
+                    Some("0.000000090"),
+                ),
+                ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+            ])),
+        )
+    }
+
+    fn baseline_with(schemas_after: &[(&str, &str, &str, Option<&str>)]) -> Listing {
+        (baseline().0, Ok(schemas(schemas_after)))
+    }
+
+    /// The lost_since of a poll of A after a second check that lists `after` where the first
+    /// listed the baseline. The first check is at 1000.
+    async fn lost_after(after: Listing) -> Option<SourceInstant> {
+        lost_between(baseline(), after).await
+    }
+
+    async fn lost_between(before: Listing, after: Listing) -> Option<SourceInstant> {
+        let account = one_table_account("A", false);
+        *account.containers.lock().unwrap() = before;
+        let containers = account.containers.clone();
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        let first = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(
+            first.lost_since, None,
+            "the first check has nothing to compare"
+        );
+        *containers.lock().unwrap() = after;
+        source.check_siblings(a_only).await.unwrap();
+        source.poll(a_only).await.unwrap().remove(0).lost_since
+    }
+
+    #[tokio::test]
+    async fn a_dropped_schema_that_disappears_before_its_retention_ends_is_an_undrop() {
+        let after = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ]);
+        assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    /// Sets the retention_time SHOW lists for the rows named `name`.
+    fn retained(mut rows: Rows, name: &str, days: &str) -> Rows {
+        let names = rows.columns.iter().position(|c| c == "name").unwrap();
+        let retention = rows
+            .columns
+            .iter()
+            .position(|c| c == "retention_time")
+            .unwrap();
+        for row in &mut rows.rows {
+            if row[names].as_deref() == Some(name) {
+                row[retention] = Some(days.into());
+            }
+        }
+        rows
+    }
+
+    /// OTHER was dropped at 90 with no retention, so it was purgeable before the first check at
+    /// 1000 and can no longer be undropped.
+    #[tokio::test]
+    async fn a_dropped_schema_purged_after_its_retention_ended_is_no_undrop() {
+        let (databases_before, schemas_before) = baseline();
+        let before = (
+            databases_before,
+            Ok(retained(schemas_before.unwrap(), "OTHER", "0")),
+        );
+        let after = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ]);
+        assert_eq!(lost_between(before, after).await, None);
+    }
+
+    /// DB2 holds a dropped schema X. X can be undropped, swapped from and hidden again by
+    /// dropping DB2, which hides X from SHOW SCHEMAS HISTORY.
+    #[tokio::test]
+    async fn a_dropped_schema_gone_with_its_database_is_an_undrop() {
+        let with_db2 = |db2_dropped: Option<&str>, x: bool| {
+            let mut listed = vec![
+                ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+                (
+                    "SUPERHEAVY_TEST",
+                    "OTHER",
+                    "0.000000080",
+                    Some("0.000000090"),
+                ),
+                ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+            ];
+            if x {
+                listed.push(("DB2", "X", "0.000000045", Some("0.000000046")));
+            }
+            (
+                Ok(databases(&[
+                    ("SUPERHEAVY_TEST", "0.000000001", None),
+                    ("OLD_DB", "0.000000050", Some("0.000000060")),
+                    ("DB2", "0.000000040", db2_dropped),
+                ])),
+                Ok(schemas(&listed)),
+            )
+        };
+        assert_eq!(
+            lost_between(with_db2(None, true), with_db2(Some("0.000002000"), false)).await,
+            Some(SourceInstant(1_000))
+        );
+        assert_eq!(
+            lost_between(with_db2(None, true), with_db2(None, false)).await,
+            Some(SourceInstant(1_000)),
+            "X gone while DB2 stays live"
+        );
+    }
+
+    /// B shares A's created_on with another change token and is written between the checks.
+    #[tokio::test]
+    async fn a_write_to_a_clone_sibling_with_another_token_is_no_loss() {
+        static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (mut account, switched) = twin_appears(|call| match call.contains("\"B\"") {
+            false => "7",
+            true if WRITTEN.load(std::sync::atomic::Ordering::SeqCst) => "6",
+            true => "5",
+        });
+        switched.store(true, std::sync::atomic::Ordering::SeqCst);
+        account.account_tables = account.later_account_tables.take().unwrap().1;
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        WRITTEN.store(true, std::sync::atomic::Ordering::SeqCst);
+        source.check_siblings(a_only).await.unwrap();
+        let poll = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(poll.lost_since, None, "{poll:?}");
+        assert!(poll.confirms, "{poll:?}");
+    }
+
+    /// The undrop of a schema raises a loss since the first check, at 1000. The copy after it
+    /// stages, so the loss leaves the polls and travels with the staged copy to whoever stores
+    /// it, which keeps it whether or not the copy commits.
+    #[tokio::test]
+    async fn a_staged_copy_carries_the_loss_it_takes_from_the_polls() {
+        let account = one_table_account("A", false);
+        *account.containers.lock().unwrap() = baseline();
+        let containers = account.containers.clone();
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        *containers.lock().unwrap() = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            ("SUPERHEAVY_TEST", "OTHER", "0.000000080", None),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ]);
+        source.check_siblings(a_only).await.unwrap();
+        let Ok(CopyOutcome::Staged(staged)) =
+            source.full_copy(&a, &ObjectPath("staging".into())).await
+        else {
+            panic!("A has no sibling, so its copy stages");
+        };
+        assert_eq!(staged.lost_since, Some(SourceInstant(1_000)));
+        let after = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(after.lost_since, None, "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_schema_dropped_again_is_an_undrop() {
+        let after = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            (
+                "SUPERHEAVY_TEST",
+                "OTHER",
+                "0.000000080",
+                Some("0.000002000"),
+            ),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ]);
+        assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    #[tokio::test]
+    async fn a_live_schema_created_before_the_last_check_and_not_live_in_it_is_an_undrop() {
+        let after = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            (
+                "SUPERHEAVY_TEST",
+                "OTHER",
+                "0.000000080",
+                Some("0.000000090"),
+            ),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+            ("SUPERHEAVY_TEST", "H", "0.000000070", None),
+        ]);
+        assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_schema_undropped_and_renamed_over_a_dropped_name_is_an_undrop() {
+        let after = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            (
+                "SUPERHEAVY_TEST",
+                "SPARE",
+                "0.000000085",
+                Some("0.000002000"),
+            ),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000080", None),
+        ]);
+        assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_database_dropped_again_is_an_undrop() {
+        let mut after = baseline();
+        after.0 = Ok(databases(&[
+            ("SUPERHEAVY_TEST", "0.000000001", None),
+            ("OLD_DB", "0.000000050", Some("0.000002000")),
+        ]));
+        assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_container_listing_counts_as_an_undrop() {
+        let full: Vec<(&str, &str, Option<&str>)> =
+            vec![("X", "0.000000001", Some("0.000000002")); SHOW_LIMIT];
+        let after = (Ok(databases(&full)), baseline().1);
+        assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_container_listing_counts_as_an_undrop() {
+        let after = (baseline().0, Err("000606".to_string()));
+        assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    #[tokio::test]
+    async fn plain_drops_creates_and_renames_of_containers_are_no_undrop() {
+        let renamed_database = (
+            Ok(databases(&[
+                ("RENAMED", "0.000000001", None),
+                ("OLD_DB", "0.000000050", Some("0.000000060")),
+            ])),
+            Ok(schemas(&[
+                ("RENAMED", "M2_ADAPTER", "0.000000001", None),
+                ("RENAMED", "OTHER", "0.000000080", Some("0.000000090")),
+                ("RENAMED", "SPARE", "0.000000085", None),
+            ])),
+        );
+        for (change, after) in [
+            ("nothing", baseline()),
+            (
+                "SPARE dropped and NEW created",
+                baseline_with(&[
+                    ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+                    (
+                        "SUPERHEAVY_TEST",
+                        "OTHER",
+                        "0.000000080",
+                        Some("0.000000090"),
+                    ),
+                    (
+                        "SUPERHEAVY_TEST",
+                        "SPARE",
+                        "0.000000085",
+                        Some("0.000002000"),
+                    ),
+                    ("SUPERHEAVY_TEST", "NEW", "0.000002000", None),
+                ]),
+            ),
+            (
+                "SPARE renamed",
+                baseline_with(&[
+                    ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+                    (
+                        "SUPERHEAVY_TEST",
+                        "OTHER",
+                        "0.000000080",
+                        Some("0.000000090"),
+                    ),
+                    ("SUPERHEAVY_TEST", "SPARE_2", "0.000000085", None),
+                ]),
+            ),
+            ("the database renamed", renamed_database),
+        ] {
+            assert_eq!(lost_after(after).await, None, "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_census_connection_that_ignores_identifier_case_fails_every_check() {
+        let (source, _) = source(one_table_account("A", false)).await;
+        let (census, _) = crate::fake::fake_account(|sql| {
+            if sql == CASE {
+                Ok(rows(
+                    &["key", "value"],
+                    &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", "true"]],
+                ))
+            } else {
+                Err("000606".into())
+            }
+        })
+        .await;
+        let source = source.with_census_client(census);
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        let checked = source.check_siblings(a_only).await;
+        assert!(
+            matches!(checked, Err(SourceError::IdentifiersIgnoreCase { .. })),
+            "{checked:?}"
+        );
+        assert!(!source.poll(a_only).await.unwrap()[0].confirms);
+        let copy = source.full_copy(&a, &ObjectPath("staging".into())).await;
+        assert!(
+            matches!(copy, Err(SourceError::IdentifiersIgnoreCase { .. })),
+            "{copy:?}"
         );
     }
 }

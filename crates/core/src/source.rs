@@ -13,6 +13,13 @@ pub struct Poll {
     /// Whether the read may confirm a copy with the same version (see [`crate::Sighting`]).
     pub confirms: bool,
     pub observed: Observed,
+    /// An instant after which the table may have become other data without its version
+    /// changing, as when another table holding the same version appears. The table counts as
+    /// changed from there, as for a poll sent then that never answered. An adapter reports it
+    /// on every poll until a copy of the table that began after the adapter found the loss
+    /// commits, except while such a copy runs, so
+    /// a poll that is never applied does not drop it; applying it again is idempotent.
+    pub lost_since: Option<SourceInstant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +52,11 @@ pub struct StagedCopy {
     /// The number of bytes the source reports writing across all files.
     pub bytes: u64,
     pub files: Vec<ObjectPath>,
+    /// An instant since which the table may have been other data without its version changing,
+    /// found before the copy's opening read. The copy holds the data after that read, but a
+    /// committed copy before it may not; whoever stores the opened copy gives up on that one
+    /// from here with [`crate::TableState::lose_committed`].
+    pub lost_since: Option<SourceInstant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,4 +105,8 @@ pub trait SourceAdapter {
         table: &TableRef,
         staging: &ObjectPath,
     ) -> impl Future<Output = Result<CopyOutcome, Self::Error>> + Send;
+
+    /// Reports that the attempt that called [`SourceAdapter::full_copy`] for `table` ended,
+    /// and whether its copy committed. A copy is running until then.
+    fn copy_ended(&self, _table: &TableRef, _committed: bool) {}
 }

@@ -28,6 +28,7 @@ fn committed(name: &str) -> TableState {
     state
         .commit(
             &StagedCopy {
+                lost_since: None,
                 read_at: SourceInstant(10),
                 before: SourceVersion::new(vec![0, 255, 7]),
                 before_at: SourceInstant(9),
@@ -82,6 +83,7 @@ fn committed(name: &str) -> TableState {
         .unwrap();
     state.observe(
         &Poll {
+            lost_since: None,
             table: table(name),
             requested_at: SourceInstant(31),
             observed_at: SourceInstant(32),

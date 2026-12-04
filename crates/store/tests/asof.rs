@@ -166,6 +166,7 @@ async fn run(seed: u64) -> usize {
                 let (observed_at, v) = flight.read.unwrap();
                 let confirms = rng.below(4) != 0;
                 let poll = Poll {
+                    lost_since: None,
                     table: table(),
                     requested_at: SourceInstant(flight.requested_at),
                     observed_at: SourceInstant(observed_at),
@@ -223,6 +224,7 @@ async fn run(seed: u64) -> usize {
                     continue;
                 }
                 let staged = StagedCopy {
+                    lost_since: None,
                     read_at: SourceInstant(c.read_at),
                     before: version(c.before),
                     before_at: SourceInstant(c.before_at),

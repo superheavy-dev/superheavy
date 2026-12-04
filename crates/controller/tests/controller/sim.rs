@@ -251,6 +251,7 @@ impl SourceAdapter for SimAdapter {
         let mut polls: Vec<Poll> = tables
             .iter()
             .map(|t| Poll {
+                lost_since: None,
                 table: t.clone(),
                 requested_at: SourceInstant(at),
                 observed_at: SourceInstant(at),
@@ -313,6 +314,7 @@ impl SourceAdapter for SimAdapter {
                         .collect();
                     Plan::Stage {
                         staged: StagedCopy {
+                            lost_since: None,
                             read_at: SourceInstant(read_at),
                             before: version(&before),
                             before_at: SourceInstant(read_at),

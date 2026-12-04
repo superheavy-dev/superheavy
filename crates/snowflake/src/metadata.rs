@@ -187,6 +187,49 @@ pub(crate) fn parse_show_tables_history(result: &Rows) -> Parse<Vec<ListedTable>
         .collect()
 }
 
+/// One row of SHOW DATABASES HISTORY or SHOW SCHEMAS HISTORY.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListedContainer {
+    /// The database of a schema; `None` for a database.
+    pub database: Option<Ident>,
+    pub name: Ident,
+    /// Nanoseconds since the Unix epoch.
+    pub created_on: i64,
+    /// Nanoseconds since the Unix epoch, while dropped.
+    pub dropped_on: Option<i64>,
+    /// The Time Travel retention in days, when listed as a number.
+    pub retention_days: Option<i64>,
+}
+
+/// Every database or schema SHOW DATABASES HISTORY or SHOW SCHEMAS HISTORY lists.
+pub(crate) fn parse_show_containers_history(result: &Rows) -> Parse<Vec<ListedContainer>> {
+    let database = column_index(result, "database_name").ok();
+    let name = column_index(result, "name")?;
+    let created_on = column_index(result, "created_on")?;
+    let dropped_on = column_index(result, "dropped_on")?;
+    let retention = column_index(result, "retention_time").ok();
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            Ok(ListedContainer {
+                retention_days: retention
+                    .and_then(|r| row.get(r).cloned().flatten())
+                    .and_then(|days| days.parse().ok()),
+                database: database
+                    .map(|d| cell(row, d, "database_name").map(|c| Ident(c.to_string())))
+                    .transpose()?,
+                name: Ident(cell(row, name, "name")?.to_string()),
+                created_on: parse_epoch_nanos(cell(row, created_on, "created_on")?)?,
+                dropped_on: match row.get(dropped_on) {
+                    Some(Some(d)) => Some(parse_epoch_nanos(d)?),
+                    _ => None,
+                },
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn parse_show_schemas(result: &Rows) -> Parse<Vec<[Ident; 2]>> {
     let database = column_index(result, "database_name")?;
     let name = column_index(result, "name")?;

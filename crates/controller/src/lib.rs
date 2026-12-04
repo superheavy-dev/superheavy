@@ -610,23 +610,33 @@ where
         latest: Option<&PollRecord>,
     ) -> Result<(), ControllerError> {
         for table in self.approved.keys() {
-            loop {
-                let (mut state, token) = match self.catalog.load(table).await {
-                    Ok(Some(loaded)) => loaded,
-                    Ok(None) | Err(CatalogError::Corrupt { .. }) => break,
-                    Err(e) => return Err(e.into()),
-                };
-                if state.lose(sent, latest) == Observation::Unchanged {
-                    break;
-                }
-                match self.catalog.commit(&state, Some(&token)).await {
-                    Ok(_) => break,
-                    Err(CatalogError::Conflict(_)) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            self.lose_table(table, sent, latest).await?;
         }
         Ok(())
+    }
+
+    /// Gives up on `table` from `sent` as [`TableState::lose`] does, and stores that.
+    async fn lose_table(
+        &self,
+        table: &TableRef,
+        sent: SourceInstant,
+        latest: Option<&PollRecord>,
+    ) -> Result<(), ControllerError> {
+        loop {
+            let (mut state, token) = match self.catalog.load(table).await {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) | Err(CatalogError::Corrupt { .. }) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            if state.lose(sent, latest) == Observation::Unchanged {
+                return Ok(());
+            }
+            match self.catalog.commit(&state, Some(&token)).await {
+                Ok(_) => return Ok(()),
+                Err(CatalogError::Conflict(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     fn poll_guard(&self, state: &mut TableState, poll: &Poll) -> Option<GuardEvent> {
@@ -710,9 +720,16 @@ where
             result: CopyResult::SourceFailed,
             error: None,
         };
+        let mut ended = CopyEnded {
+            adapter: &self.adapter,
+            table,
+            committed: false,
+        };
         let finished = self
             .copy_staged(table, &attempt, &staging, state, &mut record)
             .await;
+        ended.committed = record.result == CopyResult::Committed;
+        drop(ended);
         let cleaned = self.delete_prefix(&staging).await;
         finished?;
         cleaned?;
@@ -774,7 +791,20 @@ where
             version: Some(staged.before.clone()),
             confirms: false,
         };
-        let open = |s: &mut TableState| s.open_copy(opened.clone()).is_ok();
+        let latest = match staged.lost_since {
+            Some(_) => self
+                .catalog
+                .latest_poll(&self.source)
+                .await?
+                .map(|(record, _)| record),
+            None => None,
+        };
+        let open = |s: &mut TableState| {
+            if let Some(since) = staged.lost_since {
+                s.lose_committed(since, latest.as_ref());
+            }
+            s.open_copy(opened.clone()).is_ok()
+        };
         let recorded = |s: &TableState| {
             s.copying
                 .as_ref()
@@ -784,6 +814,9 @@ where
             .store_attempt(table, attempt, state, attempt.token.clone(), open, recorded)
             .await?
         else {
+            if let Some(since) = staged.lost_since {
+                self.lose_table(table, since, latest.as_ref()).await?;
+            }
             record.result = CopyResult::Refused;
             return Ok(());
         };
@@ -1056,6 +1089,20 @@ where
             self.delete(&path).await?;
         }
         Ok(())
+    }
+}
+
+/// Reports the end of a copy attempt to the adapter when dropped, so an attempt abandoned
+/// midway reports itself uncommitted.
+struct CopyEnded<'a, A: SourceAdapter> {
+    adapter: &'a A,
+    table: &'a TableRef,
+    committed: bool,
+}
+
+impl<A: SourceAdapter> Drop for CopyEnded<'_, A> {
+    fn drop(&mut self) {
+        self.adapter.copy_ended(self.table, self.committed);
     }
 }
 

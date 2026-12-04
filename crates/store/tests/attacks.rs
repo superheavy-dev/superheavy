@@ -31,6 +31,7 @@ fn v(n: u8) -> SourceVersion {
 
 fn staged(read_at: i64, before: u8, after: u8, after_at: i64) -> StagedCopy {
     StagedCopy {
+        lost_since: None,
         read_at: SourceInstant(read_at),
         before: v(before),
         before_at: SourceInstant(read_at - 1),
@@ -61,6 +62,7 @@ fn mirror(snapshot: i64) -> MirrorTable {
 
 fn poll(at: i64, version: u8) -> Poll {
     Poll {
+        lost_since: None,
         table: table(),
         requested_at: SourceInstant(at),
         observed_at: SourceInstant(at),

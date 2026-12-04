@@ -67,6 +67,7 @@ fn ver(n: u64) -> SourceVersion {
 
 fn staged(before_at: i64, read_at: i64, before: u64, after: u64, after_at: i64) -> StagedCopy {
     StagedCopy {
+        lost_since: None,
         read_at: SourceInstant(read_at),
         before: ver(before),
         before_at: SourceInstant(before_at),
@@ -297,6 +298,7 @@ impl World {
 
     fn poll_of(&self, i: usize) -> Poll {
         Poll {
+            lost_since: None,
             table: table(),
             requested_at: SourceInstant(self.polls[i].sent),
             observed_at: SourceInstant(self.polls[i].read_at),
@@ -756,6 +758,7 @@ fn schedules() {
 
 fn poll_at(sent: i64, read: i64, v: u64) -> Poll {
     Poll {
+        lost_since: None,
         table: table(),
         requested_at: SourceInstant(sent),
         observed_at: SourceInstant(read),

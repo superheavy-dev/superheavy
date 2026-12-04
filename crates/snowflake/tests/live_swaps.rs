@@ -15,6 +15,10 @@ use superheavy_snowflake::{
 use superheavy_store::MemoryStore;
 
 fn connect() -> Option<Client> {
+    connect_as(&std::env::var("SNOWFLAKE_ROLE").ok()?)
+}
+
+fn connect_as(role: &str) -> Option<Client> {
     let account = std::env::var("SNOWFLAKE_ACCOUNT").ok()?;
     let env = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} is not set"));
     let key =
@@ -24,7 +28,7 @@ fn connect() -> Option<Client> {
             Connection {
                 account,
                 user: env("SNOWFLAKE_USER"),
-                role: env("SNOWFLAKE_ROLE"),
+                role: role.into(),
                 warehouse: env("SNOWFLAKE_WAREHOUSE"),
                 database: env("SNOWFLAKE_DATABASE"),
                 schema: None,
@@ -70,13 +74,17 @@ async fn clones(suffix: &str, tables: &[&str]) -> Option<Live> {
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
+    let mut source = SnowflakeSource::new(
+        connect()?,
+        SourceId("live".into()),
+        MemoryStore::default(),
+        stage,
+    );
+    if let Ok(role) = std::env::var("SNOWFLAKE_POLICY_ROLE") {
+        source = source.with_census_client(connect_as(&role)?);
+    }
     Some(Live {
-        source: SnowflakeSource::new(
-            connect()?,
-            SourceId("live".into()),
-            MemoryStore::default(),
-            stage,
-        ),
+        source,
         client,
         database,
         clones,
@@ -454,4 +462,353 @@ async fn clone_sibling_routes_after_the_census() {
             "{route}"
         );
     }
+}
+
+/// A state holding the committed copy `staged` of `table`.
+fn committed(table: &TableRef, staged: &StagedCopy) -> TableState {
+    let mut state = TableState::new(table.clone(), staged.read_at);
+    state.begin_copy(staged.before_at);
+    state
+        .open_copy(Sighting {
+            at: staged.before_at,
+            version: Some(staged.before.clone()),
+            confirms: false,
+        })
+        .unwrap();
+    state
+        .commit(
+            staged,
+            MirrorTable {
+                table: table.clone(),
+                iceberg: IcebergLocation("s3://mirror/a".into()),
+                snapshot: SnapshotId(1),
+            },
+            ObjectPath("manifest".into()),
+        )
+        .unwrap();
+    state
+}
+
+/// A clone sibling B moved to a schema that is then dropped is listed by no check, so A
+/// copies and confirms. UNDROP SCHEMA brings B back and a SWAP puts B's data in A with A's
+/// created_on and token, which the polls in that check's cycle cannot see. The next check lists
+/// B, and the poll after it withdraws every confirmation since the check before.
+#[tokio::test]
+async fn a_sibling_restored_with_its_schema_withdraws_the_confirmations_since_the_check_before() {
+    let Some(live) = clones(
+        "DSCHEMA",
+        &[
+            "CREATE TABLE {s}.A (X INT, S VARCHAR) AS SELECT 1, 'a-data'",
+            "CREATE TABLE {s}.B (X INT, S VARCHAR) AS SELECT 2, 'b-data'",
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let other = format!("{}.{}_OTHER", live.database, live.clones);
+    for sql in [
+        format!("CREATE OR REPLACE SCHEMA {other}"),
+        format!("ALTER TABLE {{s}}.B RENAME TO {other}.B"),
+        format!("DROP SCHEMA {other}"),
+    ] {
+        live.run(&sql).await;
+    }
+    let a = live.table("A");
+    let a_only = std::slice::from_ref(&a);
+    live.source.check_siblings(a_only).await.unwrap();
+    let staged = match live
+        .source
+        .full_copy(&a, &ObjectPath("dschema/a".into()))
+        .await
+    {
+        Ok(CopyOutcome::Staged(staged)) => staged,
+        other => panic!("no check lists B, so A copies: {other:?}"),
+    };
+    let mut state = committed(&a, &staged);
+    live.source.check_siblings(a_only).await.unwrap();
+    let before = live.source.poll(a_only).await.unwrap().remove(0);
+    assert!(before.confirms && before.lost_since.is_none(), "{before:?}");
+    state.observe(&before, None);
+    let first = record(&before, None);
+
+    live.run(&format!("UNDROP SCHEMA {other}")).await;
+    live.run(&format!("ALTER TABLE {{s}}.A SWAP WITH {other}.B"))
+        .await;
+    let unseen = live.source.poll(a_only).await.unwrap().remove(0);
+    assert!(
+        unseen.confirms && sighting(&unseen).version == sighting(&before).version,
+        "the swap is unseen until the next check: {unseen:?}"
+    );
+    state.observe(&unseen, Some(&first));
+    let second = record(&unseen, Some(&first));
+
+    live.source.check_siblings(a_only).await.unwrap();
+    let after = live.source.poll(a_only).await.unwrap().remove(0);
+    assert!(
+        after
+            .lost_since
+            .is_some_and(|since| staged.read_at < since && since <= before.observed_at),
+        "{after:?}"
+    );
+    state.observe(&after, Some(&second));
+    match watermark(&state, &record(&after, Some(&second))).await {
+        Watermark::Copied { equal_at, .. } => {
+            assert_eq!(equal_at, BTreeSet::from([staged.read_at]))
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(state.needs_copy());
+    live.run(&format!("DROP SCHEMA {other}")).await;
+}
+
+/// The same hiding place one level up: B moved to a database that is dropped and undropped.
+/// Needs CREATE DATABASE on the account; without it the test reports the grant and stops.
+#[tokio::test]
+async fn a_sibling_restored_with_its_database_is_seen_as_appeared() {
+    let Some(client) = connect() else {
+        return;
+    };
+    let schema = std::env::var("SNOWFLAKE_SCHEMA").expect("SNOWFLAKE_SCHEMA is not set");
+    let [origin, clone, other] = ["SRC", "CLONE", "OTHER"].map(|d| format!("{schema}_TWIN_{d}"));
+    if let Err(e) = client
+        .query(&format!("CREATE OR REPLACE DATABASE {origin}"), &[])
+        .await
+    {
+        assert!(e.to_string().contains("CREATE DATABASE"), "{e}");
+        println!("skipped: the role needs CREATE DATABASE on the account: {e}");
+        return;
+    }
+    let live = Live {
+        client,
+        source: SnowflakeSource::new(
+            connect().unwrap(),
+            SourceId("live".into()),
+            MemoryStore::default(),
+            Stage {
+                database: Ident(origin.clone()),
+                schema: Ident("S".into()),
+                name: Ident("UNUSED".into()),
+                kind: StageKind::Internal,
+            },
+        ),
+        database: clone.clone(),
+        clones: "S".into(),
+    };
+    for sql in [
+        format!("CREATE SCHEMA {origin}.S"),
+        format!("CREATE TABLE {origin}.S.A (X INT)"),
+        format!("CREATE TABLE {origin}.S.B (X INT)"),
+        format!("CREATE OR REPLACE DATABASE {clone} CLONE {origin}"),
+        format!("CREATE OR REPLACE DATABASE {other}"),
+        format!("CREATE SCHEMA {other}.S"),
+        format!("ALTER TABLE {clone}.S.B RENAME TO {other}.S.B"),
+        format!("DROP DATABASE {other}"),
+    ] {
+        live.run(&sql).await;
+    }
+    let a = live.table("A");
+    let a_only = std::slice::from_ref(&a);
+    live.source.check_siblings(a_only).await.unwrap();
+    let before = live.source.poll(a_only).await.unwrap().remove(0);
+    assert!(before.lost_since.is_none(), "{before:?}");
+    live.run(&format!("UNDROP DATABASE {other}")).await;
+    live.source.check_siblings(a_only).await.unwrap();
+    let after = live.source.poll(a_only).await.unwrap().remove(0);
+    assert!(
+        after
+            .lost_since
+            .is_some_and(|since| since <= before.observed_at),
+        "{after:?}"
+    );
+    for database in [&origin, &clone, &other] {
+        live.run(&format!("DROP DATABASE IF EXISTS {database}"))
+            .await;
+    }
+}
+
+/// The sources a census attack runs against: one whose checks list the account in the sync
+/// role, and one in the policy-reader role when SNOWFLAKE_POLICY_ROLE is set.
+fn census_roles() -> Vec<(String, SnowflakeSource<MemoryStore>)> {
+    let database = std::env::var("SNOWFLAKE_DATABASE").unwrap();
+    let schema = std::env::var("SNOWFLAKE_SCHEMA").unwrap();
+    let source = || {
+        SnowflakeSource::new(
+            connect().unwrap(),
+            SourceId("live".into()),
+            MemoryStore::default(),
+            Stage {
+                database: Ident(database.clone()),
+                schema: Ident(schema.clone()),
+                name: Ident("SYNC_STAGE".into()),
+                kind: StageKind::Internal,
+            },
+        )
+    };
+    let mut sources = vec![(std::env::var("SNOWFLAKE_ROLE").unwrap(), source())];
+    if let Ok(role) = std::env::var("SNOWFLAKE_POLICY_ROLE") {
+        let census = connect_as(&role).unwrap();
+        sources.push((role, source().with_census_client(census)));
+    }
+    sources
+}
+
+impl Live {
+    async fn rows_of(&self, table: &str) -> Vec<String> {
+        let sql = format!("SELECT S FROM {{s}}.{table} ORDER BY X")
+            .replace("{s}", &format!("{}.{}", self.database, self.clones));
+        self.client
+            .query(&sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .into_iter()
+            .map(|row| row[0].clone().unwrap_or_default())
+            .collect()
+    }
+
+    async fn drop_schemas(&self, schemas: &[&str]) {
+        for schema in schemas {
+            self.client
+                .query(
+                    &format!("DROP SCHEMA IF EXISTS {}.{schema}", self.database),
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Copies A, checks and polls A once in each census role, runs `change`, which must leave A
+/// holding `now_holds` under the same created_on and change token, then polls, checks and
+/// polls again. Each role must report A lost since a check before the change and withdraw
+/// every confirmation after the copy's read.
+async fn a_hidden_twin_swapped_in_is_lost(live: &Live, change: &[String], now_holds: &str) {
+    let a = live.table("A");
+    let a_only = std::slice::from_ref(&a);
+    let roles = census_roles();
+    for (_, source) in &roles {
+        source.check_siblings(a_only).await.unwrap();
+    }
+    let staged = match roles[0].1.full_copy(&a, &ObjectPath("twin/a".into())).await {
+        Ok(CopyOutcome::Staged(staged)) => staged,
+        other => panic!("no check lists the twin, so A copies: {other:?}"),
+    };
+    let mut states = Vec::new();
+    for (role, source) in &roles {
+        source.check_siblings(a_only).await.unwrap();
+        let before = source.poll(a_only).await.unwrap().remove(0);
+        assert!(
+            before.confirms && before.lost_since.is_none(),
+            "{role}: {before:?}"
+        );
+        let mut state = committed(&a, &staged);
+        state.observe(&before, None);
+        states.push((state, record(&before, None), before));
+    }
+    for sql in change {
+        live.run(sql).await;
+    }
+    assert_eq!(live.rows_of("A").await, [now_holds]);
+    for ((role, source), (state, first, before)) in roles.iter().zip(&mut states) {
+        let unseen = source.poll(a_only).await.unwrap().remove(0);
+        state.observe(&unseen, Some(first));
+        let second = record(&unseen, Some(first));
+        source.check_siblings(a_only).await.unwrap();
+        let after = source.poll(a_only).await.unwrap().remove(0);
+        assert!(
+            after
+                .lost_since
+                .is_some_and(|since| staged.read_at < since && since <= before.observed_at),
+            "{role}: {after:?}"
+        );
+        state.observe(&after, Some(&second));
+        match watermark(state, &record(&after, Some(&second))).await {
+            Watermark::Copied { equal_at, .. } => assert_eq!(
+                equal_at,
+                BTreeSet::from([staged.read_at]),
+                "{role}: the copy of A is claimed equal after A holds {now_holds}"
+            ),
+            other => panic!("{role}: {other:?}"),
+        }
+        assert!(state.needs_copy(), "{role}");
+    }
+}
+
+/// A clone sibling B sits in a dropped schema. Within one cycle the schema is undropped, B is
+/// swapped into A's place and the schema is dropped again, so both checks around the change
+/// list the same siblings of A.
+#[tokio::test]
+async fn a_twin_undropped_swapped_in_and_dropped_again_within_one_cycle_is_lost() {
+    let Some(live) = clones(
+        "TWIN_CYCLE",
+        &[
+            "CREATE TABLE {s}.A (X INT, S VARCHAR) AS SELECT 1, 'a-data'",
+            "CREATE TABLE {s}.B (X INT, S VARCHAR) AS SELECT 2, 'b-data'",
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let other = format!("{}.{}_OTHER", live.database, live.clones);
+    for sql in [
+        format!("CREATE OR REPLACE SCHEMA {other}"),
+        format!("ALTER TABLE {{s}}.B RENAME TO {other}.B"),
+        format!("DROP SCHEMA {other}"),
+    ] {
+        live.run(&sql).await;
+    }
+    let change = [
+        format!("UNDROP SCHEMA {other}"),
+        format!("ALTER TABLE {{s}}.A SWAP WITH {other}.B"),
+        format!("DROP SCHEMA {other}"),
+    ];
+    a_hidden_twin_swapped_in_is_lost(&live, &change, "b-data").await;
+    live.drop_schemas(&[&live.clones, &format!("{}_SRC", live.clones)])
+        .await;
+}
+
+/// A has a written clone sibling at S1.B and an unwritten one, T, hidden as H.B in a dropped
+/// schema. S1 is dropped, H undropped and renamed to S1, and T swapped into A's place, so the
+/// check after lists a sibling at the same path as the check before.
+#[tokio::test]
+async fn a_twin_undropped_under_a_reused_schema_name_and_swapped_in_is_lost() {
+    let Some(live) = clones(
+        "TWIN_RENAME",
+        &[
+            "CREATE TABLE {s}.A (X INT, S VARCHAR) AS SELECT 1, 'a-data'",
+            "CREATE TABLE {s}.B (X INT, S VARCHAR) AS SELECT 2, 'b-data'",
+            "CREATE TABLE {s}.T (X INT, S VARCHAR) AS SELECT 3, 't-data'",
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let s1 = format!("{}.{}_S1", live.database, live.clones);
+    let h = format!("{}.{}_H", live.database, live.clones);
+    for sql in [
+        format!("CREATE OR REPLACE SCHEMA {s1}"),
+        format!("ALTER TABLE {{s}}.B RENAME TO {s1}.B"),
+        format!("INSERT INTO {s1}.B VALUES (4, 'b-written')"),
+        format!("CREATE OR REPLACE SCHEMA {h}"),
+        format!("ALTER TABLE {{s}}.T RENAME TO {h}.B"),
+        format!("DROP SCHEMA {h}"),
+    ] {
+        live.run(&sql).await;
+    }
+    let change = [
+        format!("DROP SCHEMA {s1}"),
+        format!("UNDROP SCHEMA {h}"),
+        format!("ALTER SCHEMA {h} RENAME TO {s1}"),
+        format!("ALTER TABLE {{s}}.A SWAP WITH {s1}.B"),
+    ];
+    a_hidden_twin_swapped_in_is_lost(&live, &change, "t-data").await;
+    live.drop_schemas(&[
+        &format!("{}_S1", live.clones),
+        &live.clones,
+        &format!("{}_SRC", live.clones),
+    ])
+    .await;
 }
