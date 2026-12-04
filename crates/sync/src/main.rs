@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
+use sha2::{Digest, Sha256};
 use superheavy_core::selection::{
     CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
 };
@@ -21,7 +22,7 @@ use plan::{Inputs, Plan};
 
 const USAGE: &str = "usage:
   superheavy-sync plan --credit-price <usd> [--days <n>] [--include <table>]... [--exclude <table>]... [--plan <file>]
-  superheavy-sync approve [--plan <file>] <table>...
+  superheavy-sync approve --revision <revision> [--plan <file>] <table>...
 
 plan reads the Snowflake account's access logs for the last <n> days (default 7), picks the
 tables worth mirroring and writes them to the plan file (superheavy-plan.json by default). A
@@ -53,6 +54,7 @@ enum Command {
     Approve {
         tables: Vec<String>,
         plan: PathBuf,
+        revision: String,
     },
 }
 
@@ -61,11 +63,13 @@ fn parse(args: &[String]) -> Option<Command> {
     let mut plan = PathBuf::from(DEFAULT_PLAN);
     let mut credit_price_usd = None;
     let mut days = DEFAULT_DAYS;
+    let mut revision = None;
     let (mut include, mut exclude, mut tables) = (Vec::new(), Vec::new(), Vec::new());
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--plan" => plan = rest.next()?.into(),
+            "--revision" if command == "approve" => revision = Some(rest.next()?.clone()),
             "--credit-price" if command == "plan" => {
                 credit_price_usd = Some(rest.next()?.parse().ok().filter(|p: &f64| *p > 0.0)?)
             }
@@ -88,7 +92,11 @@ fn parse(args: &[String]) -> Option<Command> {
             exclude,
             plan,
         }),
-        "approve" if !tables.is_empty() => Some(Command::Approve { tables, plan }),
+        "approve" if !tables.is_empty() => Some(Command::Approve {
+            tables,
+            plan,
+            revision: revision?,
+        }),
         _ => None,
     }
 }
@@ -113,7 +121,11 @@ fn main() -> ExitCode {
             &exclude,
             &plan,
         )),
-        Command::Approve { tables, plan } => runtime().block_on(approve_tables(&tables, &plan)),
+        Command::Approve {
+            tables,
+            plan,
+            revision,
+        } => runtime().block_on(approve_tables(&tables, &plan, &revision)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -165,6 +177,7 @@ async fn plan_tables(
     exclude: &[String],
     path: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    let _lock = Lock::take(path)?;
     let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
     let client = connect()?;
     let source = SourceId(env("SNOWFLAKE_ACCOUNT")?);
@@ -250,9 +263,9 @@ async fn plan_tables(
     let dropped = previous
         .map(|previous| plan.carry_approvals(&previous))
         .unwrap_or_default();
-    write_plan(path, &plan)?;
+    let revision = write_plan(path, &plan)?;
     print!("{}", plan.summary(&dropped));
-    println!("Wrote {}", path.display());
+    println!("Wrote {} at revision {revision}", path.display());
     Ok(())
 }
 
@@ -292,19 +305,37 @@ async fn select_checked(
     }
 }
 
-async fn approve_tables(tables: &[String], path: &Path) -> Result<(), Box<dyn Error>> {
+async fn approve_tables(
+    tables: &[String],
+    path: &Path,
+    revision: &str,
+) -> Result<(), Box<dyn Error>> {
     let client = connect()?;
-    approve(tables, path, async |table| policy_now(&client, table).await).await
+    approve(tables, path, revision, async |table| {
+        policy_now(&client, table).await
+    })
+    .await
 }
 
-/// Records the approval of TABLES in the plan at PATH, refusing all of them if LIVE finds a
-/// policy on any.
+/// Records the approval of TABLES in the plan at PATH, refusing all of them if the file is no
+/// longer at REVISION or LIVE finds a policy on any.
 async fn approve(
     tables: &[String],
     path: &Path,
+    revision: &str,
     mut live: impl AsyncFnMut(&TableRef) -> Policy,
 ) -> Result<(), Box<dyn Error>> {
-    let mut plan = read_plan(path)?;
+    let _lock = Lock::take(path)?;
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if revision_of(&bytes) != revision {
+        return Err(format!(
+            "{} is no longer at revision {revision}; review the plan again and approve its current revision",
+            path.display()
+        )
+        .into());
+    }
+    let mut plan: Plan =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let at = now();
     plan.approve(tables, &at)?;
     let source = SourceId(plan.source.clone());
@@ -319,10 +350,11 @@ async fn approve(
             }
         }
     }
-    write_plan(path, &plan)?;
+    let revision = write_plan(path, &plan)?;
     for table in tables {
         println!("approved {table} at {at}");
     }
+    println!("{} is now at revision {revision}", path.display());
     Ok(())
 }
 
@@ -335,13 +367,52 @@ fn read_plan(path: &Path) -> Result<Plan, Box<dyn Error>> {
     Ok(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
-fn write_plan(path: &Path, plan: &Plan) -> Result<(), Box<dyn Error>> {
+/// Writes PLAN to PATH and returns its revision.
+fn write_plan(path: &Path, plan: &Plan) -> Result<String, Box<dyn Error>> {
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let text = serde_json::to_string_pretty(plan).expect("plans always serialize");
-    std::fs::write(&temporary, text + "\n")?;
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(plan).expect("plans always serialize") + "\n";
+    std::fs::write(&temporary, &text)?;
     std::fs::rename(&temporary, path)?;
-    Ok(())
+    Ok(revision_of(text.as_bytes()))
+}
+
+/// The revision of a plan file: the SHA-256 of its bytes.
+fn revision_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Holds PLAN.lock while a command updates the plan file, so updates never interleave.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(plan: &Path) -> Result<Lock, String> {
+        let mut path = plan.as_os_str().to_owned();
+        path.push(".lock");
+        let path = PathBuf::from(path);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => Ok(Lock(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "{} exists: another plan or approve is updating {}; remove it if none is running",
+                path.display(),
+                plan.display()
+            )),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(test)]
@@ -447,6 +518,7 @@ mod tests {
         let refused = runtime().block_on(approve(
             &["DB.S.B".into(), "DB.S.A".into()],
             &path,
+            &revision_of(&before),
             async |table: &TableRef| protected_a(table),
         ));
         let after = std::fs::read(&path).unwrap();
@@ -458,17 +530,69 @@ mod tests {
     #[test]
     fn approve_records_tables_without_a_policy() {
         let path = plan_file("record");
+        let revision = revision_of(&std::fs::read(&path).unwrap());
         runtime()
             .block_on(approve(
                 &["DB.S.B".into()],
                 &path,
+                &revision,
                 async |table: &TableRef| protected_a(table),
             ))
             .unwrap();
         let plan = read_plan(&path).unwrap();
+        let mut lock = path.clone().into_os_string();
+        lock.push(".lock");
+        let lock_left = PathBuf::from(lock).exists();
         std::fs::remove_file(&path).unwrap();
         assert!(plan.tables[1].approved.is_some());
         assert!(plan.tables[0].approved.is_none());
+        assert!(!lock_left);
+    }
+
+    #[test]
+    fn approve_refuses_a_plan_replaced_since_its_revision_was_reviewed() {
+        let path = plan_file("replaced");
+        let reviewed = std::fs::read(&path).unwrap();
+        let reviewed_revision: String = Sha256::digest(&reviewed)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut replacement: serde_json::Value = serde_json::from_slice(&reviewed).unwrap();
+        replacement["tables"][0]["created_on"] = "replacement".into();
+        std::fs::write(&path, serde_json::to_vec(&replacement).unwrap()).unwrap();
+        let replaced = std::fs::read(&path).unwrap();
+        let refused = runtime().block_on(approve(
+            &["DB.S.A".into()],
+            &path,
+            &reviewed_revision,
+            async |_: &TableRef| Policy::None,
+        ));
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.is_err());
+        assert_eq!(after, replaced);
+    }
+
+    #[test]
+    fn approve_refuses_while_another_update_holds_the_lock() {
+        let path = plan_file("locked");
+        let bytes = std::fs::read(&path).unwrap();
+        let mut lock = path.clone().into_os_string();
+        lock.push(".lock");
+        std::fs::write(&lock, "").unwrap();
+        let refused = runtime().block_on(approve(
+            &["DB.S.A".into()],
+            &path,
+            &revision_of(&bytes),
+            async |_: &TableRef| Policy::None,
+        ));
+        let after = std::fs::read(&path).unwrap();
+        let lock_kept = PathBuf::from(&lock).exists();
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.unwrap_err().to_string().contains(".lock exists"));
+        assert_eq!(after, bytes);
+        assert!(lock_kept);
     }
 
     #[test]
@@ -484,13 +608,16 @@ mod tests {
             "plan --credit-price 2 DB.S.T",
             "approve",
             "approve --days 3 DB.S.T",
+            "approve DB.S.T",
+            "approve --revision DB.S.T",
             "mirror DB.S.T",
         ] {
             assert!(parse(&args(bad)).is_none(), "{bad}");
         }
         assert!(matches!(
-            parse(&args("approve DB.S.A DB.S.B")),
-            Some(Command::Approve { ref tables, .. }) if tables.len() == 2
+            parse(&args("approve --revision 0f DB.S.A DB.S.B")),
+            Some(Command::Approve { ref tables, ref revision, .. })
+                if tables.len() == 2 && revision == "0f"
         ));
     }
 }

@@ -2325,6 +2325,7 @@ dependencies = [
  "humantime",
  "serde",
  "serde_json",
+ "sha2",
  "superheavy-core",
  "superheavy-snowflake",
  "tokio",
