@@ -9,8 +9,9 @@ use std::time::Duration;
 use arrow_array::{Array, LargeStringArray, StringArray};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use superheavy_core::{
-    CopyOutcome, IcebergLocation, Ident, MirrorTable, ObjectPath, ObjectStore, Observed,
-    PollRecord, SnapshotId, SourceAdapter, SourceId, StagedCopy, TableRef, TableState, Watermark,
+    Catalog, CopyOutcome, FileCatalog, IcebergLocation, Ident, MirrorTable, ObjectPath,
+    ObjectStore, Observed, Poll, PollRecord, Sighting, SnapshotId, SourceAdapter, SourceId,
+    StagedCopy, TableRef, TableState, Watermark,
 };
 use superheavy_snowflake::{Client, Connection, KeyPair, SnowflakeSource, Stage, StageKind};
 use superheavy_store::MemoryStore;
@@ -137,6 +138,41 @@ impl Live {
         }
         texts
     }
+}
+
+fn sighting(poll: &Poll) -> Sighting {
+    Sighting {
+        at: poll.observed_at,
+        version: match &poll.observed {
+            Observed::Present { version, .. } => Some(version.clone()),
+            Observed::Missing => None,
+        },
+        confirms: poll.confirms,
+    }
+}
+
+/// The record of a poll that read only `poll`'s table.
+fn record(poll: &Poll, previous: Option<&PollRecord>) -> PollRecord {
+    PollRecord::new(
+        poll.table.source.clone(),
+        poll.requested_at,
+        None,
+        BTreeMap::from([(poll.table.clone(), sighting(poll))]),
+        previous,
+    )
+}
+
+/// The watermark a reader of the catalog sees for `state` under `latest`.
+async fn watermark(state: &TableState, latest: &PollRecord) -> Watermark {
+    let catalog = FileCatalog::new(MemoryStore::default());
+    catalog.publish_poll(latest, None).await.unwrap();
+    catalog.commit(state, None).await.unwrap();
+    catalog
+        .reading(&state.table)
+        .await
+        .unwrap()
+        .unwrap()
+        .watermark()
 }
 
 fn refused(error: &dyn std::error::Error) -> bool {
@@ -269,7 +305,14 @@ async fn a_dropped_clone_sibling_restored_in_place_never_confirms_the_copy() {
         }
     };
     let mut state = TableState::new(a.clone(), staged.read_at);
-    state.begin_copy(Some(staged.before.clone()));
+    state.begin_copy(staged.before_at);
+    state
+        .open_copy(Sighting {
+            at: staged.before_at,
+            version: Some(staged.before.clone()),
+            confirms: false,
+        })
+        .unwrap();
     state
         .commit(
             &staged,
@@ -288,21 +331,105 @@ async fn a_dropped_clone_sibling_restored_in_place_never_confirms_the_copy() {
     ] {
         live.run(sql).await;
     }
+    live.source
+        .check_siblings(std::slice::from_ref(&a))
+        .await
+        .unwrap();
     let after = live.source.poll(std::slice::from_ref(&a)).await.unwrap();
-    let Observed::Present { version, .. } = &after[0].observed else {
-        panic!("{after:?}")
-    };
+    assert!(
+        matches!(after[0].observed, Observed::Present { .. }),
+        "{after:?}"
+    );
     state.observe(&after[0], None);
-    let record = PollRecord {
-        source: SourceId("live".into()),
-        requested_at: after[0].requested_at,
-        tables: BTreeMap::from([(a.clone(), Some(version.clone()))]),
-    };
-    match state.watermark(Some(&record)) {
+    match watermark(&state, &record(&after[0], None)).await {
         Watermark::Copied { equal_at, .. } => assert!(
-            !equal_at.contains(&after[0].requested_at),
+            !equal_at.contains(&after[0].observed_at),
             "a mirror of A's data is confirmed while A holds B's"
         ),
         other => panic!("{other:?}"),
+    }
+}
+
+/// After a copy of A, A becomes another object with A's created_on: by a SWAP with its clone
+/// sibling B, or by dropping A and restoring a dropped B in its place. Polls in the cycle of a
+/// sibling check before and after that change either see different versions or confirm
+/// nothing, and the core claims exactly what the polls confirm.
+#[tokio::test]
+async fn clone_sibling_routes_after_the_census() {
+    let tables = [
+        "CREATE TABLE {s}.A (X INT, S VARCHAR) AS SELECT 1, 'a-data'",
+        "CREATE TABLE {s}.B (X INT, S VARCHAR) AS SELECT 2, 'b-data'",
+    ];
+    let Some(_) = connect() else { return };
+    for (route, drop_b, change) in [
+        (
+            "plain swap",
+            false,
+            &["ALTER TABLE {s}.A SWAP WITH {s}.B"][..],
+        ),
+        (
+            "dropped sibling restored in place",
+            true,
+            &[
+                "DROP TABLE {s}.A",
+                "UNDROP TABLE {s}.B",
+                "ALTER TABLE {s}.B RENAME TO {s}.A",
+            ][..],
+        ),
+    ] {
+        let live = clones("ROUTES", &tables).await.unwrap();
+        if drop_b {
+            live.run("DROP TABLE {s}.B").await;
+        }
+        let a = live.table("A");
+        let copy = live
+            .source
+            .full_copy(&a, &ObjectPath(format!("routes/{drop_b}")))
+            .await;
+        assert!(
+            !matches!(&copy, Ok(CopyOutcome::Staged(s)) if s.before == s.after),
+            "{route}: a copy came back known while a clone sibling shares its version"
+        );
+        live.source
+            .check_siblings(std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        let pre = live
+            .source
+            .poll(std::slice::from_ref(&a))
+            .await
+            .unwrap()
+            .remove(0);
+        for sql in change {
+            live.run(sql).await;
+        }
+        live.source
+            .check_siblings(std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        let post = live
+            .source
+            .poll(std::slice::from_ref(&a))
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(
+            !(pre.confirms || post.confirms) || sighting(&pre).version != sighting(&post).version,
+            "{route}: the version survived the change of object"
+        );
+        let first = record(&pre, None);
+        let second = record(&post, Some(&first));
+        assert_eq!(
+            first.confirmed(&a),
+            pre.confirms.then_some(pre.observed_at),
+            "{route}"
+        );
+        assert_eq!(
+            second.confirmed(&a),
+            post.confirms
+                .then_some(post.observed_at)
+                .or(first.confirmed(&a)),
+            "{route}"
+        );
     }
 }

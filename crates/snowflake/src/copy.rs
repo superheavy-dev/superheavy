@@ -81,7 +81,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let files = landed?;
         cleared?;
 
-        let (after_requested_at, observed) = self.observe(std::slice::from_ref(table)).await?;
+        let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
         let Some(Some(after)) = observed.into_iter().next() else {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         };
@@ -106,8 +106,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         Ok(CopyOutcome::Staged(StagedCopy {
             read_at,
             before: before_version,
+            before_at: before.at,
             after: after_version,
-            after_requested_at,
+            after_at: after.at,
             columns,
             rows,
             bytes,

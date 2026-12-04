@@ -8,10 +8,10 @@
 use std::time::Instant;
 
 use superheavy_core::{
-    CopyOutcome, Ident, Ineligible, ObjectPath, Observed, SourceAdapter, SourceId, TableRef,
+    CopyOutcome, Ident, Ineligible, ObjectPath, Observed, Poll, SourceAdapter, SourceId, TableRef,
 };
 use superheavy_snowflake::{
-    CheckedPoll, Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind,
+    Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind,
 };
 use superheavy_store::MemoryStore;
 
@@ -417,13 +417,13 @@ async fn tables_cloned_together_confirm_nothing_until_their_data_moves_apart() {
             .to_vec(),
     };
     let tables = [path("A"), path("B")];
-    let version = |checked: &CheckedPoll| match &checked.poll.observed {
+    let version = |poll: &Poll| match &poll.observed {
         Observed::Present { version, .. } => version.clone(),
         other => panic!("{other:?}"),
     };
     live.source.check_siblings(&tables).await.unwrap();
-    let first = live.source.poll_checked(&tables).await.unwrap();
-    let second = live.source.poll_checked(&tables).await.unwrap();
+    let first = live.source.poll(&tables).await.unwrap();
+    let second = live.source.poll(&tables).await.unwrap();
     for (first, second) in first.iter().zip(&second) {
         assert!(!first.confirms && !second.confirms, "{first:?}");
         assert_ne!(version(first), version(second), "never the same reading");
@@ -442,8 +442,8 @@ async fn tables_cloned_together_confirm_nothing_until_their_data_moves_apart() {
         .await
         .unwrap();
     live.source.check_siblings(&tables).await.unwrap();
-    let first = live.source.poll_checked(&tables).await.unwrap();
-    let second = live.source.poll_checked(&tables).await.unwrap();
+    let first = live.source.poll(&tables).await.unwrap();
+    let second = live.source.poll(&tables).await.unwrap();
     for (first, second) in first.iter().zip(&second) {
         assert!(first.confirms && second.confirms, "{first:?}");
         assert_eq!(version(first), version(second));

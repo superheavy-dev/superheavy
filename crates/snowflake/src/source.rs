@@ -80,23 +80,18 @@ pub struct SnowflakeSource<S> {
     pub(crate) census: Mutex<Option<Census>>,
 }
 
-/// One table as a poll saw it, and whether that reading may confirm the table's mirror.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckedPoll {
-    pub poll: Poll,
-    /// True only when the poll ran within one sibling-check interval after a check that saw
-    /// this table's created_on and change token and found no other table sharing them.
-    pub confirms: bool,
-}
-
 /// A table as one read saw it: its facts, its change token and the version reported for it.
 pub(crate) struct Observation {
     pub facts: TableFacts,
     pub token: String,
+    /// The server instant taken inside the statement that read `token`.
+    pub at: SourceInstant,
     /// The facts' version, unless the latest sibling check saw another table with this
     /// table's created_on and change token: the pair then does not tell their data apart, so
     /// the version folds in a nonce and equals no other reading.
     pub version: SourceVersion,
+    /// Whether the read ran within one sibling-check interval after a check that saw this
+    /// table's created_on and change token and found no other table sharing them.
     pub confirms: bool,
 }
 
@@ -144,36 +139,14 @@ impl<S> SnowflakeSource<S> {
         self.sibling_check_every
     }
 
-    /// Polls `tables` like [`SourceAdapter::poll`], with whether each reading may confirm.
-    pub async fn poll_checked(&self, tables: &[TableRef]) -> Result<Vec<CheckedPoll>, SourceError> {
-        let (requested_at, observed) = self.observe(tables).await?;
-        Ok(tables
-            .iter()
-            .zip(observed)
-            .map(|(table, observation)| CheckedPoll {
-                confirms: observation.as_ref().is_some_and(|o| o.confirms),
-                poll: Poll {
-                    table: table.clone(),
-                    requested_at,
-                    observed: match observation {
-                        Some(o) => Observed::Present {
-                            version: o.version,
-                            rows: o.facts.table.rows,
-                        },
-                        None => Observed::Missing,
-                    },
-                },
-            })
-            .collect())
-    }
-
     /// The store full copies land their files in.
     pub fn store(&self) -> &S {
         &self.store
     }
 
     /// Reads every table in `tables`, in order, with a server instant taken before the first
-    /// read. `None` is a table that SHOW TABLES does not list.
+    /// read. `None` is a table that SHOW TABLES does not list; that instant is the latest one
+    /// known to precede its read.
     pub(crate) async fn observe(
         &self,
         tables: &[TableRef],
@@ -195,14 +168,10 @@ impl<S> SnowflakeSource<S> {
             }
         }
         let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
-        let mut tokens: HashMap<[&Ident; 3], String> = HashMap::new();
+        let mut tokens: HashMap<[&Ident; 3], (SourceInstant, String)> = HashMap::new();
         for batch in present.chunks(TOKENS_PER_SELECT) {
-            tokens.extend(
-                batch
-                    .iter()
-                    .copied()
-                    .zip(self.read_tokens(requested_at, batch).await?),
-            );
+            let (at, read) = self.read_tokens(requested_at, batch).await?;
+            tokens.extend(batch.iter().copied().zip(read.into_iter().map(|t| (at, t))));
         }
         let observed = {
             let census = self.census.lock().expect("census lock");
@@ -211,7 +180,7 @@ impl<S> SnowflakeSource<S> {
                 .map(|table| {
                     let path = self.path(table).expect("checked above");
                     facts.get(&path).map(|facts| {
-                        let token = tokens[&path].clone();
+                        let (at, token) = tokens[&path].clone();
                         let standing = census.as_ref().map_or(Standing::Unchecked, |census| {
                             siblings::standing(
                                 census,
@@ -229,10 +198,12 @@ impl<S> SnowflakeSource<S> {
                         let confirms = standing == Standing::Clean
                             && census.as_ref().is_some_and(|census| {
                                 siblings::in_cycle(census, self.sibling_check_every, requested_at)
+                                    && siblings::in_cycle(census, self.sibling_check_every, at)
                             });
                         Observation {
                             facts: facts.clone(),
                             token,
+                            at,
                             version,
                             confirms,
                         }
@@ -306,7 +277,7 @@ impl<S> SnowflakeSource<S> {
         let refs: Vec<[&Ident; 3]> = wanted.iter().map(|p| p.each_ref()).collect();
         let mut tokens = HashMap::new();
         for batch in refs.chunks(TOKENS_PER_SELECT) {
-            let read = self.read_tokens(at, batch).await?;
+            let (_, read) = self.read_tokens(at, batch).await?;
             tokens.extend(batch.iter().map(|p| p.map(Clone::clone)).zip(read));
         }
         self.require_case_sensitive_identifiers().await?;
@@ -518,11 +489,13 @@ impl<S> SnowflakeSource<S> {
         Ok(result)
     }
 
+    /// Reads the change tokens of `tables` in one statement, with the server instant that
+    /// statement took.
     pub(crate) async fn read_tokens(
         &self,
         requested_at: SourceInstant,
         tables: &[[&Ident; 3]],
-    ) -> Result<Vec<String>, SourceError> {
+    ) -> Result<(SourceInstant, Vec<String>), SourceError> {
         let names: Vec<String> = tables
             .iter()
             .map(|path| path.map(quote).join("."))
@@ -548,16 +521,15 @@ impl<S> SnowflakeSource<S> {
                 )));
             }
         };
-        let read_at = read_at
-            .as_deref()
-            .and_then(|t| t.parse().ok())
-            .map(SourceInstant);
-        if read_at.is_none_or(|read_at| read_at < requested_at) {
-            return Err(SourceError::Unexpected(format!(
-                "change tokens read at {read_at:?}, before the instant {requested_at:?} read ahead of them"
-            )));
-        }
-        tokens
+        let read_at = match read_at.as_deref().and_then(|t| t.parse().ok()) {
+            Some(read_at) if SourceInstant(read_at) >= requested_at => SourceInstant(read_at),
+            read_at => {
+                return Err(SourceError::Unexpected(format!(
+                    "change tokens read at {read_at:?}, before the instant {requested_at:?} read ahead of them"
+                )));
+            }
+        };
+        let tokens = tokens
             .iter()
             .zip(&names)
             .map(|(token, name)| match token {
@@ -566,19 +538,41 @@ impl<S> SnowflakeSource<S> {
                     "change token of {name} is {other:?}"
                 ))),
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((read_at, tokens))
     }
 }
 
 impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     type Error = SourceError;
 
+    /// Each present table's `observed_at` is the instant the statement that read its change
+    /// token took. A poll confirms a table only within one sibling-check interval after a check
+    /// that saw the table's created_on and token unshared (see [`SnowflakeSource`]).
     async fn poll(&self, tables: &[TableRef]) -> Result<Vec<Poll>, SourceError> {
-        Ok(self
-            .poll_checked(tables)
-            .await?
-            .into_iter()
-            .map(|checked| checked.poll)
+        let (requested_at, observed) = self.observe(tables).await?;
+        Ok(tables
+            .iter()
+            .zip(observed)
+            .map(|(table, observation)| match observation {
+                Some(o) => Poll {
+                    table: table.clone(),
+                    requested_at,
+                    observed_at: o.at,
+                    confirms: o.confirms,
+                    observed: Observed::Present {
+                        version: o.version,
+                        rows: o.facts.table.rows,
+                    },
+                },
+                None => Poll {
+                    table: table.clone(),
+                    requested_at,
+                    observed_at: requested_at,
+                    confirms: false,
+                    observed: Observed::Missing,
+                },
+            })
             .collect())
     }
 
@@ -670,7 +664,7 @@ mod tests {
         schema_tables: Result<Rows, String>,
         account_tables: Rows,
         ignore_case: Vec<&'static str>,
-        tokens_read_early: bool,
+        token_clock: fn(i64) -> i64,
         token: fn(&str) -> &'static str,
         recreated_after_first_read: bool,
     }
@@ -693,7 +687,7 @@ mod tests {
                     "../tests/recorded/show_tables_kinds.json"
                 ))),
                 ignore_case: Vec::new(),
-                tokens_read_early: false,
+                token_clock: |now| now,
                 token: |_| "7",
                 recreated_after_first_read: false,
             }
@@ -757,10 +751,8 @@ mod tests {
                 }
                 columns
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
-                let read_at = match account.tokens_read_early {
-                    true => 999,
-                    false => clock.load(std::sync::atomic::Ordering::SeqCst),
-                };
+                let read_at =
+                    (account.token_clock)(clock.load(std::sync::atomic::Ordering::SeqCst));
                 let mut row = vec![read_at.to_string()];
                 row.extend(
                     calls
@@ -825,6 +817,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_read_carries_the_instant_of_the_statement_that_read_it() {
+        let (source, _) = source(Account {
+            token_clock: |now| now + 5_000,
+            ..one_table_account("A", false)
+        })
+        .await;
+        let t = table("M2_ADAPTER", "A");
+        let polls = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        assert_eq!(polls[0].requested_at, SourceInstant(1_000));
+        assert_eq!(polls[0].observed_at, SourceInstant(6_001));
+        let Ok(CopyOutcome::Staged(staged)) =
+            source.full_copy(&t, &ObjectPath("staging".into())).await
+        else {
+            panic!("A is eligible")
+        };
+        assert!(staged.before_at.0 > 5_000 && staged.before_at < staged.after_at);
+    }
+
+    #[tokio::test]
+    async fn a_poll_outside_a_clean_check_adds_no_confirmation() {
+        let (source, _) = source(Account::default()).await;
+        let t = table("M2_ADAPTER", "P_KINDS");
+        let confirmed = |poll: &Poll| {
+            let sighting = superheavy_core::Sighting {
+                at: poll.observed_at,
+                version: Some(version(poll)),
+                confirms: poll.confirms,
+            };
+            superheavy_core::PollRecord::new(
+                SourceId("s".into()),
+                poll.requested_at,
+                None,
+                std::collections::BTreeMap::from([(t.clone(), sighting)]),
+                None,
+            )
+            .confirmed(&t)
+        };
+        let unchecked = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        assert!(!unchecked[0].confirms);
+        assert_eq!(confirmed(&unchecked[0]), None);
+        source
+            .check_siblings(std::slice::from_ref(&t))
+            .await
+            .unwrap();
+        let checked = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        assert!(checked[0].confirms);
+        assert_eq!(confirmed(&checked[0]), Some(checked[0].observed_at));
+    }
+
+    #[tokio::test]
     async fn a_missing_schema_is_reported_at_the_server_instant() {
         let (source, _) = source(Account {
             schema_tables: Err("002043".into()),
@@ -839,7 +881,7 @@ mod tests {
     #[tokio::test]
     async fn a_poll_fails_when_its_tokens_were_read_before_its_instant() {
         let (source, _) = source(Account {
-            tokens_read_early: true,
+            token_clock: |_| 999,
             ..Account::default()
         })
         .await;
@@ -891,8 +933,8 @@ mod tests {
         }
     }
 
-    fn version(poll: &CheckedPoll) -> SourceVersion {
-        match &poll.poll.observed {
+    fn version(poll: &Poll) -> SourceVersion {
+        match &poll.observed {
             Observed::Present { version, .. } => version.clone(),
             other => panic!("{other:?}"),
         }
@@ -903,11 +945,11 @@ mod tests {
         let (source, requests) = source(Account::default()).await;
         let kinds = [table("M2_ADAPTER", "P_KINDS")];
         assert!(
-            !source.poll_checked(&kinds).await.unwrap()[0].confirms,
+            !source.poll(&kinds).await.unwrap()[0].confirms,
             "no check yet"
         );
         source.check_siblings(&kinds).await.unwrap();
-        let checked = source.poll_checked(&kinds).await.unwrap();
+        let checked = source.poll(&kinds).await.unwrap();
         assert!(checked[0].confirms);
         let requests = requests.lock().unwrap();
         let polls_listed = requests
@@ -929,14 +971,14 @@ mod tests {
         })
         .await;
         let source = source
-            .check_siblings_every(Duration::from_nanos(1), Duration::from_secs(1))
+            .check_siblings_every(Duration::from_nanos(2), Duration::from_secs(1))
             .unwrap();
         let kinds = [table("M2_ADAPTER", "P_KINDS")];
         source.check_siblings(&kinds).await.unwrap();
-        let within = source.poll_checked(&kinds).await.unwrap();
+        let within = source.poll(&kinds).await.unwrap();
         assert!(within[0].confirms);
         WRITTEN.store(true, std::sync::atomic::Ordering::SeqCst);
-        let after = source.poll_checked(&kinds).await.unwrap();
+        let after = source.poll(&kinds).await.unwrap();
         assert!(!after[0].confirms);
         assert_ne!(version(&within[0]), version(&after[0]));
     }
@@ -946,8 +988,8 @@ mod tests {
         let (source, requests) = source(siblings_account(|_| "7")).await;
         let a = [table("M2_ADAPTER_SIBLINGS", "A")];
         source.check_siblings(&a).await.unwrap();
-        let first = source.poll_checked(&a).await.unwrap();
-        let second = source.poll_checked(&a).await.unwrap();
+        let first = source.poll(&a).await.unwrap();
+        let second = source.poll(&a).await.unwrap();
         assert!(!first[0].confirms && !second[0].confirms);
         assert_ne!(version(&first[0]), version(&second[0]));
         assert!(
@@ -968,7 +1010,7 @@ mod tests {
         .await;
         let a = [table("M2_ADAPTER_SIBLINGS", "A")];
         source.check_siblings(&a).await.unwrap();
-        assert!(!source.poll_checked(&a).await.unwrap()[0].confirms);
+        assert!(!source.poll(&a).await.unwrap()[0].confirms);
         assert!(
             !requests
                 .lock()

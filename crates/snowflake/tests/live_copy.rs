@@ -552,7 +552,7 @@ async fn copies_a_table_without_time_travel_when_it_does_not_change() {
         .staged("COPY_NO_RETENTION", "staging/COPY_NO_RETENTION")
         .await;
     assert_eq!(staged.before, staged.after);
-    assert!(staged.read_at < staged.after_requested_at);
+    assert!(staged.before_at < staged.read_at && staged.read_at < staged.after_at);
     let table = Table {
         name: "COPY_NO_RETENTION".into(),
         columns: vec![
