@@ -42,6 +42,7 @@ impl Default for Timing {
 
 /// What the daemon keeps under its data root.
 struct Dirs {
+    lock: PathBuf,
     store: PathBuf,
     local: PathBuf,
     work: PathBuf,
@@ -55,6 +56,7 @@ impl Dirs {
             local: root.join("local"),
             work: root.join("work"),
             log: root.join("events.jsonl"),
+            lock: root.join("lock"),
         }
     }
 }
@@ -101,7 +103,7 @@ pub(crate) async fn run(
     std::fs::create_dir_all(&dirs.local)?;
     std::fs::create_dir_all(&dirs.work)?;
     let open = || DirectoryStore::open(&dirs.store);
-    let (log, truncated) = Log::open(&dirs.log)?;
+    let (log, truncated) = Log::open(&dirs.lock, &dirs.log)?;
     let reported = Mutex::new(reported_copies(&dirs.log)?);
     let log = Arc::new(log);
     if let Some(bytes) = truncated {
@@ -412,28 +414,45 @@ fn names(table: &TableRef) -> Vec<String> {
 /// Appends one JSON object per line, stamped with the host time it was written, each line with
 /// one write to the append-mode file. The first write that fails is kept and wakes `broken`.
 struct Log {
+    _lock: File,
     file: Mutex<File>,
     failed: Mutex<Option<String>>,
     broken: Notify,
 }
 
 impl Log {
-    /// Opens the log at PATH for appending. A regular file whose last line is incomplete, left
-    /// by a write cut short, is first cut back to its last complete line; the number of bytes
-    /// cut is returned.
-    fn open(path: &Path) -> std::io::Result<(Self, Option<u64>)> {
+    /// Opens the log at PATH for appending, holding the lock file LOCK for as long as the log
+    /// is open, and fails if another holds it. A regular file whose last line is incomplete,
+    /// left by a write cut short, is first cut back to its last complete line; the number of
+    /// bytes cut is returned.
+    fn open(lock: &Path, path: &Path) -> std::io::Result<(Self, Option<u64>)> {
+        let lock_file = File::create(lock)?;
+        if let Err(e) = lock_file.try_lock() {
+            return Err(match e {
+                std::fs::TryLockError::WouldBlock => std::io::Error::other(format!(
+                    "another superheavy-sync run holds {}; run one daemon per root",
+                    lock.display()
+                )),
+                std::fs::TryLockError::Error(e) => e,
+            });
+        }
         let truncated = match std::fs::metadata(path) {
             Ok(metadata) if metadata.is_file() => {
                 let mut file = OpenOptions::new().read(true).write(true).open(path)?;
                 let complete = complete_lines(&mut file, metadata.len())?;
-                file.set_len(complete)?;
-                (complete < metadata.len()).then(|| metadata.len() - complete)
+                (complete < metadata.len())
+                    .then(|| -> std::io::Result<u64> {
+                        file.set_len(complete)?;
+                        Ok(metadata.len() - complete)
+                    })
+                    .transpose()?
             }
             _ => None,
         };
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok((
             Self {
+                _lock: lock_file,
                 file: Mutex::new(file),
                 failed: Mutex::default(),
                 broken: Notify::new(),
@@ -1701,6 +1720,49 @@ mod tests {
         let cut_at = all.iter().position(|e| e == cut[0]).unwrap();
         assert_eq!(all[cut_at + 1]["event"], "started");
         assert_eq!(kind(&all, "started").len(), 2);
+    }
+
+    #[test]
+    fn a_second_daemon_on_the_root_fails_at_start_and_cuts_no_line_another_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lock, path) = (dir.path().join("lock"), dir.path().join("events.jsonl"));
+        let (_log, cut) = Log::open(&lock, &path).unwrap();
+        assert_eq!(cut, None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    file.write_all(format!("{{\"event\":\"poll\",\"n\":{n}}}\n").as_bytes())
+                        .unwrap();
+                    n += 1;
+                    if n.is_multiple_of(64) {
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
+                }
+                n
+            })
+        };
+        for _ in 0..2_000 {
+            let Err(e) = Log::open(&lock, &path) else {
+                panic!("a second log opened on a locked root");
+            };
+            assert!(e.to_string().contains("one daemon per root"), "{e}");
+        }
+        stop.store(true, Ordering::SeqCst);
+        let written = writer.join().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let present: BTreeSet<u64> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Json>(l).unwrap()["n"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(present, (0..written).collect());
     }
 
     #[tokio::test]
