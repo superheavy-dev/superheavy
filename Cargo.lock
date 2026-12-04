@@ -3588,6 +3588,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "superheavy-engine"
+version = "0.0.0"
+dependencies = [
+ "apache-avro",
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
+ "duckdb",
+ "futures-util",
+ "parquet",
+ "serde_json",
+ "sha2",
+ "superheavy-core",
+ "superheavy-mirror",
+ "superheavy-store",
+ "superheavy-testdata",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "superheavy-estimate"
 version = "0.0.0"
 dependencies = [

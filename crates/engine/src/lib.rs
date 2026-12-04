@@ -1,0 +1,225 @@
+mod cache;
+mod snapshot;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use arrow_array::RecordBatch;
+use futures_util::future::try_join_all;
+use futures_util::stream::{self, Iter};
+use superheavy_core::{
+    Catalog, CatalogError, Engine, IcebergLocation, MirrorTable, ObjectPath, ObjectStore,
+    SnapshotId, StoreError, TableRef,
+};
+
+use cache::FileCache;
+use snapshot::Resolved;
+
+const RESOLVED_CAPACITY: usize = 4096;
+
+/// What a worker may use of its machine.
+#[derive(Clone, Debug)]
+pub struct Resources {
+    /// A local directory, on NVMe where the machine has it, for cached data files and DuckDB's
+    /// spill files. The worker owns everything below it.
+    pub local_dir: PathBuf,
+    /// The most bytes of cached data files kept once no running query reads them.
+    pub cache_bytes: u64,
+    pub memory_limit_bytes: u64,
+    pub threads: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0:?} has no committed copy")]
+    NotMirrored(TableRef),
+    #[error("{table:?} is mirrored at {committed:?}, not at the pinned {pinned:?}")]
+    Relocated {
+        table: TableRef,
+        committed: IcebergLocation,
+        pinned: IcebergLocation,
+    },
+    #[error("snapshot {snapshot:?} of {table:?} is not in the table's metadata")]
+    SnapshotNotFound {
+        table: TableRef,
+        snapshot: SnapshotId,
+    },
+    /// DuckDB's parser found something other than exactly one SELECT statement.
+    #[error("the query is not exactly one SELECT statement: {0}")]
+    NotOneSelect(String),
+    #[error("{0:?} is pinned more than once")]
+    PinnedTwice(TableRef),
+    #[error("{path:?}: {message}")]
+    Metadata { path: ObjectPath, message: String },
+    #[error("data file {path:?} holds {found} bytes, but its manifest says {expected}")]
+    FileSize {
+        path: ObjectPath,
+        expected: u64,
+        found: u64,
+    },
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    DuckDb(#[from] duckdb::Error),
+    #[error(transparent)]
+    Avro(#[from] Box<apache_avro::Error>),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// The name a query uses to read `table`: an unquoted DuckDB identifier, the same for every
+/// snapshot of the table and different for every other table.
+pub fn relation(table: &TableRef) -> String {
+    format!("mirror_{}", table.key())
+}
+
+/// A query worker: an embedded DuckDB database that reads the mirror's Parquet files through a
+/// cache on local disk.
+pub struct DuckDbEngine<C, S> {
+    catalog: C,
+    store: S,
+    db: Mutex<duckdb::Connection>,
+    cache: Arc<FileCache>,
+    resolved: Mutex<HashMap<MirrorTable, Arc<Resolved>>>,
+}
+
+impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
+    /// Opens a worker that finds each table's files through `catalog` and reads them from
+    /// `store`. Complete files cached below `resources.local_dir` by an earlier worker are
+    /// reused; anything else there is removed.
+    pub fn open(catalog: C, store: S, resources: &Resources) -> Result<Self, Error> {
+        let cache = FileCache::open(resources.local_dir.join("files"), resources.cache_bytes)?;
+        let spill = resources.local_dir.join("spill");
+        std::fs::create_dir_all(&spill)?;
+        let db = duckdb::Connection::open_in_memory()?;
+        db.execute_batch(&format!(
+            "SET threads = {}; SET memory_limit = '{}KiB'; SET temp_directory = {}; \
+             SET default_null_order = 'NULLS_LAST_ON_ASC_FIRST_ON_DESC'; \
+             SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+            resources.threads.max(1),
+            (resources.memory_limit_bytes / 1024).max(1),
+            literal(&spill.to_string_lossy()),
+        ))?;
+        Ok(Self {
+            catalog,
+            store,
+            db: Mutex::new(db),
+            cache,
+            resolved: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A session whose queries see `time_zone`, an IANA zone name such as
+    /// `America/Los_Angeles`, as DuckDB's `TimeZone`.
+    pub fn session(&self, time_zone: &str) -> Session<'_, C, S> {
+        Session {
+            engine: self,
+            time_zone: time_zone.to_owned(),
+        }
+    }
+
+    async fn resolve(&self, pin: &MirrorTable) -> Result<Arc<Resolved>, Error> {
+        if let Some(resolved) = self.resolved.lock().expect("not poisoned").get(pin) {
+            return Ok(resolved.clone());
+        }
+        let copy = self
+            .catalog
+            .load(&pin.table)
+            .await?
+            .and_then(|(state, _)| state.copy)
+            .ok_or_else(|| Error::NotMirrored(pin.table.clone()))?;
+        if copy.mirror.iceberg != pin.iceberg {
+            return Err(Error::Relocated {
+                table: pin.table.clone(),
+                committed: copy.mirror.iceberg,
+                pinned: pin.iceberg.clone(),
+            });
+        }
+        let resolved = Arc::new(snapshot::resolve(&self.store, &copy.metadata, pin).await?);
+        let mut memo = self.resolved.lock().expect("not poisoned");
+        if memo.len() >= RESOLVED_CAPACITY {
+            memo.clear();
+        }
+        memo.insert(pin.clone(), resolved.clone());
+        Ok(resolved)
+    }
+}
+
+pub struct Session<'a, C, S> {
+    engine: &'a DuckDbEngine<C, S>,
+    time_zone: String,
+}
+
+impl<C: Catalog + Sync, S: ObjectStore + Sync> Engine for Session<'_, C, S> {
+    type Error = Error;
+    type Batches = Iter<std::vec::IntoIter<Result<RecordBatch, Error>>>;
+
+    /// Each table in `pins` is read as [`relation`] names it. The query runs on its own DuckDB
+    /// connection, so the views and the time zone it sets are seen by no other query.
+    async fn execute(&self, sql: &str, pins: &[MirrorTable]) -> Result<Self::Batches, Error> {
+        let engine = self.engine;
+        let mut tables = HashSet::new();
+        let mut views = Vec::with_capacity(pins.len());
+        let mut leases = Vec::new();
+        for pin in pins {
+            if !tables.insert(&pin.table) {
+                return Err(Error::PinnedTwice(pin.table.clone()));
+            }
+            let resolved = engine.resolve(pin).await?;
+            let local = try_join_all(
+                resolved
+                    .files
+                    .iter()
+                    .map(|f| engine.cache.fetch(&engine.store, &f.path, f.bytes)),
+            )
+            .await?;
+            views.push(resolved.view(&relation(&pin.table), local.iter().map(cache::Lease::path)));
+            leases.extend(local);
+        }
+        let connection = engine.db.lock().expect("not poisoned").try_clone()?;
+        let setup = format!(
+            "SET SESSION TimeZone = {}; {}",
+            literal(&self.time_zone),
+            views.join(" ")
+        );
+        let sql = sql.to_owned();
+        let batches = tokio::task::spawn_blocking(move || -> Result<Vec<RecordBatch>, Error> {
+            one_select(&connection, &sql)?;
+            connection.execute_batch(&setup)?;
+            let mut statement = connection.prepare(&sql)?;
+            let batches = statement.query_arrow([])?.collect();
+            drop(leases);
+            Ok(batches)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(stream::iter(
+            batches.into_iter().map(Ok).collect::<Vec<_>>(),
+        ))
+    }
+}
+
+fn one_select(connection: &duckdb::Connection, sql: &str) -> Result<(), Error> {
+    let parsed: String =
+        connection.query_row("SELECT json_serialize_sql(?::VARCHAR)", [sql], |row| {
+            row.get(0)
+        })?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&parsed).map_err(|e| Error::NotOneSelect(e.to_string()))?;
+    match parsed["statements"].as_array() {
+        Some(statements) if parsed["error"] == false && statements.len() == 1 => Ok(()),
+        _ => Err(Error::NotOneSelect(
+            parsed["error_message"]
+                .as_str()
+                .unwrap_or("more than one statement")
+                .to_owned(),
+        )),
+    }
+}
+
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}

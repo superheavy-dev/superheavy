@@ -1,0 +1,34 @@
+[package]
+name = "superheavy-engine"
+description = "Runs a query in DuckDB over the mirror's Parquet files at pinned Iceberg snapshots, with a local-disk cache of the files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+apache-avro = "0.23.0"
+arrow-array.workspace = true
+duckdb = { version = "1.20001.0", features = ["bundled", "bundled-icu", "json", "parquet"] }
+futures-util = "0.3"
+serde_json.workspace = true
+sha2.workspace = true
+superheavy-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "rt"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+arrow-schema = "60.2.0"
+bytes = "1"
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"] }
+superheavy-mirror.workspace = true
+superheavy-store.workspace = true
+superheavy-testdata.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
