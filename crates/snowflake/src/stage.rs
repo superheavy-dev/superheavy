@@ -52,8 +52,8 @@ impl Stage {
             .join(".")
     }
 
-    /// Where an unload writes, as the target and options of COPY INTO. An internal stage gets
-    /// a fresh `prefix`; an external stage writes straight under `staging`.
+    /// Where an unload writes, as the target of COPY INTO: the copy's own `prefix`, under
+    /// `staging` on an external stage.
     pub(crate) fn target(&self, prefix: &str, staging: &ObjectPath) -> Result<String, SourceError> {
         Ok(match &self.kind {
             StageKind::Internal => format!("@{}/{prefix}/", self.qualified()),
@@ -72,20 +72,13 @@ impl Stage {
                         staging
                     )));
                 }
-                format!("@{}/{staging}/", self.qualified())
+                format!("@{}/{staging}/{prefix}/", self.qualified())
             }
         })
     }
 
-    /// Options COPY INTO needs for this stage.
-    pub(crate) fn copy_options(&self) -> &'static str {
-        match self.kind {
-            StageKind::Internal => "",
-            StageKind::External { .. } => " OVERWRITE = TRUE",
-        }
-    }
-
-    /// Makes the unloaded files available in `store` under `staging` and returns their paths.
+    /// Makes the unloaded files available in `store` under `staging`, in the copy's own
+    /// `prefix`, and returns their paths.
     pub(crate) async fn land<S: ObjectStore + Sync>(
         &self,
         client: &Client,
@@ -97,17 +90,39 @@ impl Stage {
     ) -> Result<Vec<ObjectPath>, SourceError> {
         let paths: Vec<ObjectPath> = files
             .iter()
-            .map(|f| ObjectPath(format!("{}/{}", staging.0.trim_matches('/'), f.name)))
+            .map(|f| {
+                ObjectPath(format!(
+                    "{}/{prefix}/{}",
+                    staging.0.trim_matches('/'),
+                    f.name
+                ))
+            })
             .collect();
         if files.is_empty() {
             return Ok(paths);
         }
         if let StageKind::External { .. } = self.kind {
-            let listed = store.list(staging).await?;
-            if let Some(missing) = paths.iter().find(|p| !listed.contains(p)) {
+            let mut expected = paths.clone();
+            expected.sort();
+            let listed = store
+                .list(&ObjectPath(format!(
+                    "{}/{prefix}/",
+                    staging.0.trim_matches('/')
+                )))
+                .await?;
+            if listed != expected {
                 return Err(SourceError::Unexpected(format!(
-                    "{missing:?} is not in the store after the unload"
+                    "the store holds {listed:?} after an unload that reported {expected:?}"
                 )));
+            }
+            for (file, path) in files.iter().zip(&paths) {
+                let size = store.get(path).await?.bytes.len() as u64;
+                if size != file.size {
+                    return Err(SourceError::Unexpected(format!(
+                        "{} has {size} bytes, COPY INTO reported {}",
+                        file.name, file.size
+                    )));
+                }
             }
             return Ok(paths);
         }
@@ -259,5 +274,69 @@ mod tests {
             );
         }
         assert!(parse_unloaded(&result(&[["a.parquet", "-1", "1"]])).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_external_unload_lands_only_its_own_files_at_their_reported_sizes() {
+        let stage = Stage {
+            database: Ident("D".into()),
+            schema: Ident("S".into()),
+            name: Ident("X".into()),
+            kind: StageKind::External {
+                url: "s3://bucket/root/".into(),
+                integration: Ident("I".into()),
+            },
+        };
+        let staging = ObjectPath("staging/t".into());
+        assert_eq!(
+            stage.target("p1", &staging).unwrap(),
+            "@\"D\".\"S\".\"X\"/staging/t/p1/"
+        );
+        let (client, _) = crate::fake::fake_account(|sql| panic!("unexpected {sql}")).await;
+        let store = superheavy_store::MemoryStore::default();
+        let put = |path: &'static str, bytes: &'static [u8]| {
+            let store = &store;
+            async move {
+                store
+                    .put(&ObjectPath(path.into()), bytes.to_vec(), PutMode::Overwrite)
+                    .await
+            }
+        };
+        put("staging/t/p0/data_0.parquet", b"other copy")
+            .await
+            .unwrap();
+        put("staging/t/p1/data_0.parquet", b"abc").await.unwrap();
+        let file = |name: &str, size: u64| Unloaded {
+            name: name.into(),
+            size,
+            rows: 1,
+        };
+        let land = |files: Vec<Unloaded>| {
+            let (client, store, stage, staging) = (&client, &store, &stage, &staging);
+            async move {
+                stage
+                    .land(
+                        client,
+                        &reqwest::Client::new(),
+                        store,
+                        "p1",
+                        &files,
+                        staging,
+                    )
+                    .await
+            }
+        };
+        assert_eq!(
+            land(vec![file("data_0.parquet", 3)]).await.unwrap(),
+            [ObjectPath("staging/t/p1/data_0.parquet".into())]
+        );
+        for files in [
+            vec![file("data_0.parquet", 4)],
+            vec![file("data_0.parquet", 3), file("data_1.parquet", 3)],
+        ] {
+            assert!(land(files).await.is_err());
+        }
+        put("staging/t/p1/stray.parquet", b"x").await.unwrap();
+        assert!(land(vec![file("data_0.parquet", 3)]).await.is_err());
     }
 }

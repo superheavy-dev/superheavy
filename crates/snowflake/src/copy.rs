@@ -145,10 +145,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             .collect();
         let copy = format!(
             "COPY INTO {} FROM (SELECT {} FROM {from}) FILE_FORMAT = (TYPE = PARQUET) \
-             HEADER = TRUE MAX_FILE_SIZE = {MAX_FILE_SIZE} DETAILED_OUTPUT = TRUE{}",
+             HEADER = TRUE MAX_FILE_SIZE = {MAX_FILE_SIZE} DETAILED_OUTPUT = TRUE",
             self.stage.target(prefix, staging)?,
-            select.join(", "),
-            self.stage.copy_options()
+            select.join(", ")
         );
         let results = self
             .client
