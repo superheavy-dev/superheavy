@@ -6,6 +6,7 @@ mod copy;
 mod fake;
 mod metadata;
 mod predicates;
+mod row_access;
 mod siblings;
 mod source;
 mod sql_api;
@@ -17,6 +18,7 @@ pub use access_log::{
     warehouse_credits_per_hour,
 };
 pub use predicates::{BaseColumns, predicate_columns};
+pub use row_access::{MappingColumn, Rejection, RoleOnly, classify};
 pub use source::{CreatedOnSibling, SnowflakeSource, SourceError, created_on_siblings};
 pub use sql_api::{Client, Connection, Error, KeyPair, Rows};
 pub use stage::{Stage, StageKind};
