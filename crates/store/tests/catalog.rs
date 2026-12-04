@@ -82,6 +82,7 @@ fn committed(name: &str) -> TableState {
         .unwrap();
     state.observe(
         &Poll {
+            lost_since: None,
             table: table(name),
             requested_at: SourceInstant(31),
             observed_at: SourceInstant(32),

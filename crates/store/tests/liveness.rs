@@ -55,6 +55,7 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
             loop {
                 let (mut s, t) = catalog.load(&table()).await.unwrap().unwrap();
                 let poll = Poll {
+                    lost_since: None,
                     table: table(),
                     requested_at: SourceInstant(now),
                     observed_at: SourceInstant(now),

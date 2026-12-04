@@ -69,6 +69,7 @@ impl SourceAdapter for Gated {
         let polls = tables
             .iter()
             .map(|t| Poll {
+                lost_since: None,
                 table: t.clone(),
                 requested_at: SourceInstant(at),
                 observed_at: SourceInstant(at),

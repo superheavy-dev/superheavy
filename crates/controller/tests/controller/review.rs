@@ -41,6 +41,7 @@ impl SourceAdapter for Script {
                     (10 + tick as i64 * 10, 1, 3)
                 };
                 Poll {
+                    lost_since: None,
                     table: table.clone(),
                     requested_at: SourceInstant(at),
                     observed_at: SourceInstant(at),
@@ -367,6 +368,7 @@ impl SourceAdapter for TimedScript {
         Ok(tables
             .iter()
             .map(|table| Poll {
+                lost_since: None,
                 table: table.clone(),
                 requested_at: SourceInstant(self.tick),
                 observed_at: SourceInstant(self.tick),

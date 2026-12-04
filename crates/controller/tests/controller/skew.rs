@@ -47,6 +47,7 @@ impl SourceAdapter for SkewedSource {
         Ok(tables
             .iter()
             .map(|t| Poll {
+                lost_since: None,
                 table: t.clone(),
                 requested_at: SourceInstant(at),
                 observed_at: SourceInstant(at),

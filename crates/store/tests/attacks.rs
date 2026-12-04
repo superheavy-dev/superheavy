@@ -61,6 +61,7 @@ fn mirror(snapshot: i64) -> MirrorTable {
 
 fn poll(at: i64, version: u8) -> Poll {
     Poll {
+        lost_since: None,
         table: table(),
         requested_at: SourceInstant(at),
         observed_at: SourceInstant(at),

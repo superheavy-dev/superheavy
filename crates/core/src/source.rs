@@ -13,6 +13,10 @@ pub struct Poll {
     /// Whether the read may confirm a copy with the same version (see [`crate::Sighting`]).
     pub confirms: bool,
     pub observed: Observed,
+    /// An instant after which the table may have become other data without its version
+    /// changing, as when another table holding the same version appears. The table counts as
+    /// changed from there, as for a poll sent then that never answered.
+    pub lost_since: Option<SourceInstant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

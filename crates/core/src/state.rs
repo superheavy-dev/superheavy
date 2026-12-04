@@ -243,10 +243,14 @@ impl TableState {
     }
 
     /// Applies one poll of this table, by the instant it read the table rather than the order
-    /// polls arrive in. `latest` is the source's last published poll record, which this poll's
-    /// record will replace.
+    /// polls arrive in, and gives up on the table from the poll's `lost_since` as
+    /// [`TableState::lose`] does. `latest` is the source's last published poll record, which
+    /// this poll's record will replace.
     pub fn observe(&mut self, poll: &Poll, latest: Option<&PollRecord>) -> Observation {
         debug_assert_eq!(poll.table, self.table);
+        let lost = poll
+            .lost_since
+            .is_some_and(|since| self.lose(since, latest) == Observation::Changed);
         let sighting = Sighting {
             at: poll.observed_at,
             version: match &poll.observed {
@@ -255,7 +259,7 @@ impl TableState {
             },
             confirms: poll.confirms,
         };
-        let mut changed = false;
+        let mut changed = lost;
         if let Some(copying) = &mut self.copying {
             if copying.seen.len() < MAX_SEEN {
                 copying.seen.push(sighting.clone());
@@ -500,6 +504,7 @@ mod tests {
 
     fn poll(at: i64, version: Option<u8>) -> Poll {
         Poll {
+            lost_since: None,
             table: table(),
             requested_at: SourceInstant(at - 5),
             observed_at: SourceInstant(at),

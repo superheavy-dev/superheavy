@@ -13,12 +13,17 @@ pub(crate) struct ListedTable {
 pub(crate) struct Census {
     pub at: SourceInstant,
     pub tables: HashMap<[Ident; 3], Checked>,
+    /// Tables a check found with a sibling the check before it did not list, each with that
+    /// earlier check's instant, until a poll reports them.
+    pub lost: HashMap<[Ident; 3], SourceInstant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Checked {
     pub created_on: i64,
     pub shared: Shared,
+    /// Every other table, live or dropped, listed with this created_on.
+    pub siblings: Vec<[Ident; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +76,7 @@ pub(crate) fn census(
             .iter()
             .filter(|t| t.created_on == created_on && !(t.path == *path && !t.dropped))
             .collect();
+        let siblings = others.iter().map(|t| t.path.clone()).collect();
         let shared = if others.is_empty() {
             Shared::No
         } else {
@@ -80,9 +86,44 @@ pub(crate) fn census(
                 .any(|t| t.dropped || tokens.get(&t.path) == Some(&token));
             Shared::Yes { token, collides }
         };
-        tables.insert(path.clone(), Checked { created_on, shared });
+        tables.insert(
+            path.clone(),
+            Checked {
+                created_on,
+                shared,
+                siblings,
+            },
+        );
     }
-    Census { at, tables }
+    Census {
+        at,
+        tables,
+        lost: HashMap::new(),
+    }
+}
+
+/// Carries into `next` the losses `previous` has not reported, and marks lost since
+/// `previous` each table of `next` with a sibling `previous` did not list, or that
+/// `previous` did not check at all. A table can become such a sibling unseen, through UNDROP
+/// SCHEMA or UNDROP DATABASE, and be swapped in before any check lists it. The first check
+/// after a start has no `previous` and needs none, as every table is copied again then.
+pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
+    let Some(previous) = previous else {
+        return;
+    };
+    next.lost = previous.lost;
+    for (path, checked) in &next.tables {
+        let appeared = previous.tables.get(path).is_none_or(|before| {
+            checked
+                .siblings
+                .iter()
+                .any(|s| !before.siblings.contains(s))
+        });
+        if appeared {
+            let since = next.lost.entry(path.clone()).or_insert(previous.at);
+            *since = (*since).min(previous.at);
+        }
+    }
 }
 
 fn live_created_on(listed: &[ListedTable], path: &[Ident; 3]) -> Option<i64> {
@@ -189,10 +230,50 @@ mod tests {
     }
 
     #[test]
+    fn a_check_marks_lost_each_table_with_a_sibling_or_a_check_the_one_before_lacked() {
+        let tokens: HashMap<[Ident; 3], String> = [("A", "7"), ("N", "7")]
+            .into_iter()
+            .map(|(name, token)| (path("S", name), token.to_string()))
+            .collect();
+        let checked = [path("S", "A"), path("S", "K"), path("S", "N")];
+        let before = [
+            listed("S", "A", 1, false),
+            listed("S", "K", 2, false),
+            listed("S", "N", 3, false),
+            listed("S", "M", 3, true),
+        ];
+        let mut first = census(SourceInstant(10), &checked[..2], &before, &tokens);
+        follow(None, &mut first);
+        assert!(
+            first.lost.is_empty(),
+            "the first check has nothing to compare"
+        );
+
+        let mut after = before.to_vec();
+        after.push(listed("OTHER", "B", 1, false));
+        after.retain(|t| t.path != path("S", "M"));
+        let mut second = census(SourceInstant(20), &checked, &after, &tokens);
+        follow(Some(first), &mut second);
+        assert_eq!(
+            second.lost,
+            HashMap::from([
+                (path("S", "A"), SourceInstant(10)),
+                (path("S", "N"), SourceInstant(10)),
+            ]),
+            "A gained a sibling and N was not checked before; K kept its siblings"
+        );
+
+        let mut third = census(SourceInstant(30), &checked, &after, &tokens);
+        follow(Some(second), &mut third);
+        assert_eq!(third.lost.len(), 2, "unreported losses carry over");
+    }
+
+    #[test]
     fn a_cycle_runs_from_the_check_for_one_interval() {
         let census = Census {
             at: SourceInstant(1_000),
             tables: HashMap::new(),
+            lost: HashMap::new(),
         };
         let every = Duration::from_nanos(10);
         assert!(!in_cycle(&census, every, SourceInstant(999)));

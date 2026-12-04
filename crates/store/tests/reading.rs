@@ -90,6 +90,7 @@ fn sighted(
     let v = version(actual(h, read));
     s.observe(
         &Poll {
+            lost_since: None,
             table: s.table.clone(),
             requested_at: SourceInstant(send),
             observed_at: SourceInstant(read),

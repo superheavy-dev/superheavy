@@ -297,6 +297,7 @@ impl World {
 
     fn poll_of(&self, i: usize) -> Poll {
         Poll {
+            lost_since: None,
             table: table(),
             requested_at: SourceInstant(self.polls[i].sent),
             observed_at: SourceInstant(self.polls[i].read_at),
@@ -756,6 +757,7 @@ fn schedules() {
 
 fn poll_at(sent: i64, read: i64, v: u64) -> Poll {
     Poll {
+        lost_since: None,
         table: table(),
         requested_at: SourceInstant(sent),
         observed_at: SourceInstant(read),
