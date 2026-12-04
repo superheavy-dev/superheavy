@@ -1,0 +1,237 @@
+mod common;
+
+use std::sync::Arc;
+
+use arrow_array::{Decimal128Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use common::*;
+use duckdb::{AccessMode, Config, Connection};
+use superheavy_core::{Ident, MirrorColumn, MirrorType};
+use superheavy_mirror::{Layout, Resources, build_local_copy, write_snapshot};
+use superheavy_store::DirectoryStore;
+
+fn layout(sort_by: &[&str], index_on: &[&str]) -> Layout {
+    let idents = |names: &[&str]| names.iter().map(|s| Ident((*s).into())).collect();
+    Layout {
+        sort_by: idents(sort_by),
+        index_on: idents(index_on),
+    }
+}
+
+fn resources() -> Resources {
+    Resources {
+        threads: 2,
+        memory_limit_bytes: 1 << 30,
+    }
+}
+
+fn open(db: &std::path::Path) -> Connection {
+    Connection::open_with_flags(
+        db,
+        Config::default().access_mode(AccessMode::ReadOnly).unwrap(),
+    )
+    .unwrap()
+}
+
+// DuckDB picks an index scan when the scan starts, so only EXPLAIN ANALYZE shows it; plain
+// EXPLAIN prints "Sequential Scan" for the same query.
+fn explain(db: &Connection, sql: &str) -> String {
+    db.prepare(&format!("EXPLAIN ANALYZE {sql}"))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn the_local_copy_holds_the_snapshot_sorted_with_index_scans_for_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let table = eligible(&table("TYPE_MATRIX"));
+    let copy = stage(&store, &table, 3).await;
+    let dest = destination(&root.join("store"), &table.name);
+    let layout = layout(&["D", "ID"], &["ID", "S"]);
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, resources())
+        .await
+        .unwrap();
+    let path = root.join("type_matrix.duckdb");
+    build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
+        .await
+        .unwrap();
+
+    let db = open(&path);
+    let batches: Vec<RecordBatch> = db
+        .prepare("SELECT * FROM \"TYPE_MATRIX\" ORDER BY rowid")
+        .unwrap()
+        .query_arrow([])
+        .unwrap()
+        .collect();
+    let rows = canonical_rows(&table, &batches);
+    assert_eq!(by_id(rows.clone()), by_id(expected_rows(&table)));
+    let sorted: Vec<(Option<i64>, i128)> = db
+        .prepare(
+            "SELECT D - DATE '1970-01-01', CAST(ID AS HUGEINT) FROM \"TYPE_MATRIX\" ORDER BY rowid",
+        )
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i128>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap();
+    assert!(
+        sorted.windows(2).all(|w| w[0] <= w[1]),
+        "rows keep the data files' order"
+    );
+
+    let indexes: Vec<String> = db
+        .prepare("SELECT expressions FROM duckdb_indexes() ORDER BY index_name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(indexes.len(), 2, "{indexes:?}");
+
+    for (sql, expected) in [
+        ("SELECT * FROM \"TYPE_MATRIX\" WHERE ID = 42", 1),
+        (
+            "SELECT * FROM \"TYPE_MATRIX\" WHERE S = 'Straße'",
+            rows.iter()
+                .filter(|r| r[6].as_deref() == Some("Straße"))
+                .count(),
+        ),
+    ] {
+        let plan = explain(&db, sql);
+        assert!(plan.contains("Type: Index Scan"), "{sql}\n{plan}");
+        let n: usize = db
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(n, expected, "{sql}");
+    }
+    let row: Vec<RecordBatch> = db
+        .prepare("SELECT * FROM \"TYPE_MATRIX\" WHERE ID = 42")
+        .unwrap()
+        .query_arrow([])
+        .unwrap()
+        .collect();
+    assert_eq!(
+        canonical_rows(&table, &row),
+        vec![expected_rows(&table)[42].clone()]
+    );
+}
+
+#[tokio::test]
+async fn a_large_local_copy_uses_its_index_for_point_lookups_and_replaces_the_old_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let rows: i128 = 600_000;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("K", DataType::Decimal128(18, 0), true),
+            Field::new("S", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(
+                (0..rows)
+                    .map(|i| Some(i * 7 % rows))
+                    .collect::<Decimal128Array>()
+                    .with_precision_and_scale(18, 0)
+                    .unwrap(),
+            ),
+            Arc::new(
+                (0..rows)
+                    .map(|i| Some(format!("value {i}")))
+                    .collect::<StringArray>(),
+            ),
+        ],
+    )
+    .unwrap();
+    let copy = copy_of(
+        &store,
+        vec![
+            MirrorColumn {
+                name: Ident("K".into()),
+                mirror_type: MirrorType::Decimal {
+                    precision: 18,
+                    scale: 0,
+                },
+                source: None,
+            },
+            MirrorColumn {
+                name: Ident("S".into()),
+                mirror_type: MirrorType::String,
+                source: None,
+            },
+        ],
+        u64::try_from(rows).unwrap(),
+        vec![put_staged(&store, &batch).await],
+    )
+    .await;
+    let dest = destination(&root.join("store"), "BIG");
+    let layout = layout(&["K"], &["S"]);
+    let path = root.join("big.duckdb");
+    std::fs::write(&path, b"an older copy").unwrap();
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, resources())
+        .await
+        .unwrap();
+    build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
+        .await
+        .unwrap();
+    let db = open(&path);
+    let sql = "SELECT K FROM \"BIG\" WHERE S = 'value 12345'";
+    let plan = explain(&db, sql);
+    assert!(plan.contains("Type: Index Scan"), "{plan}");
+    let k: i64 = db
+        .query_row(
+            &sql.replace("SELECT K", "SELECT CAST(K AS BIGINT)"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(i128::from(k), 12_345 * 7 % rows);
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM \"BIG\"", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(i128::from(n), rows);
+    assert!(!root.join("big.duckdb.building").exists());
+}
+
+#[tokio::test]
+async fn an_empty_snapshot_builds_an_empty_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let mut table = eligible(&table("TYPE_MATRIX"));
+    table.rows.clear();
+    let copy = stage(&store, &table, 1).await;
+    let dest = destination(&root.join("store"), &table.name);
+    let layout = layout(&["ID"], &["ID"]);
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, resources())
+        .await
+        .unwrap();
+    let path = root.join("empty.duckdb");
+    build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
+        .await
+        .unwrap();
+    let db = open(&path);
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM \"TYPE_MATRIX\"", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    let columns: i64 = db
+        .query_row(
+            "SELECT count(*) FROM duckdb_columns() WHERE table_name = 'TYPE_MATRIX'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(usize::try_from(columns).unwrap(), snapshot.columns.len());
+}

@@ -5,15 +5,18 @@
 //! returns what the caller needs to commit it.
 
 mod iceberg;
+mod local;
 mod rewrite;
 mod stats;
 
 use std::path::Path;
 
+pub use local::build_local_copy;
+
 use sha2::{Digest, Sha256};
 use superheavy_core::{
-    IcebergLocation, Ident, MirrorTable, ObjectPath, ObjectStore, PutMode, SnapshotId, StagedCopy,
-    StoreError, TableRef,
+    IcebergLocation, Ident, MirrorColumn, MirrorTable, ObjectPath, ObjectStore, PutMode,
+    SnapshotId, StagedCopy, StoreError, TableRef,
 };
 
 /// How a table's data is laid out for the reads it serves.
@@ -58,6 +61,7 @@ pub struct Snapshot {
     pub mirror: MirrorTable,
     /// The snapshot's Iceberg metadata file, the one a catalog points at.
     pub metadata: ObjectPath,
+    pub columns: Vec<MirrorColumn>,
     pub files: Vec<DataFile>,
 }
 
@@ -150,6 +154,7 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
             snapshot: SnapshotId(snapshot_id),
         },
         metadata: written.metadata.0,
+        columns: copy.columns.clone(),
         files,
     })
 }

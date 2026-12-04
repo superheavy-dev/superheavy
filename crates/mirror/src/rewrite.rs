@@ -31,7 +31,7 @@ impl Job {
         if self.staged.is_empty() {
             return Ok(Vec::new());
         }
-        let db = connect(&self.resources, &self.spill)?;
+        let db = connect(&self.resources, &self.spill, None)?;
         let source = format!(
             "read_parquet([{}], union_by_name = true)",
             self.staged
@@ -112,7 +112,11 @@ impl Job {
     }
 }
 
-pub(crate) fn connect(resources: &Resources, spill: &std::path::Path) -> Result<Connection, Error> {
+pub(crate) fn connect(
+    resources: &Resources,
+    spill: &std::path::Path,
+    database: Option<&std::path::Path>,
+) -> Result<Connection, Error> {
     let config = Config::default()
         .threads(i64::try_from(resources.threads.max(1)).unwrap_or(i64::MAX))?
         .max_memory(&format!("{}B", resources.memory_limit_bytes))?
@@ -120,7 +124,10 @@ pub(crate) fn connect(resources: &Resources, spill: &std::path::Path) -> Result<
         .with("autoinstall_known_extensions", "false")?
         .with("preserve_insertion_order", "true")?
         .with("temp_directory", spill.to_string_lossy())?;
-    Ok(Connection::open_in_memory_with_flags(config)?)
+    Ok(match database {
+        Some(path) => Connection::open_with_flags(path, config)?,
+        None => Connection::open_in_memory_with_flags(config)?,
+    })
 }
 
 fn cast(column: &MirrorColumn, staged: &str) -> String {
