@@ -10,8 +10,9 @@ use superheavy_core::selection::{
 };
 use superheavy_core::{Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, list_tables, live_policies, missing_policy_privileges,
-    parse_table_name, read_policies, read_usage, table_name, warehouse_credits_per_hour,
+    Client, Connection, KeyPair, connected_account, list_tables, live_policies,
+    missing_policy_privileges, parse_table_name, read_policies, read_usage, table_name,
+    warehouse_credits_per_hour,
 };
 
 #[cfg(test)]
@@ -179,10 +180,15 @@ async fn policy_blind_spot(client: &Client) -> Option<String> {
     }
 }
 
-async fn policy_now(client: &Client, blind_spot: Option<&str>, table: &TableRef) -> Policy {
+async fn policy_now(
+    client: &Client,
+    account: &SourceId,
+    blind_spot: Option<&str>,
+    table: &TableRef,
+) -> Policy {
     let read = match blind_spot {
         Some(_) => Ok(Vec::new()),
-        None => live_policies(client, table).await,
+        None => live_policies(client, account, table).await,
     };
     policy_seen(blind_spot, read)
 }
@@ -211,7 +217,7 @@ async fn plan_tables(
     let _lock = Lock::take(path)?;
     let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
     let client = connect()?;
-    let source = SourceId(env("SNOWFLAKE_ACCOUNT")?);
+    let source = connected_account(&client).await?;
 
     let previous = if path.exists() {
         Some(read_plan(path)?)
@@ -276,7 +282,7 @@ async fn plan_tables(
         &lists,
         &model,
         f64::from(days),
-        async |table| policy_now(&client, blind_spot.as_deref(), table).await,
+        async |table| policy_now(&client, &source, blind_spot.as_deref(), table).await,
     )
     .await;
     let mut plan = plan::build(
@@ -343,19 +349,22 @@ async fn approve_tables(
     revision: &str,
 ) -> Result<(), Box<dyn Error>> {
     let client = connect()?;
+    let account = connected_account(&client).await?;
     let blind_spot = policy_blind_spot(&client).await;
-    approve(tables, path, revision, async |table| {
-        policy_now(&client, blind_spot.as_deref(), table).await
+    approve(tables, path, revision, &account, async |table| {
+        policy_now(&client, &account, blind_spot.as_deref(), table).await
     })
     .await
 }
 
 /// Records the approval of TABLES in the plan at PATH, refusing all of them if the file is no
-/// longer at REVISION or LIVE finds a policy on any.
+/// longer at REVISION, the plan is for another account than ACCOUNT, or LIVE finds a policy on
+/// any.
 async fn approve(
     tables: &[String],
     path: &Path,
     revision: &str,
+    account: &SourceId,
     mut live: impl AsyncFnMut(&TableRef) -> Policy,
 ) -> Result<(), Box<dyn Error>> {
     let _lock = Lock::take(path)?;
@@ -370,6 +379,15 @@ async fn approve(
     let mut plan: Plan =
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let at = now();
+    if plan.source != account.0 {
+        return Err(format!(
+            "{} plans account {}, but the connection is to account {}",
+            path.display(),
+            plan.source,
+            account.0
+        )
+        .into());
+    }
     let source = SourceId(plan.source.clone());
     let tables = tables
         .iter()
@@ -570,6 +588,7 @@ mod tests {
             &["DB.S.B".into(), "DB.S.A".into()],
             &path,
             &revision_of(&before),
+            &SourceId("acct".into()),
             async |table: &TableRef| protected_a(table),
         ));
         let after = std::fs::read(&path).unwrap();
@@ -587,6 +606,7 @@ mod tests {
                 &["DB.S.B".into()],
                 &path,
                 &revision,
+                &SourceId("acct".into()),
                 async |table: &TableRef| protected_a(table),
             ))
             .unwrap();
@@ -616,6 +636,7 @@ mod tests {
             &["DB.S.A".into()],
             &path,
             &reviewed_revision,
+            &SourceId("acct".into()),
             async |_: &TableRef| Policy::None,
         ));
         let after = std::fs::read(&path).unwrap();
@@ -633,12 +654,30 @@ mod tests {
                 &["db.s.b".into()],
                 &path,
                 &revision,
+                &SourceId("acct".into()),
                 async |_: &TableRef| Policy::None,
             ))
             .unwrap();
         let plan = read_plan(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(plan.tables[1].approved.is_some());
+    }
+
+    #[test]
+    fn approve_refuses_a_plan_for_another_account() {
+        let path = plan_file("account");
+        let bytes = std::fs::read(&path).unwrap();
+        let refused = runtime().block_on(approve(
+            &["DB.S.A".into()],
+            &path,
+            &revision_of(&bytes),
+            &SourceId("OTHER".into()),
+            async |_: &TableRef| Policy::None,
+        ));
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("account OTHER"));
+        assert_eq!(after, bytes);
     }
 
     #[test]
@@ -652,6 +691,7 @@ mod tests {
             &["DB.S.A".into()],
             &path,
             &revision_of(&bytes),
+            &SourceId("acct".into()),
             async |_: &TableRef| Policy::None,
         ));
         let after = std::fs::read(&path).unwrap();

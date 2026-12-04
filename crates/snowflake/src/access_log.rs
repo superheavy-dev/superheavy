@@ -435,7 +435,17 @@ pub async fn read_policies(client: &Client) -> Result<Policies, Error> {
 /// database, which unlike the account usage views does not lag: policies set on the table or
 /// its columns, and policies on the tags the table, its columns, its schema or its database
 /// carry.
-pub async fn live_policies(client: &Client, table: &TableRef) -> Result<Vec<String>, Error> {
+pub async fn live_policies(
+    client: &Client,
+    account: &SourceId,
+    table: &TableRef,
+) -> Result<Vec<String>, Error> {
+    if table.source != *account {
+        return Err(malformed(
+            &format!("table of another account than {}", account.0),
+            &format!("{} in {}", table_name(table), table.source.0),
+        ));
+    }
     let [database, _, _] = table.path.as_slice() else {
         return Err(malformed("table name", &table_name(table)));
     };
@@ -476,6 +486,24 @@ pub async fn live_policies(client: &Client, table: &TableRef) -> Result<Vec<Stri
         }
     }
     Ok(found.into_iter().collect())
+}
+
+/// The account the session is connected to, as its upper-case organization-account
+/// identifier.
+pub async fn connected_account(client: &Client) -> Result<SourceId, Error> {
+    let rows = client
+        .query(
+            "select current_organization_name() || '-' || current_account_name()",
+            &[],
+        )
+        .await?;
+    let account = rows
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next());
+    Ok(SourceId(
+        text(&account.flatten(), "account")?.to_uppercase(),
+    ))
 }
 
 /// The account privileges a role needs before an empty POLICY_REFERENCES result shows that a
