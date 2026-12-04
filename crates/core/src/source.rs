@@ -38,6 +38,8 @@ pub struct StagedCopy {
     pub columns: Vec<MirrorColumn>,
     /// The number of rows the source reports writing across all files.
     pub rows: u64,
+    /// The number of bytes the source reports writing across all files.
+    pub bytes: u64,
     pub files: Vec<ObjectPath>,
 }
 

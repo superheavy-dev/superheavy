@@ -137,6 +137,7 @@ fn run(seed: u64) -> usize {
                         after_requested_at: SourceInstant(after_requested_at),
                         columns: Vec::new(),
                         rows: 0,
+                        bytes: 0,
                         files: Vec::new(),
                     },
                     content: 0,

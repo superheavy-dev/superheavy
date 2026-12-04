@@ -51,6 +51,7 @@ fn committed(name: &str) -> TableState {
                     },
                 ],
                 rows: 42,
+                bytes: 0,
                 files: vec![ObjectPath("staging/a.parquet".into())],
             },
             MirrorTable {

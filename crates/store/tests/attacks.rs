@@ -42,6 +42,7 @@ fn staged(read_at: i64, before: u8, after: u8, after_at: i64) -> StagedCopy {
         after_requested_at: SourceInstant(after_at),
         columns: Vec::new(),
         rows: 0,
+        bytes: 0,
         files: Vec::new(),
     }
 }

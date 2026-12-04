@@ -105,6 +105,7 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
                 after_requested_at: SourceInstant(start + 40),
                 columns: Vec::new(),
                 rows: 0,
+                bytes: 0,
                 files: Vec::new(),
             };
             let mirror = MirrorTable {

@@ -249,6 +249,7 @@ mod tests {
             after_requested_at: SourceInstant(after_at),
             columns: Vec::new(),
             rows: 3,
+            bytes: 0,
             files: Vec::new(),
         }
     }
