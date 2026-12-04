@@ -1,0 +1,15 @@
+[package]
+name = "superheavy-lint"
+description = "Checks Superheavy's comment rule: line comments name the external cause behind them, and block comments are not used."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+
+[lints]
+workspace = true

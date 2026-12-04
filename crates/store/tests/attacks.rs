@@ -1,8 +1,3 @@
-//! Interleavings of a poller and a copier over a real FileCatalog, with a hand-written source
-//! timeline as the oracle: every instant a watermark names must hold the copy's content.
-//! In each schedule the table is swapped out at 35 (version 2) and swapped back at 45
-//! (version 1), which restores both its content and its version.
-
 use std::collections::BTreeMap;
 
 use superheavy_core::{
@@ -94,7 +89,6 @@ fn record(at: i64, version: u8) -> PollRecord {
     )
 }
 
-/// Every instant the watermark names holds the content the copy read at `read_at`.
 fn assert_claims_hold(reading: &Reading) {
     let Watermark::Copied { equal_at, .. } = reading.watermark() else {
         panic!("not copied");
@@ -129,9 +123,6 @@ async fn latest(catalog: &FileCatalog<MemoryStore>) -> PollRecord {
         .0
 }
 
-/// The poller stores the state for its poll at 40 (which saw the swap), then dies before
-/// publishing. A copy begun on that state commits its own instant only and keeps the change
-/// the poll recorded, so the poll at 50 cannot vouch for a copy across the excursion.
 #[tokio::test]
 async fn a_poller_crash_between_its_state_write_and_its_publish() {
     let catalog = FileCatalog::new(MemoryStore::default());
@@ -164,8 +155,6 @@ async fn a_poller_crash_between_its_state_write_and_its_publish() {
     assert_claims_hold(&catalog.reading(&table()).await.unwrap().unwrap());
 }
 
-/// The copier loads state and begins its copy inside the window between the poller's state
-/// write and its publish.
 #[tokio::test]
 async fn a_copy_begun_inside_the_state_first_window() {
     let catalog = FileCatalog::new(MemoryStore::default());
@@ -203,8 +192,6 @@ async fn a_copy_begun_inside_the_state_first_window() {
     assert_claims_hold(&catalog.reading(&table()).await.unwrap().unwrap());
 }
 
-/// A poll that sees another version while a copy is in progress changes the stored state,
-/// so the copy's conditional commit fails instead of landing on top of it.
 #[tokio::test]
 async fn a_poll_between_a_copy_s_check_and_its_commit_fails_the_commit() {
     let catalog = FileCatalog::new(MemoryStore::default());
@@ -230,7 +217,6 @@ async fn a_poll_between_a_copy_s_check_and_its_commit_fails_the_commit() {
     assert_eq!(s.copy.unwrap().mirror.snapshot, SnapshotId(1));
 }
 
-/// Two pollers on one source: the one holding a superseded record token cannot publish.
 #[tokio::test]
 async fn a_second_poller_cannot_publish_over_the_first() {
     let catalog = FileCatalog::new(MemoryStore::default());

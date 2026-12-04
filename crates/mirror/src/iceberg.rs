@@ -70,7 +70,6 @@ const UNSORTED: i64 = 0;
 const ADDED: i32 = 1;
 const DELETED: i32 = 2;
 
-/// One snapshot's metadata files, in the order they must be written.
 pub(crate) struct Written {
     pub table_uuid: uuid::Uuid,
     pub sequence_number: i64,
@@ -79,7 +78,6 @@ pub(crate) struct Written {
     pub metadata: (ObjectPath, Vec<u8>),
 }
 
-/// A live data file of the previous snapshot, which the next snapshot removes.
 pub(crate) struct Removed {
     data_file: Value,
     sequence_number: i64,
@@ -88,7 +86,6 @@ pub(crate) struct Removed {
     bytes: i64,
 }
 
-/// The data manifests in a manifest list, each with the sequence number it was added at.
 pub(crate) fn manifests(list: &[u8], uri: &str) -> Result<Vec<(String, i64)>, Error> {
     let invalid = |why: &str| Error::PreviousMetadata(format!("{uri}: {why}"));
     let schema = Schema::parse_str(MANIFEST_FILE)?;
@@ -109,8 +106,6 @@ pub(crate) fn manifests(list: &[u8], uri: &str) -> Result<Vec<(String, i64)>, Er
     Ok(manifests)
 }
 
-/// The added and existing data files in a manifest, with the sequence numbers they inherit
-/// from the manifest made explicit.
 pub(crate) fn live_files(
     manifest: &[u8],
     sequence_number: i64,
@@ -159,7 +154,6 @@ fn field<'a>(record: &'a Value, name: &str) -> Option<&'a Value> {
     }
 }
 
-/// A table's current metadata, which the next snapshot extends.
 pub(crate) struct Previous {
     metadata: Json,
     uri: String,
@@ -209,7 +203,6 @@ impl Previous {
         self.metadata[key].as_array().cloned().unwrap_or_default()
     }
 
-    /// The manifest list of the current snapshot, if the table has one.
     pub fn manifest_list(&self) -> Option<&str> {
         self.current_snapshot()?["manifest-list"].as_str()
     }
@@ -223,9 +216,6 @@ impl Previous {
     }
 }
 
-/// Field ids for `columns`: a column keeps the id of the current field with its name and
-/// type, and any other column gets a new id, so data files of earlier snapshots never map onto
-/// another column.
 pub(crate) fn field_ids(columns: &[MirrorColumn], previous: Option<&Previous>) -> Vec<i32> {
     let current: Vec<Json> = previous
         .map(|p| {
@@ -547,7 +537,7 @@ impl Table<'_> {
         )
     }
 
-    // DuckDB sorts +0 before -0, while Iceberg's identity order puts -0 first, so the advertised
+    // DuckDB: +0 sorts before -0, while Iceberg's identity order puts -0 first, so the advertised
     // order ends before the first floating-point key.
     fn sort_fields(&self) -> Json {
         Json::Array(
@@ -571,8 +561,6 @@ impl Table<'_> {
         )
     }
 
-    /// Marks the fields whose Iceberg type alone does not say how to read them: `"json"` for
-    /// JSON text, and `{"offset-minutes-of": <field id>}` for an offset column.
     fn field_kinds(&self) -> Json {
         let kinds: serde_json::Map<String, Json> = self
             .columns

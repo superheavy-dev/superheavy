@@ -5,7 +5,6 @@ use futures_core::Stream;
 
 use crate::MirrorTable;
 
-/// A query engine that reads mirrored tables.
 pub trait Engine {
     type Error: std::error::Error + Send + Sync + 'static;
     type Batches: Stream<Item = Result<RecordBatch, Self::Error>> + Send;

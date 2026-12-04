@@ -1,5 +1,3 @@
-//! Snowflake source adapter.
-
 mod access_log;
 mod copy;
 #[cfg(test)]

@@ -1,10 +1,3 @@
-//! The source-agnostic core of Superheavy.
-//!
-//! The core never sees a source's type names, SQL dialect or credentials. A source adapter
-//! implements [`SourceAdapter`]; mirrored data lives behind [`ObjectStore`] and [`Catalog`];
-//! each table's [`TableState`] records which snapshot equals the source over which interval;
-//! queries run through an [`Engine`].
-
 mod catalog;
 mod engine;
 pub mod selection;

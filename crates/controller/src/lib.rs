@@ -54,7 +54,6 @@ use superheavy_core::{
     SourceId, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef, TableState,
 };
 
-/// How the writer lays out a table's data files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     /// The columns the files are sorted on, in order.
@@ -63,17 +62,14 @@ pub struct Layout {
     pub index: Vec<Ident>,
 }
 
-/// A snapshot the writer finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Written {
     pub mirror: MirrorTable,
-    /// The snapshot's Iceberg metadata file.
     pub metadata: ObjectPath,
     /// The number of rows in the data files the writer wrote, counted from what it wrote.
     pub rows: u64,
 }
 
-/// Rewrites a staged copy into the mirror's data files and Iceberg metadata.
 pub trait SnapshotWriter {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -112,7 +108,6 @@ pub enum ControllerError {
     Store(#[from] StoreError),
 }
 
-/// How one copy ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyResult {
@@ -135,12 +130,10 @@ pub enum CopyResult {
     Interrupted,
 }
 
-/// What one copy cost and how it ended, kept for the cost model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CopyRecord {
     pub source: String,
     pub table: Vec<String>,
-    /// Names the copy attempt.
     pub attempt: String,
     /// The instant the copy read, in nanoseconds since the Unix epoch.
     pub read_at: Option<i64>,
@@ -168,7 +161,6 @@ pub enum GuardCheck {
     Poll,
 }
 
-/// A row count that disagreed with the source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardEvent {
     pub source: String,
@@ -181,7 +173,6 @@ pub struct GuardEvent {
     pub actual_rows: u64,
 }
 
-/// The adapter's latest verdict on a table. No reasons means the table can be mirrored.
 #[derive(Serialize, Deserialize)]
 struct Verdict {
     source: String,
@@ -199,7 +190,6 @@ struct IneligibleReason {
     detail: String,
 }
 
-/// How the controller treats tables the adapter cannot mirror.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// The revision of the rules the adapter judges eligibility by. Change it whenever the
@@ -244,19 +234,15 @@ struct Poller {
     unsure_publish: Option<PollRecord>,
     claimed: Option<ObjectPath>,
     deposed: bool,
-    /// The send instant of the latest poll answered; every later poll was sent after it.
     last_sent: Option<SourceInstant>,
     hold: Option<Hold>,
 }
 
-/// Confirmations held back after a takeover, from `mark` on, because the replaced poller's
-/// polls may still be unanswered. It ends `poll_timeout` after this poller first published.
 struct Hold {
     mark: SourceInstant,
     until: Option<tokio::time::Instant>,
 }
 
-/// What the latest published poll saw of one present table.
 #[derive(Clone)]
 struct Polled {
     version: SourceVersion,
@@ -265,11 +251,8 @@ struct Polled {
 }
 
 enum Stored {
-    /// The change is stored, in this state under this token.
     Yes(Box<TableState>, CommitToken),
-    /// The change no longer applies to the reloaded state.
     Refused,
-    /// The table holds another attempt now, or its state is gone.
     Replaced,
 }
 
@@ -533,8 +516,6 @@ where
         failed.map_or(Ok(()), Err)
     }
 
-    /// Claims the right to publish the poll record sent at `requested_at`. Only the claim's
-    /// holder publishes a record with that send time, so a stored record equal to ours is ours.
     async fn claim(&self, requested_at: SourceInstant) -> Result<ObjectPath, ControllerError> {
         let path = self.claim_path(requested_at);
         let ours = self.publisher.as_bytes().to_vec();
@@ -561,8 +542,6 @@ where
         ))
     }
 
-    /// Whether this controller published the source's latest poll record, and so holds the
-    /// epoch its copy attempts run in.
     async fn holds_epoch(&self) -> Result<bool, ControllerError> {
         loop {
             let Some((record, _)) = self.catalog.latest_poll(&self.source).await? else {
@@ -584,8 +563,6 @@ where
         }
     }
 
-    /// Whether the table's state holds `snapshot`. When it does not, the state is rewritten
-    /// first, so an attempt that has not committed `snapshot` yet never can.
     async fn fence(&self, table: &TableRef, snapshot: i64) -> Result<bool, ControllerError> {
         loop {
             let Some((mut state, token)) = self.catalog.load(table).await? else {
@@ -627,7 +604,6 @@ where
         }
     }
 
-    /// Gives up, in every approved table, on a poll sent at `sent` whose answer never arrived.
     async fn lose(
         &self,
         sent: SourceInstant,
@@ -882,10 +858,6 @@ where
         Ok(())
     }
 
-    /// Applies `change` to the attempt's state and stores it. After a conflict it reloads the
-    /// state and applies `change` again while the table still holds this attempt, so polls that
-    /// changed the state in between are kept. `landed` recognises a state that already holds
-    /// the change, as after a retried write.
     async fn store_attempt(
         &self,
         table: &TableRef,
@@ -1087,7 +1059,6 @@ where
     }
 }
 
-/// One copy attempt: what it was begun against and the state token its begin wrote.
 struct Attempt {
     id: String,
     polled: Polled,

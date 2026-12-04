@@ -9,8 +9,6 @@ use superheavy_core::{
 
 use crate::sim::{CommitLog, Env, FakeWriter, Faults, TestStore, table};
 
-/// A source whose table gains a row at 12: the copy opens at version 2 with two rows, reads at
-/// 13 and closes at 14, both after the insert.
 struct Changing {
     store: TestStore,
     now: AtomicI64,

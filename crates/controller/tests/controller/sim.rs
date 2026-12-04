@@ -1,7 +1,3 @@
-//! A simulated source driven by a commit log, an object store that can fail its Nth write,
-//! and a writer that writes real objects. The commit log is the oracle: it says what every
-//! table held at every instant, independently of the controller.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,9 +36,6 @@ impl Rng {
     }
 }
 
-/// One table's content and version. Every commit, even one that changes no row, makes a new
-/// id, and a swap moves a whole snap to another name, as Snowflake moves the change token and
-/// created_on with the table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snap {
     pub id: u64,
@@ -50,7 +43,6 @@ pub struct Snap {
     pub eligible: bool,
 }
 
-/// What every table name held from each instant on.
 #[derive(Clone, Default)]
 pub struct CommitLog {
     entries: BTreeMap<String, Vec<(i64, Option<Snap>)>>,
@@ -109,8 +101,6 @@ impl CommitLog {
             .and_then(|(_, snap)| snap.as_ref())
     }
 
-    /// A random log: writes, writes that change nothing, CREATE OR REPLACE, swaps followed by
-    /// swaps back, drops and creates, spread over `horizon`.
     pub fn random(rng: &mut Rng, names: &[String], horizon: i64) -> Self {
         let mut log = Self::default();
         let rows = |rng: &mut Rng| -> Vec<i64> {
@@ -181,22 +171,11 @@ pub struct Faults {
     pub poll_fail_percent: u64,
     pub short_poll_percent: u64,
     pub copy_fail_percent: u64,
-    /// Copies read the table this long before the instant they report, as an adapter whose
-    /// AT time is wrong would.
     pub stale_read: i64,
-    /// Eligibility is judged on what the table holds this long after the version read.
     pub judge_lag: i64,
-    /// The version is read again at the judgement, and the copy fails if it moved, as the
-    /// `Ineligible` contract requires.
     pub bracket: bool,
-    /// Copies report the table ineligible at its own version, as an adapter that tags another
-    /// table's verdict with this one would.
     pub misjudge: bool,
-    /// Polls report one row more than the table holds, as a source whose metadata count
-    /// drifted from its content would.
     pub miscount: bool,
-    /// Polls report that their reads may not confirm a copy, as a source that cannot rule out
-    /// another table sharing the read version would.
     pub unconfirmed: bool,
 }
 
@@ -206,8 +185,6 @@ struct Clock {
     faults: Faults,
 }
 
-/// The source. Reads are atomic at their instant: a poll and a copy's closing read evaluate
-/// at their send time, so every claim lands on an instant the source was read at.
 pub struct Sim {
     pub log: CommitLog,
     clock: Mutex<Clock>,
@@ -395,11 +372,6 @@ struct FailPlan {
     paths: Vec<String>,
 }
 
-/// A shared handle to one memory store. A failing handle fails its Nth write (put or delete);
-/// with `dies` it fails every operation after it too, as a process killed at that write would.
-/// With `lost` the write lands first and only its response is lost. A retrying handle lands its
-/// Nth write and then sends it again unchanged, as a transport that retries after a lost
-/// response does, and answers with the retry's result.
 #[derive(Clone)]
 pub struct TestStore {
     inner: Arc<MemoryStore>,
@@ -459,8 +431,6 @@ impl TestStore {
         Ok(())
     }
 
-    /// Counts a write; returns whether to apply it, whether to fail it, and whether to send it
-    /// twice.
     fn count(&self, path: &ObjectPath) -> Result<(bool, bool, bool), StoreError> {
         let mut plan = self.plan.lock().unwrap();
         if plan.dead {
@@ -535,9 +505,6 @@ struct Metadata {
     rows: u64,
 }
 
-/// Rewrites staged files into one data file per staged file, then writes metadata naming
-/// them. With `drop_row` it loses one row, as a wrong multiset delete would, and reports
-/// the rows it actually wrote.
 pub struct FakeWriter {
     pub store: TestStore,
     pub drop_row: Arc<AtomicBool>,
@@ -597,7 +564,6 @@ impl SnapshotWriter for FakeWriter {
     }
 }
 
-/// Reads a snapshot the way a reader would: its metadata, then every file it names.
 pub async fn read_mirror(store: &TestStore, metadata: &ObjectPath) -> Result<Vec<i64>, String> {
     let object = store
         .get(metadata)
@@ -639,8 +605,6 @@ impl Env {
         self.controller_with(store, Config::new("1".into())).await
     }
 
-    /// A controller with `config`, except that it gives up on polls at once: the simulated
-    /// source answers every poll before it returns.
     pub async fn controller_with(&self, store: &TestStore, config: Config) -> Ctl {
         self.controller_timed(
             store,
@@ -705,8 +669,6 @@ impl Env {
             .map(|(r, _)| r)
     }
 
-    /// Every table's committed snapshot is readable, holds what the source held at its read,
-    /// and every instant its watermark names holds the same content per the commit log.
     pub async fn assert_claims_hold(&self) -> usize {
         let mut claims = 0;
         for name in &self.names {
@@ -747,8 +709,6 @@ impl Env {
             .unwrap()
     }
 
-    /// Every table that exists and is eligible at the end of the log holds a copy of its final
-    /// version, confirmed by the latest published poll.
     pub async fn assert_converged(&self) {
         let latest = self.latest().await.expect("a poll was published");
         for name in &self.names {

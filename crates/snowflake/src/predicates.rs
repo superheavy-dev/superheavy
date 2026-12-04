@@ -322,9 +322,6 @@ impl Walk<'_> {
         }
     }
 
-    /// Records the columns EXPR compares. A bare name that no relation in SCOPE has as a column
-    /// refers to the select-list alias of that name, as Snowflake resolves it in WHERE and
-    /// QUALIFY.
     fn predicate(&mut self, expr: &Expr, scope: &[Relation], aliases: &Aliases, ctes: &Ctes) {
         let mut collect = Collect::default();
         let _ = expr.visit(&mut collect);
@@ -494,7 +491,6 @@ fn last_name(name: &ObjectName) -> Option<String> {
     name.0.last()?.as_ident().map(normalize)
 }
 
-/// Snowflake stores unquoted identifiers in upper case and quoted ones exactly as written.
 pub(crate) fn normalize(ident: &sqlparser::ast::Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()

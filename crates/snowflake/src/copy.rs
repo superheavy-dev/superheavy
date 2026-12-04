@@ -178,7 +178,6 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
     }
 }
 
-/// Reads the one row of per-column counts of values with digits below a microsecond.
 fn precision_reasons(
     temporal: &[&Ident],
     rows: &[Vec<Option<String>>],
@@ -208,7 +207,6 @@ fn precision_reasons(
     Ok(reasons)
 }
 
-/// The expression that stages a column as its mirror type documents.
 fn staged_expression(column: &MirrorColumn) -> String {
     let c = quote(&column.name);
     match &column.mirror_type {

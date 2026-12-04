@@ -2,7 +2,6 @@ use std::fmt::Write;
 
 use crate::Json;
 
-/// A column type of the source, with its declared parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnType {
     Number { precision: u8, scale: u8 },
@@ -62,7 +61,6 @@ pub struct Date {
     pub day: u8,
 }
 
-/// A wall-clock time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Time {
     pub hour: u8,
@@ -77,7 +75,6 @@ pub struct DateTime {
     pub time: Time,
 }
 
-/// One cell.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Null,

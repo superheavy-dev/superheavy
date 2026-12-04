@@ -1,12 +1,8 @@
-//! Classifies one Snowflake SQL request by what it does to session state.
-//!
-//! This is not a parser: it reads the leading keywords and scans the remaining tokens for the
-//! few names that change how later statements in the session may be answered. Anything it does
-//! not recognise is reported as [`Kind::Unknown`], which pins the session.
+//! Classifies one Snowflake SQL request by what it does to session state. Anything it does not
+//! recognise is reported as [`Kind::Unknown`], which pins the session.
 
 use std::borrow::Cow;
 
-/// What a statement is, as far as session state is concerned.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -16,9 +12,7 @@ pub enum Kind {
     Metadata,
     /// USE DATABASE, SCHEMA or WAREHOUSE.
     Use,
-    /// USE ROLE.
     UseRole,
-    /// USE SECONDARY ROLES.
     UseSecondaryRoles(SecondaryRoles),
     /// ALTER SESSION, with the names of the parameters it sets or unsets.
     AlterSession {
@@ -44,7 +38,6 @@ pub enum Kind {
     Unknown,
 }
 
-/// The secondary roles a session uses, as USE SECONDARY ROLES sets them.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecondaryRoles {
@@ -62,18 +55,13 @@ pub struct Statement {
     pub reads_query_history: bool,
 }
 
-/// The most tokens of the first statement kept for classifying it. The rest of the text is
-/// scanned without being kept, so classifying a statement takes the same memory however long
-/// it is.
 const FIRST_STATEMENT_TOKENS: usize = 1024;
 
-/// Words longer than this are never keywords or names, so they are not upper-cased.
 const MAX_NAME_BYTES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token<'a> {
     Word(Cow<'a, str>),
-    /// A quoted name as written, with its doubled quotes still doubled.
     Quoted(&'a str),
     Literal,
     Semicolon,

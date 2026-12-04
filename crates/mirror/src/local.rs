@@ -9,7 +9,6 @@ use crate::{Error, Layout, Resources, Snapshot};
 const POINTER: &str = "current";
 const LOCK: &str = "lock";
 
-/// A local copy of one snapshot of a table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalCopy {
     pub snapshot: SnapshotId,
@@ -25,12 +24,12 @@ pub struct LocalCopy {
 /// files' row order, so it is sorted like them. Each `index_on` column gets an ART index. The
 /// database records the snapshot it holds in `superheavy.snapshot(snapshot_id,
 /// sequence_number)`. Each snapshot gets its own file, `<table uuid>/<sequence number>.duckdb`,
-/// built under a name of its own and never changed once installed. Sequence numbers only order
-/// the snapshots of one Iceberg table, so each table UUID has its own directory, where a pointer
-/// file names the current copy and [`local_copy`] resolves it. Installing never replaces a copy of the same or a later
-/// snapshot, so a slow or abandoned build cannot roll the table back; it fails with
-/// [`Error::Superseded`] instead. Copies older than the one this call replaces are removed. Data
-/// files are downloaded into a fresh directory below `work_dir`, which is removed afterwards.
+/// sequence_number)`. Each snapshot gets its own file, `<table uuid>/<sequence number>.duckdb`,
+/// built under a name of its own and never changed once installed. Installing never replaces
+/// a copy of the same or a later snapshot, so a slow or abandoned build cannot roll the table
+/// back; it fails with [`Error::Superseded`] instead. Copies older than the one this call
+/// replaces are removed. Data files are downloaded into a fresh directory below `work_dir`,
+/// which is removed afterwards.
 pub async fn build_local_copy<S: ObjectStore + Sync>(
     store: &S,
     snapshot: &Snapshot,
@@ -127,8 +126,6 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
     .map_err(|e| Error::Io(std::io::Error::other(e)))?
 }
 
-/// The current local copy below `root` of the Iceberg table `table_uuid`, if one has been
-/// installed.
 pub fn local_copy(root: &Path, table_uuid: uuid::Uuid) -> Result<Option<LocalCopy>, Error> {
     let dir = root.join(table_uuid.to_string());
     Ok(current(&dir)?.map(|(sequence_number, snapshot)| LocalCopy {

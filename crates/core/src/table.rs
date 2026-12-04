@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use sha2::{Digest, Sha256};
 
-/// Names one configured source, such as one Snowflake account.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceId(pub String);
 
@@ -10,7 +9,7 @@ pub struct SourceId(pub String);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Ident(pub String);
 
-/// A table in a source. The core compares paths but never interprets them.
+/// The core compares paths but never interprets them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TableRef {
     pub source: SourceId,
@@ -43,7 +42,6 @@ pub struct SnapshotId(pub i64);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IcebergLocation(pub String);
 
-/// A mirrored copy of a source table, pinned to one Iceberg snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MirrorTable {
     pub table: TableRef,
@@ -141,21 +139,17 @@ pub enum Watermark {
     Unknown { since: SourceInstant },
 }
 
-/// A source's own name for a column type, such as `NUMBER(38,0)`, carried so results can be
-/// encoded exactly as the source would encode them.
+/// A source's own name for a column type, such as `NUMBER(38,0)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SourceType(pub String);
 
-/// The type a column has in the mirror, and how the source stages its values.
-///
 /// Temporal values are staged as exact integers, because the source's own file export may
 /// round them; the mirror stores microseconds, so a staged value below a microsecond is never
 /// mirrored.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MirrorType {
     Boolean,
-    /// A decimal with exactly this precision and scale. Staged as a decimal of exactly this
-    /// precision and scale.
+    /// Staged as a decimal of exactly this precision and scale.
     Decimal {
         precision: u8,
         scale: u8,
@@ -171,8 +165,8 @@ pub enum MirrorType {
     Timestamp,
     /// An instant. Staged as nanoseconds since the Unix epoch, UTC, in a DECIMAL(38,0).
     TimestampUtc,
-    /// The per-value offset from UTC in minutes of the instant in column `of`, kept so the
-    /// source's wall-clock value can be rebuilt. Staged as a DECIMAL(38,0).
+    /// The per-value offset from UTC in minutes of the instant in column `of`. Staged as a
+    /// DECIMAL(38,0).
     OffsetMinutes {
         of: Ident,
     },
@@ -182,7 +176,6 @@ pub enum MirrorType {
     Json,
 }
 
-/// One column of a staged copy and of the mirror table built from it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MirrorColumn {
     /// The column as the staged files and the mirror name it.
@@ -193,7 +186,6 @@ pub struct MirrorColumn {
     pub source: Option<ColumnSpec>,
 }
 
-/// One column of a source table or result.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ColumnSpec {
     pub name: Ident,

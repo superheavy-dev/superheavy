@@ -23,14 +23,12 @@ pub struct Family {
     /// Credits the source billed for the family's reads over the window. Moving the family
     /// removes at most this much.
     pub credits: f64,
-    /// The columns the family's predicates compare.
     pub predicates: Vec<PredicateColumn>,
     /// Why the family cannot move off the source whatever is mirrored, such as reads through
     /// a view or lineage the source did not record. An unsupported family is never scored.
     pub unsupported: Vec<String>,
 }
 
-/// A column a read's predicates compare.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PredicateColumn {
     pub table: TableRef,
@@ -39,18 +37,16 @@ pub struct PredicateColumn {
     pub point_lookup: bool,
 }
 
-/// What the source reports about one table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableFacts {
     pub table: TableRef,
     pub bytes: u64,
-    /// Writes the source logged on the table over the window. Each may force a full copy.
+    /// Writes the source logged on the table over the window.
     pub writes: u64,
     pub policy: Policy,
     pub ineligible: Vec<Ineligible>,
 }
 
-/// Whether the source restricts what readers of a table may see.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Policy {
     None,
@@ -68,7 +64,7 @@ pub struct Lists {
     pub exclude: BTreeSet<TableRef>,
 }
 
-/// What a full copy costs on the source. Each copy resumes a dedicated warehouse.
+/// Each copy resumes a dedicated warehouse.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CostModel {
     pub credit_price_usd: f64,
@@ -80,7 +76,6 @@ pub struct CostModel {
     pub poll_interval_seconds: f64,
 }
 
-/// The estimated cost of keeping one table mirrored with full copies.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SyncEstimate {
     /// Logged writes per day, capped by how often a copy can start and finish.
@@ -143,7 +138,6 @@ impl Ratio {
     }
 }
 
-/// Why a table is never selected.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Excluded,

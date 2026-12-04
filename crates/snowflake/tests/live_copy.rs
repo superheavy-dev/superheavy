@@ -1,11 +1,3 @@
-//! Live full copies from Snowflake, checked against Snowflake's own digest of the table at the
-//! copy's read instant.
-//!
-//! Runs only when SNOWFLAKE_ACCOUNT is set, with SNOWFLAKE_USER, SNOWFLAKE_PRIVATE_KEY_PATH,
-//! SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA (a scratch schema the
-//! tests create and fill), SNOWFLAKE_QUERY_TAG, and SNOWFLAKE_TESTDATA_SCHEMA, the schema
-//! `superheavy-testdata snowflake` loaded.
-
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
@@ -119,7 +111,6 @@ impl Live {
         copy_staged(&self.source, &self.table(&self.schema, name), staging).await
     }
 
-    /// Snowflake's digest of `table` in `schema` at `at` nanoseconds, or now.
     async fn oracle_in(&self, schema: &str, table: &Table, at: Option<i64>) -> Digest {
         let qualified = format!("{}.{schema}", self.database);
         let mut sql = superheavy_testdata::snowflake::digest_sql(&qualified, table);
@@ -197,7 +188,6 @@ async fn staged_rows<S: ObjectStore + Sync>(store: &S, staged: &StagedCopy) -> V
     rows
 }
 
-/// The generator's column type for a staged source column, from Snowflake's type name.
 fn testdata_type(source_type: &str) -> ColumnType {
     let (name, args) = source_type
         .split_once('(')
@@ -235,7 +225,6 @@ fn testdata_type(source_type: &str) -> ColumnType {
     }
 }
 
-/// The staged copy as a generator table, so its digest and Snowflake's can be compared.
 async fn as_table<S: ObjectStore + Sync>(store: &S, name: &str, staged: &StagedCopy) -> Table {
     Table {
         name: name.into(),
@@ -313,7 +302,6 @@ fn integer(cell: &Cell) -> i128 {
     }
 }
 
-/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's civil_from_days).
 fn civil(days: i64) -> Date {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -350,8 +338,6 @@ fn date_time(epoch_nanos: i128) -> DateTime {
     }
 }
 
-/// Rebuilds the source row from one staged row, following the staging conventions on
-/// [`MirrorType`].
 fn values(columns: &[MirrorColumn], cells: &[Cell]) -> Vec<Value> {
     let mut row = Vec::new();
     for (i, (column, cell)) in columns.iter().zip(cells).enumerate() {

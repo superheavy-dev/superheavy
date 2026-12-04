@@ -1,8 +1,3 @@
-//! A late answer around a takeover.
-//! T holds v1 (content 1); it is swapped with U (v2, content 2) at 100 and back at 120. A copy
-//! begins at 85, opens at 90 (v1), reads data at 110 (U's content) and closes at 130 (v1). A poll
-//! sent at 105 reads v2 at 105. Polls at 140 and 160 read v1.
-
 use std::collections::BTreeMap;
 use std::future::Future;
 
@@ -155,9 +150,6 @@ fn false_claims(state: &TableState, record: &PollRecord) -> Vec<i64> {
         .collect()
 }
 
-/// Takeover: the earlier poller's poll sent at 100 read v2 at 105 inside the copy window and its
-/// answer never arrives. The successor holds the inherited mark (100); once the earlier polls
-/// have timed out, it publishes without the mark.
 #[test]
 fn takeover_hold_ends_without_giving_up_the_earlier_polls() {
     let r50 = record(50, 1, None, None);

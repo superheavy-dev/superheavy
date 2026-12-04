@@ -1,7 +1,3 @@
-//! Two controller processes, a deposed copier whose copy finishes late, a conditional publish
-//! retried after it landed, copies slower than the poll interval, and tightened eligibility
-//! rules. The commit log is the oracle, as in the schedules tests.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,9 +50,6 @@ enum Step {
     },
 }
 
-/// A source whose clock the test sets. Polls read the commit log at `now`. Copies follow the
-/// scripted steps, then read at `now + 1` and take `copy_time`: they move the clock on, or
-/// with `wait` they wait for the test to move it.
 struct Scripted {
     env_log: Arc<crate::sim::Sim>,
     now: Arc<Mutex<i64>>,
@@ -199,12 +192,6 @@ fn set(now: &Arc<Mutex<i64>>, t: i64) {
     *now.lock().unwrap() = t;
 }
 
-/// Controller A is deposed while its copy of T is in flight. Controller B polls during that
-/// copy and sees T swapped away (a round trip a poll saw, which the design says makes the copy
-/// unconfirmable), fails its own copy of T, and begins another copy in its next cycle. A's copy
-/// then lands: its commit conflicts, reloads, and commits on B's copy-in-progress, so it is
-/// recorded with a known version although it holds the swapped-in content. Every later poll
-/// confirms it.
 #[tokio::test]
 async fn a_deposed_copier_never_commits_on_another_copiers_copy_in_progress() {
     let mut log = CommitLog::default();
@@ -258,10 +245,6 @@ async fn a_deposed_copier_never_commits_on_another_copiers_copy_in_progress() {
     env.assert_claims_hold().await;
 }
 
-/// object_store 0.14 retries a conditional PUT on 5xx, 408 and 429 even though it is not
-/// idempotent (client/retry.rs). When the first attempt landed, the retry fails its If-Match
-/// and S3Store returns PreconditionFailed, which the catalog documents as possibly the
-/// caller's own write. This store models that for one poll-record publish.
 #[derive(Clone)]
 struct RetriedPublish {
     inner: TestStore,
@@ -348,8 +331,6 @@ async fn a_publish_retried_after_it_landed_does_not_stop_the_only_poller() {
     env.assert_converged().await;
 }
 
-/// Polls run every 20 units beside copies that take 600, so every table keeps getting newer
-/// confirmed instants while the slow copy runs.
 #[tokio::test]
 async fn polls_continue_while_a_slow_copy_runs() {
     let mut log = CommitLog::default();
@@ -392,8 +373,6 @@ async fn polls_continue_while_a_slow_copy_runs() {
     env.assert_converged().await;
 }
 
-/// A table mirrored under rules "1" is judged ineligible by rules "2": the controller copies it
-/// again under the new rules, records the verdict and withdraws the old copy.
 #[tokio::test]
 async fn new_rules_are_applied_to_tables_already_mirrored() {
     let mut log = CommitLog::default();
@@ -442,8 +421,6 @@ async fn new_rules_are_applied_to_tables_already_mirrored() {
     );
 }
 
-/// TRUNCATE and DELETE of every row move the version, so the poll guard compares nothing and
-/// stays quiet; the copies converge on the empty table and back.
 #[tokio::test]
 async fn deletes_and_truncates_keep_the_guard_quiet() {
     let mut log = CommitLog::default();

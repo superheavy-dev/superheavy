@@ -262,10 +262,6 @@ async fn an_ineligible_table_is_judged_again_under_new_rules() {
     assert_eq!(judged("2").await, 2);
 }
 
-/// Table A is eligible, but S, which A swaps with for a moment and back, is not. An adapter that
-/// judges eligibility a little after its version read can judge S's content under A's version,
-/// which A holds again after the swap back; the bracket the `Ineligible` contract requires turns
-/// that judgement into a failed copy instead of a verdict that skips A for good.
 async fn transient_swap_run(seed: u64, bracket: bool) -> Result<(), String> {
     let mut log = CommitLog::default();
     log.create(0, "A", vec![1], true);

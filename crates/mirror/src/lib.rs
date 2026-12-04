@@ -1,9 +1,3 @@
-//! Writes a table's mirror from a staged copy.
-//!
-//! [`write_snapshot`] rewrites the staged files of a [`StagedCopy`] into sorted Parquet data
-//! files with the declared types, writes Iceberg v2 metadata for them as one new snapshot, and
-//! returns what the caller needs to commit it.
-
 mod iceberg;
 mod local;
 mod rewrite;
@@ -19,7 +13,6 @@ use superheavy_core::{
     SnapshotId, StagedCopy, StoreError, TableRef,
 };
 
-/// How a table's data is laid out for the reads it serves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     /// Columns the data files are sorted by, ascending with nulls first.
@@ -28,7 +21,6 @@ pub struct Layout {
     pub index_on: Vec<Ident>,
 }
 
-/// Where a table's mirror lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
     pub table: TableRef,
@@ -38,7 +30,6 @@ pub struct Destination {
     pub location: IcebergLocation,
 }
 
-/// The share of the machine the rewrite may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resources {
     pub threads: usize,
@@ -69,7 +60,6 @@ pub struct Snapshot {
     pub files: Vec<DataFile>,
 }
 
-/// One data file of a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataFile {
     pub path: ObjectPath,
@@ -97,8 +87,6 @@ pub struct ColumnStats {
 pub enum Error {
     #[error("layout column {0:?} is not a column of the copy")]
     UnknownColumn(Ident),
-    /// The serving engine resolves names without regard to case, so it cannot tell these
-    /// columns apart.
     #[error("columns {0:?} and {1:?} differ only in case")]
     CaseCollision(Ident, Ident),
     #[error("staged file {file:?} has columns {found:?}, not the copy's columns in order")]

@@ -1,9 +1,3 @@
-//! Live check that polls refuse a user whose default resolves quoted names case-insensitively.
-//!
-//! Runs with the same environment as live_poll. It sets QUOTED_IDENTIFIERS_IGNORE_CASE on
-//! SNOWFLAKE_USER for the length of one poll, which would fail any other poll of that user
-//! running at the time, so it has a test binary of its own.
-
 use superheavy_core::{Ident, Observed, SourceAdapter, SourceId, TableRef};
 use superheavy_snowflake::{
     Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind,

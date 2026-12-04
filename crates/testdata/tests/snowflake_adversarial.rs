@@ -1,9 +1,3 @@
-//! Live adversarial round trip of the Snowflake load and digest SQL.
-//!
-//! Runs only when SNOWFLAKE_ACCOUNT is set, with the same variables as
-//! \`superheavy-testdata snowflake\`. Each value is loaded alone so a rejected value is reported
-//! without hiding the others. Set SUPERHEAVY_FULL_SWEEP to run the long sweeps at full size.
-
 use std::collections::BTreeMap;
 
 use superheavy_snowflake::{Client, Connection, KeyPair};
@@ -329,10 +323,6 @@ async fn multi_partition_results_return_every_row() {
     assert_eq!((rows.len(), distinct.len()), (n, n));
 }
 
-/// Semi-structured text Snowflake does not keep, recorded from Snowflake 10.43.102: the input is
-/// parsed with PARSE_JSON and printed with TO_JSON, as the load and digest SQL do. Values like
-/// these cannot be in generated data whose digest Snowflake must reproduce, and two different
-/// doubles that print the same here cannot be told apart by the digest.
 const VARIANT_OUTSIDE_CANONICAL_TEXT: &[(&str, &str)] = &[
     (r#""\u007f""#, r#""\u007f""#),
     ("\"\u{7f}\"", r#""\u007f""#),

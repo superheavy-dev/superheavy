@@ -74,6 +74,9 @@ jobs:
       - run: cargo fmt --all --check
       - if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check comments follow the comment rule
+        if: ${{ !cancelled() }}
+        run: cargo run --quiet --locked -p superheavy-lint
       - name: Run the doctests, which nextest does not run
         if: ${{ !cancelled() }}
         run: cargo test --doc --workspace --locked

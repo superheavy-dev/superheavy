@@ -55,8 +55,6 @@ pub enum SourceError {
     IncompleteCensus { listing: String },
 }
 
-/// Mirrors tables of one Snowflake account.
-///
 /// Polls run only metadata statements, which Snowflake answers without a warehouse. A full
 /// copy unloads the table as Parquet to `stage` and moves the files into `store`.
 ///
@@ -85,23 +83,15 @@ pub struct SnowflakeSource<S> {
     pub(crate) census: Mutex<Option<Census>>,
 }
 
-/// A table as one read saw it: its facts, its change token and the version reported for it.
 pub(crate) struct Observation {
     pub facts: TableFacts,
     pub token: String,
-    /// The server instant taken inside the statement that read `token`.
     pub at: SourceInstant,
-    /// The facts' version, unless the latest sibling check saw another table with this
-    /// table's created_on and change token: the pair then does not tell their data apart, so
-    /// the version folds in a nonce and equals no other reading.
     pub version: SourceVersion,
-    /// Whether the read ran within one sibling-check interval after a check that saw this
-    /// table's created_on and change token and found no other table sharing them.
     pub confirms: bool,
 }
 
 impl Observation {
-    /// The version of the facts and token alone, for comparing two reads within one operation.
     pub(crate) fn data_version(&self) -> SourceVersion {
         self.facts.version(&self.token)
     }
@@ -144,17 +134,10 @@ impl<S> SnowflakeSource<S> {
         self.sibling_check_every
     }
 
-    /// The store full copies land their files in.
     pub fn store(&self) -> &S {
         &self.store
     }
 
-    /// Reads every table in `tables`, in order, with a server instant taken before the first
-    /// read. `None` is a table that SHOW TABLES does not list; that instant is the latest one
-    /// known to precede its read. The facts are read again after the change tokens, and a
-    /// reading confirms only if both facts reads give it the same version: the token does not
-    /// move on a change of columns or change tracking, so only the second read shows the facts
-    /// still held at the token's instant.
     pub(crate) async fn observe(
         &self,
         tables: &[TableRef],
@@ -222,9 +205,6 @@ impl<S> SnowflakeSource<S> {
         Ok((requested_at, observed))
     }
 
-    /// Binds `reasons`, judged at `before`, to the version a read after judging still sees, when
-    /// a sibling check after that read finds no other table sharing the table's created_on and
-    /// change token.
     pub(crate) async fn verdict(
         &self,
         table: &TableRef,
@@ -244,9 +224,6 @@ impl<S> SnowflakeSource<S> {
         Ok(verdict)
     }
 
-    /// Checks the account for tables cloned together with `table` after `seen` was read, and
-    /// fails unless that check saw `seen`'s created_on and change token and no other table
-    /// sharing them. Returns whether the check found another table with `seen`'s created_on.
     pub(crate) async fn require_unshared(
         &self,
         table: &TableRef,
@@ -274,8 +251,6 @@ impl<S> SnowflakeSource<S> {
         Ok(())
     }
 
-    /// Lists every table in the account, dropped ones still inside retention included, and
-    /// reads the change tokens of the tables that share a created_on with one of `paths`.
     pub(crate) async fn sibling_census(&self, paths: &[[Ident; 3]]) -> Result<Census, SourceError> {
         let (at, ()) = tokio::try_join!(
             server_now(&self.client),
@@ -405,10 +380,6 @@ impl<S> SnowflakeSource<S> {
         }
     }
 
-    /// With QUOTED_IDENTIFIERS_IGNORE_CASE set for the user or account, Snowflake resolves a
-    /// quoted name to any table whose name differs only in case. The SQL API refuses the
-    /// parameter per request (error 391917), and setting it in a request of several statements
-    /// needs a warehouse, so reads are bracketed by this check instead.
     pub(crate) async fn require_case_sensitive_identifiers(&self) -> Result<(), SourceError> {
         let rows = self
             .client
@@ -455,8 +426,6 @@ pub(crate) async fn server_now(client: &Client) -> Result<SourceInstant, SourceE
     .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
 }
 
-/// Reads the change tokens of `tables` in one statement, with the server instant that
-/// statement took.
 pub(crate) async fn read_tokens(
     client: &Client,
     requested_at: SourceInstant,
@@ -505,12 +474,6 @@ pub(crate) async fn read_tokens(
     Ok((read_at, tokens))
 }
 
-/// Every table the role sees in the account, live or dropped inside retention, with its
-/// created_on. SHOW TABLES HISTORY IN ACCOUNT pages only by name across schemas, so when one
-/// page cannot hold the account it is read again schema by schema; that pass misses the
-/// tables of dropped schemas. Within a schema SHOW pages by name too, and a page can end
-/// between generations of one name, so every page is cut before its last name and that name is
-/// listed on its own with LIKE, which ignores case.
 pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, SourceError> {
     let parse =
         |rows: &Rows| metadata::parse_show_tables_history(rows).map_err(SourceError::Unexpected);
@@ -659,9 +622,6 @@ pub async fn created_on_siblings(
 impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     type Error = SourceError;
 
-    /// Each present table's `observed_at` is the instant the statement that read its change
-    /// token took. A poll confirms a table only within one sibling-check interval after a check
-    /// that saw the table's created_on and token unshared (see [`SnowflakeSource`]).
     async fn poll(&self, tables: &[TableRef]) -> Result<Vec<Poll>, SourceError> {
         let (requested_at, observed) = self.observe(tables).await?;
         Ok(tables
@@ -698,9 +658,6 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     }
 }
 
-/// A verdict judged at `before` holds only when a read after judging still sees `before`. A
-/// change away and back between the two reads, such as a swap and a swap back, is not seen, as
-/// with every use of the change signal.
 fn ineligible_verdict(
     table: &TableRef,
     before: SourceVersion,
@@ -1068,9 +1025,6 @@ mod tests {
         row
     }
 
-    /// The census of T in a schema whose listing fills one page and stops after the first of
-    /// three generations of `hot`; the last dropped generation of `hot` has T's created_on.
-    /// `padding` is how many rows the listing of `hot` by name returns beyond its generations.
     async fn census_across_a_page_boundary(
         hot: &'static str,
         padding: usize,
@@ -1170,9 +1124,6 @@ mod tests {
         );
     }
 
-    /// A beside one sibling B with A's created_on, the change tokens never moving and nothing
-    /// written: what the plan says B does to copies of A, the copy's outcome, and whether it
-    /// unloaded.
     async fn copy_beside_a_sibling(
         dropped: bool,
         token: fn(&str) -> &'static str,

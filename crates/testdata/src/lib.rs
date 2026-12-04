@@ -1,5 +1,3 @@
-//! Deterministic test tables and their canonical hashes.
-//!
 //! [`generate`] builds the same tables for the same seed on every platform and every run. Each
 //! table's [`Digest`] is computed from a canonical text form of every value
 //! ([`Value::canonical_text`]), so any engine that can render a value in that form can

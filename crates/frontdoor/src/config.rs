@@ -1,5 +1,3 @@
-//! The front door's configuration file.
-
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 

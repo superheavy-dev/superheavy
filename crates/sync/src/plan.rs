@@ -8,8 +8,6 @@ use superheavy_core::selection::{
 use superheavy_core::{Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{CreatedOnSibling, ListedTable, Window, parse_table_name, table_name};
 
-/// A reviewable selection: which tables are worth mirroring, why, and which of them the
-/// table's owner approved. Only approved tables are mirrored.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub generated_at: String,
@@ -18,10 +16,7 @@ pub struct Plan {
     pub cost_model: PlanCostModel,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
-    /// What the estimates leave out, so each number can be read as the bound it is.
     pub not_priced: Vec<String>,
-    /// Why the source could not list every table, when it could not. The tables sharing each
-    /// selected table's created_on are then unknown, not absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_sibling_census: Option<String>,
     pub tables: Vec<PlanTable>,
@@ -57,10 +52,8 @@ pub enum TableDecision {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlanTable {
     pub table: String,
-    /// The table's identity: an approval holds only while it is unchanged.
     pub created_on: Option<String>,
     pub decision: TableDecision,
-    /// "included", or the family the table was selected for.
     pub selected_for: Option<String>,
     pub not_eligible_because: Vec<String>,
     pub families: Vec<String>,
@@ -72,10 +65,6 @@ pub struct PlanTable {
     pub bytes: Option<u64>,
     pub layout: PlanLayout,
     pub approved: Option<Approval>,
-    /// For a selected table, every other table the source lists with its created_on, a dropped
-    /// one marked "(dropped)", each with what it does to copies of the table: a dropped one, or a
-    /// live one whose change token equals the table's or could not be read, stops every copy;
-    /// any other live one gets a copy the table is written to during refused and retried.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares_created_on_with: Vec<String>,
 }
@@ -89,7 +78,6 @@ pub struct PlanSync {
     pub usd_per_day: f64,
 }
 
-/// Savings over sync cost, or "no added cost" when there are savings and nothing to sync.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PlanRatio {
@@ -127,9 +115,6 @@ pub struct PlanLayout {
     pub index_on: Vec<String>,
 }
 
-/// What the owner approved: the table as it was in the plan revision they reviewed. A re-plan
-/// keeps the approval only while the table is still selected for the same reason, with the same
-/// identity and layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub at: String,
@@ -157,14 +142,11 @@ pub struct PlanFamily {
     pub outcome: FamilyOutcome,
     pub order: Option<usize>,
     pub ratio: Option<PlanRatio>,
-    /// Sync cost the family added when picked, or would still add if it is below the ratio.
     pub sync_credits_per_day: Option<f64>,
     pub blocked_by: Vec<String>,
-    /// Why the family cannot move off the source whatever is mirrored; it is never scored.
     pub unsupported_because: Vec<String>,
 }
 
-/// Everything the plan records besides the selection itself.
 pub struct Inputs<'a> {
     pub generated_at: String,
     pub source: &'a SourceId,
@@ -173,8 +155,6 @@ pub struct Inputs<'a> {
     pub sync_warehouse: &'a str,
     pub lists: &'a Lists,
     pub listed: &'a BTreeMap<TableRef, ListedTable>,
-    /// The tables sharing each selected table's created_on, or why the source could not list
-    /// them all.
     pub siblings: &'a Result<BTreeMap<TableRef, Vec<CreatedOnSibling>>, String>,
     pub unattributed_queries: u64,
 }
@@ -388,7 +368,6 @@ fn describe_ineligible(reason: &Ineligible) -> String {
 }
 
 impl Plan {
-    /// The include and exclude lists as table references.
     pub fn lists(&self, source: &SourceId) -> Result<Lists, String> {
         let parse = |names: &[String]| {
             names
@@ -402,8 +381,6 @@ impl Plan {
         })
     }
 
-    /// Keeps each approval from PREVIOUS whose table is still selected for the same reason with
-    /// the same identity and layout, and returns the tables whose approval was dropped.
     pub fn carry_approvals(&mut self, previous: &Plan) -> Vec<String> {
         let mut dropped = Vec::new();
         for old in &previous.tables {
@@ -425,8 +402,6 @@ impl Plan {
         dropped
     }
 
-    /// Approves every table in NAMES as it is in plan REVISION, or none if any cannot be
-    /// approved. Only selected tables can be approved.
     pub fn approve(&mut self, names: &[String], at: &str, revision: &str) -> Result<(), String> {
         let mut approvals = Vec::new();
         for name in names {

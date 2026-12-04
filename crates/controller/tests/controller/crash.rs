@@ -38,7 +38,6 @@ async fn snapshots(env: &Env) -> BTreeSet<i64> {
     snapshots
 }
 
-/// Every snapshot in `committed` has a settled cost record that says it committed.
 async fn assert_recorded(env: &Env, committed: &BTreeSet<i64>) {
     let mut recorded = BTreeSet::new();
     for path in env.objects("_superheavy/copies/").await {
@@ -94,9 +93,6 @@ fn kind(path: &str) -> &'static str {
     }
 }
 
-/// Kills the controller at every write of a full run, with the write refused or landed and
-/// its response lost, checks what readers see, restarts a fresh controller on the same store
-/// and checks it reaches the state of the run that never crashed.
 #[tokio::test]
 async fn a_crash_at_any_write_leaves_a_readable_snapshot_and_a_restart_converges() {
     let baseline = scenario();
@@ -137,9 +133,6 @@ async fn a_crash_at_any_write_leaves_a_readable_snapshot_and_a_restart_converges
     }
 }
 
-/// One write fails, refused or landed with its response lost, or lands and is retried by the
-/// transport, and the same controller keeps running: it must neither mistake its own publish
-/// for another poller's nor lose a table.
 #[tokio::test]
 async fn a_controller_rides_out_one_failed_write_at_any_point() {
     let baseline = scenario();

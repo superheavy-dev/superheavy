@@ -2936,6 +2936,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "superheavy-lint"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+]
+
+[[package]]
 name = "superheavy-mirror"
 version = "0.0.0"
 dependencies = [
