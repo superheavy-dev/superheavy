@@ -114,17 +114,36 @@ fn has_param(query: Option<&str>, name: &str, value: &str) -> bool {
 }
 
 /// The session token from an `Authorization: Snowflake Token="..."` header, read the way
-/// Snowflake reads it: the scheme and the parameter name in any case, and the value up to its
-/// closing quote. A header with no quoted token has none.
+/// Snowflake reads it: the scheme and the parameter name in any case, the token as the first
+/// parameter after a space, and its value up to the closing quote. A header with no quoted token
+/// in that place has none.
 pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> {
+    const NAME: &str = "token=\"";
     let value = authorization?.to_str().ok()?.trim();
-    let (scheme, params) = value.split_once(char::is_whitespace)?;
+    let (scheme, params) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("snowflake") {
         return None;
     }
-    let start = params.to_ascii_lowercase().find("token=\"")? + "token=\"".len();
-    let (token, _) = params[start..].split_once('"')?;
+    let params = params.trim_start_matches(' ');
+    if !params.get(..NAME.len())?.eq_ignore_ascii_case(NAME) {
+        return None;
+    }
+    let (token, _) = params[NAME.len()..].split_once('"')?;
     (!token.is_empty()).then_some(token)
+}
+
+/// Whether an `Authorization` header uses the `Snowflake` scheme, whether or not a session
+/// token can be read from it. The scheme is the whole first token, compared case-insensitively
+/// on the raw header bytes, so `Snowflake-Example` is another scheme.
+pub fn snowflake_scheme(authorization: Option<&http::HeaderValue>) -> bool {
+    const SCHEME: &[u8] = b"snowflake";
+    let Some(value) = authorization.map(|v| v.as_bytes().trim_ascii_start()) else {
+        return false;
+    };
+    value
+        .get(..SCHEME.len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(SCHEME))
+        && matches!(value.get(SCHEME.len()), None | Some(b' ' | b'\t'))
 }
 
 /// The largest request body the front door reads, and the most JSON it decodes from one gzip
@@ -607,7 +626,8 @@ mod tests {
             "Snowflake token=\"abc\"",
             "Snowflake  Token=\"abc\"",
             "Snowflake Token=\"abc\", x=\"y\"",
-            "Snowflake x=\"y\", Token=\"abc\"",
+            "Snowflake Token=\"abc\", masterToken=\"other\"",
+            "Snowflake TOKEN=\"abc\", Token=\"other\"",
             "Snowflake Token=\"abc\" Token=\"other\"",
             "Snowflake Token=\"abc\";",
             "Snowflake Token=\"abc\"x",
@@ -622,10 +642,44 @@ mod tests {
             "Snowflake Token=abc",
             "Snowflake Token=\"abc",
             "Bearer Token=\"abc\"",
+            "Snowflake x=\"y\", Token=\"abc\"",
+            "Snowflake masterToken=\"other\", Token=\"abc\"",
+            "Snowflake xtoken=\"other\", Token=\"abc\"",
+            "Snowflake x=\"Token=\\\"other\\\"\", Token=\"abc\"",
+            "Snowflake\tToken=\"abc\"",
+            "Snowflake,Token=\"abc\"",
+            "Snowflake Token =\"abc\"",
+            "Snowflake Token= \"abc\"",
         ] {
             let v = http::HeaderValue::from_str(header).unwrap();
             assert_eq!(session_token(Some(&v)), None, "{header}");
         }
+    }
+
+    #[test]
+    fn snowflake_scheme_ends_where_the_scheme_token_ends() {
+        for header in [
+            &b"Snowflake Token=\"abc\""[..],
+            b"snowflake\tToken=\"abc\"",
+            b"Snowflake",
+            b"  SNOWFLAKE x=\"y\"",
+            b"Snowflake Token=\"abc\", x=\"\xff\"",
+        ] {
+            let v = http::HeaderValue::from_bytes(header).unwrap();
+            assert!(snowflake_scheme(Some(&v)), "{header:?}");
+        }
+        for header in [
+            &b"Snowflake-Example abc"[..],
+            b"SnowflakeX abc",
+            b"Snowflakes Token=\"abc\"",
+            b"Snowflake,Token=\"abc\"",
+            b"Bearer abc",
+            b"Snow",
+        ] {
+            let v = http::HeaderValue::from_bytes(header).unwrap();
+            assert!(!snowflake_scheme(Some(&v)), "{header:?}");
+        }
+        assert!(!snowflake_scheme(None));
     }
 
     #[test]

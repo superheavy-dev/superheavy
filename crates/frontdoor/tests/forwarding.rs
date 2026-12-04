@@ -852,6 +852,8 @@ async fn token_variants_snowflake_accepts_reach_the_same_session() {
         "Snowflake Token=\"t1\" Token=\"t2\"",
         "Snowflake Token=\"t1\";",
         "Snowflake Token=\"t1\"x",
+        "Snowflake Token=\"t1\", masterToken=\"t2\"",
+        "Snowflake TOKEN=\"t1\", Token=\"t2\"",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::default();
@@ -2206,4 +2208,109 @@ async fn small_bodies_that_never_arrive_hold_back_no_one() {
     .await;
     assert_eq!(status, 200);
     drop(held);
+}
+
+fn refusal(upstream: &Upstream, code: &'static str) {
+    upstream.reply_raw(
+        vec![JSON_TYPE, ("x-test-status", "401")],
+        serde_json::to_vec(&json!({
+            "data": null, "code": code, "message": "Invalid session token.", "success": false
+        }))
+        .unwrap()
+        .into(),
+    );
+}
+
+#[tokio::test]
+async fn headers_snowflake_reads_no_token_from_are_refused_without_a_statement_record() {
+    let body = serde_json::to_vec(&query("select 1")).unwrap();
+    for header in [
+        "Snowflake masterToken=\"t2\", Token=\"t1\"",
+        "Snowflake xtoken=\"t2\", Token=\"t1\"",
+        "Snowflake x=\"Token=\\\"t2\\\"\", Token=\"t1\"",
+        "Snowflake\tToken=\"t1\"",
+        "Snowflake Token =\"t1\"",
+        "Snowflake Token= \"t1\"",
+        "Snowflake,Token=\"t1\"",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        login(&door, &upstream, 7, "t1").await;
+        login(&door, &upstream, 8, "t2").await;
+        refusal(&upstream, "390103");
+        let (status, _) = raw(
+            &door,
+            "POST",
+            "/queries/v1/query-request?requestId=r1",
+            &[("authorization", header), JSON_TYPE],
+            &body,
+        )
+        .await;
+        assert_eq!(status, 401, "{header}");
+        assert_eq!(upstream.received().len(), 2, "{header}");
+        assert_eq!(statements(&door), 0, "{header}");
+        let refused: Vec<_> = audit(&door)
+            .into_iter()
+            .filter(|r| r["event"] == "refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "{header}");
+        assert_eq!(refused[0]["reason"], "session token cannot be read");
+        assert_eq!(refused[0]["path"], "/queries/v1/query-request");
+    }
+}
+
+#[tokio::test]
+async fn rest_api_requests_whose_snowflake_token_cannot_be_read_are_refused() {
+    for header in [
+        "Snowflake x=\"y\", Token=\"t1\"",
+        "Snowflake\tToken=\"t1\"",
+        "Snowflake Token=\"t1\", x=\"\u{ff}\"",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        login(&door, &upstream, 7, "t1").await;
+        let (status, _) = raw(
+            &door,
+            "POST",
+            "/api/v2/databases",
+            &[("authorization", header), JSON_TYPE],
+            br#"{"name":"DB2"}"#,
+        )
+        .await;
+        assert_eq!(status, 401, "{header}");
+        assert_eq!(upstream.received().len(), 1, "{header}");
+        let records = audit(&door);
+        assert!(records.iter().all(|r| r["event"] != "rest_api"), "{header}");
+        let refused: Vec<_> = records.iter().filter(|r| r["event"] == "refused").collect();
+        assert_eq!(refused.len(), 1, "{header}");
+        assert_eq!(refused[0]["reason"], "session token cannot be read");
+        assert_eq!(session(dir.path(), "7").unwrap()["pins"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn rest_api_requests_with_another_scheme_pass_through() {
+    for header in ["Snowflake-Example credential", "Bearer credential"] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        upstream.reply_raw(vec![JSON_TYPE], Bytes::from_static(br#"{"status":"ok"}"#));
+        let (status, _) = raw(
+            &door,
+            "POST",
+            "/api/v2/databases",
+            &[("authorization", header), JSON_TYPE],
+            br#"{"name":"DB2"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{header}");
+        assert_eq!(upstream.received().len(), 1, "{header}");
+        assert_eq!(
+            upstream.received()[0].headers["authorization"],
+            header,
+            "{header}"
+        );
+    }
 }
