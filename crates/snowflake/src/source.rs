@@ -63,6 +63,11 @@ pub enum SourceError {
 /// seen. A copy or an eligibility verdict checks the account before its opening read and after
 /// its closing read, so a sibling cloned, dropped and purged from retention between those two
 /// checks is not seen either.
+///
+/// SHOW TABLES HISTORY lists only the tables the connection's role can see, so a clone in a
+/// database hidden from that role can be swapped in unseen. The checks need a role that can see
+/// every database a swap could come from: use the policy-reader role with REFERENCES-level
+/// visibility across the account. A narrower role leaves this window open.
 pub struct SnowflakeSource<S> {
     pub(crate) client: Client,
     source: SourceId,
