@@ -1,0 +1,127 @@
+area = "Columns under a masking policy"
+sources = [
+    "https://docs.snowflake.com/en/user-guide/security-column-ddm-intro",
+    "https://docs.snowflake.com/en/sql-reference/sql/create-masking-policy",
+]
+
+[[table]]
+name = "CUSTOMERS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "EMAIL", type = "VARCHAR", protected = true },
+    { name = "NAME", type = "VARCHAR" },
+    { name = "REGION", type = "VARCHAR" },
+]
+rows = [
+    ["1", "ava@example.com", "Ava Brooks", "US-West"],
+    ["2", "liam@example.org", "Liam Chen", "US-East"],
+    ["3", "noah@example.com", "Noah Diaz", "EU-Central"],
+    ["4", "\\N", "Mia Evans", "US-West"],
+]
+
+[[table]]
+name = "ORDERS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "CUSTOMER_ID", type = "NUMBER(38,0)" },
+    { name = "AMOUNT", type = "NUMBER(10,2)" },
+]
+rows = [
+    ["10", "1", "120.50"],
+    ["11", "1", "90.00"],
+    ["12", "2", "15.25"],
+    ["13", "3", "200.00"],
+    ["14", "4", "42.00"],
+]
+
+[[case]]
+name = "filter-on-masked-column"
+sql = "SELECT COUNT(*) AS n FROM customers WHERE email LIKE '%@example.com'"
+expect = "live"
+
+[[case]]
+name = "join-on-masked-column"
+sql = "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id AND c.email IS NOT NULL"
+expect = "live"
+
+[[case]]
+name = "group-by-masked-column"
+sql = "SELECT COUNT(*) AS n FROM customers GROUP BY email"
+expect = "live"
+
+[[case]]
+name = "order-by-masked-column"
+sql = "SELECT id FROM customers ORDER BY email"
+expect = "live"
+
+[[case]]
+name = "select-star"
+sql = "SELECT * FROM customers"
+expect = "live"
+
+[[case]]
+name = "star-excluding-masked-column"
+sql = "SELECT * EXCLUDE (email) FROM customers"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:13:25Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+roles = ["GOLDEN_FULL", "GOLDEN_PARTIAL", "GOLDEN_NONE"]
+columns = [["ID", "NUMBER(38,0)"], ["NAME", "VARCHAR"], ["REGION", "VARCHAR"]]
+rows = [
+    ["1", "Ava Brooks", "US-West"],
+    ["2", "Liam Chen", "US-East"],
+    ["3", "Noah Diaz", "EU-Central"],
+    ["4", "Mia Evans", "US-West"],
+]
+[[case]]
+name = "unmasked-columns-only"
+sql = "SELECT id, name, region FROM customers WHERE region LIKE 'US-%'"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:13:26Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+roles = ["GOLDEN_FULL", "GOLDEN_PARTIAL", "GOLDEN_NONE"]
+columns = [["ID", "NUMBER(38,0)"], ["NAME", "VARCHAR"], ["REGION", "VARCHAR"]]
+rows = [
+    ["1", "Ava Brooks", "US-West"],
+    ["2", "Liam Chen", "US-East"],
+    ["4", "Mia Evans", "US-West"],
+]
+[[case]]
+name = "aggregate-over-unmasked-columns"
+sql = "SELECT region, COUNT(*) AS n FROM customers GROUP BY region"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:13:28Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+roles = ["GOLDEN_FULL", "GOLDEN_PARTIAL", "GOLDEN_NONE"]
+columns = [["REGION", "VARCHAR"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["US-West", "2"],
+    ["EU-Central", "1"],
+    ["US-East", "1"],
+]
+[[case]]
+name = "join-on-unmasked-columns"
+sql = "SELECT c.name, SUM(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.name"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:13:30Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+roles = ["GOLDEN_FULL", "GOLDEN_PARTIAL", "GOLDEN_NONE"]
+columns = [["NAME", "VARCHAR"], ["TOTAL", "NUMBER(22,2)"]]
+rows = [
+    ["Ava Brooks", "210.50"],
+    ["Liam Chen", "15.25"],
+    ["Noah Diaz", "200.00"],
+    ["Mia Evans", "42.00"],
+]

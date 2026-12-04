@@ -4,33 +4,79 @@ sources = ["https://docs.snowflake.com/en/sql-reference/data-types-logical"]
 [[case]]
 name = "true-spellings"
 sql = "SELECT 'true'::BOOLEAN AS a, 'T'::BOOLEAN AS b, 'yes'::BOOLEAN AS c, 'Y'::BOOLEAN AS d, 'on'::BOOLEAN AS e, '1'::BOOLEAN AS f"
-expect = "pending"
+expect = "recorded"
 documented = "all TRUE"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:13Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["A", "BOOLEAN"], ["B", "BOOLEAN"], ["C", "BOOLEAN"], ["D", "BOOLEAN"], ["E", "BOOLEAN"], ["F", "BOOLEAN"]]
+rows = [
+    ["true", "true", "true", "true", "true", "true"],
+]
 [[case]]
 name = "false-spellings"
 sql = "SELECT 'false'::BOOLEAN AS a, 'F'::BOOLEAN AS b, 'no'::BOOLEAN AS c, 'N'::BOOLEAN AS d, 'OFF'::BOOLEAN AS e, '0'::BOOLEAN AS f"
-expect = "pending"
+expect = "recorded"
 documented = "all FALSE"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:13Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["A", "BOOLEAN"], ["B", "BOOLEAN"], ["C", "BOOLEAN"], ["D", "BOOLEAN"], ["E", "BOOLEAN"], ["F", "BOOLEAN"]]
+rows = [
+    ["false", "false", "false", "false", "false", "false"],
+]
 [[case]]
 name = "unrecognized"
 sql = "SELECT 'maybe'::BOOLEAN AS a"
-expect = "pending"
+expect = "recorded"
 documented = "error"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:13Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+error = "100037 (22018): Boolean value 'maybe' is not recognized"
 [[case]]
 name = "surrounding-spaces"
 sql = "SELECT ' true '::BOOLEAN AS a"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:13Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["A", "BOOLEAN"]]
+rows = [
+    ["true"],
+]
 [[case]]
 name = "try-cast"
 sql = "SELECT TRY_CAST('maybe' AS BOOLEAN) AS a, TRY_CAST('yes' AS BOOLEAN) AS b"
-expect = "pending"
+expect = "recorded"
 documented = "NULL, TRUE"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:13Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["A", "BOOLEAN"], ["B", "BOOLEAN"]]
+rows = [
+    ["\\N", "true"],
+]
 [[case]]
 name = "number-to-boolean"
 sql = "SELECT 0::BOOLEAN AS a, 2::BOOLEAN AS b, 0.5::BOOLEAN AS c"
-expect = "pending"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:13Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["A", "BOOLEAN"], ["B", "BOOLEAN"], ["C", "BOOLEAN"]]
+rows = [
+    ["false", "true", "true"],
+]

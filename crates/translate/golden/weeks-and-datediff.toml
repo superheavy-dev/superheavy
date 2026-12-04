@@ -23,14 +23,34 @@ rows = [
 [[case]]
 name = "datediff-counts-boundaries"
 sql = "SELECT id, DATEDIFF(year, d1, d2) AS y, DATEDIFF(month, d1, d2) AS m, DATEDIFF(day, d1, d2) AS d FROM spans"
-expect = "pending"
+expect = "recorded"
 documented = "row 1: 1, 1, 1"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:27Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["Y", "NUMBER(9,0)"], ["M", "NUMBER(9,0)"], ["D", "NUMBER(9,0)"]]
+rows = [
+    ["1", "1", "1", "1"],
+    ["2", "0", "2", "60"],
+    ["3", "-1", "-1", "-1"],
+]
 [[case]]
 name = "datediff-time-parts"
 sql = "SELECT id, DATEDIFF(hour, t1, t2) AS h, DATEDIFF('second', t1, t2) AS s FROM spans"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:27Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["H", "NUMBER(9,0)"], ["S", "NUMBER(18,0)"]]
+rows = [
+    ["1", "1", "2"],
+    ["2", "2", "7200"],
+    ["3", "0", "0"],
+]
 [[case]]
 name = "datediff-week"
 sql = "SELECT DATEDIFF(week, d1, d2) AS w FROM spans"

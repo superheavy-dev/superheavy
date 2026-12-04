@@ -97,12 +97,16 @@ fn constructs_outside_the_tested_domain_are_refused_with_a_reason() {
 }
 
 #[test]
-fn the_shipped_allowlist_admits_nothing_until_constructs_are_proven() {
-    let translation = run("select id from orders where amount > 10 order by id");
-    let candidate = translation.outcome.as_ref().expect("translated");
-    let refusals = Allowlist::shipped().admit(&translation).unwrap_err();
-    assert_eq!(refusals.len(), candidate.constructs().len());
-    assert!(refusals.iter().all(|r| r.code() == "not-allowlisted"));
+fn the_shipped_allowlist_admits_only_recorded_constructs() {
+    let proven = run("select id from orders where amount > 10 order by id");
+    assert!(Allowlist::shipped().admit(&proven).is_ok());
+    let unproven = run("select upper(name) from customers");
+    assert!(unproven.outcome.is_ok());
+    let refusals = Allowlist::shipped().admit(&unproven).unwrap_err();
+    assert_eq!(
+        refusals.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["not-allowlisted:fn:UPPER(VARCHAR)"]
+    );
 }
 
 #[test]

@@ -2427,7 +2427,7 @@ impl Binder<'_> {
                 "error('Boolean value is not recognized')"
             };
             format!(
-                "(CASE WHEN {v} IS NULL THEN NULL WHEN lower({v}) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower({v}) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END)",
+                "(CASE WHEN {v} IS NULL THEN NULL WHEN lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END)",
                 v = e.sql
             )
         } else {

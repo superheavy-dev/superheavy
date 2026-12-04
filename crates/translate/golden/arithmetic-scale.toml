@@ -22,40 +22,133 @@ rows = [
 [[case]]
 name = "multiply-scale-capped-at-12"
 sql = "SELECT id, x * y AS p FROM factors"
-expect = "pending"
+expect = "recorded"
 documented = "scale min(16, max(8, 8, 12)) = 12; whether the dropped digits round or truncate is not documented"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:11Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["P", "NUMBER(16,12)"]]
+rows = [
+    ["1", "0.108215202237"],
+    ["2", "-3.000000015000"],
+    ["3", "9999.999998000000"],
+]
 [[case]]
 name = "add-scale"
 sql = "SELECT id, x + n AS s, x - y AS d FROM factors"
-expect = "pending"
+expect = "recorded"
 documented = "scale 8"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:12Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["S", "NUMBER(38,8)"], ["D", "NUMBER(11,8)"]]
+rows = [
+    ["1", "3.12345678", "-0.75308643"],
+    ["2", "-3.50000000", "-3.50000001"],
+    ["3", "100000000000000098.99999999", "0.00000000"],
+]
 [[case]]
 name = "integer-overflow"
 sql = "SELECT n * n * n AS c FROM factors WHERE id = 3"
-expect = "pending"
+expect = "recorded"
 documented = "error: the product needs more than 38 digits"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:12Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+error = "100046 (22003): Number out of representable range: type FIXED[SB16](38,0){not null}, value 1e+51"
 [[case]]
 name = "literal-type"
 sql = "SELECT 1 AS one, 1.50 AS dec, 12345678901234567890 AS big"
-expect = "pending"
+expect = "recorded"
 documented = "NUMBER(1,0), NUMBER(3,2), NUMBER(20,0)"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:12Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ONE", "NUMBER(1,0)"], ["DEC", "NUMBER(2,1)"], ["BIG", "NUMBER(20,0)"]]
+rows = [
+    ["1", "1.5", "12345678901234567890"],
+]
 [[case]]
 name = "int-column-type"
 sql = "SELECT id, n FROM factors"
-expect = "pending"
+expect = "recorded"
 documented = "NUMBER(38,0) for INT and BIGINT"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:12Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["N", "NUMBER(38,0)"]]
+rows = [
+    ["1", "3"],
+    ["2", "-2"],
+    ["3", "99999999999999999"],
+]
 [[case]]
 name = "cast-to-int-rounds"
 sql = "SELECT CAST(2.5 AS INT) AS a, CAST(-2.5 AS INTEGER) AS b, 2.4::BIGINT AS c"
-expect = "pending"
+expect = "recorded"
 documented = "3, -3, 2"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:12Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["A", "NUMBER(38,0)"], ["B", "NUMBER(38,0)"], ["C", "NUMBER(38,0)"]]
+rows = [
+    ["3", "-3", "2"],
+]
 [[case]]
 name = "cast-to-number-scale"
 sql = "SELECT CAST(x AS NUMBER(10,2)) AS r FROM factors"
-expect = "pending"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:12Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["R", "NUMBER(10,2)"]]
+rows = [
+    ["0.12"],
+    ["-1.50"],
+    ["100.00"],
+]
+
+[[case]]
+name = "integer-multiply"
+sql = "SELECT id, n * n AS c, n * id AS d FROM factors"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:36:30Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["C", "NUMBER(38,0)"], ["D", "NUMBER(38,0)"]]
+rows = [
+    ["1", "9", "3"],
+    ["2", "4", "-4"],
+    ["3", "9999999999999999800000000000000001", "299999999999999997"],
+]
+[[case]]
+name = "integer-subtract"
+sql = "SELECT id, n - id AS d, id - n AS e FROM factors"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:36:30Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["D", "NUMBER(38,0)"], ["E", "NUMBER(38,0)"]]
+rows = [
+    ["1", "2", "-2"],
+    ["2", "-4", "4"],
+    ["3", "99999999999999996", "-99999999999999996"],
+]
