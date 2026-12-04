@@ -102,7 +102,9 @@ impl TableState {
     }
 
     /// The source instants at which the mirror equals the source, given the latest published
-    /// poll record of the table's source.
+    /// poll record of the table's source. A reader loads that record first and this state after
+    /// it, so every change a poll up to the record saw is already in the state; a state loaded
+    /// before the record is never paired with it.
     pub fn watermark(&self, latest: Option<&PollRecord>) -> Watermark {
         let Some(copy) = &self.copy else {
             return Watermark::Unknown {

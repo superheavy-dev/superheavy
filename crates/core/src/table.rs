@@ -54,7 +54,9 @@ pub struct MirrorTable {
 /// A point in time on the source's clock, in nanoseconds since the Unix epoch, UTC.
 ///
 /// A poll's send time and a copy's read time are taken so they are not later than the source
-/// evaluated them; a write fence is taken so it is not earlier than the write committed.
+/// evaluated them; a write fence is taken so it is not earlier than the write committed. Every
+/// instant comes from the source's own clock, taken in the same statement or session as the read
+/// it times; a host clock only schedules work and is never compared with a source instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceInstant(pub i64);
 

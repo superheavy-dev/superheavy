@@ -1,7 +1,7 @@
 //! Simulated source with a ground-truth commit log, driven through random schedules of
 //! writes, swaps and swaps back, polls whose send and answer are separate events (some failing,
 //! with writes and swaps landing while they are in flight), copies that span several polls, and
-//! readers holding stale states. Every instant a watermark names must be
+//! readers holding stale states, each read as its poll record followed by its state. Every instant a watermark names must be
 //! one at which the source's content equalled the copy's content.
 
 use std::collections::BTreeMap;
@@ -73,7 +73,7 @@ fn run(seed: u64) -> usize {
     let mut contents: BTreeMap<i64, u64> = BTreeMap::new();
     let mut copy: Option<Copy> = None;
     let mut bracket_until = i64::MIN;
-    let mut stale_view: Option<TableState> = None;
+    let mut stale_view: Option<(Option<PollRecord>, TableState)> = None;
     let mut in_flight: Option<i64> = None;
     let mut last_read = i64::MIN;
     let mut checks = 0;
@@ -175,13 +175,13 @@ fn run(seed: u64) -> usize {
                     stored = next;
                 }
             }
-            8 => stale_view = Some(stored.clone()),
+            8 => stale_view = Some((latest.clone(), stored.clone())),
             _ => {
-                let view = match stale_view.take() {
+                let (record, view) = match stale_view.take() {
                     Some(stale) if rng.below(2) == 0 => stale,
-                    _ => stored.clone(),
+                    _ => (latest.clone(), stored.clone()),
                 };
-                let Watermark::Copied { equal_at, .. } = view.watermark(latest.as_ref()) else {
+                let Watermark::Copied { equal_at, .. } = view.watermark(record.as_ref()) else {
                     continue;
                 };
                 let snapshot = view.copy.as_ref().unwrap().mirror.snapshot.0;

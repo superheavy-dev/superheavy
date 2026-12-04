@@ -47,6 +47,7 @@ pub trait Catalog {
     fn tables(&self) -> impl Future<Output = Result<Vec<TableRef>, CatalogError>> + Send;
 
     /// The source's latest poll record and the token a poller publishes the next one against.
+    /// A reader loads it before the table states it pairs it with (`TableState::watermark`).
     fn latest_poll(
         &self,
         source: &SourceId,
