@@ -213,7 +213,7 @@ impl<S> SnowflakeSource<S> {
             .iter()
             .map(|table| self.path(table))
             .collect::<Result<Vec<_>, _>>()?;
-        let check_case = !self.resolve_in_any_case(paths.iter().flatten().copied());
+        let check_case = !case_stable(paths.iter().flatten().copied());
         let requested_at = if check_case {
             tokio::try_join!(
                 server_now(&self.client),
@@ -351,7 +351,11 @@ impl<S> SnowflakeSource<S> {
             .map(|t| self.path(t).map(|p| p.map(Clone::clone)))
             .collect::<Result<_, _>>()?;
         let mut census = self.sibling_census(&paths).await?;
-        census.containers = account_containers(self.census_client()).await.ok();
+        census.containers = account_containers(self.census_client(), async || {
+            self.require_case_sensitive_census().await
+        })
+        .await
+        .ok();
         let raised: Vec<[Ident; 3]> = {
             let mut stored = self.census.lock().expect("census lock");
             siblings::follow(stored.take(), &mut census);
@@ -417,11 +421,6 @@ impl<S> SnowflakeSource<S> {
             case_sensitive_identifiers(self.census_client()),
         )
         .await
-    }
-
-    fn resolve_in_any_case<'a>(&'a self, names: impl IntoIterator<Item = &'a Ident>) -> bool {
-        let stage = [&self.stage.database, &self.stage.schema, &self.stage.name];
-        case_stable(names.into_iter().chain(stage))
     }
 
     async fn on_census_client<T>(
@@ -568,7 +567,7 @@ impl<S> SnowflakeSource<S> {
 /// identifiers as uppercase, so it cannot change what a name without lowercase letters resolves
 /// to (https://docs.snowflake.com/en/sql-reference/identifiers-syntax).
 /// Only ASCII names are judged, since how it uppercases other letters is not documented.
-fn case_stable<'a>(names: impl IntoIterator<Item = &'a Ident>) -> bool {
+pub(crate) fn case_stable<'a>(names: impl IntoIterator<Item = &'a Ident>) -> bool {
     names.into_iter().all(|name| {
         name.0
             .bytes()
@@ -756,7 +755,10 @@ async fn tables_by_schema(client: &Client) -> Result<Vec<ListedTable>, SourceErr
 /// The schemas of a dropped database are not listed. SHOW SCHEMAS HISTORY IN ACCOUNT cannot
 /// page across databases, so when one page cannot hold the account it is read again database by
 /// database.
-pub(crate) async fn account_containers(client: &Client) -> Result<Vec<Container>, SourceError> {
+pub(crate) async fn account_containers(
+    client: &Client,
+    check_case: impl AsyncFn() -> Result<(), SourceError>,
+) -> Result<Vec<Container>, SourceError> {
     let databases = history_by_name(client, "DATABASES", "").await?;
     let live: HashMap<&Ident, i64> = databases
         .iter()
@@ -772,10 +774,17 @@ pub(crate) async fn account_containers(client: &Client) -> Result<Vec<Container>
     let schemas = if account.rows.len() < SHOW_LIMIT {
         metadata::parse_show_containers_history(&account).map_err(SourceError::Unexpected)?
     } else {
+        let checked = !case_stable(live.keys().copied());
+        if checked {
+            check_case().await?;
+        }
         let mut schemas = Vec::new();
         for database in live.keys() {
             let scope = format!(" IN DATABASE {}", quote(database));
             schemas.extend(history_by_name(client, "SCHEMAS", &scope).await?);
+        }
+        if checked {
+            check_case().await?;
         }
         schemas
     };
@@ -1302,6 +1311,8 @@ mod tests {
                 )
             } else if sql.starts_with("SHOW DATABASES HISTORY") {
                 account.containers.lock().unwrap().0.clone()?
+            } else if sql.starts_with("SHOW SCHEMAS HISTORY IN DATABASE") {
+                schemas(&[])
             } else if sql == "SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT 10000" {
                 account.containers.lock().unwrap().1.clone()?
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
@@ -1309,9 +1320,15 @@ mod tests {
                     recorded(include_str!("../tests/recorded/show_columns_kinds.json"));
                 let reads = column_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let added = account.column_added_after_first_read && reads > 0;
-                for (table, column) in [("A", "X"), ("B", "X"), ("CASE_T", "a"), ("CASE_T", "A")]
-                    .into_iter()
-                    .chain(added.then_some(("A", "Y")))
+                for (table, column) in [
+                    ("A", "X"),
+                    ("B", "X"),
+                    ("CASE_T", "a"),
+                    ("CASE_T", "A"),
+                    ("LOWER_T", "x"),
+                ]
+                .into_iter()
+                .chain(added.then_some(("A", "Y")))
                 {
                     let mut row = columns.rows[0].clone();
                     row[0] = Some(table.into());
@@ -1876,18 +1893,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lowercase_letter_in_the_stage_name_checks_every_read_a_copy_makes() {
+    async fn a_lowercase_stage_name_checks_copies_but_not_polls() {
         let (mut source, requests) = source(Account {
-            ignore_case: vec!["true"],
-            ..Account::default()
+            ignore_case: vec!["true"; 8],
+            ..one_table_account("A", false)
         })
         .await;
         source.stage.name = Ident("stage".into());
-        assert!(matches!(
-            source.poll(&[table("M2_ADAPTER", "P_KINDS")]).await,
-            Err(SourceError::IdentifiersIgnoreCase { .. })
-        ));
-        assert!(requests.lock().unwrap().iter().any(|r| r == CASE));
+        let t = table("M2_ADAPTER", "A");
+        source.poll(std::slice::from_ref(&t)).await.unwrap();
+        assert!(!requests.lock().unwrap().iter().any(|r| r == CASE));
+        let copy = source.full_copy(&t, &ObjectPath("staging".into())).await;
+        assert!(
+            matches!(copy, Err(SourceError::IdentifiersIgnoreCase { .. })),
+            "{copy:?}"
+        );
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("COPY INTO"))
+        );
     }
 
     fn siblings_account(token: fn(&str) -> &'static str) -> Account {
@@ -3168,5 +3195,127 @@ mod tests {
         assert_eq!(present_rows(&first_after[0]), None, "{first_after:?}");
         let second_after = source.poll(tables).await.unwrap();
         assert_eq!(present_rows(&second_after[0]), Some(0), "{second_after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_naming_a_lowercase_column_fails_closed_when_quoted_names_ignore_case() {
+        let (source, requests) = source(Account {
+            ignore_case: vec!["true"; 64],
+            ..one_table_account("LOWER_T", false)
+        })
+        .await;
+        let t = table("M2_ADAPTER", "LOWER_T");
+        let copy = source.full_copy(&t, &ObjectPath("staging".into())).await;
+        let requests = requests.lock().unwrap();
+        let sent = requests.iter().find(|sql| sql.starts_with("COPY INTO"));
+        assert!(
+            matches!(copy, Err(SourceError::IdentifiersIgnoreCase { .. })),
+            "copy {copy:?}; asked QUOTED_IDENTIFIERS_IGNORE_CASE: {}; sent on the ignore-case session: {sent:?}",
+            requests.iter().any(|r| r == CASE)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_census_naming_a_lowercase_database_fails_closed_when_quoted_names_ignore_case() {
+        let names: Vec<String> = (0..10_000).map(|i| format!("S{i}")).collect();
+        let listed: Vec<(&str, &str, &str, Option<&str>)> = names
+            .iter()
+            .map(|s| ("SUPERHEAVY_TEST", s.as_str(), "0.000000001", None))
+            .collect();
+        let account = Account {
+            ignore_case: vec!["true"; 64],
+            containers: std::sync::Arc::new(std::sync::Mutex::new((
+                Ok(databases(&[
+                    ("SUPERHEAVY_TEST", "0.000000001", None),
+                    ("mydb", "0.000000002", None),
+                    ("MYDB", "0.000000003", None),
+                ])),
+                Ok(schemas(&listed)),
+            ))),
+            ..Account::default()
+        };
+        let (source, requests) = source(account).await;
+        let checked = source
+            .check_siblings(&[table("M2_ADAPTER", "P_KINDS")])
+            .await;
+        let requests = requests.lock().unwrap();
+        let sent = requests
+            .iter()
+            .find(|sql| sql.contains(r#"IN DATABASE "mydb""#));
+        assert!(
+            matches!(checked, Err(SourceError::IdentifiersIgnoreCase { .. })) || sent.is_none(),
+            "check {checked:?}; asked QUOTED_IDENTIFIERS_IGNORE_CASE: {}; sent on the ignore-case session: {sent:?}",
+            requests.iter().any(|r| r == CASE)
+        );
+    }
+
+    #[test]
+    fn only_ascii_names_without_lowercase_letters_skip_the_case_check() {
+        let upper_ascii_only = |s: &str| s.chars().all(|c| c.is_ascii() && !c.is_ascii_lowercase());
+        let cases = [
+            "",
+            "A",
+            "a",
+            "Ab",
+            "aB",
+            "P_KINDS",
+            "A B",
+            "A\tB",
+            "A\nB",
+            "A\"B",
+            "\"",
+            "\"\"",
+            "A$1_",
+            "1",
+            "_",
+            "-",
+            "A.B",
+            "A'B",
+            "A\\B",
+            "\u{0}",
+            "\u{7f}",
+            "Ä",
+            "ä",
+            "ǅ",
+            "ß",
+            "İ",
+            "ı",
+            "\u{FF21}",
+            "\u{FF41}",
+            "\u{1D400}",
+            "A\u{0301}",
+            "Ω",
+            "ω",
+            "ﬀ",
+            "ǈ",
+            "ɐ",
+            "ꞵ",
+            "abc",
+            "ABC",
+            "ABc",
+            "zZ",
+            "Z",
+            "z",
+            "@",
+            "[",
+            "`",
+            "{",
+        ];
+        for name in cases {
+            let ident = Ident(name.into());
+            assert_eq!(case_stable([&ident]), upper_ascii_only(name), "{name:?}");
+        }
+        for b in 0u8..=0x7f {
+            let name = (b as char).to_string();
+            let ident = Ident(name.clone());
+            assert_eq!(
+                case_stable([&ident]),
+                !(b as char).is_ascii_lowercase(),
+                "{b:#x}"
+            );
+        }
+        let (a, b) = (Ident("A".into()), Ident("b".into()));
+        assert!(!case_stable([&a, &b]));
+        assert!(case_stable(std::iter::empty::<&Ident>()));
     }
 }
