@@ -94,6 +94,7 @@ jobs:
       - run: npm ci --prefix conformance/mocha --ignore-scripts --no-audit --no-fund
       - run: python3 -m compileall -q conformance/harness
       - run: python3 conformance/test_harness.py
+      - run: python3 crates/translate/sweep/test_sweep.py
 
   collector:
     runs-on: ubuntu-24.04

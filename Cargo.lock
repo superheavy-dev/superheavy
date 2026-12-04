@@ -3790,6 +3790,7 @@ version = "0.0.0"
 dependencies = [
  "duckdb",
  "serde",
+ "serde_json",
  "sqlparser",
  "superheavy-core",
  "toml 1.2.3+spec-1.1.0",
