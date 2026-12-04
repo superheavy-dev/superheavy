@@ -10,22 +10,31 @@ use superheavy_core::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError
 /// Credentials and region come from the standard AWS environment variables, web identity or
 /// the instance metadata service. Keys are used exactly as given: a path or prefix that S3 or
 /// the client would re-encode is refused, so a key listed is always the key written.
+#[derive(Clone)]
 pub struct S3Store {
     bucket: Arc<dyn object_store::ObjectStore>,
+    name: String,
     prefix: String,
 }
 
 impl S3Store {
-    pub fn new(bucket: &str, prefix: &str) -> Result<Self, StoreError> {
+    pub fn new(name: &str, prefix: &str) -> Result<Self, StoreError> {
         let bucket = AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
+            .with_bucket_name(name)
             .build()
             .map_err(convert)?;
-        Self::with_client(Arc::new(bucket), prefix)
+        Self::with_client(Arc::new(bucket), name, prefix)
+    }
+
+    /// The store's root, such as `s3://bucket/prefix/`: each key is stored at this URL
+    /// followed by the key.
+    pub fn url(&self) -> String {
+        format!("s3://{}/{}", self.name, self.prefix)
     }
 
     fn with_client(
         bucket: Arc<dyn object_store::ObjectStore>,
+        name: &str,
         prefix: &str,
     ) -> Result<Self, StoreError> {
         let prefix = prefix.trim_matches('/');
@@ -35,7 +44,11 @@ impl S3Store {
             exact(prefix)?;
             format!("{prefix}/")
         };
-        Ok(Self { bucket, prefix })
+        Ok(Self {
+            bucket,
+            name: name.to_owned(),
+            prefix,
+        })
     }
 
     fn key(&self, path: &ObjectPath) -> Result<object_store::path::Path, StoreError> {
@@ -153,7 +166,14 @@ mod tests {
     use super::*;
 
     fn store(prefix: &str) -> S3Store {
-        S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), prefix).unwrap()
+        S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), "b", prefix).unwrap()
+    }
+
+    #[test]
+    fn the_url_is_the_root_every_key_is_stored_under() {
+        assert_eq!(store("mirror/dev/").url(), "s3://b/mirror/dev/");
+        assert_eq!(store("/mirror").url(), "s3://b/mirror/");
+        assert_eq!(store("").url(), "s3://b/");
     }
 
     #[tokio::test]
@@ -192,7 +212,8 @@ mod tests {
             );
         }
         assert!(
-            S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), "p%x").is_err()
+            S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), "b", "p%x")
+                .is_err()
         );
     }
 
@@ -200,8 +221,8 @@ mod tests {
     async fn listing_stays_inside_the_prefix() {
         let backend: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
-        let a = S3Store::with_client(backend.clone(), "a").unwrap();
-        let ab = S3Store::with_client(backend, "ab").unwrap();
+        let a = S3Store::with_client(backend.clone(), "b", "a").unwrap();
+        let ab = S3Store::with_client(backend, "b", "ab").unwrap();
         a.put(&ObjectPath("x".into()), Vec::new(), PutMode::Overwrite)
             .await
             .unwrap();
