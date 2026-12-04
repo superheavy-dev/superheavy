@@ -24,6 +24,7 @@ superheavy-snowflake.workspace = true
 superheavy-store.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal", "sync"] }
+uuid.workspace = true
 
 [dev-dependencies]
 arrow-array.workspace = true

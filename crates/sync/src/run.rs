@@ -2,22 +2,25 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value as Json, json};
 use superheavy_controller::{
-    Config, Controller, ControllerError, Event, Layout, SnapshotWriter, Written,
+    Config, Controller, ControllerError, Event, GuardCheck, Layout, SnapshotWriter, Written,
 };
 use superheavy_core::{
-    Catalog, CatalogError, FileCatalog, IcebergLocation, ObjectPath, StagedCopy, TableRef,
+    Catalog, CatalogError, FileCatalog, IcebergLocation, Ident, ObjectPath, SnapshotId, SourceId,
+    StagedCopy, TableRef,
 };
-use superheavy_mirror::{Destination, Resources, Snapshot, build_local_copy, write_snapshot};
+use superheavy_mirror::{
+    Destination, Resources, Snapshot, build_local_copy, local_copy, write_snapshot,
+};
 use superheavy_snowflake::SnowflakeSource;
 use superheavy_store::DirectoryStore;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 const ELIGIBILITY_RULES: &str = "snowflake-1";
@@ -69,11 +72,16 @@ pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-/// Mirrors the approved tables into ROOT until STOP resolves or another poller takes over the
-/// source. The catalog, the controller's records and the mirror live in a directory store under
-/// ROOT/store, local copies under ROOT/local, and every event is appended to
-/// ROOT/events.jsonl. A daemon started on a root another one left resumes from its state. On
-/// STOP the poll and the copy round in flight finish and nothing new starts.
+/// Mirrors the approved tables into ROOT until STOP resolves, another poller takes over the
+/// source, or an event cannot be written. The catalog, the controller's records and the mirror
+/// live in a directory store under ROOT/store, local copies under ROOT/local/<table key>, and
+/// every event is appended to ROOT/events.jsonl. A daemon started on a root another one left
+/// resumes from its state, however the root is spelled. On STOP the poll and the copy round in
+/// flight finish and nothing new starts.
+///
+/// A table's local copies hold only its committed snapshot: a copy withdrawn by the row-count
+/// guard is removed from local disk as soon as the withdrawal is stored, and every other one by
+/// the end of the copy round that follows the change.
 pub(crate) async fn run(
     root: &Path,
     approved: BTreeMap<TableRef, Layout>,
@@ -87,15 +95,34 @@ pub(crate) async fn run(
         .ok_or("the plan approves no tables; approve some with superheavy-sync approve")?
         .source
         .clone();
-    let dirs = Dirs::new(root);
+    std::fs::create_dir_all(root)?;
+    let dirs = Dirs::new(&root.canonicalize()?);
     std::fs::create_dir_all(&dirs.local)?;
     std::fs::create_dir_all(&dirs.work)?;
     let open = || DirectoryStore::open(&dirs.store);
-    let source = source(open()?);
-    let tables: Vec<TableRef> = approved.keys().cloned().collect();
-    let log = Arc::new(Log::open(&dirs.log)?);
+    let (log, truncated) = Log::open(&dirs.log)?;
+    let log = Arc::new(log);
+    if let Some(bytes) = truncated {
+        log.write(json!({ "event": "log_truncated", "bytes": bytes }));
+    }
 
     let catalog = FileCatalog::new(open()?);
+    for table in approved.keys() {
+        let Some(copy) = catalog.load(table).await?.and_then(|(state, _)| state.copy) else {
+            continue;
+        };
+        if copy.mirror.iceberg != location(&dirs.store, &history(&copy.metadata)) {
+            return Err(format!(
+                "{} is mirrored at {}, not under {}; run on the root it was mirrored to",
+                names(table).join("."),
+                copy.mirror.iceberg.0,
+                dirs.store.display()
+            )
+            .into());
+        }
+    }
+    let source = source(open()?);
+    let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let resumed_from = catalog
         .latest_poll(&source_id)
         .await?
@@ -130,6 +157,7 @@ pub(crate) async fn run(
     .await?
     .with_events({
         let (log, written, committed) = (log.clone(), written.clone(), committed.clone());
+        let local = dirs.local.clone();
         move |event| {
             let mut line = serde_json::to_value(event).expect("events always serialize");
             if let Event::Commit { snapshot, .. } = event {
@@ -143,10 +171,20 @@ pub(crate) async fn run(
                 committed.lock().expect("lock poisoned").push(*snapshot);
             }
             log.write(line);
+            if let Event::Guard { check, fired: true } = event
+                && check.check == GuardCheck::Poll
+            {
+                let table = TableRef {
+                    source: SourceId(check.source.clone()),
+                    path: check.table.iter().cloned().map(Ident).collect(),
+                };
+                log.write_some(remove_local_copies(&local, &table, None));
+            }
         }
     });
 
     let local_store = open()?;
+    let local_catalog = FileCatalog::new(open()?);
     let (stopping, stopped) = watch::channel(false);
     let polling = async {
         let mut stopped = stopped.clone();
@@ -185,7 +223,7 @@ pub(crate) async fn run(
                     &local_store,
                     &snapshot,
                     &layout,
-                    &dirs.local,
+                    &dirs.local.join(snapshot.mirror.table.key()),
                     &dirs.work,
                     Resources::default(),
                 )
@@ -206,6 +244,21 @@ pub(crate) async fn run(
                     }),
                 });
             }
+            for table in &tables {
+                match local_catalog.load(table).await {
+                    Ok(state) => {
+                        let committed = state
+                            .and_then(|(state, _)| state.copy)
+                            .map(|copy| copy.mirror.snapshot);
+                        log.write_some(remove_local_copies(&dirs.local, table, committed));
+                    }
+                    Err(e) => log.write(json!({
+                        "event": "error",
+                        "during": "local_copy",
+                        "error": e.to_string(),
+                    })),
+                }
+            }
             if rest(&mut stopped, next).await {
                 return;
             }
@@ -225,6 +278,12 @@ pub(crate) async fn run(
     let work = async { tokio::join!(polling, copying).0 };
     tokio::pin!(work);
     tokio::pin!(census);
+    let stop = async {
+        tokio::select! {
+            () = stop => {}
+            () = log.broken.notified() => {}
+        }
+    };
     let outcome = tokio::select! {
         outcome = &mut work => outcome,
         () = stop => {
@@ -241,7 +300,69 @@ pub(crate) async fn run(
         "event": "stopped",
         "error": outcome.as_ref().err().map(ToString::to_string),
     }));
+    if let Some(e) = log.failure() {
+        return Err(
+            format!("the event log could not be written, so the trace is incomplete: {e}").into(),
+        );
+    }
     Ok(outcome?)
+}
+
+/// Removes every local copy of TABLE that does not hold KEEP, and returns the event that
+/// reports it, if any was removed.
+fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>) -> Option<Json> {
+    let dir = local.join(table.key());
+    let removed = (|| -> std::io::Result<Vec<PathBuf>> {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut removed = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let holds = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| uuid::Uuid::parse_str(name).ok())
+                .and_then(|uuid| local_copy(&dir, uuid).ok().flatten())
+                .map(|copy| copy.snapshot);
+            if keep.is_none() || holds != keep {
+                std::fs::remove_dir_all(&path)?;
+                removed.push(path);
+            }
+        }
+        Ok(removed)
+    })();
+    match removed {
+        Ok(removed) if removed.is_empty() => None,
+        Ok(removed) => Some(json!({
+            "event": "local_copy_removed",
+            "table": names(table),
+            "paths": removed,
+        })),
+        Err(e) => Some(json!({
+            "event": "error",
+            "during": "local_copy",
+            "table": names(table),
+            "error": e.to_string(),
+        })),
+    }
+}
+
+/// The key, below the store, of the mirror history METADATA belongs to.
+fn history(metadata: &ObjectPath) -> ObjectPath {
+    ObjectPath(
+        metadata
+            .0
+            .rsplit_once("/metadata/")
+            .map_or(metadata.0.as_str(), |(root, _)| root)
+            .to_owned(),
+    )
+}
+
+fn location(store: &Path, history: &ObjectPath) -> IcebergLocation {
+    IcebergLocation(format!("{}/objects/{}", store.display(), history.0))
 }
 
 /// Sleeps until UNTIL, and returns whether the daemon is stopping, at once if it is.
@@ -256,23 +377,79 @@ fn names(table: &TableRef) -> Vec<String> {
     table.path.iter().map(|i| i.0.clone()).collect()
 }
 
-/// Appends one JSON object per line, stamped with the host time it was written.
-struct Log(Mutex<File>);
+/// Appends one JSON object per line, stamped with the host time it was written, each line with
+/// one write to the append-mode file. The first write that fails is kept and wakes `broken`.
+struct Log {
+    file: Mutex<File>,
+    failed: Mutex<Option<String>>,
+    broken: Notify,
+}
 
 impl Log {
-    fn open(path: &Path) -> std::io::Result<Self> {
-        Ok(Self(Mutex::new(
-            OpenOptions::new().create(true).append(true).open(path)?,
-        )))
+    /// Opens the log at PATH for appending. A regular file whose last line is incomplete, left
+    /// by a write cut short, is first cut back to its last complete line; the number of bytes
+    /// cut is returned.
+    fn open(path: &Path) -> std::io::Result<(Self, Option<u64>)> {
+        let truncated = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {
+                let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+                let complete = complete_lines(&mut file, metadata.len())?;
+                file.set_len(complete)?;
+                (complete < metadata.len()).then(|| metadata.len() - complete)
+            }
+            _ => None,
+        };
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok((
+            Self {
+                file: Mutex::new(file),
+                failed: Mutex::default(),
+                broken: Notify::new(),
+            },
+            truncated,
+        ))
     }
 
     fn write(&self, mut line: Json) {
         line["logged_at"] = json!(humantime::format_rfc3339_millis(SystemTime::now()).to_string());
-        let mut file = self.0.lock().expect("lock poisoned");
-        if let Err(e) = writeln!(file, "{line}").and_then(|()| file.flush()) {
-            eprintln!("error: writing the event log: {e}");
+        let mut bytes = line.to_string().into_bytes();
+        bytes.push(b'\n');
+        let mut file = self.file.lock().expect("lock poisoned");
+        if let Err(e) = file.write_all(&bytes) {
+            let mut failed = self.failed.lock().expect("lock poisoned");
+            if failed.is_none() {
+                *failed = Some(e.to_string());
+                self.broken.notify_one();
+            }
         }
     }
+
+    fn write_some(&self, line: Option<Json>) {
+        if let Some(line) = line {
+            self.write(line);
+        }
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.failed.lock().expect("lock poisoned").clone()
+    }
+}
+
+/// The length of FILE, LEN bytes long, up to the end of its last complete line.
+fn complete_lines(file: &mut File, len: u64) -> std::io::Result<u64> {
+    let mut end = len;
+    let mut chunk = vec![0; 64 * 1024];
+    while end > 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let part = &mut chunk[..usize::try_from(end - start).expect("at most a chunk")];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(part)?;
+        if let Some(newline) = part.iter().rposition(|b| *b == b'\n') {
+            return Ok(start + newline as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -283,8 +460,10 @@ enum WriteError {
     Mirror(#[from] superheavy_mirror::Error),
 }
 
-/// Writes each table's mirror under mirror/<table key>/ in the store, continuing the Iceberg
-/// table of its committed copy.
+/// Writes each table's mirror under mirror/<table key>/<history>/ in the store, continuing the
+/// Iceberg table of its committed copy. A table with no committed copy, never copied or with its
+/// copy withdrawn, starts a new history with an Iceberg table of its own, so no reader of the
+/// old one, the local copy included, can take the new snapshots for a continuation of it.
 struct MirrorWriter {
     store: DirectoryStore,
     catalog: FileCatalog<DirectoryStore>,
@@ -308,10 +487,13 @@ impl SnapshotWriter for MirrorWriter {
             .await?
             .and_then(|(state, _)| state.copy)
             .map(|copy| copy.metadata);
-        let root = ObjectPath(format!("mirror/{}", table.key()));
+        let root = previous.as_ref().map_or_else(
+            || ObjectPath(format!("mirror/{}/{}", table.key(), uuid::Uuid::new_v4())),
+            history,
+        );
         let destination = Destination {
             table: table.clone(),
-            location: IcebergLocation(format!("{}/objects/{}", self.root.display(), root.0)),
+            location: location(&self.root, &root),
             root,
         };
         let layout = superheavy_mirror::Layout {
@@ -343,11 +525,11 @@ impl SnapshotWriter for MirrorWriter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use arrow_array::{ArrayRef, Decimal128Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
-    use superheavy_core::{Ident, SourceId};
+    use superheavy_core::{ObjectStore, PutMode};
     use superheavy_snowflake::{Rows, Stage, StageKind};
 
     use super::*;
@@ -356,6 +538,7 @@ mod tests {
     const CASE: &str = "SHOW PARAMETERS LIKE 'QUOTED_IDENTIFIERS_IGNORE_CASE' IN SESSION";
     const TARGET: &str = "COPY INTO @\"D\".\"S\".\"STAGE\"/";
     const ROWS: [(i128, &str); 3] = [(1, "Austin"), (2, "Boston"), (3, "Chicago")];
+    const CHANGED_ROWS: [(i128, &str); 3] = [(1, "Denver"), (2, "Boston"), (3, "Chicago")];
 
     fn rows(columns: &[&str], rows: &[&[Option<&str>]]) -> Rows {
         Rows {
@@ -480,16 +663,16 @@ mod tests {
         )
     }
 
-    fn staged_file() -> Vec<u8> {
+    fn staged_file(data: &[(i128, &str)]) -> Vec<u8> {
         let ids: ArrayRef = std::sync::Arc::new(
-            ROWS.iter()
+            data.iter()
                 .map(|(id, _)| Some(*id))
                 .collect::<Decimal128Array>()
                 .with_precision_and_scale(38, 0)
                 .unwrap(),
         );
         let names: ArrayRef =
-            std::sync::Arc::new(ROWS.iter().map(|(_, n)| Some(*n)).collect::<StringArray>());
+            std::sync::Arc::new(data.iter().map(|(_, n)| Some(*n)).collect::<StringArray>());
         let schema = Schema::new(vec![
             Field::new("ID", DataType::Decimal128(38, 0), true),
             Field::new("NAME", DataType::Utf8, true),
@@ -519,9 +702,48 @@ mod tests {
         store: PathBuf,
         unexpected: Arc<Mutex<Vec<String>>>,
     ) -> superheavy_snowflake::Client {
-        let file = staged_file();
-        let token = AtomicU64::new(7);
+        account_with(store, unexpected, Knobs::new()).await
+    }
+
+    /// What the account of [`account_with`] reports, changeable while it runs.
+    #[derive(Clone)]
+    struct Knobs {
+        /// The table's change token.
+        token: Arc<AtomicU64>,
+        /// The row count SHOW TABLES reports.
+        rows: Arc<AtomicU64>,
+        /// Whether an unload writes CHANGED_ROWS rather than ROWS.
+        renamed: Arc<AtomicBool>,
+        /// Whether an unload fails.
+        fail_copy: Arc<AtomicBool>,
+    }
+
+    impl Knobs {
+        fn new() -> Self {
+            Self {
+                token: Arc::new(AtomicU64::new(7)),
+                rows: Arc::new(AtomicU64::new(3)),
+                renamed: Arc::default(),
+                fail_copy: Arc::default(),
+            }
+        }
+    }
+
+    /// The account of [`account`], reporting what KNOBS hold.
+    async fn account_with(
+        store: PathBuf,
+        unexpected: Arc<Mutex<Vec<String>>>,
+        knobs: Knobs,
+    ) -> superheavy_snowflake::Client {
+        let loaded = staged_file(&ROWS);
+        let changed = staged_file(&CHANGED_ROWS);
         let (client, _) = superheavy_snowflake::fake::fake_account(move |sql| {
+            let file = if knobs.renamed.load(Ordering::SeqCst) {
+                &changed
+            } else {
+                &loaded
+            };
+            let token = knobs.token.load(Ordering::SeqCst);
             Ok(if sql == CLOCK {
                 rows(&["NOW"], &[&[Some(&now().to_string())]])
             } else if sql == CASE {
@@ -530,7 +752,9 @@ mod tests {
                     &[&[Some("QUOTED_IDENTIFIERS_IGNORE_CASE"), Some("false")]],
                 )
             } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
-                show_tables(false)
+                let mut listed = show_tables(false);
+                listed.rows[0][7] = Some(knobs.rows.load(Ordering::SeqCst).to_string());
+                listed
             } else if sql.starts_with("SHOW TABLES HISTORY IN SCHEMA")
                 || sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000"
             {
@@ -563,11 +787,7 @@ mod tests {
                 show_columns()
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
                 let mut row = vec![now().to_string()];
-                row.extend(
-                    calls
-                        .split(", ")
-                        .map(|_| token.load(Ordering::SeqCst).to_string()),
-                );
+                row.extend(calls.split(", ").map(|_| token.to_string()));
                 let row: Vec<Option<&str>> = row.iter().map(|v| Some(v.as_str())).collect();
                 rows(&["NOW"], &[&row])
             } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
@@ -577,9 +797,12 @@ mod tests {
                 .and_then(|rest| rest.split_once("/ FROM "))
                 .map(|(target, _)| target)
             {
+                if knobs.fail_copy.load(Ordering::SeqCst) {
+                    return Err("000604".into());
+                }
                 let dir = store.join("objects").join(target);
                 std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join(".unloading"), &file).unwrap();
+                std::fs::write(dir.join(".unloading"), file).unwrap();
                 std::fs::rename(
                     dir.join(".unloading"),
                     dir.join("data_0_0_0.snappy.parquet"),
@@ -618,23 +841,46 @@ mod tests {
         events.iter().filter(|e| e["event"] == kind).collect()
     }
 
-    /// Whether a poll published after the latest commit confirms the table.
+    /// Whether, after the COMMITS-th commit, a poll moved the catalog's claim that the mirror
+    /// equals the source past that copy's read.
     fn confirmed_after_commit(events: &[Json], commits: usize) -> bool {
-        let Some(commit) = events
+        let Some((commit, read_at)) = events
             .iter()
             .enumerate()
             .filter(|(_, e)| e["event"] == "commit")
             .nth(commits - 1)
-            .map(|(i, _)| i)
+            .map(|(i, e)| (i, e["read_at"].as_i64().unwrap()))
         else {
             return false;
         };
-        events[commit..]
-            .iter()
-            .any(|e| e["event"] == "poll" && e["tables"][0]["confirms"] == true)
+        events[commit..].iter().any(|e| {
+            e["event"] == "poll"
+                && e["tables"][0]["confirmed_now"] == true
+                && e["tables"][0]["confirmed_at"].as_i64() > Some(read_at)
+        })
+    }
+
+    /// The instants at which the catalog under ROOT claims the mirror of TABLE equals the
+    /// source, asserting that the catalog holds the copy with SNAPSHOT.
+    async fn equal_at(root: &Path, table: &TableRef, snapshot: i64) -> Vec<i64> {
+        use superheavy_core::Watermark;
+        let reading = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+            .reading(table)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reading.state().copy.as_ref().map(|c| c.mirror.snapshot.0),
+            Some(snapshot)
+        );
+        match reading.watermark() {
+            Watermark::Copied { equal_at, .. } => equal_at.iter().map(|at| at.0).collect(),
+            Watermark::Unknown { .. } => Vec::new(),
+        }
     }
 
     /// Runs the daemon on ROOT until DONE holds for its log, then sends this process SIGTERM.
+    /// Every daemon in the process that listens for signals stops, so only one test uses it.
     async fn run_until(
         root: &Path,
         unexpected: &Arc<Mutex<Vec<String>>>,
@@ -801,6 +1047,557 @@ mod tests {
             state.copy.map(|c| c.mirror.snapshot.0),
             commits[1]["snapshot"].as_i64()
         );
+        let read_at = commits[1]["read_at"].as_i64().unwrap();
+        let claimed = equal_at(
+            root.path(),
+            &table(),
+            commits[1]["snapshot"].as_i64().unwrap(),
+        )
+        .await;
+        assert!(claimed.iter().any(|at| *at > read_at), "{claimed:?}");
+    }
+
+    fn approved_table() -> BTreeMap<TableRef, Layout> {
+        BTreeMap::from([(
+            table(),
+            Layout {
+                sort: vec![Ident("ID".into())],
+                index: vec![Ident("ID".into())],
+            },
+        )])
+    }
+
+    fn external_stage() -> Stage {
+        Stage {
+            database: Ident("D".into()),
+            schema: Ident("S".into()),
+            name: Ident("STAGE".into()),
+            kind: StageKind::External {
+                url: "s3://unused/".into(),
+                integration: Ident("I".into()),
+            },
+        }
+    }
+
+    async fn drive(
+        root: &Path,
+        client: superheavy_snowflake::Client,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), Box<dyn Error>> {
+        run(
+            root,
+            approved_table(),
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(2),
+            },
+            stop,
+        )
+        .await
+    }
+
+    async fn wait_for(root: &Path, condition: impl Fn(&[Json]) -> bool) {
+        while !condition(&events(root)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Mirrors the table into ROOT until a poll confirms its first copy, then stops.
+    async fn first(root: &Path) {
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account(root.join("store"), unexpected.clone()).await;
+        let stop = wait_for(root, |log| {
+            confirmed_after_commit(log, 1) && !kind(log, "local_copy").is_empty()
+        });
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty());
+        assert!(kind(&events(root), "local_copy")[0]["error"].is_null());
+    }
+
+    fn local_copies(dir: &Path) -> Vec<superheavy_mirror::LocalCopy> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter_map(|name| local_copy(dir, uuid::Uuid::parse_str(&name).unwrap()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_guard_withdrawal_takes_the_rows_off_local_disk_until_the_replacement_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let local = root.join("local").join(table().key());
+        let knobs = Knobs::new();
+        knobs.rows.store(4, Ordering::SeqCst);
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs.clone()).await;
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let stop = async {
+            wait_for(root, |log| {
+                kind(log, "guard")
+                    .iter()
+                    .any(|g| g["check"] == "poll" && g["fired"] == true && g["actual_rows"] == 4)
+            })
+            .await;
+            assert!(
+                catalog
+                    .load(&table())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .copy
+                    .is_none()
+            );
+            assert!(
+                local_copies(&local).is_empty(),
+                "the withdrawn rows are still on local disk"
+            );
+            knobs.rows.store(3, Ordering::SeqCst);
+            knobs.renamed.store(true, Ordering::SeqCst);
+            knobs.token.store(8, Ordering::SeqCst);
+            wait_for(root, |log| kind(log, "local_copy").len() == 2).await;
+        };
+        let daemon = run(
+            root,
+            approved_table(),
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(60),
+            },
+            stop,
+        );
+        tokio::time::timeout(Duration::from_secs(30), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty());
+        let all = events(root);
+        let commits = kind(&all, "commit");
+        let locals = kind(&all, "local_copy");
+        assert_eq!(commits.len(), 2, "{all:#?}");
+        assert_ne!(commits[0]["snapshot"], commits[1]["snapshot"]);
+        let committed = catalog
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .copy
+            .unwrap()
+            .mirror
+            .snapshot;
+        assert_eq!(commits[1]["snapshot"], committed.0);
+        assert!(locals[1]["error"].is_null(), "{all:#?}");
+        assert!(!Path::new(locals[0]["path"].as_str().unwrap()).exists());
+        let copies = local_copies(&local);
+        assert_eq!(
+            copies.iter().map(|c| c.snapshot).collect::<Vec<_>>(),
+            [committed]
+        );
+        let name: String = duckdb::Connection::open(&copies[0].path)
+            .unwrap()
+            .query_row("SELECT NAME FROM T WHERE ID = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Denver");
+    }
+
+    #[tokio::test]
+    async fn a_different_spelling_of_the_same_root_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let alias = root.join(".");
+        assert_ne!(root.as_os_str(), alias.as_os_str());
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let stop = wait_for(root, |log| kind(log, "copy").len() == 2);
+        tokio::time::timeout(Duration::from_secs(20), drive(&alias, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        let copies = kind(&all, "copy");
+        assert_eq!(copies[1]["result"], "committed", "{all:#?}");
+        assert_eq!(kind(&all, "commit")[1]["sequence"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_root_moved_after_mirroring_fails_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mirrored = dir.path().join("mirrored");
+        first(&mirrored).await;
+        let moved = dir.path().join("moved");
+        std::fs::rename(&mirrored, &moved).unwrap();
+        let client = account(moved.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            drive(&moved, client, std::future::pending()),
+        )
+        .await
+        .expect("the daemon fails at start")
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("run on the root it was mirrored to"),
+            "{error}"
+        );
+        assert_eq!(kind(&events(&moved), "started").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovering_a_copy_already_in_the_log_reports_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        let files = store
+            .list(&ObjectPath("_superheavy/copies/".into()))
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let mut pending: Json =
+            serde_json::from_slice(&store.get(&files[0]).await.unwrap().bytes).unwrap();
+        assert_eq!(pending["result"], "committed");
+        let attempt = pending["attempt"].clone();
+        pending["result"] = json!("pending");
+        let pending_path = ObjectPath(files[0].0.replacen("/copies/", "/pending-copies/", 1));
+        store
+            .put(
+                &pending_path,
+                serde_json::to_vec(&pending).unwrap(),
+                PutMode::Create,
+            )
+            .await
+            .unwrap();
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let stop = async {
+            while store.get(&pending_path).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        let same: Vec<_> = kind(&all, "copy")
+            .into_iter()
+            .filter(|line| line["attempt"] == attempt)
+            .collect();
+        assert_eq!(same.len(), 1, "{same:#?}");
+        assert_eq!(same[0]["recovered"], false);
+    }
+
+    #[tokio::test]
+    async fn an_event_write_error_fails_the_run() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = root.join("events.jsonl");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&log)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let reader = std::thread::spawn(move || {
+            let mut first = String::new();
+            std::io::BufReader::new(File::open(log).unwrap())
+                .read_line(&mut first)
+                .unwrap();
+            first
+        });
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let copied = async {
+            while !catalog
+                .load(&table())
+                .await
+                .unwrap()
+                .is_some_and(|(state, _)| state.copy.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(20), drive(root, client, copied))
+            .await
+            .unwrap();
+        let first: Json = serde_json::from_str(&reader.join().unwrap()).unwrap();
+        assert_eq!(first["event"], "started");
+        let error = result.expect_err("the daemon reported success with events missing");
+        assert!(error.to_string().contains("event log"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_takeover_holds_catalog_coverage_even_when_a_log_sighting_can_confirm() {
+        use superheavy_core::{SourceInstant, Watermark};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let earlier = kind(&events(root), "poll").last().unwrap()["requested_at"]
+            .as_i64()
+            .unwrap();
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let stop = async {
+            wait_for(root, |log| {
+                kind(log, "poll").iter().any(|p| p["held_since"] == earlier)
+            })
+            .await;
+            let all = events(root);
+            let poll = kind(&all, "poll").last().unwrap().to_owned();
+            assert_eq!(poll["tables"][0]["confirmed_now"], false);
+            let seen = poll["tables"][0]["observed_at"].as_i64().unwrap();
+            let read = catalog.reading(&table()).await.unwrap().unwrap();
+            let Watermark::Copied { equal_at, .. } = read.watermark() else {
+                panic!("expected the existing copy");
+            };
+            let latest = read.latest().unwrap();
+            assert_eq!(
+                latest.requested_at.0,
+                poll["requested_at"].as_i64().unwrap()
+            );
+            assert_eq!(latest.in_flight_since, Some(SourceInstant(earlier)));
+            assert!(!equal_at.contains(&SourceInstant(seen)));
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_cuts_an_incomplete_last_event_and_records_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let log = root.join("events.jsonl");
+        let torn = br#"{"event":"#;
+        OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(torn)
+            .unwrap();
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let stop = async {
+            loop {
+                let text = std::fs::read_to_string(&log).unwrap();
+                if text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Json>(l).ok())
+                    .any(|j| j["event"] == "poll" && j["held_since"].is_i64())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let invalid: Vec<_> = text
+            .lines()
+            .filter(|l| serde_json::from_str::<Json>(l).is_err())
+            .collect();
+        assert!(invalid.is_empty(), "{invalid:?}");
+        let all = events(root);
+        let cut = kind(&all, "log_truncated");
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0]["bytes"], torn.len());
+        let cut_at = all.iter().position(|e| e == cut[0]).unwrap();
+        assert_eq!(all[cut_at + 1]["event"], "started");
+        assert_eq!(kind(&all, "started").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_poll_reports_only_what_the_catalog_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs::new();
+        let client = account_with(root.join("store"), Arc::default(), knobs.clone()).await;
+        let before = Mutex::new(0);
+        let stop = async {
+            wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+            *before.lock().unwrap() = events(root).len();
+            knobs.fail_copy.store(true, Ordering::SeqCst);
+            knobs.token.store(8, Ordering::SeqCst);
+            let start = *before.lock().unwrap();
+            wait_for(root, |log| kind(&log[start..], "poll").len() >= 6).await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        let commit = kind(&all, "commit")[0];
+        let claimed = equal_at(root, &table(), commit["snapshot"].as_i64().unwrap()).await;
+        let newest = *claimed.iter().max().unwrap();
+        let after = kind(&all[*before.lock().unwrap()..], "poll");
+        assert!(after.len() >= 6);
+        for poll in after {
+            let polled = &poll["tables"][0];
+            assert!(polled.get("confirms").is_none() && polled.get("source_confirms").is_none());
+            assert_eq!(polled["confirmed_now"], false, "{poll}");
+            assert!(polled["confirmed_at"].as_i64() <= Some(newest), "{poll}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_history_after_a_withdrawal_replaces_the_local_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs::new();
+        let client = account_with(root.join("store"), Arc::default(), knobs.clone()).await;
+        let stop = async {
+            wait_for(root, |log| kind(log, "local_copy").len() == 1).await;
+            knobs.token.store(8, Ordering::SeqCst);
+            wait_for(root, |log| kind(log, "local_copy").len() == 2).await;
+            knobs.rows.store(4, Ordering::SeqCst);
+            wait_for(root, |log| {
+                kind(log, "guard")
+                    .iter()
+                    .any(|g| g["check"] == "poll" && g["fired"] == true)
+            })
+            .await;
+            knobs.rows.store(3, Ordering::SeqCst);
+            knobs.token.store(9, Ordering::SeqCst);
+            wait_for(root, |log| kind(log, "local_copy").len() == 3).await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        let locals = kind(&all, "local_copy");
+        assert_eq!(
+            locals
+                .iter()
+                .map(|l| l["sequence"].as_i64())
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(1)],
+            "{all:#?}"
+        );
+        let committed = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .copy
+            .unwrap()
+            .mirror
+            .snapshot;
+        let copies = local_copies(&root.join("local").join(table().key()));
+        assert_eq!(
+            copies.iter().map(|c| c.snapshot).collect::<Vec<_>>(),
+            [committed]
+        );
+    }
+
+    /// The daemon of [`drive`], run in a child process by tests that kill it. It runs only when
+    /// SUPERHEAVY_TEST_DAEMON_ROOT names its root, and stops on SIGTERM.
+    #[tokio::test]
+    #[ignore = "runs only as the child process of another test"]
+    async fn child_daemon() {
+        let Ok(root) = std::env::var("SUPERHEAVY_TEST_DAEMON_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let client = account(root.join("store"), Arc::default()).await;
+        drive(&root, client, shutdown().unwrap()).await.unwrap();
+    }
+
+    fn spawn_daemon(root: &Path) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["run::tests::child_daemon", "--exact", "--ignored"])
+            .env("SUPERHEAVY_TEST_DAEMON_ROOT", root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn signal(child: &std::process::Child, signal: &str) {
+        assert!(
+            std::process::Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn a_daemon_killed_mid_line_leaves_valid_jsonl_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = root.join("events.jsonl");
+        let lines = || -> Vec<Json> {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        };
+        let mut first = spawn_daemon(root);
+        let start = std::time::Instant::now();
+        while kind(&lines(), "commit").is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut torn = false;
+        for i in 0..2_000u64 {
+            std::thread::sleep(Duration::from_micros(i % 7 * 300));
+            signal(&first, "-STOP");
+            if std::fs::read(&log).unwrap().last() != Some(&b'\n') {
+                torn = true;
+                break;
+            }
+            signal(&first, "-CONT");
+        }
+        signal(&first, "-KILL");
+        first.wait().unwrap();
+        let mut second = spawn_daemon(root);
+        let start = std::time::Instant::now();
+        while kind(&lines(), "started").len() < 2 || kind(&lines(), "poll").is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let resumed = kind(&lines(), "poll").len();
+        while kind(&lines(), "poll").len() < resumed + 3 {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        signal(&second, "-TERM");
+        assert!(second.wait().unwrap().success());
+        let text = std::fs::read_to_string(&log).unwrap();
+        let invalid: Vec<&str> = text
+            .lines()
+            .filter(|l| serde_json::from_str::<Json>(l).is_err())
+            .collect();
+        assert!(invalid.is_empty(), "{invalid:?}");
+        assert_eq!(kind(&lines(), "log_truncated").len(), usize::from(torn));
     }
 
     async fn local_copy_for(root: &Path, commit: usize) -> (i64, String) {
@@ -953,7 +1750,7 @@ mod tests {
                 .to_vec(),
         };
         let approved = BTreeMap::from([(
-            table,
+            table.clone(),
             Layout {
                 sort: vec![Ident("ID".into())],
                 index: vec![Ident("ID".into())],
@@ -1002,12 +1799,11 @@ mod tests {
         ran.unwrap();
         let all = events(&root);
         assert!(kind(&all, "guard").iter().all(|g| g["fired"] == false));
-        assert!(
-            kind(&all, "poll")
-                .iter()
-                .any(|p| p["tables"][0]["confirms"] == true),
-            "{all:#?}"
-        );
+        assert!(confirmed_after_commit(&all, 2), "{all:#?}");
+        let commit = kind(&all, "commit")[1];
+        let read_at = commit["read_at"].as_i64().unwrap();
+        let claimed = equal_at(&root, &table, commit["snapshot"].as_i64().unwrap()).await;
+        assert!(claimed.iter().any(|at| *at > read_at), "{claimed:?}");
         eprintln!("events: {}", root.join("events.jsonl").display());
         sql(format!("DROP TABLE {qualified}.RUN_T")).await;
     }
