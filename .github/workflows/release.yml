@@ -166,7 +166,7 @@ jobs:
       - name: Check the install script runs with BusyBox wget
         run: |
           docker run --rm --network none -v "$PWD:/src:ro" alpine:3 sh -c \
-            'HOME=/tmp PATH=/usr/bin:/bin sh /src/install.sh 2>&1 | tee /dev/stderr | grep -q "could not download https://"'
+            'HOME=/tmp PATH=/usr/bin:/bin sh /src/install.sh > /tmp/out 2>&1; cat /tmp/out; ! grep -q "unrecognized option" /tmp/out && grep -q "bad address" /tmp/out'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
@@ -194,7 +194,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag
+        run: |
+          prerelease=""
+          case "$TAG" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag $prerelease
 
   pypi:
     if: startsWith(github.ref, 'refs/tags/v')
