@@ -231,7 +231,7 @@ impl Sim {
 }
 
 #[derive(Debug)]
-pub struct SimError(String);
+pub struct SimError(pub String);
 
 impl std::fmt::Display for SimError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

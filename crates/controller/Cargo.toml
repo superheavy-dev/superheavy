@@ -18,7 +18,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 superheavy-store.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
