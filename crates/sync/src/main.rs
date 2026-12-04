@@ -10,9 +10,9 @@ use superheavy_core::selection::{
 };
 use superheavy_core::{Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, connected_account, list_tables, live_policies,
-    missing_policy_privileges, parse_table_name, read_policies, read_usage, table_name,
-    warehouse_credits_per_hour,
+    Client, Connection, KeyPair, SourceError, connected_account, created_on_siblings, list_tables,
+    live_policies, missing_policy_privileges, parse_table_name, read_policies, read_usage,
+    table_name, warehouse_credits_per_hour,
 };
 
 #[cfg(test)]
@@ -42,6 +42,13 @@ APPLY PROJECTION POLICY and APPLY JOIN POLICY on the account, held directly or t
 role: Snowflake hides policies from a role without them, so without them every table is blocked.
 It also needs USAGE on each database and schema and a privilege such as REFERENCES on each
 table it checks, or the read fails and the table is blocked. These privileges can also change policies, so keep them on a role used only for reading them.
+
+For each selected table the plan lists the other tables, live or dropped, with the same
+created_on; tables created in the same millisecond count as well as tables cloned together. A
+dropped one stops the table from mirroring until it is purged, and so does a live one whose change
+token equals the table's (a clone neither has written since) or cannot be read, until a write
+separates the two. With any other live one, only a copy the table is written to during is refused
+and retried. The list is read in the policy role and shows only the tables that role can see.
 SNOWFLAKE_QUERY_TAG replaces the default query tag.";
 
 const DEFAULT_PLAN: &str = "superheavy-plan.json";
@@ -306,6 +313,16 @@ async fn plan_tables(
         async |table| policy_now(&policy_client, &source, blind_spot.as_deref(), table).await,
     )
     .await;
+    let selected: BTreeSet<TableRef> = selection
+        .tables
+        .iter()
+        .filter(|(_, choice)| matches!(choice.decision, Decision::Selected(_)))
+        .map(|(table, _)| table.clone())
+        .collect();
+    let siblings = match created_on_siblings(&policy_client, &selected).await {
+        Err(e @ SourceError::IncompleteCensus { .. }) => Err(e.to_string()),
+        census => Ok(census?),
+    };
     let mut plan = plan::build(
         &selection,
         &Inputs {
@@ -316,6 +333,7 @@ async fn plan_tables(
             sync_warehouse: &warehouse,
             lists: &lists,
             listed: &listed,
+            siblings: &siblings,
             unattributed_queries: usage.unattributed_queries,
         },
     );
