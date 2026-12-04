@@ -138,6 +138,7 @@ enum Ending {
     StagedGuard,
     WriterFailed,
     CommitGuard,
+    Replaced,
 }
 
 /// Copies A at 11 and confirms it at 20. A poll at 30 sees another version, and the copy after
@@ -180,10 +181,23 @@ impl SourceAdapter for LossInCopy {
 
     async fn full_copy(
         &self,
-        _: &TableRef,
+        table: &TableRef,
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, StoreError> {
         let second = self.copies.fetch_add(1, Ordering::SeqCst) > 0;
+        if second && matches!(self.ending, Ending::Replaced) {
+            let catalog = FileCatalog::new(self.store.clone());
+            let (mut state, token) = catalog.load(table).await.unwrap().unwrap();
+            state.revision += 1;
+            catalog.commit(&state, Some(&token)).await.unwrap();
+            self.store
+                .put(
+                    &ObjectPath(format!("_superheavy/attempts/{}.json", table.key())),
+                    b"another attempt".to_vec(),
+                    PutMode::Overwrite,
+                )
+                .await?;
+        }
         let file = ObjectPath(format!("{}source.json", staging.0));
         self.store
             .put(
@@ -342,4 +356,63 @@ async fn an_abandoned_copy_attempt_returns_its_loss_to_the_polls() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// What a reader sees once the second copy has staged with the loss since 15 and its attempt
+/// ended as `ending` says, before any poll after it: with `stuck`, while its writer never
+/// returns; with [`Ending::Replaced`], after another attempt took the table over during the copy.
+async fn equal_at_after_the_second_copy(ending: Ending, stuck: bool) -> Vec<SourceInstant> {
+    let store = TestStore::new();
+    let sticks = Arc::new(AtomicBool::new(false));
+    let controller = Controller::start(
+        table("A").source,
+        Config::new("1".into()),
+        BTreeMap::from([(table("A"), Layout::default())]),
+        LossInCopy {
+            store: store.clone(),
+            ending,
+            polls: AtomicUsize::new(0),
+            copies: AtomicUsize::new(0),
+            ended: Arc::default(),
+        },
+        FileCatalog::new(store.clone()),
+        store.clone(),
+        Sticks {
+            inner: FakeWriter {
+                store: store.clone(),
+                drop_row: Arc::new(AtomicBool::new(false)),
+            },
+            stuck: sticks.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    controller.cycle().await.unwrap();
+    controller.poll().await.unwrap();
+    sticks.store(stuck, Ordering::SeqCst);
+    let second =
+        tokio::time::timeout(std::time::Duration::from_millis(200), controller.cycle()).await;
+    assert_eq!(second.is_err(), stuck, "{ending:?}");
+    let catalog = FileCatalog::new(store.healthy());
+    let reading = catalog.reading(&table("A")).await.unwrap().unwrap();
+    match reading.watermark() {
+        Watermark::Copied { equal_at, .. } => equal_at.into_iter().collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_loss_is_in_the_state_while_the_staged_copy_is_being_written() {
+    assert_eq!(
+        equal_at_after_the_second_copy(Ending::Committed, true).await,
+        [SourceInstant(11)]
+    );
+}
+
+#[tokio::test]
+async fn a_copy_whose_attempt_was_replaced_still_stores_its_loss() {
+    assert_eq!(
+        equal_at_after_the_second_copy(Ending::Replaced, false).await,
+        [SourceInstant(11)]
+    );
 }
