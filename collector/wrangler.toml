@@ -2,7 +2,7 @@ name = "superheavy-telemetry"
 main = "src/worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = false
-routes = [{ pattern = "telemetry.superheavy.dev", custom_domain = true }]
+routes = [{ pattern = "tel.superheavy.dev", custom_domain = true }]
 
 [observability]
 enabled = false

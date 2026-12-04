@@ -21,7 +21,7 @@ mod names;
 pub use names::{FLAGS, construct, object_kind, region, source_type};
 
 /// Where batches go unless SUPERHEAVY_TELEMETRY_ENDPOINT names another URL.
-pub const ENDPOINT: &str = "https://telemetry.superheavy.dev/v1/batch";
+pub const ENDPOINT: &str = "https://tel.superheavy.dev/v1/batch";
 /// The page that lists every field and how to turn telemetry off.
 pub const DOCS: &str = "https://github.com/superheavy-dev/superheavy/blob/main/TELEMETRY.md";
 /// The schema every batch must match, shared with the collector.

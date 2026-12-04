@@ -28,7 +28,7 @@ function environment() {
 }
 
 function post(body, headers = {}) {
-  const request = new Request("https://telemetry.superheavy.dev/v1/batch", {
+  const request = new Request("https://tel.superheavy.dev/v1/batch", {
     method: "POST",
     headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.7", ...headers },
     body: typeof body === "string" ? body : JSON.stringify(body),
@@ -84,9 +84,9 @@ test("rejects bodies that are too large, not JSON, or not a POST to /v1/batch", 
   const { env, written, stored } = environment();
   assert.equal((await worker.fetch(post("x".repeat(20000)), env)).status, 413);
   assert.equal((await worker.fetch(post("{not json"), env)).status, 400);
-  const get = new Request("https://telemetry.superheavy.dev/v1/batch");
+  const get = new Request("https://tel.superheavy.dev/v1/batch");
   assert.equal((await worker.fetch(get, env)).status, 405);
-  const other = new Request("https://telemetry.superheavy.dev/", { method: "POST", body: "{}" });
+  const other = new Request("https://tel.superheavy.dev/", { method: "POST", body: "{}" });
   assert.equal((await worker.fetch(other, env)).status, 404);
   assert.equal(written.length + stored.length, 0);
 });

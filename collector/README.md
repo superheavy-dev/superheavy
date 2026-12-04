@@ -41,8 +41,8 @@ Workers Free plan at the volumes below.
 3. Expire old batches: in the Cloudflare dashboard, open R2, the `superheavy-telemetry` bucket,
    Settings, Object lifecycle rules, and add a rule that deletes objects 395 days after upload.
 4. Deploy from this directory: `npx wrangler deploy`. The first deploy creates the Analytics
-   Engine dataset and the `telemetry.superheavy.dev` custom domain with its certificate.
-5. Check it: `curl -si -X POST https://telemetry.superheavy.dev/v1/batch -H 'content-type:
+   Engine dataset and the `tel.superheavy.dev` custom domain with its certificate.
+5. Check it: `curl -si -X POST https://tel.superheavy.dev/v1/batch -H 'content-type:
    application/json' --data @test/fixtures/accepted.json` answers `204`, and
    `--data @test/fixtures/rejected/ip-address.json` answers `400`.
 

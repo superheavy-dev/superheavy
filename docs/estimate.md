@@ -4,7 +4,7 @@
 save on your bill, in dollars a month, as a conservative range. It changes nothing in the account,
 and writes no SQL text or literal to its output: the text of one query per query shape is checked
 in memory and dropped. It connects only to your account's `snowflakecomputing.com` host and, unless
-telemetry is off, to `telemetry.superheavy.dev`, which receives anonymous usage data and nothing
+telemetry is off, to `tel.superheavy.dev`, which receives anonymous usage data and nothing
 read from the account: the flags given (not their values), how long each stage took, error kinds,
 counts and the savings figures. [TELEMETRY.md](../TELEMETRY.md) lists every field. Turn it off with
 `superheavy-estimate telemetry disable` or `DO_NOT_TRACK=1`.

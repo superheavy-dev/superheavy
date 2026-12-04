@@ -124,7 +124,7 @@ fn with_telemetry_on_the_estimate_tries_only_the_accounts_host_and_the_telemetry
     env.push(("HOME", dir.display().to_string()));
     let output = run(port, &env, &out);
     assert!(!output.status.success());
-    let telemetry = "CONNECT telemetry.superheavy.dev:443 HTTP/1.1";
+    let telemetry = "CONNECT tel.superheavy.dev:443 HTTP/1.1";
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !seen.lock().expect("seen").iter().any(|r| r == telemetry)
         && std::time::Instant::now() < deadline

@@ -44,7 +44,7 @@ nor written, and nothing is sent, not even a record that telemetry is off.
 
 ## How it is sent
 
-- Each batch is one HTTPS POST of JSON to `https://telemetry.superheavy.dev/v1/batch`, at most
+- Each batch is one HTTPS POST of JSON to `https://tel.superheavy.dev/v1/batch`, at most
   16 KB and 64 events. `HTTPS_PROXY` is honoured. `SUPERHEAVY_TELEMETRY_ENDPOINT` sends to another
   URL instead, such as a collector of your own.
 - A command sends one batch when it ends. A detached copy of the binary sends it, so the command
