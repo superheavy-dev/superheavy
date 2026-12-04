@@ -8,6 +8,9 @@
 //!   is in flight, settled into `copies/` by the next cycle if the controller stopped before it
 //!   learned the outcome;
 //! - `_superheavy/guard/<key>/<instant>-<check>.json`: one [`GuardEvent`] per guard fire;
+//! - `_superheavy/publishes/<source key>/<instant>.json`: the poller that publishes the poll
+//!   record sent at that instant, claimed create-only before the publish, so a stored record equal
+//!   to the one this controller tried to publish was published by this controller;
 //! - `_superheavy/ineligible/<key>.json`: why a table cannot be mirrored, at which version,
 //!   under which revision of the adapter's eligibility rules, and when it was judged.
 //!
@@ -196,6 +199,8 @@ pub struct Controller<A, C, S, W> {
     writer: W,
     record_token: Option<CommitToken>,
     unsure_publish: Option<PollRecord>,
+    publisher: String,
+    claimed: Option<ObjectPath>,
     deposed: bool,
     guard_events: u64,
 }
@@ -232,6 +237,8 @@ where
             writer,
             record_token,
             unsure_publish: None,
+            publisher: uuid::Uuid::new_v4().to_string(),
+            claimed: None,
             deposed: false,
             guard_events: 0,
         })
@@ -295,20 +302,30 @@ where
                 .map(|p| (p.table.clone(), seen(p).cloned()))
                 .collect(),
         };
-        match self
+        let claim = self.claim(requested_at).await?;
+        let token = match self
             .catalog
             .publish_poll(&record, self.record_token.as_ref())
             .await
         {
-            Ok(token) => self.record_token = Some(token),
-            Err(CatalogError::Conflict(_)) => {
-                self.deposed = true;
-                return Err(ControllerError::AnotherPoller);
-            }
+            Ok(token) => token,
+            Err(CatalogError::Conflict(_)) => match self.catalog.latest_poll(&self.source).await? {
+                Some((stored, token)) if stored == record => token,
+                _ => {
+                    self.deposed = true;
+                    return Err(ControllerError::AnotherPoller);
+                }
+            },
             Err(e) => {
                 self.unsure_publish = Some(record);
                 return Err(e.into());
             }
+        };
+        self.record_token = Some(token);
+        if let Some(previous) = self.claimed.replace(claim.clone())
+            && previous != claim
+        {
+            self.delete(&previous).await?;
         }
 
         for poll in &polls {
@@ -317,6 +334,31 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Claims the right to publish the poll record sent at `requested_at`. Only the claim's
+    /// holder publishes a record with that send time, so a stored record equal to ours is ours.
+    async fn claim(&mut self, requested_at: SourceInstant) -> Result<ObjectPath, ControllerError> {
+        let key = TableRef {
+            source: self.source.clone(),
+            path: Vec::new(),
+        }
+        .key();
+        let path = ObjectPath(format!(
+            "_superheavy/publishes/{key}/{}.json",
+            requested_at.0
+        ));
+        let ours = self.publisher.as_bytes().to_vec();
+        match self.store.put(&path, ours.clone(), PutMode::Create).await {
+            Ok(_) => return Ok(path),
+            Err(StoreError::PreconditionFailed(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if self.store.get(&path).await?.bytes == ours {
+            return Ok(path);
+        }
+        self.deposed = true;
+        Err(ControllerError::AnotherPoller)
     }
 
     async fn apply(

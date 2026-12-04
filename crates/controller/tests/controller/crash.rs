@@ -137,8 +137,9 @@ async fn a_crash_at_any_write_leaves_a_readable_snapshot_and_a_restart_converges
     }
 }
 
-/// One write fails, refused or landed with its response lost, and the same controller keeps
-/// running: it must neither mistake its own lost publish for another poller nor lose a table.
+/// One write fails, refused or landed with its response lost, or lands and is retried by the
+/// transport, and the same controller keeps running: it must neither mistake its own publish
+/// for another poller's nor lose a table.
 #[tokio::test]
 async fn a_controller_rides_out_one_failed_write_at_any_point() {
     let baseline = scenario();
@@ -146,16 +147,19 @@ async fn a_controller_rides_out_one_failed_write_at_any_point() {
     let expected = run_to_end(&baseline, &mut ctl).await;
     let writes = baseline.store.writes().len() as u64;
 
-    for lost in [false, true] {
+    for mode in ["refused", "lost", "retried"] {
         for n in 1..=writes {
             let env = scenario();
-            let flaky = env.store.failing(n, lost, false);
+            let flaky = match mode {
+                "retried" => env.store.retrying(n),
+                _ => env.store.failing(n, mode == "lost", false),
+            };
             let mut ctl = env.controller(&flaky).await;
             while env.sim.now() <= QUIET {
                 let result = ctl.cycle().await;
                 assert!(
                     !matches!(result, Err(ControllerError::AnotherPoller)),
-                    "failed write {n}, lost response {lost}"
+                    "failed write {n}, {mode}"
                 );
                 env.assert_claims_hold().await;
             }
@@ -165,7 +169,7 @@ async fn a_controller_rides_out_one_failed_write_at_any_point() {
             assert_eq!(
                 run_to_end(&env, &mut ctl).await,
                 expected,
-                "failed write {n}, lost response {lost}"
+                "failed write {n}, {mode}"
             );
         }
     }

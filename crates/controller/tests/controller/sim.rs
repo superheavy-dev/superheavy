@@ -382,6 +382,7 @@ struct FailPlan {
     fail_at: Option<u64>,
     lost: bool,
     dies: bool,
+    retried: bool,
     failed: bool,
     dead: bool,
     paths: Vec<String>,
@@ -389,7 +390,9 @@ struct FailPlan {
 
 /// A shared handle to one memory store. A failing handle fails its Nth write (put or delete);
 /// with `dies` it fails every operation after it too, as a process killed at that write would.
-/// With `lost` the write lands first and only its response is lost.
+/// With `lost` the write lands first and only its response is lost. A retrying handle lands its
+/// Nth write and then sends it again unchanged, as a transport that retries after a lost
+/// response does, and answers with the retry's result.
 #[derive(Clone)]
 pub struct TestStore {
     inner: Arc<MemoryStore>,
@@ -411,6 +414,17 @@ impl TestStore {
                 fail_at: Some(fail_at),
                 lost,
                 dies,
+                ..FailPlan::default()
+            })),
+        }
+    }
+
+    pub fn retrying(&self, at: u64) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            plan: Arc::new(Mutex::new(FailPlan {
+                fail_at: Some(at),
+                retried: true,
                 ..FailPlan::default()
             })),
         }
@@ -438,8 +452,9 @@ impl TestStore {
         Ok(())
     }
 
-    /// Counts a write; returns whether to apply it and whether to fail it.
-    fn count(&self, path: &ObjectPath) -> Result<(bool, bool), StoreError> {
+    /// Counts a write; returns whether to apply it, whether to fail it, and whether to send it
+    /// twice.
+    fn count(&self, path: &ObjectPath) -> Result<(bool, bool, bool), StoreError> {
         let mut plan = self.plan.lock().unwrap();
         if plan.dead {
             return Err(StoreError::Other("the process is dead".into()));
@@ -449,9 +464,12 @@ impl TestStore {
         if plan.fail_at == Some(plan.writes) {
             plan.failed = true;
             plan.dead = plan.dies;
-            return Ok((plan.lost, true));
+            if plan.retried {
+                return Ok((true, false, true));
+            }
+            return Ok((plan.lost, true, false));
         }
-        Ok((true, false))
+        Ok((true, false, false))
     }
 }
 
@@ -467,7 +485,10 @@ impl ObjectStore for TestStore {
         bytes: Vec<u8>,
         mode: PutMode,
     ) -> Result<ETag, StoreError> {
-        let (apply, fail) = self.count(path)?;
+        let (apply, fail, twice) = self.count(path)?;
+        if twice {
+            let _ = self.inner.put(path, bytes.clone(), mode.clone()).await;
+        }
         let result = if apply {
             self.inner.put(path, bytes, mode).await
         } else {
@@ -485,7 +506,10 @@ impl ObjectStore for TestStore {
     }
 
     async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
-        let (apply, fail) = self.count(path)?;
+        let (apply, fail, twice) = self.count(path)?;
+        if twice {
+            let _ = self.inner.delete(path).await;
+        }
         let result = if apply {
             self.inner.delete(path).await
         } else {
