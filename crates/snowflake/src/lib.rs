@@ -1,7 +1,9 @@
 //! Snowflake source adapter.
 
 mod access_log;
+mod metadata;
 mod predicates;
+mod source;
 mod sql_api;
 
 pub use access_log::{
@@ -10,4 +12,5 @@ pub use access_log::{
     warehouse_credits_per_hour,
 };
 pub use predicates::{BaseColumns, predicate_columns};
-pub use sql_api::{Client, Connection, Error, KeyPair};
+pub use source::{SnowflakeSource, SourceError};
+pub use sql_api::{Client, Connection, Error, KeyPair, Rows};

@@ -11,8 +11,9 @@ const USAGE: &str = "usage: superheavy-testdata <command>
 
 snowflake reads SNOWFLAKE_ACCOUNT (organization-account identifier), SNOWFLAKE_USER,
 SNOWFLAKE_PRIVATE_KEY_PATH (unencrypted PKCS#8 PEM, mode 600), SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE,
-SNOWFLAKE_DATABASE and optionally SNOWFLAKE_SCHEMA (default TESTDATA). It replaces the
-generated tables in that schema and suspends the warehouse when it finishes.";
+SNOWFLAKE_DATABASE and optionally SNOWFLAKE_SCHEMA (default TESTDATA) and SNOWFLAKE_QUERY_TAG
+(default superheavy). It replaces the generated tables in that schema and suspends the warehouse
+when it finishes.";
 
 const ROWS_PER_BATCH: usize = 250;
 
@@ -76,7 +77,8 @@ async fn check_in_snowflake() -> Result<bool, Box<dyn std::error::Error>> {
             schema: None,
         },
         key,
-    )?;
+    )?
+    .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or_else(|_| "superheavy".into()));
     let result = load_and_check(&client, &schema).await;
     if let Err(e) = client
         .query(&format!("ALTER WAREHOUSE {warehouse} SUSPEND"), &[])
