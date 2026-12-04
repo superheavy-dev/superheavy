@@ -705,3 +705,84 @@ async fn both_stages_copy_a_large_table_to_the_same_digest() {
     assert_eq!(digest(&internal), oracle);
     assert_eq!(digest(&direct), oracle);
 }
+
+#[tokio::test]
+async fn semi_structured_values_stage_as_json_that_keeps_strings_numbers_and_nulls_apart() {
+    let Some(live) = live().await else { return };
+    live.run("CREATE OR REPLACE TABLE {s}.COPY_JSON (ID INT, V VARIANT, O OBJECT, A ARRAY)")
+        .await;
+    live.run(
+        "INSERT INTO {s}.COPY_JSON SELECT 1, TO_VARIANT('1'), PARSE_JSON('{\"k\":\"1\"}')::OBJECT, \
+         PARSE_JSON('[\"1\"]')::ARRAY UNION ALL \
+         SELECT 2, TO_VARIANT(1), PARSE_JSON('{\"k\":1}')::OBJECT, PARSE_JSON('[1]')::ARRAY UNION ALL \
+         SELECT 3, PARSE_JSON('null'), PARSE_JSON('{\"k\":null}')::OBJECT, \
+         PARSE_JSON('[null]')::ARRAY UNION ALL \
+         SELECT 4, NULL, NULL, NULL",
+    )
+    .await;
+    let staged = live.staged("COPY_JSON", "staging/COPY_JSON").await;
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    for file in &staged.files {
+        let bytes = live.source_store().get(file).await.unwrap().bytes;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|a| {
+                            if a.is_null(row) {
+                                return None;
+                            }
+                            let any = a.as_any();
+                            Some(match any.downcast_ref::<StringArray>() {
+                                Some(s) => s.value(row).to_string(),
+                                None => match any.downcast_ref::<LargeStringArray>() {
+                                    Some(s) => s.value(row).to_string(),
+                                    None => cell_debug(a.as_ref(), row),
+                                },
+                            })
+                        })
+                        .collect(),
+                );
+            }
+        }
+    }
+    rows.sort_by_key(|r| r[0].clone());
+    let text = |s: &str| Some(s.to_string());
+    assert_eq!(
+        rows,
+        [
+            [
+                text("1"),
+                text("\"1\""),
+                text("{\"k\":\"1\"}"),
+                text("[\"1\"]")
+            ],
+            [text("2"), text("1"), text("{\"k\":1}"), text("[1]")],
+            [
+                text("3"),
+                text("null"),
+                text("{\"k\":null}"),
+                text("[null]")
+            ],
+            [text("4"), None, None, None],
+        ]
+    );
+}
+
+fn cell_debug(array: &dyn Array, row: usize) -> String {
+    let any = array.as_any();
+    if let Some(a) = any.downcast_ref::<Decimal128Array>() {
+        return a.value(row).to_string();
+    }
+    if let Some(a) = any.downcast_ref::<Int64Array>() {
+        return a.value(row).to_string();
+    }
+    format!("{:?}", array.data_type())
+}
