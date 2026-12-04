@@ -27,7 +27,8 @@ fn client() -> Option<(Client, String)> {
         },
         key,
     )
-    .expect("client");
+    .expect("client")
+    .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or_else(|_| "superheavy".into()));
     Some((client, env("SNOWFLAKE_SCHEMA")))
 }
 

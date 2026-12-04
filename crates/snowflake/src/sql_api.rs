@@ -93,6 +93,14 @@ pub struct Connection {
     pub schema: Option<String>,
 }
 
+/// A statement's result: the column names as Snowflake reports them, and every row as text
+/// (`None` for SQL NULL).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rows {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
 /// A client for Snowflake's SQL API (`/api/v2/statements`).
 pub struct Client {
     http: reqwest::Client,
@@ -115,7 +123,7 @@ struct StatementRequest<'a> {
     parameters: Json,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatementResponse {
     #[serde(default)]
@@ -127,6 +135,8 @@ struct StatementResponse {
     #[serde(default)]
     statement_handle: Option<String>,
     #[serde(default)]
+    statement_handles: Option<Vec<String>>,
+    #[serde(default)]
     result_set_meta_data: Option<ResultSetMetaData>,
     #[serde(default)]
     data: Vec<Vec<Option<String>>>,
@@ -137,6 +147,13 @@ struct StatementResponse {
 struct ResultSetMetaData {
     #[serde(default)]
     partition_info: Vec<Json>,
+    #[serde(default)]
+    row_type: Vec<RowType>,
+}
+
+#[derive(Deserialize)]
+struct RowType {
+    name: String,
 }
 
 impl Client {
@@ -159,6 +176,17 @@ impl Client {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_base_url(mut self, base_url: String) -> Self {
+        self.base_url = base_url;
+        self
+    }
+
+    /// The user statements run as.
+    pub fn user(&self) -> &str {
+        &self.connection.user
+    }
+
     /// Runs one statement with `?` placeholders bound to `bindings` as text, in a session with
     /// the UTC time zone, and returns every row of the result as text (`None` for SQL NULL).
     pub async fn query(
@@ -166,6 +194,44 @@ impl Client {
         sql: &str,
         bindings: &[&str],
     ) -> Result<Vec<Vec<Option<String>>>, Error> {
+        Ok(self.query_rows(sql, bindings).await?.rows)
+    }
+
+    /// Like [`Client::query`], and also returns the result's column names.
+    pub async fn query_rows(&self, sql: &str, bindings: &[&str]) -> Result<Rows, Error> {
+        let mut results = self.run(sql, bindings, None).await?;
+        Ok(results.pop().unwrap_or_default())
+    }
+
+    /// Runs `statements` in order as one request, so they share one session, and returns each
+    /// statement's result.
+    pub async fn query_session(&self, statements: &[&str]) -> Result<Vec<Rows>, Error> {
+        let results = self
+            .run(&statements.join(";\n"), &[], Some(statements.len()))
+            .await?;
+        if results.len() != statements.len() {
+            return Err(Error::Response {
+                status: 200,
+                body: format!(
+                    "{} results for {} statements",
+                    results.len(),
+                    statements.len()
+                ),
+            });
+        }
+        Ok(results)
+    }
+
+    async fn run(
+        &self,
+        sql: &str,
+        bindings: &[&str],
+        statement_count: Option<usize>,
+    ) -> Result<Vec<Rows>, Error> {
+        let mut parameters = json!({ "timezone": "UTC", "query_tag": self.query_tag });
+        if let Some(count) = statement_count {
+            parameters["MULTI_STATEMENT_COUNT"] = json!(count.to_string());
+        }
         let request = StatementRequest {
             statement: sql,
             timeout: 600,
@@ -183,14 +249,37 @@ impl Client {
                     )
                 })
                 .collect(),
-            parameters: json!({ "timezone": "UTC", "query_tag": self.query_tag }),
+            parameters,
         };
         let url = format!(
             "{}/api/v2/statements?requestId={}",
             self.base_url,
             uuid::Uuid::new_v4()
         );
-        let mut response = self.send(self.http.post(url).json(&request)).await?;
+        let response = self.send(self.http.post(url).json(&request)).await?;
+        let response = self.finish(response).await?;
+        let Some(handles) = statement_count.and(response.statement_handles.clone()) else {
+            return Ok(vec![self.collect(response).await?]);
+        };
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let handle = statement_handle(&StatementResponse {
+                statement_handle: Some(handle),
+                ..StatementResponse::default()
+            })?;
+            let response = self
+                .send(
+                    self.http
+                        .get(format!("{}/api/v2/statements/{handle}", self.base_url)),
+                )
+                .await?;
+            let response = self.finish(response).await?;
+            results.push(self.collect(response).await?);
+        }
+        Ok(results)
+    }
+
+    async fn finish(&self, mut response: StatementResponse) -> Result<StatementResponse, Error> {
         while response.result_set_meta_data.is_none() {
             let handle = statement_handle(&response)?;
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -201,6 +290,10 @@ impl Client {
                 )
                 .await?;
         }
+        Ok(response)
+    }
+
+    async fn collect(&self, mut response: StatementResponse) -> Result<Rows, Error> {
         let partitions = response
             .result_set_meta_data
             .as_ref()
@@ -220,7 +313,11 @@ impl Client {
                 .await?;
             rows.extend(page.data);
         }
-        Ok(rows)
+        let columns = response
+            .result_set_meta_data
+            .map(|m| m.row_type.into_iter().map(|c| c.name).collect())
+            .unwrap_or_default();
+        Ok(Rows { columns, rows })
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<StatementResponse, Error> {
@@ -337,8 +434,7 @@ mod tests {
             message: None,
             sql_state: None,
             statement_handle: handle.map(str::to_string),
-            result_set_meta_data: None,
-            data: Vec::new(),
+            ..StatementResponse::default()
         };
         assert!(statement_handle(&response(Some("01b2c3d4-0000-1111-0000-abcdefabcdef"))).is_ok());
         for bad in [None, Some(""), Some("../x"), Some("a?partition=1")] {

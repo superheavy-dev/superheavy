@@ -1965,6 +1965,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "seq-macro",
+ "snap",
  "twox-hash",
  "zstd",
 ]
@@ -2747,6 +2748,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
+
+[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2941,8 +2948,12 @@ dependencies = [
 name = "superheavy-snowflake"
 version = "0.0.0"
 dependencies = [
+ "arrow-array",
  "base64",
+ "bytes",
  "jsonwebtoken",
+ "parquet",
+ "rand",
  "reqwest",
  "rsa",
  "serde",
@@ -2950,6 +2961,8 @@ dependencies = [
  "sha2",
  "sqlparser",
  "superheavy-core",
+ "superheavy-store",
+ "superheavy-testdata",
  "thiserror",
  "tokio",
  "uuid",

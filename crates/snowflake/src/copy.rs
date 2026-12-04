@@ -1,0 +1,265 @@
+use superheavy_core::{
+    CopyOutcome, Ident, Ineligible, MirrorColumn, MirrorType, ObjectPath, ObjectStore, StagedCopy,
+    TableRef,
+};
+
+use crate::siblings::{self, Standing};
+use crate::source::{SnowflakeSource, SourceError, quote};
+use crate::stage::{Unloaded, parse_unloaded};
+
+const MAX_FILE_SIZE: u64 = 268_435_456;
+
+impl<S: ObjectStore + Sync> SnowflakeSource<S> {
+    pub(crate) async fn copy(
+        &self,
+        table: &TableRef,
+        staging: &ObjectPath,
+    ) -> Result<CopyOutcome, SourceError> {
+        let path = self.path(table)?;
+        let owned = path.map(Clone::clone);
+        let checked = self.sibling_census(std::slice::from_ref(&owned)).await?;
+        let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
+        let Some(Some(before)) = observed.into_iter().next() else {
+            return match self.view_kind(path).await? {
+                Some(kind) => Err(SourceError::NotATable {
+                    table: table.clone(),
+                    kind,
+                }),
+                None => Err(SourceError::Unexpected(format!("{table:?} does not exist"))),
+            };
+        };
+        let standing = siblings::standing(
+            &checked,
+            &owned,
+            before.facts.table.created_on,
+            &before.token,
+        );
+        if standing != Standing::Clean {
+            return Err(SourceError::SharedVersion(table.clone()));
+        }
+        let opening_shared = siblings::shares_created_on(&checked, &owned);
+        let before_version = before.data_version();
+        let columns = match before.facts.mirror_columns() {
+            Ok(columns) => columns,
+            Err(reasons) => return self.verdict(table, &before, reasons).await,
+        };
+        let time_travel = before.facts.table.retention_days > 0;
+        let read_at = self.server_now().await?;
+        let mut from = path.map(quote).join(".");
+        if time_travel {
+            from.push_str(&format!(
+                " AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))",
+                read_at.0
+            ));
+        }
+        let precision = self.sub_microsecond(&columns, &from).await?;
+        if !precision.is_empty() {
+            return self.verdict(table, &before, precision).await;
+        }
+
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let unloaded = self.unload(&columns, &from, &prefix, staging).await;
+        let landed = match &unloaded {
+            Ok(files) => {
+                self.stage
+                    .land(
+                        &self.client,
+                        &self.http,
+                        &self.store,
+                        &prefix,
+                        files,
+                        staging,
+                    )
+                    .await
+            }
+            Err(_) => Ok(Vec::new()),
+        };
+        let cleared = self.stage.clear(&self.client, &prefix).await;
+        let unloaded = unloaded?;
+        let rows = unloaded.iter().map(|f| f.rows).sum();
+        let bytes = unloaded.iter().map(|f| f.size).sum();
+        let files = landed?;
+        cleared?;
+
+        let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
+        let Some(Some(after)) = observed.into_iter().next() else {
+            return Err(SourceError::ChangedDuringCopy(table.clone()));
+        };
+        let reshaped = after.facts.table.created_on != before.facts.table.created_on
+            || after.facts.table.change_tracking != before.facts.table.change_tracking
+            || after.facts.columns != before.facts.columns;
+        let after_version = after.data_version();
+        let unchanged = before_version == after_version;
+        if reshaped || (!time_travel && !unchanged) {
+            return Err(SourceError::ChangedDuringCopy(table.clone()));
+        }
+        let closing_shared = self.require_unshared(table, &after).await?;
+        if (opening_shared || closing_shared) && !unchanged {
+            return Err(SourceError::SharedVersion(table.clone()));
+        }
+        if unchanged && rows != after.facts.table.rows {
+            return Err(SourceError::Unexpected(format!(
+                "unloaded {rows} rows of {table:?}, SHOW TABLES reports {}",
+                after.facts.table.rows
+            )));
+        }
+        Ok(CopyOutcome::Staged(StagedCopy {
+            read_at,
+            before: before_version,
+            before_at: before.at,
+            after: after_version,
+            after_at: after.at,
+            columns,
+            rows,
+            bytes,
+            files,
+        }))
+    }
+
+    async fn sub_microsecond(
+        &self,
+        columns: &[MirrorColumn],
+        from: &str,
+    ) -> Result<Vec<Ineligible>, SourceError> {
+        let temporal: Vec<&Ident> = columns
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.mirror_type,
+                    MirrorType::Time | MirrorType::Timestamp | MirrorType::TimestampUtc
+                )
+            })
+            .map(|c| &c.name)
+            .collect();
+        if temporal.is_empty() {
+            return Ok(Vec::new());
+        }
+        let counts: Vec<String> = temporal
+            .iter()
+            .map(|c| {
+                format!(
+                    "COALESCE(COUNT_IF(DATE_PART(NANOSECOND, {}) % 1000 <> 0), 0)",
+                    quote(c)
+                )
+            })
+            .collect();
+        let rows = self
+            .client
+            .query(&format!("SELECT {} FROM {from}", counts.join(", ")), &[])
+            .await?;
+        precision_reasons(&temporal, &rows).map_err(SourceError::Unexpected)
+    }
+
+    async fn unload(
+        &self,
+        columns: &[MirrorColumn],
+        from: &str,
+        prefix: &str,
+        staging: &ObjectPath,
+    ) -> Result<Vec<Unloaded>, SourceError> {
+        let select: Vec<String> = columns
+            .iter()
+            .map(|c| format!("{} AS {}", staged_expression(c), quote(&c.name)))
+            .collect();
+        let copy = format!(
+            "COPY INTO {} FROM (SELECT {} FROM {from}) FILE_FORMAT = (TYPE = PARQUET) \
+             HEADER = TRUE MAX_FILE_SIZE = {MAX_FILE_SIZE} DETAILED_OUTPUT = TRUE",
+            self.stage.target(prefix, staging)?,
+            select.join(", ")
+        );
+        let results = self
+            .client
+            .query_session(&[
+                "ALTER SESSION SET ENABLE_UNLOAD_PHYSICAL_TYPE_OPTIMIZATION = FALSE",
+                &copy,
+            ])
+            .await?;
+        parse_unloaded(&results[1]).map_err(SourceError::Unexpected)
+    }
+}
+
+/// Reads the one row of per-column counts of values with digits below a microsecond.
+fn precision_reasons(
+    temporal: &[&Ident],
+    rows: &[Vec<Option<String>>],
+) -> Result<Vec<Ineligible>, String> {
+    let counts = match rows {
+        [row] if row.len() == temporal.len() => row,
+        _ => return Err(format!("sub-microsecond check returned {rows:?}")),
+    };
+    let mut reasons = Vec::new();
+    for (column, count) in temporal.iter().zip(counts) {
+        let count: u64 = match count.as_deref().map(crate::metadata::parse_number) {
+            Some(Ok(count)) => count,
+            _ => {
+                return Err(format!(
+                    "sub-microsecond count of {} is {count:?}",
+                    column.0
+                ));
+            }
+        };
+        if count > 0 {
+            reasons.push(Ineligible::Precision {
+                column: (*column).clone(),
+                detail: format!("{count} values have digits below a microsecond"),
+            });
+        }
+    }
+    Ok(reasons)
+}
+
+/// The expression that stages a column as its mirror type documents.
+fn staged_expression(column: &MirrorColumn) -> String {
+    let c = quote(&column.name);
+    match &column.mirror_type {
+        MirrorType::Time => format!(
+            "((DATE_PART(HOUR, {c}) * 3600 + DATE_PART(MINUTE, {c}) * 60 \
+             + DATE_PART(SECOND, {c}))::NUMBER(38,0) * 1000000000 \
+             + DATE_PART(NANOSECOND, {c}))::NUMBER(38,0)"
+        ),
+        MirrorType::Timestamp | MirrorType::TimestampUtc => format!(
+            "(DATE_PART(EPOCH_SECOND, {c})::NUMBER(38,0) * 1000000000 \
+             + DATE_PART(NANOSECOND, {c}))::NUMBER(38,0)"
+        ),
+        MirrorType::OffsetMinutes { of } => {
+            let of = quote(of);
+            format!("(DATE_PART(TZH, {of}) * 60 + DATE_PART(TZM, {of}))::NUMBER(38,0)")
+        }
+        MirrorType::Json => format!("TO_JSON({c})"),
+        MirrorType::Decimal { precision, scale } => format!("{c}::NUMBER({precision},{scale})"),
+        MirrorType::Boolean
+        | MirrorType::Double
+        | MirrorType::String
+        | MirrorType::Binary
+        | MirrorType::Date => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_sub_microsecond_counts_and_rejects_anything_else() {
+        let (a, b) = (Ident("A".into()), Ident("B".into()));
+        let row =
+            |cells: &[Option<&str>]| vec![cells.iter().map(|c| c.map(String::from)).collect()];
+        assert_eq!(
+            precision_reasons(&[&a, &b], &row(&[Some("0"), Some("3")])),
+            Ok(vec![Ineligible::Precision {
+                column: b.clone(),
+                detail: "3 values have digits below a microsecond".into(),
+            }])
+        );
+        assert_eq!(precision_reasons(&[&a], &row(&[Some("0")])), Ok(Vec::new()));
+        for bad in [
+            row(&[None]),
+            row(&[Some("")]),
+            row(&[Some("-1")]),
+            row(&[Some("0"), Some("0")]),
+            Vec::new(),
+        ] {
+            assert!(precision_reasons(&[&a], &bad).is_err(), "{bad:?}");
+        }
+    }
+}

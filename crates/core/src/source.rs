@@ -60,6 +60,8 @@ pub enum Ineligible {
     UnsupportedType { column: Ident, source_type: String },
     /// The table is a kind of object the mirror does not copy.
     UnsupportedObject { kind: String },
+    /// Columns whose names differ only in letter case, which the mirror cannot tell apart.
+    CaseCollision { columns: Vec<Ident> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

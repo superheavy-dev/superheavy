@@ -1,8 +1,15 @@
 //! Snowflake source adapter.
 
 mod access_log;
+mod copy;
+#[cfg(test)]
+mod fake;
+mod metadata;
 mod predicates;
+mod siblings;
+mod source;
 mod sql_api;
+mod stage;
 
 pub use access_log::{
     ListedTable, Policies, UsageLog, Window, connected_account, list_tables, live_policies,
@@ -10,4 +17,6 @@ pub use access_log::{
     warehouse_credits_per_hour,
 };
 pub use predicates::{BaseColumns, predicate_columns};
-pub use sql_api::{Client, Connection, Error, KeyPair};
+pub use source::{SnowflakeSource, SourceError};
+pub use sql_api::{Client, Connection, Error, KeyPair, Rows};
+pub use stage::{Stage, StageKind};
