@@ -1,5 +1,6 @@
 mod access_log;
 pub mod account_usage;
+mod classes;
 mod constructs;
 mod copy;
 #[cfg(any(test, feature = "fake"))]
@@ -20,6 +21,7 @@ pub use access_log::{
     missing_policy_privileges, parse_table_name, read_policies, read_usage, table_name,
     warehouse_credits_per_hour,
 };
+pub use classes::{ClassCopies, ClassCopy, ClassKey, CurrentRole, class_version};
 pub use constructs::unsupported_constructs;
 pub use oauth::sign_in_with_browser;
 pub use policy::PolicyPoller;

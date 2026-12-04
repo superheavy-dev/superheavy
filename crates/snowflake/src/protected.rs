@@ -1,7 +1,11 @@
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use superheavy_core::policy::{PolicyState, PolicyStates, ReadPolicies};
+use std::collections::BTreeSet;
+
+use superheavy_core::policy::{
+    Classification, MappingTable, PolicyState, PolicyStates, ReadPolicies,
+};
 use superheavy_core::{ObjectStore, SourceInstant, SourceVersion, TableRef};
 
 use crate::metadata::TableFacts;
@@ -37,65 +41,113 @@ impl Policies {
     /// table has now, keep the table live, or include a row access policy.
     pub(crate) fn copied_facts(&self, facts: &TableFacts) -> Result<TableFacts, String> {
         let read = self.read.as_ref().map_err(Clone::clone)?;
-        if !read.live.is_empty() {
-            return Err(format!(
-                "{} keeps every query on the table live",
-                read.live.iter().cloned().collect::<Vec<_>>().join(", ")
-            ));
-        }
         if let Some(row_access) = &read.row_access {
             return Err(format!(
                 "row access policy {} filters the rows each role reads",
-                row_access
-                    .policy
-                    .path
-                    .iter()
-                    .map(|p| p.0.as_str())
-                    .collect::<Vec<_>>()
-                    .join(".")
+                dotted(&row_access.policy)
             ));
         }
-        if read.created_on != facts.table.created_on {
-            return Err(
-                "the policies were read for another table under this name; the next policy cycle reads them"
-                    .into(),
-            );
-        }
-        if !facts
-            .columns
-            .iter()
-            .map(|c| (&c.name, &c.data_type))
-            .eq(read.columns.iter().map(|(name, ty)| (name, ty)))
-        {
-            return Err(
+        servable(read, facts)
+    }
+
+    /// The table as a class copy may unload it, and the role tests of its row access policy.
+    /// Fails as [`Policies::copied_facts`] does, and when the table has no row access policy or
+    /// one whose body may depend on more than role context.
+    pub(crate) fn class_facts(
+        &self,
+        facts: &TableFacts,
+    ) -> Result<(TableFacts, RoleTests), String> {
+        let read = self.read.as_ref().map_err(Clone::clone)?;
+        let Some(row_access) = &read.row_access else {
+            return Err("the table has no row access policy".into());
+        };
+        let tests = match &row_access.classification {
+            Classification::RoleOnly {
+                roles,
+                tests_current_role,
+                mapping_tables,
+            } => RoleTests {
+                roles: roles.clone(),
+                tests_current_role: *tests_current_role,
+                mapping_tables: mapping_tables.clone(),
+            },
+            Classification::Unclassifiable { reason } => {
+                return Err(format!(
+                    "row access policy {} may depend on more than role context: {reason}",
+                    dotted(&row_access.policy)
+                ));
+            }
+        };
+        Ok((servable(read, facts)?, tests))
+    }
+}
+
+/// What a row access policy that depends only on role context tests about a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoleTests {
+    /// Roles(P).
+    pub roles: BTreeSet<String>,
+    pub tests_current_role: bool,
+    /// The tables the body reads, at the versions Roles(P) was read from.
+    pub mapping_tables: Vec<MappingTable>,
+}
+
+fn dotted(table: &TableRef) -> String {
+    table
+        .path
+        .iter()
+        .map(|p| p.0.as_str())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn servable(read: &ReadPolicies, facts: &TableFacts) -> Result<TableFacts, String> {
+    if !read.live.is_empty() {
+        return Err(format!(
+            "{} keeps every query on the table live",
+            read.live.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if read.created_on != facts.table.created_on {
+        return Err(
+            "the policies were read for another table under this name; the next policy cycle reads them"
+                .into(),
+        );
+    }
+    if !facts
+        .columns
+        .iter()
+        .map(|c| (&c.name, &c.data_type))
+        .eq(read.columns.iter().map(|(name, ty)| (name, ty)))
+    {
+        return Err(
                 "the policies were read for other columns than the table has now; the next policy cycle reads them again"
                     .into(),
             );
-        }
-        if let Some(missing) = read
-            .excluded
-            .iter()
-            .find(|name| !facts.columns.iter().any(|c| c.name == **name))
-        {
-            return Err(format!(
-                "the policies exclude {}, which the table does not have; the next policy cycle reads them again",
-                missing.0
-            ));
-        }
-        let columns: Vec<_> = facts
-            .columns
-            .iter()
-            .filter(|c| !read.excluded.contains(&c.name))
-            .cloned()
-            .collect();
-        if columns.is_empty() {
-            return Err("a masking or projection policy reaches every column".into());
-        }
-        Ok(TableFacts {
-            table: facts.table.clone(),
-            columns,
-        })
     }
+    if let Some(missing) = read
+        .excluded
+        .iter()
+        .find(|name| !facts.columns.iter().any(|c| c.name == **name))
+    {
+        return Err(format!(
+            "the policies exclude {}, which the table does not have; the next policy cycle reads them again",
+            missing.0
+        ));
+    }
+    let columns: Vec<_> = facts
+        .columns
+        .iter()
+        .filter(|c| !read.excluded.contains(&c.name))
+        .cloned()
+        .collect();
+    if columns.is_empty() {
+        return Err("a masking or projection policy reaches every column".into());
+    }
+    Ok(TableFacts {
+        table: facts.table.clone(),
+        columns,
+    })
 }
 
 /// VERSION, made to differ whenever the policies differ, so a policy change reads as a change

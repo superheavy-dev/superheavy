@@ -32,6 +32,8 @@ pub enum SourceError {
     Store(#[from] StoreError),
     #[error("{table:?} is not copied while its policies stand as they do: {reason}")]
     Policies { table: TableRef, reason: String },
+    #[error("the roles in session of serve-as role {0:?} changed while it was copied")]
+    ClassChanged(Ident),
     #[error(
         "QUOTED_IDENTIFIERS_IGNORE_CASE is TRUE for {user}, so quoted names that differ only in \
          case read as one table; run ALTER USER {user} SET QUOTED_IDENTIFIERS_IGNORE_CASE = FALSE"
@@ -1110,6 +1112,7 @@ pub(crate) fn literal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     mod adversarial;
+    mod role_classes_adversarial;
     use super::*;
     use superheavy_core::{
         Catalog, FileCatalog, IcebergLocation, MirrorTable, PollRecord, Sighting, SnapshotId,
@@ -1173,6 +1176,10 @@ mod tests {
         column_added_after_first_read: bool,
         /// Columns of table A after X, each of X's type.
         more_columns_of_a: &'static [&'static str],
+        /// IS_ROLE_IN_SESSION(tested) in a session whose current role is `current`, before and
+        /// after the first COPY INTO.
+        in_session: fn(current: &str, tested: &str, after_copy: bool) -> bool,
+        resolve_role: fn(&str) -> String,
         /// The row count SHOW TABLES reports from its second read on.
         rows_after_first_read: Option<&'static str>,
         /// The change token every token read reports from the second on.
@@ -1257,6 +1264,8 @@ mod tests {
                 recreated_after_first_read: false,
                 column_added_after_first_read: false,
                 more_columns_of_a: &[],
+                in_session: |_, _, _| false,
+                resolve_role: str::to_owned,
                 containers: std::sync::Arc::new(std::sync::Mutex::new((
                     Ok(databases(&[("SUPERHEAVY_TEST", "0.000000001", None)])),
                     Ok(schemas(&[(
@@ -1286,6 +1295,8 @@ mod tests {
         let schema_reads = std::sync::atomic::AtomicUsize::new(0);
         let column_reads = std::sync::atomic::AtomicUsize::new(0);
         let token_reads = std::sync::atomic::AtomicUsize::new(0);
+        let current_role = std::sync::Mutex::new("R".to_string());
+        let copied = std::sync::atomic::AtomicBool::new(false);
         let (client, requests) = crate::fake::fake_account(move |sql| {
             Ok(if sql == CLOCK {
                 let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1378,7 +1389,23 @@ mod tests {
             } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
                 rows(&["status"], &[])
             } else if sql.starts_with("COPY INTO") {
+                copied.store(true, std::sync::atomic::Ordering::SeqCst);
                 rows(&["FILE_NAME", "FILE_SIZE", "ROW_COUNT"], &[])
+            } else if let Some(role) = sql.strip_prefix("USE ROLE ") {
+                *current_role.lock().unwrap() = (account.resolve_role)(role.trim_matches('"'));
+                rows(&["status"], &[])
+            } else if sql == "USE SECONDARY ROLES NONE" {
+                rows(&["status"], &[])
+            } else if let Some(tests) = sql.strip_prefix("SELECT CURRENT_ROLE()") {
+                let current = current_role.lock().unwrap().clone();
+                let after_copy = copied.load(std::sync::atomic::Ordering::SeqCst);
+                let mut row = vec![current.clone()];
+                for tested in tests.split("IS_ROLE_IN_SESSION('").skip(1) {
+                    let tested = tested.split('\'').next().unwrap();
+                    row.push((account.in_session)(&current, tested, after_copy).to_string());
+                }
+                let row: Vec<&str> = row.iter().map(String::as_str).collect();
+                rows(&["CURRENT_ROLE()"], &[&row])
             } else {
                 panic!("unexpected statement {sql}")
             })
@@ -2918,6 +2945,309 @@ mod tests {
         let unknown = poll().await;
         assert_ne!(unknown, first);
         assert_ne!(unknown, tagged);
+    }
+
+    fn class_state(
+        t: &TableRef,
+        tests_current_role: bool,
+        mapping_token: &str,
+        body_hash: &str,
+    ) -> superheavy_core::policy::PolicyState {
+        use superheavy_core::policy::{Classification, MappingTable, RowAccess, TablePolicies};
+        let mut state = policy_state(t, 200, &["X"], &[]);
+        if let TablePolicies::Read(read) = &mut state.policies {
+            read.row_access = Some(RowAccess {
+                policy: table("M2_ADAPTER", "BY_REGION"),
+                body_hash: body_hash.into(),
+                classification: Classification::RoleOnly {
+                    roles: ["ADMIN", "EAST", "WEST"].map(String::from).into(),
+                    tests_current_role,
+                    mapping_tables: vec![MappingTable {
+                        table: table("M2_ADAPTER", "REGION_ROLES"),
+                        created_on: 1,
+                        change_token: mapping_token.into(),
+                    }],
+                },
+            });
+        }
+        state
+    }
+
+    async fn class_source(
+        in_session: fn(&str, &str, bool) -> bool,
+        state: superheavy_core::policy::PolicyState,
+    ) -> (
+        SnowflakeSource<superheavy_store::MemoryStore>,
+        crate::fake::Requests,
+    ) {
+        class_source_with_mapping_sibling(in_session, state, false, true).await
+    }
+
+    async fn class_source_with_mapping_sibling(
+        in_session: fn(&str, &str, bool) -> bool,
+        state: superheavy_core::policy::PolicyState,
+        mapping_sibling: bool,
+        census_contains_mapping: bool,
+    ) -> (
+        SnowflakeSource<superheavy_store::MemoryStore>,
+        crate::fake::Requests,
+    ) {
+        let mut account = created_at(one_table_account("A", false), "0.000000100");
+        let tables = account.schema_tables.as_mut().unwrap();
+        let column = |name: &str| tables.columns.iter().position(|c| c == name).unwrap();
+        let (name, created_on) = (column("name"), column("created_on"));
+        let mut mapping = tables.rows[0].clone();
+        mapping[name] = Some("REGION_ROLES".into());
+        mapping[created_on] = Some("0.000000001".into());
+        if mapping_sibling {
+            let mut sibling = mapping.clone();
+            sibling[name] = Some("OTHER_REGION_ROLES".into());
+            tables.rows.push(sibling);
+        }
+        tables.rows.push(mapping);
+        let mut listed = tables.clone();
+        if !census_contains_mapping {
+            listed.rows.pop();
+        }
+        account.account_tables = with_dropped_on(listed);
+        let (source, requests) = source(Account {
+            in_session,
+            ..account
+        })
+        .await;
+        let source = source.with_policy_states(Duration::from_secs(60));
+        superheavy_core::policy::PolicyStates::new(&source.store)
+            .write(&state)
+            .await
+            .unwrap();
+        (source, requests)
+    }
+
+    fn regions(current: &str, tested: &str, _: bool) -> bool {
+        matches!(
+            (current, tested),
+            ("BI_EAST" | "BI_EAST_2", "EAST") | ("BI_WEST", "WEST")
+        )
+    }
+
+    fn roles(names: &[&str]) -> Vec<Ident> {
+        names.iter().map(|n| Ident(n.to_string())).collect()
+    }
+
+    fn staging(key: &crate::ClassKey) -> ObjectPath {
+        ObjectPath(format!("staging/{}", serde_json::to_string(key).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn serve_as_roles_with_equal_role_tests_share_one_copy_unloaded_as_that_role_alone() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, requests) = class_source(regions, class_state(&t, false, "7", "h1")).await;
+        let polled = version(&source.poll(std::slice::from_ref(&t)).await.unwrap()[0]);
+        let copies = source
+            .class_copies(&t, &roles(&["BI_WEST", "BI_EAST", "BI_EAST_2"]), staging)
+            .await
+            .unwrap();
+        let key = |held: &[&str]| crate::ClassKey {
+            in_session: ["ADMIN", "EAST", "WEST"]
+                .map(|r| (r.to_string(), held.contains(&r)))
+                .into(),
+            current_role: crate::CurrentRole::Untested,
+        };
+        let shared: Vec<(crate::ClassKey, Vec<Ident>)> = copies
+            .iter()
+            .map(|c| (c.key.clone(), c.roles.clone()))
+            .collect();
+        assert_eq!(
+            shared,
+            [
+                (key(&["EAST"]), roles(&["BI_EAST", "BI_EAST_2"])),
+                (key(&["WEST"]), roles(&["BI_WEST"])),
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+        let mut versions = Vec::new();
+        for class in &copies {
+            let copy = class.copy.as_ref().unwrap();
+            assert_eq!(copy.key, class.key);
+            let CopyOutcome::Staged(staged) = &copy.outcome else {
+                panic!("{:?}", copy.outcome)
+            };
+            assert_eq!(staged.after, crate::class_version(&polled, &class.key));
+            assert_ne!(staged.after, polled);
+            versions.push(staged.after.clone());
+        }
+        assert_ne!(versions[0], versions[1]);
+        let requests = requests.lock().unwrap();
+        let copies_at: Vec<usize> = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, sql)| sql.starts_with("COPY INTO"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(copies_at.len(), 2);
+        for (at, role) in copies_at.into_iter().zip(["BI_WEST", "BI_EAST"]) {
+            assert_eq!(requests[at - 4], format!("USE ROLE \"{role}\""));
+            assert_eq!(requests[at - 3], "USE SECONDARY ROLES NONE");
+            assert!(requests[at - 2].starts_with("SELECT CURRENT_ROLE()"));
+            assert!(requests[at + 1].starts_with("SELECT CURRENT_ROLE()"));
+        }
+    }
+
+    #[tokio::test]
+    async fn class_copy_rejects_a_different_primary_role() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, requests) = source(Account {
+            resolve_role: str::to_ascii_uppercase,
+            ignore_case: vec!["true"],
+            in_session: regions,
+            ..created_at(one_table_account("A", false), "0.000000100")
+        })
+        .await;
+        let source = source.with_policy_states(Duration::from_secs(60));
+        superheavy_core::policy::PolicyStates::new(&source.store)
+            .write(&class_state(&t, false, "7", "h1"))
+            .await
+            .unwrap();
+
+        let result = source.class_copies(&t, &roles(&["bi_east"]), staging).await;
+
+        assert!(
+            result.is_err() && unload(&requests).is_none(),
+            "a request for bi_east must not stage a copy as BI_EAST: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mapping_table_replaced_since_the_policy_cycle_stages_no_class() {
+        use superheavy_core::policy::{Classification, TablePolicies};
+        let t = table("M2_ADAPTER", "A");
+        let mut state = class_state(&t, false, "7", "h1");
+        if let TablePolicies::Read(read) = &mut state.policies
+            && let Some(Classification::RoleOnly { mapping_tables, .. }) =
+                read.row_access.as_mut().map(|r| &mut r.classification)
+        {
+            mapping_tables[0].created_on = 2;
+        }
+        let (source, requests) = class_source(regions, state).await;
+        let copies = source
+            .class_copies(&t, &roles(&["BI_EAST"]), staging)
+            .await
+            .unwrap();
+        assert!(matches!(
+            &copies[0].copy,
+            Err(SourceError::Policies { reason, .. }) if reason.contains("REGION_ROLES")
+        ));
+        assert_eq!(unload(&requests), None);
+    }
+
+    #[tokio::test]
+    async fn a_class_whose_roles_change_during_its_unload_is_not_staged() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, requests) = class_source(
+            |current, tested, after_copy| match after_copy {
+                false => regions(current, tested, after_copy),
+                true => current == "BI_EAST" && matches!(tested, "EAST" | "WEST"),
+            },
+            class_state(&t, false, "7", "h1"),
+        )
+        .await;
+        let copies = source
+            .class_copies(&t, &roles(&["BI_EAST"]), staging)
+            .await
+            .unwrap();
+        assert!(matches!(
+            &copies[0].copy,
+            Err(SourceError::ClassChanged(role)) if role.0 == "BI_EAST"
+        ));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with("COPY INTO"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_current_role_splits_classes_only_when_the_body_can_name_it() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, _) = class_source(|_, _, _| false, class_state(&t, true, "7", "h1")).await;
+        let copies = source
+            .class_copies(&t, &roles(&["BI_ONE", "BI_TWO", "ADMIN"]), staging)
+            .await
+            .unwrap();
+        let current: Vec<(crate::CurrentRole, Vec<Ident>)> = copies
+            .iter()
+            .map(|c| (c.key.current_role.clone(), c.roles.clone()))
+            .collect();
+        assert_eq!(
+            current,
+            [
+                (crate::CurrentRole::Named("ADMIN".into()), roles(&["ADMIN"])),
+                (crate::CurrentRole::Other, roles(&["BI_ONE", "BI_TWO"])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn class_copies_need_a_role_only_row_access_policy() {
+        use superheavy_core::policy::{Classification, TablePolicies};
+        let t = table("M2_ADAPTER", "A");
+        let mut unclassifiable = class_state(&t, false, "7", "h1");
+        if let TablePolicies::Read(read) = &mut unclassifiable.policies {
+            read.row_access.as_mut().unwrap().classification = Classification::Unclassifiable {
+                reason: "calls CURRENT_USER".into(),
+            };
+        }
+        for state in [unclassifiable, policy_state(&t, 0, &["X"], &[])] {
+            let (source, requests) = class_source(regions, state).await;
+            assert!(matches!(
+                source.class_copies(&t, &roles(&["BI_EAST"]), staging).await,
+                Err(SourceError::Policies { .. })
+            ));
+            assert!(
+                !requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|sql| sql.starts_with("USE ROLE"))
+            );
+        }
+        let (source, requests) = class_source(regions, class_state(&t, false, "7", "h1")).await;
+        assert!(matches!(
+            source.full_copy(&t, &ObjectPath("staging".into())).await,
+            Err(SourceError::Policies { .. })
+        ));
+        assert_eq!(unload(&requests), None);
+    }
+
+    #[tokio::test]
+    async fn a_mapping_table_or_body_change_changes_every_class_version() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, _) = class_source(regions, class_state(&t, false, "7", "h1")).await;
+        let states = superheavy_core::policy::PolicyStates::new(&source.store);
+        let poll = async || version(&source.poll(std::slice::from_ref(&t)).await.unwrap()[0]);
+        let key = crate::ClassKey {
+            in_session: [("EAST".to_string(), true)].into(),
+            current_role: crate::CurrentRole::Untested,
+        };
+        let first = crate::class_version(&poll().await, &key);
+        states
+            .write(&class_state(&t, false, "8", "h1"))
+            .await
+            .unwrap();
+        let mapped = crate::class_version(&poll().await, &key);
+        states
+            .write(&class_state(&t, false, "8", "h2"))
+            .await
+            .unwrap();
+        let rewritten = crate::class_version(&poll().await, &key);
+        assert_ne!(mapped, first);
+        assert_ne!(rewritten, mapped);
+        assert_ne!(rewritten, first);
     }
 
     #[tokio::test]
