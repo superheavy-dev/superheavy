@@ -1,12 +1,16 @@
-//! The sync controller: one loop that polls a source, records what each poll saw, copies the
-//! tables that changed into the mirror and checks every copy's row count against the source.
+//! The sync controller: it polls a source on an interval, records what each poll saw, copies
+//! the tables that changed into the mirror and checks every copy's row count against the source.
+//!
+//! [`Controller::poll`] and [`Controller::copy`] run concurrently, so a slow copy never delays
+//! the polls that confirm every other table: [`Controller::run`] polls on an interval while one
+//! copy at a time runs beside it. One poll and one copy run at a time per controller.
 //!
 //! Besides the catalog, the controller writes these objects:
 //! - `_superheavy/staging/<key>/<uuid>/`: a copy's staged files, deleted once the copy ends;
-//! - `_superheavy/copies/<key>/<instant>.json`: one [`CopyRecord`] per copy;
-//! - `_superheavy/pending-copies/<key>/<instant>.json`: the record of a copy whose state commit
-//!   is in flight, settled into `copies/` by the next cycle if the controller stopped before it
-//!   learned the outcome;
+//! - `_superheavy/copies/<key>/<instant>-<attempt>.json`: one [`CopyRecord`] per copy attempt;
+//! - `_superheavy/pending-copies/<key>/<instant>-<attempt>.json`: the record of a copy whose
+//!   state commit is in flight, settled into `copies/` by the next copy round if the controller
+//!   stopped before it learned the outcome;
 //! - `_superheavy/guard/<key>/<instant>-<check>.json`: one [`GuardEvent`] per guard fire;
 //! - `_superheavy/publishes/<source key>/<instant>.json`: the poller that publishes the poll
 //!   record sent at that instant, claimed create-only before the publish, so a stored record equal
@@ -14,18 +18,23 @@
 //! - `_superheavy/attempts/<key>.json`: the copy attempt that last began on the table, written
 //!   before its `begin_copy`, so a copier whose state write conflicts commits only into its own
 //!   attempt;
-//! - `_superheavy/ineligible/<key>.json`: why a table cannot be mirrored, at which version,
-//!   under which revision of the adapter's eligibility rules, and when it was judged.
+//! - `_superheavy/eligibility/<key>.json`: the adapter's latest verdict on the table, with the
+//!   version and the revision of its eligibility rules it was judged at. A table judged
+//!   ineligible is skipped while its version and the rules are unchanged, for at most the
+//!   configured re-judgement interval. A mirrored table judged under other rules is copied again
+//!   so the current rules judge it, and a copy the current rules refuse is withdrawn.
 //!
-//! The row-count guard runs at two points. After the writer finishes, its row count must equal
-//! the staged row count, or the copy is discarded. At every poll that sees a committed copy's
-//! source version, the source's row count must equal the copy's, or the copy is withdrawn from
-//! the table's state, so it is never served or confirmed again and the table is copied anew.
-//! Equal versions mean equal content, so neither check fires while the source and the writer
-//! are right.
+//! The row-count guard compares counts that equal versions make equal: the staged count with
+//! the count of the poll the copy began from when the copy read that version, the writer's count
+//! with the staged count, and the count of every later poll that sees a committed copy's version
+//! with the copy's. A mismatch discards the copy, or withdraws a committed one so it is never
+//! served or confirmed again, and the table is copied anew. None of the checks fires while the
+//! source and the writer are right.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -115,6 +124,8 @@ pub enum CopyResult {
 pub struct CopyRecord {
     pub source: String,
     pub table: Vec<String>,
+    /// Names the copy attempt.
+    pub attempt: String,
     /// The instant the copy read, in nanoseconds since the Unix epoch.
     pub read_at: Option<i64>,
     pub staged_rows: Option<u64>,
@@ -154,8 +165,9 @@ pub struct GuardEvent {
     pub actual_rows: u64,
 }
 
+/// The adapter's latest verdict on a table. No reasons means the table can be mirrored.
 #[derive(Serialize, Deserialize)]
-struct IneligibleRecord {
+struct Verdict {
     source: String,
     table: Vec<String>,
     version: String,
@@ -174,8 +186,8 @@ struct IneligibleReason {
 /// How the controller treats tables the adapter cannot mirror.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// The revision of the rules the adapter judges eligibility by. An adapter that starts
-    /// mirroring something it refused before must change it.
+    /// The revision of the rules the adapter judges eligibility by. Change it whenever the
+    /// adapter starts or stops mirroring something, so every table is judged again.
     pub rules: String,
     /// How long, on the source's clock, a verdict that a table cannot be mirrored stands before
     /// the table is judged again.
@@ -200,12 +212,34 @@ pub struct Controller<A, C, S, W> {
     catalog: C,
     store: S,
     writer: W,
+    publisher: String,
+    poller: tokio::sync::Mutex<Poller>,
+    copier: tokio::sync::Mutex<()>,
+    published: Mutex<BTreeMap<TableRef, Polled>>,
+    guard_events: AtomicU64,
+}
+
+struct Poller {
     record_token: Option<CommitToken>,
     unsure_publish: Option<PollRecord>,
-    publisher: String,
     claimed: Option<ObjectPath>,
     deposed: bool,
-    guard_events: u64,
+}
+
+/// What the latest published poll saw of one present table.
+#[derive(Clone)]
+struct Polled {
+    version: SourceVersion,
+    rows: u64,
+    at: SourceInstant,
+}
+
+enum Stored {
+    Yes,
+    /// The change no longer applies to the reloaded state.
+    Refused,
+    /// The table holds another attempt now, or its state is gone.
+    Replaced,
 }
 
 impl<A, C, S, W> Controller<A, C, S, W>
@@ -217,8 +251,6 @@ where
 {
     /// Takes over polling of `source` from its latest published poll record. Every table in
     /// `approved` must belong to `source`.
-    /// A table recorded as ineligible is skipped only while its version and the config's rules
-    /// are unchanged and the verdict is younger than the config's re-judgement interval.
     pub async fn start(
         source: SourceId,
         config: Config,
@@ -238,45 +270,78 @@ where
             catalog,
             store,
             writer,
-            record_token,
-            unsure_publish: None,
             publisher: uuid::Uuid::new_v4().to_string(),
-            claimed: None,
-            deposed: false,
-            guard_events: 0,
+            poller: tokio::sync::Mutex::new(Poller {
+                record_token,
+                unsure_publish: None,
+                claimed: None,
+                deposed: false,
+            }),
+            copier: tokio::sync::Mutex::new(()),
+            published: Mutex::default(),
+            guard_events: AtomicU64::new(0),
         })
     }
 
     /// The number of guard events this controller recorded. An event detected again after a
     /// conflict or a restart is recorded and counted once.
     pub fn guard_events(&self) -> u64 {
-        self.guard_events
+        self.guard_events.load(Ordering::Relaxed)
     }
 
-    /// Polls every approved table, stores what changed, publishes the poll record, then
-    /// copies the tables that need a copy, one at a time. A table whose copy fails is skipped
-    /// until the next cycle, and the cycle returns the first such error after every other table
-    /// had its turn.
-    pub async fn cycle(&mut self) -> Result<(), ControllerError> {
-        if self.deposed {
+    /// Polls every `interval` and copies beside the polls until another poller takes over.
+    pub async fn run(&self, interval: Duration) -> ControllerError {
+        let polling = async {
+            loop {
+                let next = tokio::time::Instant::now() + interval;
+                if let Err(ControllerError::AnotherPoller) = self.poll().await {
+                    return ControllerError::AnotherPoller;
+                }
+                tokio::time::sleep_until(next).await;
+            }
+        };
+        let copying = async {
+            loop {
+                let next = tokio::time::Instant::now() + interval;
+                let _ = self.copy().await;
+                tokio::time::sleep_until(next).await;
+            }
+        };
+        tokio::select! {
+            stopped = polling => stopped,
+            () = copying => unreachable!("the copy loop never ends"),
+        }
+    }
+
+    /// One poll, then one round of copies.
+    pub async fn cycle(&self) -> Result<(), ControllerError> {
+        self.poll().await?;
+        self.copy().await
+    }
+
+    /// Polls every approved table, stores what changed and publishes the poll record. A table
+    /// whose state cannot be read is left out of the record, and the poll returns that error
+    /// after publishing the rest.
+    pub async fn poll(&self) -> Result<(), ControllerError> {
+        let mut poller = self.poller.lock().await;
+        if poller.deposed {
             return Err(ControllerError::AnotherPoller);
         }
         let latest = self.catalog.latest_poll(&self.source).await?;
         let stored_token = latest.as_ref().map(|(_, token)| token.clone());
-        if stored_token != self.record_token {
-            match (&self.unsure_publish, &latest) {
+        if stored_token != poller.record_token {
+            match (&poller.unsure_publish, &latest) {
                 (Some(ours), Some((stored, _))) if ours == stored => {
-                    self.record_token = stored_token;
+                    poller.record_token = stored_token;
                 }
                 _ => {
-                    self.deposed = true;
+                    poller.deposed = true;
                     return Err(ControllerError::AnotherPoller);
                 }
             }
         }
-        self.unsure_publish = None;
+        poller.unsure_publish = None;
         let latest = latest.map(|(record, _)| record);
-        self.settle_pending_copies().await?;
 
         let tables: Vec<TableRef> = self.approved.keys().cloned().collect();
         let polls = self
@@ -295,9 +360,22 @@ where
         {
             return Err(ControllerError::UnexpectedPoll);
         }
+        let mut failed = None;
+        let mut unreadable = BTreeSet::new();
         for poll in &polls {
-            self.apply(poll, latest.as_ref()).await?;
+            match self.apply(poll, latest.as_ref()).await {
+                Ok(()) => {}
+                Err(e @ ControllerError::Catalog(CatalogError::Corrupt { .. })) => {
+                    unreadable.insert(poll.table.clone());
+                    failed.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
+        let polls: Vec<&Poll> = polls
+            .iter()
+            .filter(|p| !unreadable.contains(&p.table))
+            .collect();
 
         let record = PollRecord {
             source: self.source.clone(),
@@ -307,36 +385,64 @@ where
                 .map(|p| (p.table.clone(), seen(p).cloned()))
                 .collect(),
         };
-        let claim = self.claim(requested_at).await?;
+        let claim = self.claim(&mut poller, requested_at).await?;
         let token = match self
             .catalog
-            .publish_poll(&record, self.record_token.as_ref())
+            .publish_poll(&record, poller.record_token.as_ref())
             .await
         {
             Ok(token) => token,
             Err(CatalogError::Conflict(_)) => match self.catalog.latest_poll(&self.source).await? {
                 Some((stored, token)) if stored == record => token,
                 _ => {
-                    self.deposed = true;
+                    poller.deposed = true;
                     return Err(ControllerError::AnotherPoller);
                 }
             },
             Err(e) => {
-                self.unsure_publish = Some(record);
+                poller.unsure_publish = Some(record);
                 return Err(e.into());
             }
         };
-        self.record_token = Some(token);
-        if let Some(previous) = self.claimed.replace(claim.clone())
+        poller.record_token = Some(token);
+        *self.published.lock().expect("lock poisoned") = polls
+            .iter()
+            .filter_map(|p| match &p.observed {
+                Observed::Present { version, rows } => Some((
+                    p.table.clone(),
+                    Polled {
+                        version: version.clone(),
+                        rows: *rows,
+                        at: requested_at,
+                    },
+                )),
+                Observed::Missing => None,
+            })
+            .collect();
+        if let Some(previous) = poller.claimed.replace(claim.clone())
             && previous != claim
         {
             self.delete(&previous).await?;
         }
+        failed.map_or(Ok(()), Err)
+    }
 
+    /// Copies, one at a time, every table that needs a copy, against the latest poll this
+    /// controller published. A table whose copy fails is skipped until the next round, and the
+    /// round returns the first such error after every other table had its turn.
+    pub async fn copy(&self) -> Result<(), ControllerError> {
+        let _copying = self.copier.lock().await;
+        self.settle_pending_copies().await?;
         let mut failed = None;
-        for poll in &polls {
-            if let Observed::Present { version, rows } = &poll.observed
-                && let Err(e) = self.copy(&poll.table, version, *rows, requested_at).await
+        for table in self.approved.keys() {
+            let polled = self
+                .published
+                .lock()
+                .expect("lock poisoned")
+                .get(table)
+                .cloned();
+            if let Some(polled) = polled
+                && let Err(e) = self.copy_table(table, &polled).await
             {
                 failed.get_or_insert(e);
             }
@@ -346,7 +452,11 @@ where
 
     /// Claims the right to publish the poll record sent at `requested_at`. Only the claim's
     /// holder publishes a record with that send time, so a stored record equal to ours is ours.
-    async fn claim(&mut self, requested_at: SourceInstant) -> Result<ObjectPath, ControllerError> {
+    async fn claim(
+        &self,
+        poller: &mut Poller,
+        requested_at: SourceInstant,
+    ) -> Result<ObjectPath, ControllerError> {
         let key = TableRef {
             source: self.source.clone(),
             path: Vec::new(),
@@ -365,15 +475,11 @@ where
         if self.store.get(&path).await?.bytes == ours {
             return Ok(path);
         }
-        self.deposed = true;
+        poller.deposed = true;
         Err(ControllerError::AnotherPoller)
     }
 
-    async fn apply(
-        &mut self,
-        poll: &Poll,
-        latest: Option<&PollRecord>,
-    ) -> Result<(), ControllerError> {
+    async fn apply(&self, poll: &Poll, latest: Option<&PollRecord>) -> Result<(), ControllerError> {
         loop {
             let Some((mut state, token)) = self.catalog.load(&poll.table).await? else {
                 return Ok(());
@@ -401,7 +507,7 @@ where
         if copy.source_version.as_ref() != Some(version) || copy.rows == *rows {
             return None;
         }
-        let event = self.guard_event(
+        let event = guard_event(
             &state.table,
             GuardCheck::Poll,
             poll.requested_at,
@@ -413,18 +519,26 @@ where
         Some(event)
     }
 
-    async fn copy(
-        &mut self,
-        table: &TableRef,
-        expected: &SourceVersion,
-        polled_rows: u64,
-        polled_at: SourceInstant,
-    ) -> Result<(), ControllerError> {
+    async fn copy_table(&self, table: &TableRef, polled: &Polled) -> Result<(), ControllerError> {
         let (mut state, token) = match self.catalog.load(table).await? {
             Some((state, token)) => (state, Some(token)),
-            None => (TableState::new(table.clone(), polled_at), None),
+            None => (TableState::new(table.clone(), polled.at), None),
         };
-        if !state.needs_copy() || self.ineligible_at(table, expected, polled_at).await? {
+        let verdict = self.verdict(table).await?;
+        let judged_now = verdict
+            .as_ref()
+            .is_some_and(|v| v.rules == self.config.rules);
+        let refused_now = verdict.as_ref().is_some_and(|v| {
+            judged_now
+                && !v.reasons.is_empty()
+                && v.version == hex(polled.version.as_bytes())
+                && polled.at.0
+                    < v.judged_at.saturating_add(
+                        i64::try_from(self.config.rejudge_ineligible_after.as_nanos())
+                            .unwrap_or(i64::MAX),
+                    )
+        });
+        if refused_now || (!state.needs_copy() && judged_now) {
             return Ok(());
         }
         let id = uuid::Uuid::new_v4().to_string();
@@ -435,7 +549,7 @@ where
                 PutMode::Overwrite,
             )
             .await?;
-        state.begin_copy(Some(expected.clone()));
+        state.begin_copy(Some(polled.version.clone()));
         let token = match self.catalog.commit(&state, token.as_ref()).await {
             Ok(token) => token,
             Err(CatalogError::Conflict(_)) => return Ok(()),
@@ -447,9 +561,15 @@ where
             table.key(),
             uuid::Uuid::new_v4()
         ));
+        let attempt = Attempt {
+            id,
+            polled: polled.clone(),
+            token,
+        };
         let mut record = CopyRecord {
             source: table.source.0.clone(),
             table: names(table),
+            attempt: attempt.id.clone(),
             read_at: None,
             staged_rows: None,
             staged_bytes: None,
@@ -460,30 +580,155 @@ where
             error: None,
         };
         let finished = self
-            .copy_staged(
-                table,
-                &Attempt {
-                    id,
-                    expected,
-                    polled_rows,
-                    polled_at,
-                    token,
-                },
-                &staging,
-                state,
-                &mut record,
-            )
+            .copy_staged(table, &attempt, &staging, state, &mut record)
             .await;
         let cleaned = self.delete_prefix(&staging).await;
         finished?;
         cleaned?;
-        let instant = record.read_at.unwrap_or(polled_at.0);
+        let instant = record.read_at.unwrap_or(polled.at.0);
         self.put_record(COPIES, &record, instant).await?;
         if record.snapshot.is_some() {
-            self.delete(&record_path(PENDING_COPIES, table, instant))
+            self.delete(&record_path(PENDING_COPIES, table, instant, &attempt.id))
                 .await?;
         }
         Ok(())
+    }
+
+    async fn copy_staged(
+        &self,
+        table: &TableRef,
+        attempt: &Attempt,
+        staging: &ObjectPath,
+        state: TableState,
+        record: &mut CopyRecord,
+    ) -> Result<(), ControllerError> {
+        let started = Instant::now();
+        let copied = self.adapter.full_copy(table, staging).await;
+        record.copy_seconds = started.elapsed().as_secs_f64();
+        let staged = match copied {
+            Err(e) => {
+                record.error = Some(e.to_string());
+                return Ok(());
+            }
+            Ok(CopyOutcome::Ineligible { version, reasons }) => {
+                record.result = CopyResult::Ineligible;
+                self.record_verdict(table, &version, attempt.polled.at, &reasons)
+                    .await?;
+                if state.copy.is_some() {
+                    let withdraw = |s: &mut TableState| {
+                        s.copy = None;
+                        s.copying = None;
+                        s.revision += 1;
+                        true
+                    };
+                    self.store_attempt(table, attempt, state, withdraw, |_| false)
+                        .await?;
+                }
+                return Ok(());
+            }
+            Ok(CopyOutcome::Staged(staged)) => staged,
+        };
+        record.read_at = Some(staged.read_at.0);
+        record.staged_rows = Some(staged.rows);
+        record.staged_bytes = Some(staged.bytes);
+        if staged.before == attempt.polled.version && staged.rows != attempt.polled.rows {
+            record.result = CopyResult::Guard;
+            let event = guard_event(
+                table,
+                GuardCheck::Staged,
+                staged.read_at,
+                attempt.polled.rows,
+                staged.rows,
+            );
+            return self.record_guard(table, &event).await;
+        }
+
+        let started = Instant::now();
+        let written = self
+            .writer
+            .write(&staged, &self.approved[table], table)
+            .await;
+        record.write_seconds = Some(started.elapsed().as_secs_f64());
+        let written = match written {
+            Ok(written) => written,
+            Err(e) => {
+                record.result = CopyResult::WriterFailed;
+                record.error = Some(e.to_string());
+                return Ok(());
+            }
+        };
+        if written.rows != staged.rows {
+            record.result = CopyResult::Guard;
+            let event = guard_event(
+                table,
+                GuardCheck::Commit,
+                staged.read_at,
+                staged.rows,
+                written.rows,
+            );
+            return self.record_guard(table, &event).await;
+        }
+        let snapshot = written.mirror.snapshot;
+        record.snapshot = Some(snapshot.0);
+        record.result = CopyResult::Pending;
+        self.put_record(PENDING_COPIES, record, staged.read_at.0)
+            .await?;
+        let commit = |s: &mut TableState| {
+            s.commit(&staged, written.mirror.clone(), written.metadata.clone())
+                .is_ok()
+        };
+        let landed = |s: &TableState| {
+            s.copy
+                .as_ref()
+                .is_some_and(|copy| copy.mirror.snapshot == snapshot)
+        };
+        record.result = match self
+            .store_attempt(table, attempt, state, commit, landed)
+            .await?
+        {
+            Stored::Yes => {
+                self.record_verdict(table, &staged.before, attempt.polled.at, &[])
+                    .await?;
+                CopyResult::Committed
+            }
+            Stored::Refused | Stored::Replaced => CopyResult::Refused,
+        };
+        Ok(())
+    }
+
+    /// Applies `change` to the attempt's state and stores it. After a conflict it reloads the
+    /// state and applies `change` again while the table still holds this attempt, so polls that
+    /// changed the state in between are kept. `landed` recognises a state that already holds
+    /// the change, as after a retried write.
+    async fn store_attempt(
+        &self,
+        table: &TableRef,
+        attempt: &Attempt,
+        mut state: TableState,
+        change: impl Fn(&mut TableState) -> bool,
+        landed: impl Fn(&TableState) -> bool,
+    ) -> Result<Stored, ControllerError> {
+        let mut token = attempt.token.clone();
+        loop {
+            if !change(&mut state) {
+                return Ok(Stored::Refused);
+            }
+            match self.catalog.commit(&state, Some(&token)).await {
+                Ok(_) => return Ok(Stored::Yes),
+                Err(CatalogError::Conflict(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let Some(reloaded) = self.catalog.load(table).await? else {
+                return Ok(Stored::Replaced);
+            };
+            if landed(&reloaded.0) {
+                return Ok(Stored::Yes);
+            }
+            if self.store.get(&attempt_path(table)).await?.bytes != attempt.id.as_bytes() {
+                return Ok(Stored::Replaced);
+            }
+            (state, token) = reloaded;
+        }
     }
 
     async fn put_record(
@@ -499,7 +744,7 @@ where
         let bytes = serde_json::to_vec(record).expect("copy records always serialize");
         self.store
             .put(
-                &record_path(prefix, &table, instant),
+                &record_path(prefix, &table, instant, &record.attempt),
                 bytes,
                 PutMode::Overwrite,
             )
@@ -544,140 +789,8 @@ where
         Ok(())
     }
 
-    async fn delete(&self, path: &ObjectPath) -> Result<(), ControllerError> {
-        match self.store.delete(path).await {
-            Ok(()) | Err(StoreError::NotFound(_)) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    async fn copy_staged(
-        &mut self,
-        table: &TableRef,
-        attempt: &Attempt<'_>,
-        staging: &ObjectPath,
-        mut state: TableState,
-        record: &mut CopyRecord,
-    ) -> Result<(), ControllerError> {
-        let started = Instant::now();
-        let copied = self.adapter.full_copy(table, staging).await;
-        record.copy_seconds = started.elapsed().as_secs_f64();
-        let staged = match copied {
-            Err(e) => {
-                record.error = Some(e.to_string());
-                return Ok(());
-            }
-            Ok(CopyOutcome::Ineligible { version, reasons }) => {
-                record.result = CopyResult::Ineligible;
-                return self
-                    .record_ineligible(table, &version, attempt.polled_at, &reasons)
-                    .await;
-            }
-            Ok(CopyOutcome::Staged(staged)) => staged,
-        };
-        record.read_at = Some(staged.read_at.0);
-        record.staged_rows = Some(staged.rows);
-        record.staged_bytes = Some(staged.bytes);
-        if staged.before == *attempt.expected && staged.rows != attempt.polled_rows {
-            record.result = CopyResult::Guard;
-            let event = self.guard_event(
-                table,
-                GuardCheck::Staged,
-                staged.read_at,
-                attempt.polled_rows,
-                staged.rows,
-            );
-            return self.record_guard(table, &event).await;
-        }
-
-        let started = Instant::now();
-        let written = self
-            .writer
-            .write(&staged, &self.approved[table], table)
-            .await;
-        record.write_seconds = Some(started.elapsed().as_secs_f64());
-        let written = match written {
-            Ok(written) => written,
-            Err(e) => {
-                record.result = CopyResult::WriterFailed;
-                record.error = Some(e.to_string());
-                return Ok(());
-            }
-        };
-        if written.rows != staged.rows {
-            record.result = CopyResult::Guard;
-            let event = self.guard_event(
-                table,
-                GuardCheck::Commit,
-                staged.read_at,
-                staged.rows,
-                written.rows,
-            );
-            return self.record_guard(table, &event).await;
-        }
-        let snapshot = written.mirror.snapshot;
-        record.snapshot = Some(snapshot.0);
-        record.result = CopyResult::Pending;
-        self.put_record(PENDING_COPIES, record, staged.read_at.0)
-            .await?;
-        let mut token = attempt.token.clone();
-        loop {
-            if let Err(refused) =
-                state.commit(&staged, written.mirror.clone(), written.metadata.clone())
-            {
-                record.result = CopyResult::Refused;
-                record.error = Some(refused.to_string());
-                return Ok(());
-            }
-            match self.catalog.commit(&state, Some(&token)).await {
-                Ok(_) => {
-                    record.result = CopyResult::Committed;
-                    return Ok(());
-                }
-                Err(CatalogError::Conflict(_)) => {}
-                Err(e) => return Err(e.into()),
-            }
-            let Some(reloaded) = self.catalog.load(table).await? else {
-                record.result = CopyResult::Conflict;
-                return Ok(());
-            };
-            if reloaded
-                .0
-                .copy
-                .as_ref()
-                .is_some_and(|copy| copy.mirror.snapshot == snapshot)
-            {
-                record.result = CopyResult::Committed;
-                return Ok(());
-            }
-            if self.store.get(&attempt_path(table)).await?.bytes != attempt.id.as_bytes() {
-                record.result = CopyResult::Refused;
-                return Ok(());
-            }
-            (state, token) = reloaded;
-        }
-    }
-
-    fn guard_event(
-        &self,
-        table: &TableRef,
-        check: GuardCheck,
-        at: SourceInstant,
-        expected_rows: u64,
-        actual_rows: u64,
-    ) -> GuardEvent {
-        GuardEvent {
-            source: table.source.0.clone(),
-            table: names(table),
-            check,
-            at: at.0,
-            expected_rows,
-            actual_rows,
-        }
-    }
-
     async fn record_guard(
-        &mut self,
+        &self,
         table: &TableRef,
         event: &GuardEvent,
     ) -> Result<(), ControllerError> {
@@ -693,43 +806,27 @@ where
         ));
         let bytes = serde_json::to_vec(event).expect("guard events always serialize");
         match self.store.put(&path, bytes, PutMode::Create).await {
-            Ok(_) => self.guard_events += 1,
+            Ok(_) => {
+                self.guard_events.fetch_add(1, Ordering::Relaxed);
+            }
             Err(StoreError::PreconditionFailed(_)) => {}
             Err(e) => return Err(e.into()),
         }
         Ok(())
     }
 
-    fn ineligible_path(table: &TableRef) -> ObjectPath {
-        ObjectPath(format!("_superheavy/ineligible/{}.json", table.key()))
-    }
-
-    async fn ineligible_at(
-        &self,
-        table: &TableRef,
-        version: &SourceVersion,
-        now: SourceInstant,
-    ) -> Result<bool, ControllerError> {
-        let object = match self.store.get(&Self::ineligible_path(table)).await {
+    async fn verdict(&self, table: &TableRef) -> Result<Option<Verdict>, ControllerError> {
+        let object = match self.store.get(&verdict_path(table)).await {
             Ok(object) => object,
-            Err(StoreError::NotFound(_)) => return Ok(false),
+            Err(StoreError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let Ok(stored) = serde_json::from_slice::<IneligibleRecord>(&object.bytes) else {
-            return Ok(false);
-        };
-        Ok(stored.source == table.source.0
-            && stored.table == names(table)
-            && stored.version == hex(version.as_bytes())
-            && stored.rules == self.config.rules
-            && now.0
-                < stored.judged_at.saturating_add(
-                    i64::try_from(self.config.rejudge_ineligible_after.as_nanos())
-                        .unwrap_or(i64::MAX),
-                ))
+        Ok(serde_json::from_slice::<Verdict>(&object.bytes)
+            .ok()
+            .filter(|v| v.source == table.source.0 && v.table == names(table)))
     }
 
-    async fn record_ineligible(
+    async fn record_verdict(
         &self,
         table: &TableRef,
         version: &SourceVersion,
@@ -761,7 +858,7 @@ where
                 }
             })
             .collect();
-        let record = IneligibleRecord {
+        let verdict = Verdict {
             source: table.source.0.clone(),
             table: names(table),
             version: hex(version.as_bytes()),
@@ -769,11 +866,18 @@ where
             judged_at: judged_at.0,
             reasons,
         };
-        let bytes = serde_json::to_vec(&record).expect("ineligible records always serialize");
+        let bytes = serde_json::to_vec(&verdict).expect("verdicts always serialize");
         self.store
-            .put(&Self::ineligible_path(table), bytes, PutMode::Overwrite)
+            .put(&verdict_path(table), bytes, PutMode::Overwrite)
             .await?;
         Ok(())
+    }
+
+    async fn delete(&self, path: &ObjectPath) -> Result<(), ControllerError> {
+        match self.store.delete(path).await {
+            Ok(()) | Err(StoreError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn delete_prefix(&self, prefix: &ObjectPath) -> Result<(), ControllerError> {
@@ -785,23 +889,42 @@ where
 }
 
 /// One copy attempt: what it was begun against and the state token its begin wrote.
-struct Attempt<'a> {
+struct Attempt {
     id: String,
-    expected: &'a SourceVersion,
-    polled_rows: u64,
-    polled_at: SourceInstant,
+    polled: Polled,
     token: CommitToken,
+}
+
+fn guard_event(
+    table: &TableRef,
+    check: GuardCheck,
+    at: SourceInstant,
+    expected_rows: u64,
+    actual_rows: u64,
+) -> GuardEvent {
+    GuardEvent {
+        source: table.source.0.clone(),
+        table: names(table),
+        check,
+        at: at.0,
+        expected_rows,
+        actual_rows,
+    }
 }
 
 fn attempt_path(table: &TableRef) -> ObjectPath {
     ObjectPath(format!("_superheavy/attempts/{}.json", table.key()))
 }
 
+fn verdict_path(table: &TableRef) -> ObjectPath {
+    ObjectPath(format!("_superheavy/eligibility/{}.json", table.key()))
+}
+
 const COPIES: &str = "_superheavy/copies/";
 const PENDING_COPIES: &str = "_superheavy/pending-copies/";
 
-fn record_path(prefix: &str, table: &TableRef, instant: i64) -> ObjectPath {
-    ObjectPath(format!("{prefix}{}/{instant}.json", table.key()))
+fn record_path(prefix: &str, table: &TableRef, instant: i64, attempt: &str) -> ObjectPath {
+    ObjectPath(format!("{prefix}{}/{instant}-{attempt}.json", table.key()))
 }
 
 fn seen(poll: &Poll) -> Option<&SourceVersion> {

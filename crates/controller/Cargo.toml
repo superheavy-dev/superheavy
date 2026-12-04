@@ -13,6 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 superheavy-core.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 uuid.workspace = true
 
 [dev-dependencies]

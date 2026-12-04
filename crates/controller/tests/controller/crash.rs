@@ -110,7 +110,7 @@ async fn a_crash_at_any_write_leaves_a_readable_snapshot_and_a_restart_converges
         for n in 1..=writes {
             let env = scenario();
             let failing = env.store.failing(n, lost, true);
-            let mut ctl = env.controller(&failing).await;
+            let ctl = env.controller(&failing).await;
             while !failing.failed() && env.sim.now() <= QUIET {
                 let _ = ctl.cycle().await;
             }

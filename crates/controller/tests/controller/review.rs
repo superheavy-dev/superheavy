@@ -83,7 +83,7 @@ impl SourceAdapter for Script {
 async fn a_poll_without_one_send_time_publishes_nothing() {
     let store = TestStore::new();
     let catalog = FileCatalog::new(store.clone());
-    let mut ctl = Controller::start(
+    let ctl = Controller::start(
         table("A").source,
         Config::new("1".into()),
         BTreeMap::from([
@@ -131,7 +131,7 @@ async fn a_poll_without_one_send_time_publishes_nothing() {
 async fn a_copy_short_of_a_same_version_poll_count_is_discarded() {
     let store = TestStore::new();
     let catalog = FileCatalog::new(store.clone());
-    let mut ctl = Controller::start(
+    let ctl = Controller::start(
         table("A").source,
         Config::new("1".into()),
         BTreeMap::from([(table("A"), Layout::default())]),
@@ -164,7 +164,7 @@ async fn a_committed_copy_keeps_its_cost_record_across_a_crash() {
     let mut log = CommitLog::default();
     log.create(0, "A", vec![1, 2, 3], true);
     let env = Env::new(log, vec!["A".into()], 1, Faults::default());
-    let mut first = env.controller(&env.store).await;
+    let first = env.controller(&env.store).await;
     first.cycle().await.unwrap();
     let n = env
         .store
@@ -177,7 +177,7 @@ async fn a_committed_copy_keeps_its_cost_record_across_a_crash() {
     log.create(0, "A", vec![1, 2, 3], true);
     let env = Env::new(log, vec!["A".into()], 1, Faults::default());
     let failing = env.store.failing(n as u64, false, true);
-    let mut ctl = env.controller(&failing).await;
+    let ctl = env.controller(&failing).await;
     assert!(ctl.cycle().await.is_err());
     let before = env.state("A").await.unwrap().copy.unwrap();
     assert_eq!(
@@ -186,7 +186,7 @@ async fn a_committed_copy_keeps_its_cost_record_across_a_crash() {
             .unwrap(),
         vec![1, 2, 3]
     );
-    let mut restarted = env.controller(&env.store.healthy()).await;
+    let restarted = env.controller(&env.store.healthy()).await;
     for _ in 0..3 {
         restarted.cycle().await.unwrap();
     }
@@ -212,7 +212,7 @@ struct RefusedVerdictGet(TestStore);
 
 impl ObjectStore for RefusedVerdictGet {
     async fn get(&self, path: &ObjectPath) -> Result<Object, StoreError> {
-        if path.0 == format!("_superheavy/ineligible/{}.json", table("A").key()) {
+        if path.0 == format!("_superheavy/eligibility/{}.json", table("A").key()) {
             return Err(StoreError::Other(
                 "only A's eligibility record is unavailable".into(),
             ));
@@ -240,7 +240,7 @@ async fn a_failed_eligibility_lookup_does_not_starve_other_tables() {
     let inner = TestStore::new();
     let store = RefusedVerdictGet(inner.clone());
     let catalog = FileCatalog::new(inner.clone());
-    let mut ctl = Controller::start(
+    let ctl = Controller::start(
         table("A").source,
         Config::new("1".into()),
         BTreeMap::from([
@@ -325,11 +325,11 @@ async fn a_deposed_copier_does_not_consume_its_successors_in_progress_copy() {
         (start, entered, resume)
     };
     let (start, first_entered, first_resume) = make(10);
-    let mut first = start.await.unwrap();
+    let first = start.await.unwrap();
     let first_task = tokio::spawn(async move { first.cycle().await });
     first_entered.notified().await;
     let (start, second_entered, second_resume) = make(20);
-    let mut second = start.await.unwrap();
+    let second = start.await.unwrap();
     let second_task = tokio::spawn(async move { second.cycle().await });
     second_entered.notified().await;
     first_resume.notify_one();
@@ -423,7 +423,7 @@ async fn a_retried_publish_of_our_own_record_keeps_the_only_poller() {
         inner: inner.clone(),
         once: Arc::new(AtomicBool::new(true)),
     };
-    let mut ctl = Controller::start(
+    let ctl = Controller::start(
         table("A").source,
         Config::new("1".into()),
         BTreeMap::from([(table("A"), Layout::default())]),

@@ -59,7 +59,7 @@ async fn watermarks_hold_the_guard_stays_quiet_and_tables_converge_over_random_s
                 ..Faults::default()
             },
         );
-        let mut ctl = env.controller(&env.store).await;
+        let ctl = env.controller(&env.store).await;
         while env.sim.now() <= env.sim.log.last_commit {
             match ctl.cycle().await {
                 Ok(()) | Err(ControllerError::Poll(_) | ControllerError::UnexpectedPoll) => {}
@@ -98,7 +98,7 @@ async fn the_guard_fires_when_the_writer_drops_a_row() {
     log.create(0, "B", vec![], true);
     let env = Env::new(log, vec!["A".into(), "B".into()], 1, Faults::default());
     env.drop_row.store(true, Ordering::SeqCst);
-    let mut ctl = env.controller(&env.store).await;
+    let ctl = env.controller(&env.store).await;
     ctl.cycle().await.unwrap();
 
     assert_eq!(ctl.guard_events(), 1);
@@ -137,7 +137,7 @@ async fn the_guard_fires_when_a_copy_reads_another_instant_than_its_version() {
             ..Faults::default()
         },
     );
-    let mut ctl = env.controller(&env.store).await;
+    let ctl = env.controller(&env.store).await;
     while ctl.guard_events() == 0 && env.sim.now() < 400 {
         ctl.cycle().await.unwrap();
     }
@@ -159,7 +159,7 @@ async fn the_guard_withdraws_a_copy_when_a_later_poll_counts_other_rows_at_its_v
     let mut log = CommitLog::default();
     log.create(0, "A", vec![1, 2], true);
     let env = Env::new(log, vec!["A".into()], 8, Faults::default());
-    let mut ctl = env.controller(&env.store).await;
+    let ctl = env.controller(&env.store).await;
     for _ in 0..2 {
         ctl.cycle().await.unwrap();
     }
@@ -188,14 +188,14 @@ async fn an_ineligible_table_is_skipped_until_its_version_changes() {
     log.create(0, "A", vec![1], false);
     log.create(500, "A", vec![2, 3], true);
     let env = Env::new(log, vec!["A".into()], 3, Faults::default());
-    let mut ctl = env.controller(&env.store).await;
+    let ctl = env.controller(&env.store).await;
     while env.sim.now() < 400 {
         ctl.cycle().await.unwrap();
     }
     let records = copy_records(&env, "A").await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].result, CopyResult::Ineligible);
-    assert_eq!(env.objects("_superheavy/ineligible/").await.len(), 1);
+    assert_eq!(env.objects("_superheavy/eligibility/").await.len(), 1);
 
     while env.sim.now() <= 500 {
         ctl.cycle().await.unwrap();
@@ -217,9 +217,9 @@ async fn a_second_poller_stops_the_first() {
     log.create(0, "A", vec![1], true);
     log.write(200, "A", vec![1, 2]);
     let env = Env::new(log, vec!["A".into()], 5, Faults::default());
-    let mut first = env.controller(&env.store).await;
+    let first = env.controller(&env.store).await;
     first.cycle().await.unwrap();
-    let mut second = env.controller(&env.store).await;
+    let second = env.controller(&env.store).await;
     second.cycle().await.unwrap();
     assert!(matches!(
         first.cycle().await,
@@ -244,7 +244,7 @@ async fn an_ineligible_table_is_judged_again_under_new_rules() {
     log.create(0, "A", vec![1], false);
     let env = Env::new(log, vec!["A".into()], 4, Faults::default());
     let judged = async |rules: &str| {
-        let mut ctl = env
+        let ctl = env
             .controller_with(&env.store, Config::new(rules.into()))
             .await;
         for _ in 0..3 {
@@ -257,18 +257,17 @@ async fn an_ineligible_table_is_judged_again_under_new_rules() {
     assert_eq!(judged("2").await, 2);
 }
 
-/// Table A is eligible, but S, which A swaps with for a moment, is not. An adapter that judges
-/// eligibility a little after its version read can judge S's content under A's version; the
-/// bracket the `Ineligible` contract requires turns that judgement into a failed copy instead
-/// of a verdict that skips A for good.
+/// Table A is eligible, but S, which A swaps with for a moment and back, is not. An adapter that
+/// judges eligibility a little after its version read can judge S's content under A's version,
+/// which A holds again after the swap back; the bracket the `Ineligible` contract requires turns
+/// that judgement into a failed copy instead of a verdict that skips A for good.
 async fn transient_swap_run(seed: u64, bracket: bool) -> Result<(), String> {
     let mut log = CommitLog::default();
     log.create(0, "A", vec![1], true);
     log.create(0, "S", vec![7], false);
     log.write(40, "A", vec![1, 2]);
     log.swap(60, "A", "S");
-    log.create(65, "A", vec![3], true);
-    log.swap(600, "A", "S");
+    log.swap(70, "A", "S");
     let env = Env::new(
         log,
         vec!["A".into()],
@@ -279,7 +278,7 @@ async fn transient_swap_run(seed: u64, bracket: bool) -> Result<(), String> {
             ..Faults::default()
         },
     );
-    let mut ctl = env.controller(&env.store).await;
+    let ctl = env.controller(&env.store).await;
     while env.sim.now() <= 600 {
         ctl.cycle().await.map_err(|e| format!("cycle: {e}"))?;
     }
@@ -326,7 +325,7 @@ async fn a_wrong_ineligible_verdict_is_cleared_after_the_rejudgement_interval() 
             ..Faults::default()
         },
     );
-    let mut ctl = env
+    let ctl = env
         .controller_with(
             &env.store,
             Config {
