@@ -68,7 +68,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let path = self.path(table)?;
         let owned = path.map(Clone::clone);
         let checked = self.sibling_census(std::slice::from_ref(&owned)).await?;
-        let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
+        let (_, observed) = Box::pin(self.observe_policies(std::slice::from_ref(table))).await?;
         let Some(Some(before)) = observed.into_iter().next() else {
             return match self.view_kind(path).await? {
                 Some(kind) => Err(SourceError::NotATable {
@@ -88,8 +88,27 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Err(SourceError::SharedVersion(table.clone()));
         }
         let opening_shared = siblings::shares_created_on(&checked, &owned);
+        let shared_policies = |table: &TableRef| SourceError::Policies {
+            table: table.clone(),
+            reason:
+                "another table shares its created_on, so a policy state cannot tell the two apart"
+                    .into(),
+        };
+        if opening_shared && before.policies.is_some() {
+            return Err(shared_policies(table));
+        }
         let before_version = before.data_version();
-        let columns = match before.facts.mirror_columns() {
+        let copied =
+            match &before.policies {
+                None => before.facts.clone(),
+                Some(policies) => policies.copied_facts(&before.facts).map_err(|reason| {
+                    SourceError::Policies {
+                        table: table.clone(),
+                        reason,
+                    }
+                })?,
+            };
+        let columns = match copied.mirror_columns() {
             Ok(columns) => columns,
             Err(reasons) => return self.verdict(table, &before, reasons).await,
         };
@@ -139,11 +158,12 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let files = landed?;
         cleared?;
 
-        let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
+        let (_, observed) = Box::pin(self.observe_policies(std::slice::from_ref(table))).await?;
         let Some(Some(after)) = observed.into_iter().next() else {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         };
-        let reshaped = after.facts.table.created_on != before.facts.table.created_on
+        let reshaped = after.policies != before.policies
+            || after.facts.table.created_on != before.facts.table.created_on
             || after.facts.table.change_tracking != before.facts.table.change_tracking
             || after.facts.columns != before.facts.columns;
         let after_version = after.data_version();
@@ -152,6 +172,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         }
         let closing_shared = self.require_unshared(table, &after).await?;
+        if closing_shared && after.policies.is_some() {
+            return Err(shared_policies(table));
+        }
         if (opening_shared || closing_shared) && !unchanged {
             return Err(SourceError::SharedVersion(table.clone()));
         }

@@ -169,6 +169,9 @@ async fn faulty(fault: Fault) -> PolicyPoller {
                 vec![row.map(|c| Some(c.to_string())).to_vec()],
             ));
         }
+        if statement.starts_with("SHOW TABLES IN SCHEMA ") {
+            return Ok(super::tables_in_schema("1796000000.000"));
+        }
         if statement.starts_with("SELECT DISTINCT \"ROLE_NAME\"") {
             return Ok(rows(
                 &["ROLE_NAME"],

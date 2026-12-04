@@ -32,6 +32,10 @@ pub enum TablePolicies {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPolicies {
+    /// The created_on of the table object the cycle read, in nanoseconds since the Unix epoch,
+    /// listed the same before and after the cycle's reads. Another object under the table's
+    /// name, such as a replacement or a swapped-in table, needs another cycle.
+    pub created_on: i64,
     /// The table's columns and their source types, in table order, read before the
     /// attachments. The attachments describe these columns; a table whose columns differ now
     /// needs another cycle.
@@ -178,6 +182,7 @@ mod tests {
             read_from: SourceInstant(at),
             read_until: SourceInstant(at + 1),
             policies: TablePolicies::Read(ReadPolicies {
+                created_on: 0,
                 columns: vec![(Ident("ID".into()), "NUMBER(38,0)".into())],
                 excluded: BTreeSet::new(),
                 live: BTreeSet::new(),

@@ -160,6 +160,7 @@ impl PolicyPoller {
             })
             .collect();
         let valid: Vec<&[Ident; 3]> = paths.iter().filter_map(|p| p.as_ref().ok()).collect();
+        let created = self.created(&valid).await;
         let columns = self.columns(&valid).await;
         let attached = self.attachments(&valid).await?;
         let mut described: HashMap<Policy, Vec<Option<String>>> = HashMap::new();
@@ -181,6 +182,7 @@ impl PolicyPoller {
                 row_access.insert(policy.clone(), self.row_access(policy, row).await?);
             }
         }
+        let created_after = self.created(&valid).await;
         Ok(paths
             .iter()
             .map(|path| {
@@ -188,6 +190,15 @@ impl PolicyPoller {
                 let path = match path {
                     Ok(path) => path,
                     Err(e) => return unknown(e.clone()),
+                };
+                let created_on = match (created.get(path), created_after.get(path)) {
+                    (Some(Err(e)), _) | (_, Some(Err(e))) => return unknown(e.clone()),
+                    (Some(Ok(before)), Some(Ok(after))) if before == after => *before,
+                    _ => {
+                        return unknown(
+                            "the table was replaced while its policies were read".into(),
+                        );
+                    }
                 };
                 let columns = match columns.get(path) {
                     Some(Ok(columns)) => columns.clone(),
@@ -199,6 +210,7 @@ impl PolicyPoller {
                     Err(e) => return unknown(e.clone()),
                 };
                 TablePolicies::Read(ReadPolicies {
+                    created_on,
                     columns,
                     excluded: attached.excluded.clone(),
                     live: attached.live.clone(),
@@ -206,6 +218,42 @@ impl PolicyPoller {
                 })
             })
             .collect())
+    }
+
+    /// Each table's created_on, as SHOW TABLES lists it in its schema.
+    async fn created(&self, paths: &[&[Ident; 3]]) -> HashMap<[Ident; 3], Result<i64, String>> {
+        let mut schemas: BTreeMap<[&Ident; 2], BTreeSet<&Ident>> = BTreeMap::new();
+        for [database, schema, name] in paths.iter().copied() {
+            schemas.entry([database, schema]).or_default().insert(name);
+        }
+        let mut found = HashMap::new();
+        for ([database, schema], names) in schemas {
+            let sql = format!(
+                "SHOW TABLES IN SCHEMA {}.{}",
+                quote(database),
+                quote(schema)
+            );
+            let listed = match self.client.query_rows(&sql, &[]).await {
+                Ok(rows) => metadata::parse_show_tables(&rows)
+                    .map_err(|e| format!("unexpected SHOW TABLES result: {e}")),
+                Err(e) => Err(format!("SHOW TABLES failed: {}", why(&e))),
+            };
+            for name in names {
+                let created_on = listed.as_ref().map_err(Clone::clone).and_then(|listed| {
+                    match listed
+                        .iter()
+                        .filter(|t| t.name == *name)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                    {
+                        [t] => Ok(t.created_on),
+                        _ => Err("SHOW TABLES did not list the table once".to_string()),
+                    }
+                });
+                found.insert([database.clone(), schema.clone(), name.clone()], created_on);
+            }
+        }
+        found
     }
 
     /// Each table's columns and source types, as SHOW COLUMNS lists them.

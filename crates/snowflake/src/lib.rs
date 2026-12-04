@@ -8,6 +8,7 @@ mod metadata;
 mod oauth;
 mod policy;
 mod predicates;
+mod protected;
 mod row_access;
 mod siblings;
 mod source;

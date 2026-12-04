@@ -30,6 +30,8 @@ pub enum SourceError {
     ChangedDuringCopy(TableRef),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("{table:?} is not copied while its policies stand as they do: {reason}")]
+    Policies { table: TableRef, reason: String },
     #[error(
         "QUOTED_IDENTIFIERS_IGNORE_CASE is TRUE for {user}, so quoted names that differ only in \
          case read as one table; run ALTER USER {user} SET QUOTED_IDENTIFIERS_IGNORE_CASE = FALSE"
@@ -98,6 +100,7 @@ pub struct SnowflakeSource<S> {
     pub(crate) sibling_check_every: Duration,
     pub(crate) census: Mutex<Option<Census>>,
     counts: Mutex<Counts>,
+    pub(crate) policy_states: Option<Duration>,
 }
 
 /// Row counts polls read after their token reads, each waiting for the next poll of its table.
@@ -146,11 +149,13 @@ pub(crate) struct Observation {
     pub version: SourceVersion,
     pub counted: Option<u64>,
     pub confirms: bool,
+    /// The table's policies when the source reads policy states, `None` otherwise.
+    pub policies: Option<crate::protected::Policies>,
 }
 
 impl Observation {
     pub(crate) fn data_version(&self) -> SourceVersion {
-        self.facts.version(&self.token)
+        crate::protected::with_policies(self.facts.version(&self.token), self.policies.as_ref())
     }
 }
 
@@ -167,7 +172,18 @@ impl<S> SnowflakeSource<S> {
             sibling_check_every: Duration::from_secs(60),
             census: Mutex::new(None),
             counts: Mutex::default(),
+            policy_states: None,
         }
+    }
+
+    /// Reads the policy poller's state for each table from `store` and copies only the columns
+    /// it leaves servable. A table whose state is missing, unknown, older than `max_age`, read
+    /// for other columns than the table has now, or that a policy keeps live is not copied.
+    /// The state is part of every version this source reports, so a policy change is a change
+    /// to the table and its next copy follows the new state.
+    pub fn with_policy_states(mut self, max_age: Duration) -> Self {
+        self.policy_states = Some(max_age);
+        self
     }
 
     /// Sets how often [`SnowflakeSource::check_siblings`] runs, 60 s unless set. Polls confirm
@@ -298,6 +314,7 @@ impl<S> SnowflakeSource<S> {
                             version,
                             counted,
                             confirms,
+                            policies: None,
                         }
                     })
                 })
@@ -314,8 +331,11 @@ impl<S> SnowflakeSource<S> {
         table: &TableRef,
         before: &Observation,
         reasons: Vec<Ineligible>,
-    ) -> Result<CopyOutcome, SourceError> {
-        let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
+    ) -> Result<CopyOutcome, SourceError>
+    where
+        S: ObjectStore + Sync,
+    {
+        let (_, observed) = Box::pin(self.observe_policies(std::slice::from_ref(table))).await?;
         let after = observed.into_iter().next().flatten();
         let verdict = ineligible_verdict(
             table,
@@ -952,7 +972,7 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
                 paths.iter().map(|path| counts.losses(path)).collect(),
             )
         };
-        let (requested_at, observed) = self.observe(tables).await?;
+        let (requested_at, observed) = Box::pin(self.observe_policies(tables)).await?;
         let (lost, outstanding): (Vec<Option<SourceInstant>>, Vec<bool>) = {
             let census = self.census.lock().expect("census lock");
             paths
@@ -1089,6 +1109,7 @@ pub(crate) fn literal(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod adversarial;
     use super::*;
     use superheavy_core::{
         Catalog, FileCatalog, IcebergLocation, MirrorTable, PollRecord, Sighting, SnapshotId,
@@ -1150,6 +1171,8 @@ mod tests {
         token: fn(&str) -> &'static str,
         recreated_after_first_read: bool,
         column_added_after_first_read: bool,
+        /// Columns of table A after X, each of X's type.
+        more_columns_of_a: &'static [&'static str],
         /// The row count SHOW TABLES reports from its second read on.
         rows_after_first_read: Option<&'static str>,
         /// The change token every token read reports from the second on.
@@ -1233,6 +1256,7 @@ mod tests {
                 token: |_| "7",
                 recreated_after_first_read: false,
                 column_added_after_first_read: false,
+                more_columns_of_a: &[],
                 containers: std::sync::Arc::new(std::sync::Mutex::new((
                     Ok(databases(&[("SUPERHEAVY_TEST", "0.000000001", None)])),
                     Ok(schemas(&[(
@@ -1329,6 +1353,7 @@ mod tests {
                 ]
                 .into_iter()
                 .chain(added.then_some(("A", "Y")))
+                .chain(account.more_columns_of_a.iter().map(|c| ("A", *c)))
                 {
                     let mut row = columns.rows[0].clone();
                     row[0] = Some(table.into());
@@ -2349,8 +2374,11 @@ mod tests {
                     &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", "false"]],
                 ));
             }
-            if sql.starts_with("SHOW TABLES IN SCHEMA") {
-                before_show(shows.fetch_add(1, SeqCst) + 1, &mut tables);
+            let history = sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000";
+            if sql.starts_with("SHOW TABLES IN SCHEMA") || history {
+                if !history {
+                    before_show(shows.fetch_add(1, SeqCst) + 1, &mut tables);
+                }
                 let listed: Vec<Vec<String>> = tables
                     .iter()
                     .map(|t| {
@@ -2361,6 +2389,8 @@ mod tests {
                             "1",
                             "OFF",
                             "TABLE",
+                            "D",
+                            "S",
                         ]
                         .into_iter()
                         .map(str::to_owned)
@@ -2373,7 +2403,7 @@ mod tests {
                     .map(|r| r.iter().map(String::as_str).collect())
                     .collect();
                 let listed: Vec<&[&str]> = listed.iter().map(Vec::as_slice).collect();
-                return Ok(rows(
+                let result = rows(
                     &[
                         "name",
                         "created_on",
@@ -2381,6 +2411,8 @@ mod tests {
                         "retention_time",
                         "change_tracking",
                         "kind",
+                        "database_name",
+                        "schema_name",
                         "is_external",
                         "is_event",
                         "is_hybrid",
@@ -2389,7 +2421,12 @@ mod tests {
                         "is_interactive",
                     ],
                     &listed,
-                ));
+                );
+                return Ok(if history {
+                    with_dropped_on(result)
+                } else {
+                    result
+                });
             }
             if sql.starts_with("SHOW COLUMNS") {
                 let fixed = r#"{"type":"FIXED","precision":10,"scale":0,"nullable":true}"#;
@@ -2411,6 +2448,12 @@ mod tests {
                 }
                 let row: Vec<&str> = row.iter().map(String::as_str).collect();
                 return Ok(rows(&["NOW"], &[&row]));
+            }
+            if sql.starts_with("COPY INTO") {
+                return Ok(rows(&["FILE_NAME", "FILE_SIZE", "ROW_COUNT"], &[]));
+            }
+            if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
+                return Ok(rows(&["status"], &[]));
             }
             panic!("unexpected statement {sql}");
         })
@@ -2603,6 +2646,278 @@ mod tests {
             copy.contains(r#"SELECT "X"::NUMBER(38,0) AS "X" FROM"#),
             "{copy}"
         );
+    }
+
+    const X_TYPE: &str = r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#;
+
+    fn policy_state(
+        t: &TableRef,
+        read_from: i64,
+        columns: &[&str],
+        excluded: &[&str],
+    ) -> superheavy_core::policy::PolicyState {
+        use superheavy_core::policy::{PolicyState, ReadPolicies, TablePolicies};
+        PolicyState {
+            table: t.clone(),
+            read_from: SourceInstant(read_from),
+            read_until: SourceInstant(read_from + 1),
+            policies: TablePolicies::Read(ReadPolicies {
+                created_on: 100,
+                columns: columns
+                    .iter()
+                    .map(|c| (Ident(c.to_string()), X_TYPE.to_string()))
+                    .collect(),
+                excluded: excluded.iter().map(|c| Ident(c.to_string())).collect(),
+                live: Default::default(),
+                row_access: None,
+            }),
+        }
+    }
+
+    fn created_at(mut account: Account, created_on: &str) -> Account {
+        let tables = account.schema_tables.as_mut().unwrap();
+        let column = tables
+            .columns
+            .iter()
+            .position(|c| c == "created_on")
+            .unwrap();
+        tables.rows[0][column] = Some(created_on.into());
+        account.account_tables = with_dropped_on(tables.clone());
+        account
+    }
+
+    async fn policy_source(
+        more_columns_of_a: &'static [&'static str],
+        state: Option<superheavy_core::policy::PolicyState>,
+    ) -> (
+        SnowflakeSource<superheavy_store::MemoryStore>,
+        crate::fake::Requests,
+    ) {
+        let (source, requests) = source(Account {
+            more_columns_of_a,
+            ..created_at(one_table_account("A", false), "0.000000100")
+        })
+        .await;
+        let source = source.with_policy_states(Duration::from_secs(60));
+        if let Some(state) = state {
+            superheavy_core::policy::PolicyStates::new(&source.store)
+                .write(&state)
+                .await
+                .unwrap();
+        }
+        (source, requests)
+    }
+
+    fn unload(requests: &crate::fake::Requests) -> Option<String> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|sql| sql.starts_with("COPY INTO"))
+            .cloned()
+    }
+
+    #[tokio::test]
+    async fn a_copy_waits_for_a_policy_state_read_after_the_table_was_created() {
+        use superheavy_core::policy::PolicyStates;
+
+        let t = table("M2_ADAPTER", "A");
+        let account = Account {
+            more_columns_of_a: &["Y"],
+            ..created_at(one_table_account("A", false), "0.000000900")
+        };
+        let (source, requests) = source(account).await;
+        let source = source.with_policy_states(Duration::from_secs(60));
+
+        PolicyStates::new(&source.store)
+            .write(&policy_state(&t, 800, &["X", "Y"], &[]))
+            .await
+            .unwrap();
+        let outcome = source.full_copy(&t, &ObjectPath("staging".into())).await;
+        assert_eq!(unload(&requests), None, "copy outcome: {outcome:?}");
+        assert!(matches!(outcome, Err(SourceError::Policies { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_table_swapped_in_under_the_name_waits_for_its_own_policy_state() {
+        assert_policy_state_not_reused_after_swap(empty("B", "0.000000100")).await;
+    }
+
+    #[tokio::test]
+    async fn a_written_clone_swapped_in_under_the_name_keeps_the_table_live() {
+        assert_policy_state_not_reused_after_swap(Tab {
+            token: 1,
+            ..empty("B", "0.000000300")
+        })
+        .await;
+    }
+
+    async fn assert_policy_state_not_reused_after_swap(other: Tab) {
+        use superheavy_core::policy::{PolicyStates, TablePolicies};
+
+        let (source, requests) = world(
+            vec![empty("A", "0.000000300"), other],
+            |show, tables| {
+                if show == 3 {
+                    tables[0].name = "B";
+                    tables[1].name = "A";
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        let source = source.with_policy_states(Duration::from_secs(60));
+        let t = in_d("A");
+        let mut prior = policy_state(&t, 800, &["X"], &[]);
+        let TablePolicies::Read(read) = &mut prior.policies else {
+            unreachable!();
+        };
+        read.columns[0].1 = r#"{"type":"FIXED","precision":10,"scale":0,"nullable":true}"#.into();
+        read.created_on = 300;
+        PolicyStates::new(&source.store)
+            .write(&prior)
+            .await
+            .unwrap();
+
+        let first = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        let swapped = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        assert_ne!(version(&first[0]), version(&swapped[0]));
+        let outcome = source.full_copy(&t, &ObjectPath("staging".into())).await;
+        assert_eq!(unload(&requests), None, "copy outcome: {outcome:?}");
+        assert!(matches!(outcome, Err(SourceError::Policies { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_copy_leaves_out_the_columns_a_masking_or_projection_policy_reaches() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, requests) = policy_source(
+            &["SSN"],
+            Some(policy_state(&t, 200, &["X", "SSN"], &["SSN"])),
+        )
+        .await;
+        let polled = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        let staged = match source.full_copy(&t, &ObjectPath("staging".into())).await {
+            Ok(CopyOutcome::Staged(staged)) => staged,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(staged.after, version(&polled[0]));
+        let copy = unload(&requests).unwrap();
+        assert!(
+            copy.contains(r#"SELECT "X"::NUMBER(38,0) AS "X" FROM"#),
+            "{copy}"
+        );
+        assert!(!copy.contains("SSN"), "{copy}");
+    }
+
+    #[tokio::test]
+    async fn without_policy_states_every_column_is_unloaded() {
+        let (source, requests) = source(Account {
+            more_columns_of_a: &["SSN"],
+            ..one_table_account("A", false)
+        })
+        .await;
+        let t = table("M2_ADAPTER", "A");
+        assert!(matches!(
+            source.full_copy(&t, &ObjectPath("staging".into())).await,
+            Ok(CopyOutcome::Staged(_))
+        ));
+        assert!(unload(&requests).unwrap().contains(r#""SSN""#));
+    }
+
+    #[tokio::test]
+    async fn a_table_is_not_copied_until_a_current_state_read_its_columns() {
+        use superheavy_core::policy::{Classification, PolicyState, RowAccess, TablePolicies};
+        let t = table("M2_ADAPTER", "A");
+        let unknown = PolicyState {
+            policies: TablePolicies::Unknown {
+                reason: "SQL error 003001".into(),
+            },
+            ..policy_state(&t, 200, &["X"], &[])
+        };
+        let mut live = policy_state(&t, 200, &["X"], &[]);
+        let mut row_access = live.clone();
+        let mut replaced = live.clone();
+        if let TablePolicies::Read(read) = &mut replaced.policies {
+            read.created_on = 99;
+        }
+        if let TablePolicies::Read(read) = &mut live.policies {
+            read.live.insert("aggregation policy D.S.AGG".into());
+        }
+        if let TablePolicies::Read(read) = &mut row_access.policies {
+            read.row_access = Some(RowAccess {
+                policy: table("M2_ADAPTER", "RAP"),
+                body_hash: "00".into(),
+                classification: Classification::Unclassifiable {
+                    reason: "reads a table".into(),
+                },
+            });
+        }
+        let cases: [(&str, &'static [&'static str], Option<PolicyState>); 8] = [
+            ("has not read", &[], None),
+            ("003001", &[], Some(unknown)),
+            ("another table under this name", &[], Some(replaced)),
+            (
+                "longer than",
+                &[],
+                Some(policy_state(&t, 1_000 - 61_000_000_000, &["X"], &[])),
+            ),
+            (
+                "other columns",
+                &["Y"],
+                Some(policy_state(&t, 200, &["X"], &[])),
+            ),
+            (
+                "every column",
+                &[],
+                Some(policy_state(&t, 200, &["X"], &["X"])),
+            ),
+            ("live", &[], Some(live)),
+            ("row access policy", &[], Some(row_access)),
+        ];
+        for (case, more, state) in cases {
+            let (source, requests) = policy_source(more, state).await;
+            match source.full_copy(&t, &ObjectPath("staging".into())).await {
+                Err(SourceError::Policies { table, reason }) => {
+                    assert_eq!(table, t, "{case}");
+                    assert!(reason.contains(case), "{case}: {reason}");
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+            assert_eq!(unload(&requests), None, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_policy_change_changes_the_version_and_a_rereading_cycle_does_not() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, _) =
+            policy_source(&["SSN"], Some(policy_state(&t, 200, &["X", "SSN"], &[]))).await;
+        let states = superheavy_core::policy::PolicyStates::new(&source.store);
+        let poll = async || version(&source.poll(std::slice::from_ref(&t)).await.unwrap()[0]);
+        let first = poll().await;
+        states
+            .write(&policy_state(&t, 500, &["X", "SSN"], &[]))
+            .await
+            .unwrap();
+        assert_eq!(poll().await, first);
+        states
+            .write(&policy_state(&t, 600, &["X", "SSN"], &["SSN"]))
+            .await
+            .unwrap();
+        let tagged = poll().await;
+        assert_ne!(tagged, first);
+        states
+            .write(&superheavy_core::policy::PolicyState {
+                policies: superheavy_core::policy::TablePolicies::Unknown {
+                    reason: "SQL error 003001".into(),
+                },
+                ..policy_state(&t, 700, &[], &[])
+            })
+            .await
+            .unwrap();
+        let unknown = poll().await;
+        assert_ne!(unknown, first);
+        assert_ne!(unknown, tagged);
     }
 
     #[tokio::test]

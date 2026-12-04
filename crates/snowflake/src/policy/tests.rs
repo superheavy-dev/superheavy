@@ -41,6 +41,7 @@ struct World {
     invalid_empty_attachment_schema: bool,
     mapping_has_policy: bool,
     describe_refused: bool,
+    replaced_while_read: bool,
 }
 
 impl World {
@@ -58,6 +59,7 @@ impl World {
             invalid_empty_attachment_schema: false,
             mapping_has_policy: false,
             describe_refused: false,
+            replaced_while_read: false,
         }
     }
 
@@ -230,11 +232,63 @@ fn quoted_names(statement: &str) -> Vec<String> {
         .collect()
 }
 
+const TABLES: [&str; 10] = [
+    "P",
+    "P2",
+    "AG",
+    "J",
+    "MT",
+    "DT",
+    "CUST",
+    "CUST2",
+    "ORD",
+    "REGION_MAP",
+];
+
+fn tables_in_schema(created_on: &str) -> Rows {
+    rows(
+        &[
+            "created_on",
+            "name",
+            "kind",
+            "rows",
+            "retention_time",
+            "change_tracking",
+            "is_external",
+            "is_event",
+            "is_hybrid",
+            "is_iceberg",
+            "is_dynamic",
+            "is_interactive",
+        ],
+        TABLES
+            .iter()
+            .map(|name| {
+                [
+                    created_on, name, "TABLE", "2", "1", "OFF", "N", "N", "N", "N", "N", "N",
+                ]
+                .map(|c| Some(c.to_string()))
+                .to_vec()
+            })
+            .collect(),
+    )
+}
+
 async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Requests) {
     let clock = Arc::new(AtomicI64::new(1_796_000_000_000_000_000));
     let tokens = Arc::new(AtomicI64::new(1_796_000_000_000));
+    let listings = Arc::new(AtomicI64::new(0));
     let (client, requests) = fake_account(move |statement| {
         let world = world.lock().unwrap().clone();
+        if statement.starts_with("SHOW TABLES IN SCHEMA ") {
+            let listing = listings.fetch_add(1, Ordering::SeqCst);
+            let replaced = world.replaced_while_read && listing > 0;
+            return Ok(tables_in_schema(if replaced {
+                "1796100000.000"
+            } else {
+                "1796000000.000"
+            }));
+        }
         let now = clock.fetch_add(1_000_000, Ordering::SeqCst).to_string();
         if statement == "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())" {
             return Ok(rows(&["NOW"], vec![vec![Some(now)]]));
@@ -708,3 +762,25 @@ async fn a_table_the_role_cannot_read_is_unknown_and_the_rest_of_its_batch_is_re
 }
 
 mod adversarial;
+
+#[tokio::test]
+async fn a_table_replaced_while_its_policies_are_read_is_unknown() {
+    let states = cycle(
+        World {
+            replaced_while_read: true,
+            ..World::reader()
+        },
+        &["ORD"],
+    )
+    .await;
+    assert!(
+        matches!(&states["ORD"], TablePolicies::Unknown { reason } if reason.contains("replaced")),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn each_state_records_the_created_on_of_the_table_it_read() {
+    let states = cycle(World::reader(), &["ORD"]).await;
+    assert_eq!(read(&states["ORD"]).created_on, 1_796_000_000_000_000_000);
+}
