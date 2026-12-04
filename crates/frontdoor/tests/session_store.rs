@@ -124,3 +124,49 @@ async fn a_renewal_landing_while_an_unaccepted_session_is_removed_leaves_its_new
         sessions.enter(&old, claim).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn two_refused_requests_racing_a_removal_leave_nothing_behind() {
+    for prefix in ["front-door/tokens/", "front-door/sessions/"] {
+        let store = Arc::new(PauseBeforeDelete {
+            prefix,
+            ..Default::default()
+        });
+        let sessions = Sessions::new(Paused(store.clone()));
+        let token = TokenHash::of("forged-token");
+        let session = unaccepted_and_settled(&sessions, &token).await;
+
+        store.armed.store(true, Ordering::SeqCst);
+        let removal = sessions.remove_unconfirmed(&session.id);
+        let second = async {
+            store.reached.notified().await;
+            let entered = sessions.enter(&token, claim).await;
+            store.release.notify_one();
+            entered
+        };
+        let (removed, entered) = tokio::join!(removal, second);
+        removed.unwrap();
+        let entered = entered.unwrap();
+
+        let mut unaccepted = false;
+        sessions
+            .update(&entered.id, |s| {
+                s.unanswered();
+                unaccepted = s.settle(false);
+            })
+            .await
+            .unwrap();
+        if unaccepted {
+            sessions.remove_unconfirmed(&entered.id).await.unwrap();
+        }
+        let left: Vec<String> = store
+            .inner
+            .list(&ObjectPath("front-door/".into()))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.0)
+            .collect();
+        assert_eq!(left, Vec::<String>::new(), "{prefix}");
+    }
+}

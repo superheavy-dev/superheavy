@@ -591,10 +591,10 @@ impl<S: ObjectStore> Sessions<S> {
         let Some(session) = self.get(id).await? else {
             return Ok(());
         };
+        ignore_missing(self.store.delete(&session_path(id)).await)?;
         for token in &session.tokens {
             ignore_missing(self.store.delete(&token_path(token)).await)?;
         }
-        ignore_missing(self.store.delete(&session_path(id)).await)?;
         Ok(())
     }
 }
