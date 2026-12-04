@@ -331,10 +331,34 @@ async fn plan_tables(
     path: &Path,
     finished: &mut Option<Event>,
 ) -> Result<(), Box<dyn Error>> {
+    plan_with(
+        credit_price_usd,
+        days,
+        include,
+        exclude,
+        path,
+        finished,
+        || {
+            let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
+            let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
+            Ok((warehouse, client, policy_client))
+        },
+    )
+    .await
+}
+
+async fn plan_with(
+    credit_price_usd: f64,
+    days: u32,
+    include: &[String],
+    exclude: &[String],
+    path: &Path,
+    finished: &mut Option<Event>,
+    open: impl FnOnce() -> Result<(String, Client, Client), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let every = intervals(&|name: &str| std::env::var(name))?;
     let _lock = Lock::take(path)?;
-    let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
-    let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
+    let (warehouse, client, policy_client) = open()?;
     let source = connected_account(&client).await?;
 
     let previous = if path.exists() {
@@ -391,11 +415,12 @@ async fn plan_tables(
         credits_per_hour,
         unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
         resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
-        poll_interval_seconds: match &previous {
-            Some(previous) => previous.poll_every(every.poll)?,
-            None => every.poll,
-        }
-        .as_secs_f64(),
+        poll_interval_seconds: previous
+            .as_ref()
+            .map_or(every.poll, |previous| {
+                previous.poll_every_ignoring_refused(every.poll)
+            })
+            .as_secs_f64(),
     };
     let blind_spot = policy_blind_spot(&policy_client).await;
     let selection = select_checked(
@@ -853,6 +878,73 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn replanning_with_the_suggested_exclude_recovers_from_a_refused_tolerance() {
+        use superheavy_snowflake::Rows;
+
+        let path = plan_file("exclude-recovery");
+        let mut plan = read_plan(&path).unwrap();
+        plan.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+        plan.tables[0].tolerance_seconds = 0;
+        write_plan(&path, &plan).unwrap();
+
+        let (client, _) = superheavy_snowflake::fake::fake_account(|sql| {
+            let rows: Vec<Vec<&str>> = if sql.starts_with("select current_organization_name()") {
+                vec![vec!["acct"]]
+            } else if sql.starts_with("select to_varchar(dateadd(day,") {
+                vec![vec!["2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"]]
+            } else if sql.starts_with("show warehouses like") {
+                vec![vec!["X-Small"]]
+            } else {
+                vec![]
+            };
+            Ok(Rows {
+                columns: (0..rows.first().map_or(0, Vec::len))
+                    .map(|i| i.to_string())
+                    .collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|r| r.into_iter().map(|v| Some(v.to_string())).collect())
+                    .collect(),
+            })
+        })
+        .await;
+        let (policy_client, _) = superheavy_snowflake::fake::fake_account(|sql| {
+            Ok(
+                if sql == "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())" {
+                    Rows {
+                        columns: vec!["NOW".into()],
+                        rows: vec![vec![Some("1000".into())]],
+                    }
+                } else {
+                    Rows {
+                        columns: [
+                            "created_on",
+                            "name",
+                            "database_name",
+                            "schema_name",
+                            "dropped_on",
+                        ]
+                        .map(String::from)
+                        .to_vec(),
+                        rows: vec![],
+                    }
+                },
+            )
+        })
+        .await;
+        let result = plan_with(1.0, 1, &[], &["DB.S.A".into()], &path, &mut None, || {
+            Ok(("W".into(), client, policy_client))
+        })
+        .await;
+        let recovered = read_plan(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(recovered.exclude, ["DB.S.A"]);
+        assert!(recovered.approved().unwrap().is_empty());
     }
 
     #[tokio::test]

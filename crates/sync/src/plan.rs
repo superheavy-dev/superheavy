@@ -444,17 +444,27 @@ impl Plan {
     /// approved tolerance when that is shorter, so a table stays servable through one failed
     /// poll.
     pub fn poll_every(&self, configured: Duration) -> Result<Duration, String> {
-        let mut every = configured;
-        for table in self.tables.iter().filter(|t| t.approved.is_some()) {
-            if table.tolerance_seconds < TIGHTEST_TOLERANCE_SECONDS {
-                return Err(format!(
-                    "{}: tolerance_seconds is {}; set it to at least {TIGHTEST_TOLERANCE_SECONDS}, or plan again with --exclude {} to serve it from Snowflake only",
-                    table.table, table.tolerance_seconds, table.table
-                ));
-            }
-            every = every.min(Duration::from_secs(table.tolerance_seconds) / 3);
+        match self
+            .tables
+            .iter()
+            .find(|t| t.approved.is_some() && t.tolerance_seconds < TIGHTEST_TOLERANCE_SECONDS)
+        {
+            Some(table) => Err(format!(
+                "{}: tolerance_seconds is {}; set it to at least {TIGHTEST_TOLERANCE_SECONDS}, or plan again with --exclude {} to serve it from Snowflake only",
+                table.table, table.tolerance_seconds, table.table
+            )),
+            None => Ok(self.poll_every_ignoring_refused(configured)),
         }
-        Ok(every)
+    }
+
+    /// [`Plan::poll_every`] over the approved tolerances it accepts, so a re-plan can price
+    /// copies while a refused tolerance is being fixed.
+    pub fn poll_every_ignoring_refused(&self, configured: Duration) -> Duration {
+        self.tables
+            .iter()
+            .filter(|t| t.approved.is_some() && t.tolerance_seconds >= TIGHTEST_TOLERANCE_SECONDS)
+            .map(|t| Duration::from_secs(t.tolerance_seconds) / 3)
+            .fold(configured, Duration::min)
     }
 
     pub fn approve(&mut self, names: &[String], at: &str, revision: &str) -> Result<(), String> {
@@ -1105,6 +1115,20 @@ mod tests {
         let mut json = serde_json::to_value(&plan).unwrap();
         json["tables"][0]["tolerance_seconds"] = serde_json::from_str(raw).unwrap();
         serde_json::from_value(json).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn pricing_skips_a_refused_tolerance_and_keeps_the_accepted_ones() {
+        let mut plan = plan_of(&["DB.S.A", "DB.S.B"], 1, 60.0);
+        plan.approve(&["DB.S.A".into(), "DB.S.B".into()], "t", "r")
+            .unwrap();
+        set_tolerance(&mut plan, "DB.S.A", 0);
+        set_tolerance(&mut plan, "DB.S.B", 90);
+        assert!(plan.poll_every(MINUTE).is_err());
+        assert_eq!(
+            plan.poll_every_ignoring_refused(MINUTE),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]
