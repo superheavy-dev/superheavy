@@ -25,10 +25,10 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 None => Err(SourceError::Unexpected(format!("{table:?} does not exist"))),
             };
         };
-        let before_version = before.facts.version(&before.token);
+        let before_version = before.version.clone();
         let columns = match before.facts.mirror_columns() {
             Ok(columns) => columns,
-            Err(reasons) => return self.verdict(table, before_version, reasons).await,
+            Err(reasons) => return self.verdict(table, &before, reasons).await,
         };
         let time_travel = before.facts.table.retention_days > 0;
         let read_at = self.server_now().await?;
@@ -41,7 +41,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         }
         let precision = self.sub_microsecond(&columns, &from).await?;
         if !precision.is_empty() {
-            return self.verdict(table, before_version, precision).await;
+            return self.verdict(table, &before, precision).await;
         }
 
         let prefix = uuid::Uuid::new_v4().to_string();
@@ -75,7 +75,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let reshaped = after.facts.table.created_on != before.facts.table.created_on
             || after.facts.table.change_tracking != before.facts.table.change_tracking
             || after.facts.columns != before.facts.columns;
-        let after_version = after.facts.version(&after.token);
+        let after_version = after.version.clone();
         let unchanged = before_version == after_version;
         if reshaped || (!time_travel && !unchanged) {
             return Err(SourceError::ChangedDuringCopy(table.clone()));

@@ -46,10 +46,22 @@ pub struct SnowflakeSource<S> {
     pub(crate) http: reqwest::Client,
 }
 
-/// A table as one read saw it: its facts and its change token.
+/// A table as one read saw it: its facts, its change token and the version reported for it.
 pub(crate) struct Observation {
     pub facts: TableFacts,
     pub token: String,
+    /// The facts' version when no other table shares this table's created_on and change token.
+    /// Tables cloned together share both, so the pair no longer tells their data apart and a
+    /// one-way SWAP between them would go unseen; such a version folds in a nonce instead, so it
+    /// equals no other reading.
+    pub version: SourceVersion,
+}
+
+impl Observation {
+    /// The version of the facts and token alone, for comparing two reads within one operation.
+    pub(crate) fn data_version(&self) -> SourceVersion {
+        self.facts.version(&self.token)
+    }
 }
 
 impl<S> SnowflakeSource<S> {
@@ -75,25 +87,38 @@ impl<S> SnowflakeSource<S> {
         &self,
         tables: &[TableRef],
     ) -> Result<(SourceInstant, Vec<Option<Observation>>), SourceError> {
-        let requested_at = self.server_now().await?;
-        self.require_case_sensitive_identifiers().await?;
+        let (requested_at, ()) =
+            tokio::try_join!(self.server_now(), self.require_case_sensitive_identifiers())?;
         let mut schemas: BTreeMap<(&Ident, &Ident), BTreeSet<&Ident>> = BTreeMap::new();
         for table in tables {
             let [database, schema, name] = self.path(table)?;
             schemas.entry((database, schema)).or_default().insert(name);
         }
-        let mut facts: HashMap<[&Ident; 3], TableFacts> = HashMap::new();
-        for ((database, schema), names) in schemas {
-            for table in self.read_schema(database, schema, &names).await? {
-                let name = names
-                    .get(&table.table.name)
-                    .expect("read_schema returns only requested tables");
-                facts.insert([database, schema, name], table);
+        let read_schemas = async {
+            let mut facts: HashMap<[&Ident; 3], TableFacts> = HashMap::new();
+            for ((database, schema), names) in schemas {
+                for table in self.read_schema(database, schema, &names).await? {
+                    let name = names
+                        .get(&table.table.name)
+                        .expect("read_schema returns only requested tables");
+                    facts.insert([database, schema, name], table);
+                }
+            }
+            Ok::<_, SourceError>(facts)
+        };
+        let (facts, account) = tokio::join!(read_schemas, self.account_tables());
+        let (facts, account) = (facts?, account?);
+        let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
+        let created_on: Vec<i64> = present.iter().map(|p| facts[p].table.created_on).collect();
+        let siblings = metadata::created_on_siblings(&present, &created_on, &account);
+        let mut wanted: Vec<[&Ident; 3]> = present.clone();
+        for sibling in siblings.iter().flatten() {
+            if !wanted.contains(&sibling.each_ref()) {
+                wanted.push(sibling.each_ref());
             }
         }
-        let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
         let mut tokens: HashMap<[&Ident; 3], String> = HashMap::new();
-        for batch in present.chunks(TOKENS_PER_SELECT) {
+        for batch in wanted.chunks(TOKENS_PER_SELECT) {
             tokens.extend(
                 batch
                     .iter()
@@ -101,13 +126,31 @@ impl<S> SnowflakeSource<S> {
                     .zip(self.read_tokens(requested_at, batch).await?),
             );
         }
+        let identifying: HashMap<[&Ident; 3], bool> = present
+            .iter()
+            .zip(&siblings)
+            .map(|(path, siblings)| {
+                let shared = siblings
+                    .iter()
+                    .any(|sibling| tokens[&sibling.each_ref()] == tokens[path]);
+                (*path, !shared)
+            })
+            .collect();
         let observed = tables
             .iter()
             .map(|table| {
                 let path = self.path(table).expect("checked above");
-                facts.get(&path).map(|facts| Observation {
-                    facts: facts.clone(),
-                    token: tokens[&path].clone(),
+                facts.get(&path).map(|facts| {
+                    let token = tokens[&path].clone();
+                    let version = match identifying[&path] {
+                        true => facts.version(&token),
+                        false => facts.version(&format!("{token}/{}", uuid::Uuid::new_v4())),
+                    };
+                    Observation {
+                        facts: facts.clone(),
+                        token,
+                        version,
+                    }
                 })
             })
             .collect();
@@ -115,11 +158,11 @@ impl<S> SnowflakeSource<S> {
         Ok((requested_at, observed))
     }
 
-    /// Binds `reasons`, judged at `before`, to that version after reading the version again.
+    /// Binds `reasons`, judged at `before`, to its version after reading the table again.
     pub(crate) async fn verdict(
         &self,
         table: &TableRef,
-        before: SourceVersion,
+        before: &Observation,
         reasons: Vec<Ineligible>,
     ) -> Result<CopyOutcome, SourceError> {
         let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
@@ -127,8 +170,14 @@ impl<S> SnowflakeSource<S> {
             .into_iter()
             .next()
             .flatten()
-            .map(|o| o.facts.version(&o.token));
-        ineligible_verdict(table, before, after.as_ref(), reasons)
+            .map(|o| o.data_version());
+        ineligible_verdict(
+            table,
+            &before.data_version(),
+            after.as_ref(),
+            before.version.clone(),
+            reasons,
+        )
     }
 
     pub(crate) fn path<'a>(&self, table: &'a TableRef) -> Result<[&'a Ident; 3], SourceError> {
@@ -242,6 +291,58 @@ impl<S> SnowflakeSource<S> {
         .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
     }
 
+    /// Every table the role sees in the account, with its created_on. SHOW TABLES IN ACCOUNT
+    /// pages only by name across schemas, so when one page cannot hold the account it is read
+    /// again schema by schema.
+    async fn account_tables(&self) -> Result<Vec<([Ident; 3], i64)>, SourceError> {
+        let parse = |rows: &Rows| {
+            metadata::parse_show_account_tables(rows).map_err(SourceError::Unexpected)
+        };
+        let all = self
+            .client
+            .query_rows(&format!("SHOW TABLES IN ACCOUNT LIMIT {SHOW_LIMIT}"), &[])
+            .await?;
+        if all.rows.len() < SHOW_LIMIT {
+            return parse(&all);
+        }
+        let schemas = self
+            .client
+            .query_rows(&format!("SHOW SCHEMAS IN ACCOUNT LIMIT {SHOW_LIMIT}"), &[])
+            .await?;
+        let schemas = metadata::parse_show_schemas(&schemas).map_err(SourceError::Unexpected)?;
+        if schemas.len() >= SHOW_LIMIT {
+            return Err(SourceError::Unexpected(format!(
+                "SHOW SCHEMAS IN ACCOUNT returned {} rows, the most SHOW returns",
+                schemas.len()
+            )));
+        }
+        let mut tables = Vec::new();
+        for [database, schema] in schemas {
+            let qualified = format!("{}.{}", quote(&database), quote(&schema));
+            let mut from = String::new();
+            loop {
+                let show = format!("SHOW TABLES IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}{from}");
+                let page = match self.client.query_rows(&show, &[]).await {
+                    Err(crate::Error::Statement { code, .. })
+                        if DOES_NOT_EXIST.contains(&code.as_str()) =>
+                    {
+                        break;
+                    }
+                    result => parse(&result?)?,
+                };
+                let full = page.len() >= SHOW_LIMIT;
+                if let Some(([_, _, last], _)) = page.last() {
+                    from = format!(" FROM {}", literal(&last.0));
+                }
+                tables.extend(page);
+                if !full {
+                    break;
+                }
+            }
+        }
+        Ok(tables)
+    }
+
     /// With QUOTED_IDENTIFIERS_IGNORE_CASE set for the user or account, Snowflake resolves a
     /// quoted name to any table whose name differs only in case. The SQL API refuses the
     /// parameter per request (error 391917), and setting it in a request of several statements
@@ -344,7 +445,7 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
                 requested_at,
                 observed: match observation {
                     Some(o) => Observed::Present {
-                        version: o.facts.version(&o.token),
+                        version: o.version,
                         rows: o.facts.table.rows,
                     },
                     None => Observed::Missing,
@@ -362,22 +463,20 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     }
 }
 
-/// A verdict judged at `before` holds only when a read after judging still sees `before`. A
-/// change away and back between the two reads, such as a swap and a swap back, is not seen, as
-/// with every use of the change signal.
+/// A verdict judged at `before` holds only when a read after judging still sees `before`, and is
+/// reported under `version`. A change away and back between the two reads, such as a swap and a
+/// swap back, is not seen, as with every use of the change signal.
 fn ineligible_verdict(
     table: &TableRef,
-    before: SourceVersion,
+    before: &SourceVersion,
     after: Option<&SourceVersion>,
+    version: SourceVersion,
     reasons: Vec<Ineligible>,
 ) -> Result<CopyOutcome, SourceError> {
-    if after != Some(&before) {
+    if after != Some(before) {
         return Err(SourceError::ChangedDuringCopy(table.clone()));
     }
-    Ok(CopyOutcome::Ineligible {
-        version: before,
-        reasons,
-    })
+    Ok(CopyOutcome::Ineligible { version, reasons })
 }
 
 pub(crate) fn quote(ident: &Ident) -> String {
@@ -405,7 +504,7 @@ mod tests {
         let a = SourceVersion::new(b"a".to_vec());
         let b = SourceVersion::new(b"b".to_vec());
         assert_eq!(
-            ineligible_verdict(&table, a.clone(), Some(&a), reasons.clone()).unwrap(),
+            ineligible_verdict(&table, &a, Some(&a), a.clone(), reasons.clone()).unwrap(),
             CopyOutcome::Ineligible {
                 version: a.clone(),
                 reasons: reasons.clone(),
@@ -413,7 +512,7 @@ mod tests {
         );
         for after in [Some(&b), None] {
             assert!(matches!(
-                ineligible_verdict(&table, a.clone(), after, reasons.clone()),
+                ineligible_verdict(&table, &a, after, a.clone(), reasons.clone()),
                 Err(SourceError::ChangedDuringCopy(t)) if t == table
             ));
         }
@@ -439,8 +538,10 @@ mod tests {
 
     struct Account {
         schema_tables: Result<Rows, String>,
+        account_tables: Rows,
         ignore_case: Vec<&'static str>,
         token_read_at: i64,
+        token: fn(&str) -> &'static str,
     }
 
     impl Default for Account {
@@ -449,8 +550,10 @@ mod tests {
                 schema_tables: Ok(recorded(include_str!(
                     "../tests/recorded/show_tables_kinds.json"
                 ))),
+                account_tables: recorded(include_str!("../tests/recorded/show_tables_kinds.json")),
                 ignore_case: Vec::new(),
                 token_read_at: 1_001,
+                token: |_| "7",
             }
         }
     }
@@ -483,11 +586,29 @@ mod tests {
                 )
             } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
                 account.schema_tables.clone()?
+            } else if sql == "SHOW TABLES IN ACCOUNT LIMIT 10000" {
+                account.account_tables.clone()
+            } else if sql == "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" {
+                rows(
+                    &["database_name", "name"],
+                    &[&["SUPERHEAVY_TEST", "M2_ADAPTER"]],
+                )
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
-                recorded(include_str!("../tests/recorded/show_columns_kinds.json"))
+                let mut columns =
+                    recorded(include_str!("../tests/recorded/show_columns_kinds.json"));
+                for name in ["A", "B"] {
+                    let mut row = columns.rows[0].clone();
+                    row[0] = Some(name.into());
+                    columns.rows.push(row);
+                }
+                columns
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
                 let mut row = vec![account.token_read_at.to_string()];
-                row.extend(calls.split(", ").map(|_| "7".to_string()));
+                row.extend(
+                    calls
+                        .split(", ")
+                        .map(|call| (account.token)(call).to_string()),
+                );
                 let row: Vec<&str> = row.iter().map(String::as_str).collect();
                 rows(&["NOW"], &[&row])
             } else {
@@ -528,10 +649,17 @@ mod tests {
         assert_eq!(polls[0].requested_at, SourceInstant(1_000));
         assert!(matches!(polls[0].observed, Observed::Present { .. }));
         let requests = requests.lock().unwrap();
-        assert_eq!(requests[..2], [CLOCK, CASE]);
-        assert!(requests[2].starts_with("SHOW TABLES"), "{requests:?}");
-        assert!(requests[4].starts_with(&format!("{CLOCK}, SYSTEM$LAST_CHANGE_COMMIT_TIME(")));
-        assert_eq!(requests[5..], [CASE]);
+        let mut opening = requests[..2].to_vec();
+        opening.sort();
+        assert_eq!(opening, [CLOCK, CASE], "{requests:?}");
+        assert!(
+            requests[2..]
+                .iter()
+                .any(|r| r.starts_with("SHOW TABLES IN SCHEMA"))
+        );
+        let tokens = requests.len() - 2;
+        assert!(requests[tokens].starts_with(&format!("{CLOCK}, SYSTEM$LAST_CHANGE_COMMIT_TIME(")));
+        assert_eq!(requests[tokens + 1..], [CASE]);
     }
 
     #[tokio::test]
@@ -575,5 +703,85 @@ mod tests {
                 "{ignore_case:?}"
             );
         }
+    }
+
+    fn siblings_account(token: fn(&str) -> &'static str) -> Account {
+        let account = recorded(include_str!("../tests/recorded/show_tables_account.json"));
+        let schema = account
+            .columns
+            .iter()
+            .position(|c| c == "schema_name")
+            .unwrap();
+        let mut clones = account.clone();
+        clones
+            .rows
+            .retain(|row| row[schema].as_deref() == Some("M2_ADAPTER_SIBLINGS"));
+        Account {
+            schema_tables: Ok(clones),
+            account_tables: account,
+            token,
+            ..Account::default()
+        }
+    }
+
+    async fn two_polls_of_a(account: Account) -> (SourceVersion, SourceVersion) {
+        let (source, requests) = source(account).await;
+        let a = table("M2_ADAPTER_SIBLINGS", "A");
+        let version = |polls: Vec<Poll>| match polls.into_iter().next().unwrap().observed {
+            Observed::Present { version, .. } => version,
+            other => panic!("{other:?}"),
+        };
+        let first = version(source.poll(std::slice::from_ref(&a)).await.unwrap());
+        let second = version(source.poll(std::slice::from_ref(&a)).await.unwrap());
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("'\"SUPERHEAVY_TEST\".\"M2_ADAPTER_SIBLINGS\".\"B\"'")),
+            "the sibling's token is read"
+        );
+        (first, second)
+    }
+
+    #[tokio::test]
+    async fn a_table_sharing_created_on_and_token_with_another_is_never_the_same_reading() {
+        let (first, second) = two_polls_of_a(siblings_account(|_| "7")).await;
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn a_table_whose_sibling_has_another_token_keeps_its_version() {
+        let (first, second) = two_polls_of_a(siblings_account(|call| {
+            if call.contains("\"B\"") { "8" } else { "7" }
+        }))
+        .await;
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn an_account_too_large_for_one_page_is_read_schema_by_schema() {
+        let mut account_tables = recorded(include_str!("../tests/recorded/show_tables_kinds.json"));
+        let row = account_tables.rows[0].clone();
+        account_tables.rows = vec![row; 10_000];
+        let (source, requests) = source(Account {
+            account_tables,
+            ..Account::default()
+        })
+        .await;
+        let polls = source
+            .poll(&[table("M2_ADAPTER", "P_KINDS")])
+            .await
+            .unwrap();
+        assert!(matches!(polls[0].observed, Observed::Present { .. }));
+        let requests = requests.lock().unwrap();
+        assert!(requests.contains(&"SHOW SCHEMAS IN ACCOUNT LIMIT 10000".to_string()));
+        let schema_reads = requests
+            .iter()
+            .filter(|r| {
+                *r == "SHOW TABLES IN SCHEMA \"SUPERHEAVY_TEST\".\"M2_ADAPTER\" LIMIT 10000"
+            })
+            .count();
+        assert_eq!(schema_reads, 2, "one for the poll, one for the account");
     }
 }
