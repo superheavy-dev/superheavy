@@ -3645,8 +3645,13 @@ dependencies = [
 name = "superheavy-frontdoor"
 version = "0.0.0"
 dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
+ "base64",
  "bytes",
  "flate2",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
@@ -3654,13 +3659,20 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "jiff",
+ "parquet",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "superheavy-core",
+ "superheavy-engine",
+ "superheavy-mirror",
+ "superheavy-router",
+ "superheavy-snowflake",
  "superheavy-store",
+ "superheavy-testdata",
+ "superheavy-translate",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3696,6 +3708,26 @@ dependencies = [
  "superheavy-testdata",
  "tempfile",
  "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "superheavy-router"
+version = "0.0.0"
+dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "base64",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlparser",
+ "superheavy-core",
+ "superheavy-snowflake",
+ "superheavy-store",
+ "superheavy-translate",
  "tokio",
  "uuid",
 ]

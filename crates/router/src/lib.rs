@@ -1,0 +1,960 @@
+//! Superheavy's router. For each Snowflake statement it decides whether the mirror may answer
+//! it and, when it may, answers it in Snowflake's result format; every other statement goes to
+//! Snowflake with the reason it could not be served.
+//!
+//! A statement is served only when all of these hold, in this order, and no cache is consulted
+//! before they do:
+//!
+//! 1. The session's parameters are ones the mirror answers under, and the parameters the
+//!    statement depends on are known.
+//! 2. The translator binds every name to a mirrored table, records a complete column set, and
+//!    every construct it uses is on the allowlist.
+//! 3. Each table's policy state is current and leaves the table servable; the statement never
+//!    reads a column a masking or projection policy reaches. A table under a row access policy
+//!    is read only from the copy of the session's class K, which Snowflake reports for the
+//!    session's own token.
+//! 4. Every table has a copy equal to Snowflake at one common instant, later than any write to
+//!    it this router saw, and no older than any table's freshness tolerance.
+//! 5. Snowflake accepts the statement as describe-only on the session's own token, in the
+//!    names the session resolved, with the result types the translator expects.
+//!
+//! The engine's answer is then served only when it ran without error, an outermost LIMIT did
+//! not stop it, and it encodes exactly in Snowflake's types.
+
+mod cache;
+mod instant;
+mod mirror;
+mod params;
+mod reply;
+mod statement;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use arrow_array::RecordBatch;
+use base64::Engine as _;
+use serde_json::Value as Json;
+use superheavy_core::policy::{Classification, PolicyStates, ReadPolicies};
+use superheavy_core::{
+    Catalog as _, FileCatalog, MirrorTable, ObjectStore, SnapshotId, SourceId, SourceInstant,
+    TableRef,
+};
+use superheavy_snowflake::{
+    ClassKey, CurrentRole, RowType, arrow_rowset, class_table, json_rowset,
+};
+use superheavy_translate::{Allowlist, ColumnSet, OutputColumn, Servable, SqlType, translate};
+
+use crate::cache::{Bounded, Key};
+use crate::instant::{Pinned, common_instant};
+use crate::mirror::{Names, View};
+use crate::reply::{Described, Encoded, Names as ReplyNames};
+
+pub use crate::statement::{Written, written};
+
+/// The shortest freshness tolerance a table may have. A tolerance at or below one poll
+/// interval would send every query live while each poll is in flight.
+pub const MIN_TOLERANCE: Duration = Duration::from_secs(60);
+
+/// The freshness tolerance of a table the configuration does not name.
+pub const DEFAULT_TOLERANCE: Duration = Duration::from_secs(300);
+
+/// How long a positive describe-only decision and a session's class key last.
+const AUTHORIZATION_TTL: Duration = Duration::from_secs(5);
+
+/// How old a table's policy state may be when its copy is served: one missed policy cycle
+/// passes, a second sends the table live.
+const POLICY_MAX_AGE: Duration = Duration::from_secs(150);
+
+const METADATA_TTL: Duration = Duration::from_secs(60);
+
+const SESSION_PARAMETERS_TTL: Duration = Duration::from_secs(60);
+
+const RESULT_CACHE_BYTES: usize = 256 << 20;
+const RESULT_CACHE_ENTRIES: usize = 4096;
+const METADATA_CACHE_BYTES: usize = 32 << 20;
+const METADATA_CACHE_ENTRIES: usize = 4096;
+const SMALL_CACHE_ENTRIES: usize = 16_384;
+
+const DEFAULT_TIME_ZONE: &str = "America/Los_Angeles";
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The source whose mirrored tables this router serves.
+    pub source: SourceId,
+    /// The tolerance of every table `tolerances` does not name.
+    pub tolerance: Duration,
+    /// Tolerances by table, keyed by the table's `DATABASE.SCHEMA.TABLE` path as Snowflake
+    /// resolves it.
+    pub tolerances: BTreeMap<String, Duration>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    pub fn new(source: SourceId) -> Self {
+        Self {
+            source,
+            tolerance: DEFAULT_TOLERANCE,
+            tolerances: BTreeMap::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let short = std::iter::once(("the default", &self.tolerance))
+            .chain(self.tolerances.iter().map(|(t, d)| (t.as_str(), d)))
+            .find(|(_, d)| **d < MIN_TOLERANCE);
+        match short {
+            Some((table, d)) => Err(ConfigError(format!(
+                "the freshness tolerance of {table} is {}s; it must be at least {}s",
+                d.as_secs_f64(),
+                MIN_TOLERANCE.as_secs()
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn longest_tolerance(&self) -> i64 {
+        let longest = self
+            .tolerances
+            .values()
+            .fold(self.tolerance, |a, b| a.max(*b));
+        i64::try_from(longest.as_nanos()).unwrap_or(i64::MAX)
+    }
+
+    fn tolerance(&self, table: &TableRef) -> Duration {
+        self.tolerances
+            .get(&display(table))
+            .copied()
+            .unwrap_or(self.tolerance)
+    }
+}
+
+/// The result format a driver reads, which Snowflake chooses per session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum Format {
+    Json,
+    Arrow,
+}
+
+impl Format {
+    /// The format named by a query response's `queryResultFormat`.
+    pub fn from_wire(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "json" => Some(Self::Json),
+            "arrow" => Some(Self::Arrow),
+            _ => None,
+        }
+    }
+
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Arrow => "arrow",
+        }
+    }
+}
+
+/// The session a statement runs in, as Snowflake last reported it.
+#[derive(Clone, Copy, Debug)]
+pub struct Context<'a> {
+    pub session: &'a str,
+    pub user: Option<&'a str>,
+    pub role: Option<&'a str>,
+    /// The session's secondary roles in a form that differs for every setting.
+    pub secondary_roles: &'a str,
+    pub warehouse: Option<&'a str>,
+    pub database: Option<&'a str>,
+    pub schema: Option<&'a str>,
+    pub parameters: &'a BTreeMap<String, Json>,
+    /// The result format Snowflake last answered this session in, if known.
+    pub format: Option<Format>,
+}
+
+/// Snowflake, reached on the session's own token.
+pub trait Upstream: Sync {
+    /// Sends `sql` as a describe-only request and returns Snowflake's answer, or `None` when
+    /// none arrived. Describe-only runs nothing and leaves the session's query history alone.
+    fn describe(&self, sql: &str) -> impl Future<Output = Option<Json>> + Send;
+
+    /// Runs `sql` in the session and returns Snowflake's answer, or `None` when none arrived.
+    fn run(&self, sql: &str) -> impl Future<Output = Option<Json>> + Send;
+}
+
+/// A query engine over the mirror's copies.
+pub trait Worker: Sync {
+    /// The name a statement reads `table`'s pinned copy under.
+    fn relation(&self, table: &TableRef) -> String;
+
+    /// Runs `sql` in `time_zone`, reading each table in `pins` at its pinned snapshot, and
+    /// returns the whole result or why it failed.
+    fn run(
+        &self,
+        time_zone: &str,
+        sql: &str,
+        pins: &[MirrorTable],
+    ) -> impl Future<Output = Result<Vec<RecordBatch>, String>> + Send;
+}
+
+/// An upper bound on the source's clock now.
+pub trait SourceClock: Sync {
+    /// `None` when no bound is known yet; nothing is served then.
+    fn now(&self) -> Option<SourceInstant>;
+}
+
+/// What the router did with a statement.
+#[derive(Debug)]
+pub struct Decision {
+    pub route: Route,
+    /// The router ran a statement of its own in the session, such as the role probe, so the
+    /// session's query history holds a query its user did not run.
+    pub ran: bool,
+}
+
+#[derive(Debug)]
+pub enum Route {
+    Mirror(Served),
+    /// The statement goes to Snowflake, for this reason.
+    Live(String),
+}
+
+/// A statement answered from the mirror.
+#[derive(Debug)]
+pub struct Served {
+    /// The whole query response, in Snowflake's shape.
+    pub body: Vec<u8>,
+    pub query_id: String,
+    pub cached: bool,
+    /// How far the answer is behind Snowflake now; `None` for a statement that reads no table.
+    pub staleness: Option<Duration>,
+    /// Every copy the answer read.
+    pub snapshots: Vec<(TableRef, SnapshotId)>,
+    /// The class key of every row access table read, as JSON.
+    pub class_keys: Vec<String>,
+}
+
+/// The identity a metadata-cache entry is kept under.
+#[derive(Clone, Copy, Debug)]
+pub struct MetadataKey(Key);
+
+pub struct Router<S, W, C> {
+    catalog: FileCatalog<S>,
+    worker: W,
+    clock: C,
+    config: Config,
+    allowlist: Allowlist,
+    translator: String,
+    view: RwLock<Arc<View>>,
+    fingerprints: Mutex<HashMap<TableRef, String>>,
+    results: Bounded<Encoded>,
+    authorized: Bounded<Described>,
+    classes: Bounded<ClassKey>,
+    parameters: Bounded<BTreeMap<String, String>>,
+    metadata: Bounded<Vec<u8>>,
+    writes: Mutex<Writes>,
+}
+
+#[derive(Default)]
+struct Writes {
+    names: HashMap<String, SourceInstant>,
+    any: Option<SourceInstant>,
+}
+
+struct Table {
+    table: TableRef,
+    policies: ReadPolicies,
+    served: TableRef,
+    reading: superheavy_core::Reading,
+    copy: superheavy_core::CommittedCopy,
+    class_key: Option<ClassKey>,
+}
+
+impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
+    pub fn new(
+        store: S,
+        worker: W,
+        clock: C,
+        config: Config,
+        allowlist: Allowlist,
+    ) -> Result<Self, ConfigError> {
+        config.validate()?;
+        let translator = cache::Key::of(
+            &allowlist
+                .entries()
+                .map(|(c, cases)| (c.0.as_str(), cases))
+                .collect::<Vec<_>>(),
+        );
+        Ok(Self {
+            catalog: FileCatalog::new(store),
+            worker,
+            clock,
+            config,
+            allowlist,
+            translator: format!("{}:{translator:?}", env!("CARGO_PKG_VERSION")),
+            view: RwLock::new(Arc::new(View::default())),
+            fingerprints: Mutex::new(HashMap::new()),
+            results: Bounded::new(RESULT_CACHE_ENTRIES, RESULT_CACHE_BYTES, None),
+            authorized: Bounded::new(SMALL_CACHE_ENTRIES, usize::MAX, Some(AUTHORIZATION_TTL)),
+            classes: Bounded::new(SMALL_CACHE_ENTRIES, usize::MAX, Some(AUTHORIZATION_TTL)),
+            parameters: Bounded::new(
+                SMALL_CACHE_ENTRIES,
+                usize::MAX,
+                Some(SESSION_PARAMETERS_TTL),
+            ),
+            metadata: Bounded::new(
+                METADATA_CACHE_ENTRIES,
+                METADATA_CACHE_BYTES,
+                Some(METADATA_TTL),
+            ),
+            writes: Mutex::new(Writes::default()),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    /// Reads which tables the mirror holds and their policies again. Result-cache entries of a
+    /// table whose copies or policies changed are dropped, and any change drops the metadata
+    /// cache.
+    pub async fn refresh(&self) -> Result<(), String> {
+        let view = View::load(&self.catalog, &self.config.source, &|t| {
+            self.worker.relation(t)
+        })
+        .await?;
+        let fingerprints = view.fingerprints();
+        let changed: BTreeSet<String> = {
+            let mut previous = self.fingerprints.lock().expect("not poisoned");
+            let changed = previous
+                .iter()
+                .filter(|(t, f)| fingerprints.get(*t) != Some(*f))
+                .chain(
+                    fingerprints
+                        .iter()
+                        .filter(|(t, _)| !previous.contains_key(*t)),
+                )
+                .map(|(t, _)| t.key())
+                .collect();
+            *previous = fingerprints;
+            changed
+        };
+        if !changed.is_empty() {
+            self.results.invalidate(&changed);
+            self.metadata.clear();
+        }
+        *self.view.write().expect("not poisoned") = Arc::new(view);
+        Ok(())
+    }
+
+    fn view(&self) -> Arc<View> {
+        self.view.read().expect("not poisoned").clone()
+    }
+
+    /// Records that a write which may have changed `written` returned at the source's time
+    /// now. A table is then served only at an instant after it. A named table matches every
+    /// mirrored table with the same last name part in any letter case, whatever its database
+    /// and schema, so no spelling of the name escapes the fence. The match is made when a
+    /// table is served, so a write also fences a table whose first copy appears later.
+    pub fn wrote(&self, written: &Written) {
+        let at = self.clock.now().unwrap_or(SourceInstant(i64::MAX));
+        let mut writes = self.writes.lock().expect("not poisoned");
+        let names: BTreeSet<String> = match written {
+            Written::Any => {
+                writes.any = writes.any.max(Some(at));
+                BTreeSet::new()
+            }
+            Written::Named(names) => names
+                .iter()
+                .filter_map(|n| n.last())
+                .map(|n| n.to_ascii_uppercase())
+                .collect(),
+        };
+        let oldest = at.0.saturating_sub(self.config.longest_tolerance());
+        writes.names.retain(|_, w| w.0 >= oldest);
+        for name in &names {
+            let previous = writes.names.entry(name.clone()).or_insert(at);
+            *previous = (*previous).max(at);
+        }
+        drop(writes);
+        match written {
+            Written::Any => {
+                self.results.clear();
+                self.privileges_changed();
+            }
+            Written::Named(_) => {
+                let tables: BTreeSet<String> = self
+                    .view()
+                    .tables
+                    .values()
+                    .filter(|e| last_name(&e.table).is_some_and(|t| names.contains(&t)))
+                    .map(|e| e.table.key())
+                    .collect();
+                self.results.invalidate(&tables);
+                self.metadata.clear();
+            }
+        }
+    }
+
+    /// Forgets every decision that depends on privileges or role context: describe-only
+    /// decisions, class keys, session parameters and metadata answers. Called after a GRANT,
+    /// REVOKE or role change passed through the front door, so its effect is not hidden by a
+    /// cached decision.
+    pub fn privileges_changed(&self) {
+        self.authorized.clear();
+        self.classes.clear();
+        self.parameters.clear();
+        self.metadata.clear();
+    }
+
+    fn written(&self, table: &TableRef) -> Option<SourceInstant> {
+        let writes = self.writes.lock().expect("not poisoned");
+        last_name(table)
+            .and_then(|name| writes.names.get(&name).copied())
+            .max(writes.any)
+    }
+
+    /// Routes one SELECT that Snowflake would run in the session `cx` describes.
+    pub async fn serve(&self, sql: &str, cx: &Context<'_>, upstream: &impl Upstream) -> Decision {
+        let mut ran = false;
+        let route = match self.route(sql, cx, upstream, &mut ran).await {
+            Ok(served) => Route::Mirror(served),
+            Err(reason) => Route::Live(reason),
+        };
+        Decision { route, ran }
+    }
+
+    async fn route(
+        &self,
+        sql: &str,
+        cx: &Context<'_>,
+        upstream: &impl Upstream,
+        ran: &mut bool,
+    ) -> Result<Served, String> {
+        let format = cx.format.ok_or("result_format_unknown")?;
+        let mut parameters: BTreeMap<String, String> = cx
+            .parameters
+            .iter()
+            .map(|(k, v)| (k.to_ascii_uppercase(), params::text(v)))
+            .collect();
+        if let Some(name) = params::unservable(&parameters) {
+            return Err(format!("session_parameter:{name}"));
+        }
+        let now = self.clock.now().ok_or("source_clock_unknown")?;
+        let normalized = statement::normalized(sql).ok_or("unsupported:parse")?;
+
+        let first = Names::new(self.view().names.clone());
+        let session = params::session(cx.database, cx.schema, &parameters);
+        let translation = translate(sql, &session, &first);
+        self.admit(&translation)?;
+        let tables = first.resolved();
+        let constructs: Vec<_> = translation
+            .outcome
+            .as_ref()
+            .map(|c| c.constructs().iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(limit) = constructs
+            .iter()
+            .find(|c| c.0.contains("LIMIT") && c.0 != "clause:LIMIT")
+        {
+            return Err(format!("unsupported:{}", limit.0));
+        }
+        let missing: Vec<&str> = params::needed(constructs.iter())
+            .into_iter()
+            .filter(|n| !parameters.contains_key(*n))
+            .collect();
+        if !missing.is_empty() {
+            let read = self.session_parameters(cx, upstream, ran).await?;
+            for name in missing {
+                let value = read
+                    .get(name)
+                    .ok_or_else(|| format!("session_parameter_unknown:{name}"))?;
+                parameters.insert(name.to_owned(), value.clone());
+            }
+            if let Some(name) = params::unservable(&parameters) {
+                return Err(format!("session_parameter:{name}"));
+            }
+        }
+
+        let fresh = self.fresh(&tables, now, cx, upstream, ran).await?;
+        let mut defs = HashMap::new();
+        for t in &fresh {
+            mirror::define(
+                &mut defs,
+                &t.table,
+                self.worker.relation(&t.served),
+                mirror::columns(Some(&t.policies), None),
+            );
+        }
+        let second = Names::new(Arc::new(defs));
+        let session = params::session(cx.database, cx.schema, &parameters);
+        let translation = translate(sql, &session, &second);
+        let servable = self.admit(&translation)?;
+        if second.resolved() != tables {
+            return Err("mirror_changed".into());
+        }
+        if !matches!(translation.columns, ColumnSet::Complete(_)) {
+            return Err("columns_incomplete".into());
+        }
+
+        let watermarks: Vec<_> = fresh.iter().map(|t| t.reading.watermark()).collect();
+        let pinned: Vec<Pinned<'_>> = fresh
+            .iter()
+            .zip(&watermarks)
+            .map(|(t, watermark)| Pinned {
+                name: display(&t.table),
+                watermark,
+                fenced: t.reading.state().fenced(),
+                written: self.written(&t.table),
+                tolerance: self.config.tolerance(&t.table),
+            })
+            .collect();
+        let staleness = common_instant(&pinned, now)?.map(|(_, staleness)| staleness);
+        let pins: Vec<MirrorTable> = fresh.iter().map(|t| t.copy.mirror.clone()).collect();
+        let class_keys: Vec<String> = fresh
+            .iter()
+            .filter_map(|t| t.class_key.as_ref())
+            .map(|k| serde_json::to_string(k).expect("class keys always serialize"))
+            .collect();
+        let policies: Vec<String> = fresh
+            .iter()
+            .map(|t| serde_json::to_string(&t.policies).expect("policies always serialize"))
+            .collect();
+        let snapshot_parts: Vec<(String, &str, i64)> = pins
+            .iter()
+            .map(|p| (p.table.key(), p.iceberg.0.as_str(), p.snapshot.0))
+            .collect();
+
+        let identity = (
+            cx.user,
+            cx.role,
+            cx.secondary_roles,
+            cx.database,
+            cx.schema,
+            &parameters,
+        );
+        let described = self
+            .authorize(
+                sql,
+                Key::of(&(&identity, &normalized, &snapshot_parts, &class_keys)),
+                upstream,
+            )
+            .await?;
+        let differs = |reported: &Option<String>, known: Option<&str>| {
+            reported.as_deref().is_some_and(|r| Some(r) != known)
+        };
+        if differs(&described.database, cx.database)
+            || differs(&described.schema, cx.schema)
+            || differs(&described.role, cx.role)
+        {
+            return Err("context_mismatch".into());
+        }
+        if !compatible(&described.rowtype, servable.output()) {
+            return Err("type_mismatch".into());
+        }
+
+        let snapshots: Vec<(TableRef, SnapshotId)> = fresh
+            .iter()
+            .map(|t| (t.served.clone(), t.copy.mirror.snapshot))
+            .collect();
+        let key = Key::of(&(
+            &identity,
+            &normalized,
+            servable.sql(),
+            &snapshot_parts,
+            &policies,
+            &class_keys,
+            format,
+            &self.translator,
+        ));
+        let names = ReplyNames {
+            database: cx.database,
+            schema: cx.schema,
+            warehouse: cx.warehouse,
+            role: cx.role,
+            parameters: cx.parameters,
+        };
+        let query_id = uuid::Uuid::new_v4().to_string();
+        if let Some(encoded) = self.results.get(&key)
+            && encoded.rowtype == described.rowtype
+        {
+            return Ok(Served {
+                body: reply::body(&query_id, &encoded, &names),
+                query_id,
+                cached: true,
+                staleness,
+                snapshots,
+                class_keys,
+            });
+        }
+
+        let time_zone = cx
+            .parameters
+            .get("TIMEZONE")
+            .and_then(Json::as_str)
+            .unwrap_or(DEFAULT_TIME_ZONE);
+        let batches = self
+            .worker
+            .run(time_zone, servable.sql(), &pins)
+            .await
+            .map_err(|_| "engine_error".to_string())?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        if let Some(limit) = statement::top_limit(sql)
+            && rows as u64 >= limit
+        {
+            return Err("limit_reached".into());
+        }
+        let encoded = encode(format, described.rowtype.clone(), &batches, rows)
+            .map_err(|e| format!("encode_error:{e}"))?;
+        let body = reply::body(&query_id, &encoded, &names);
+        let tags = fresh.iter().map(|t| t.table.key()).collect();
+        self.results
+            .insert(key, encoded.clone(), encoded.bytes, tags);
+        Ok(Served {
+            body,
+            query_id,
+            cached: false,
+            staleness,
+            snapshots,
+            class_keys,
+        })
+    }
+
+    fn admit(&self, translation: &superheavy_translate::Translation) -> Result<Servable, String> {
+        self.allowlist.admit(translation).map_err(|refusals| {
+            refusals
+                .first()
+                .map_or_else(|| "unsupported".into(), ToString::to_string)
+        })
+    }
+
+    async fn fresh(
+        &self,
+        tables: &BTreeSet<TableRef>,
+        now: SourceInstant,
+        cx: &Context<'_>,
+        upstream: &impl Upstream,
+        ran: &mut bool,
+    ) -> Result<Vec<Table>, String> {
+        let states = PolicyStates::new(self.catalog.store());
+        let mut fresh = Vec::with_capacity(tables.len());
+        for table in tables {
+            let name = display(table);
+            let state = states
+                .read(table)
+                .await
+                .map_err(|_| format!("policy_unknown:{name}"))?
+                .ok_or_else(|| format!("policy_unknown:{name}"))?;
+            let policies = state
+                .current(now, POLICY_MAX_AGE)
+                .map_err(|_| format!("policy_unknown:{name}"))?
+                .clone();
+            if !policies.live.is_empty() {
+                return Err(format!("policy_live:{name}"));
+            }
+            let (served, class_key) = match &policies.row_access {
+                None => (table.clone(), None),
+                Some(access) => match &access.classification {
+                    Classification::Unclassifiable { .. } => {
+                        return Err(format!("policy_row_access:{name}"));
+                    }
+                    Classification::RoleOnly {
+                        roles,
+                        tests_current_role,
+                        ..
+                    } => {
+                        let key = self
+                            .class_key(cx, roles, *tests_current_role, upstream, ran)
+                            .await?;
+                        (class_table(table, access, &key), Some(key))
+                    }
+                },
+            };
+            let reading = self
+                .catalog
+                .reading(&served)
+                .await
+                .map_err(|_| format!("mirror_unreadable:{name}"))?
+                .ok_or_else(|| format!("unmirrored:{name}"))?;
+            let copy = reading
+                .state()
+                .copy
+                .clone()
+                .ok_or_else(|| format!("unmirrored:{name}"))?;
+            if !mirror::holds_servable(&policies, &copy.columns) {
+                return Err(format!("mirror_columns:{name}"));
+            }
+            fresh.push(Table {
+                table: table.clone(),
+                policies,
+                served,
+                reading,
+                copy,
+                class_key,
+            });
+        }
+        Ok(fresh)
+    }
+
+    async fn class_key(
+        &self,
+        cx: &Context<'_>,
+        roles: &BTreeSet<String>,
+        tests_current_role: bool,
+        upstream: &impl Upstream,
+        ran: &mut bool,
+    ) -> Result<ClassKey, String> {
+        let key = Key::of(&(
+            cx.session,
+            cx.role,
+            cx.secondary_roles,
+            roles,
+            tests_current_role,
+        ));
+        if let Some(found) = self.classes.get(&key) {
+            return Ok(found);
+        }
+        let probe = std::iter::once("CURRENT_ROLE()".to_string())
+            .chain(roles.iter().map(|r| {
+                format!(
+                    "IFF(IS_ROLE_IN_SESSION('{}'), 'TRUE', 'FALSE')",
+                    r.replace('\\', "\\\\").replace('\'', "''")
+                )
+            }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        *ran = true;
+        let answer = upstream
+            .run(&format!("SELECT {probe}"))
+            .await
+            .ok_or("role_probe_lost")?;
+        let (_, rows) = reply::rows(&answer).map_err(|e| format!("role_probe:{e}"))?;
+        let [row] = rows.as_slice() else {
+            return Err("role_probe:unreadable".into());
+        };
+        let Some((Some(current), held)) = row.split_first() else {
+            return Err("role_probe:unreadable".into());
+        };
+        if held.len() != roles.len() {
+            return Err("role_probe:unreadable".into());
+        }
+        let in_session = roles
+            .iter()
+            .zip(held)
+            .map(|(role, held)| match held.as_deref() {
+                Some("TRUE") => Ok((role.clone(), true)),
+                Some("FALSE") => Ok((role.clone(), false)),
+                _ => Err("role_probe:unreadable".to_string()),
+            })
+            .collect::<Result<_, _>>()?;
+        let current_role = match (tests_current_role, roles.contains(current)) {
+            (false, _) => CurrentRole::Untested,
+            (true, true) => CurrentRole::Named(current.clone()),
+            (true, false) => CurrentRole::Other,
+        };
+        if cx.role.is_some_and(|r| r != current) {
+            return Err("context_mismatch".into());
+        }
+        let found = ClassKey {
+            in_session,
+            current_role,
+        };
+        self.classes.insert(key, found.clone(), 1, BTreeSet::new());
+        Ok(found)
+    }
+
+    async fn session_parameters(
+        &self,
+        cx: &Context<'_>,
+        upstream: &impl Upstream,
+        ran: &mut bool,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let key = Key::of(&cx.session);
+        if let Some(found) = self.parameters.get(&key) {
+            return Ok(found);
+        }
+        *ran = true;
+        let answer = upstream
+            .run("SHOW PARAMETERS IN SESSION")
+            .await
+            .ok_or("session_parameters_lost")?;
+        let (columns, rows) =
+            reply::rows(&answer).map_err(|e| format!("session_parameters:{e}"))?;
+        let column = |name: &str| {
+            columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(name))
+                .ok_or_else(|| "session_parameters:unreadable".to_string())
+        };
+        let (k, v) = (column("key")?, column("value")?);
+        let found: BTreeMap<String, String> = rows
+            .iter()
+            .filter_map(|row| {
+                let name = row.get(k)?.as_ref()?.to_ascii_uppercase();
+                let value = row.get(v)?.clone().unwrap_or_default();
+                Some((name, params::text(&Json::String(value))))
+            })
+            .collect();
+        self.parameters
+            .insert(key, found.clone(), 1, BTreeSet::new());
+        Ok(found)
+    }
+
+    async fn authorize(
+        &self,
+        sql: &str,
+        key: Key,
+        upstream: &impl Upstream,
+    ) -> Result<Described, String> {
+        if let Some(found) = self.authorized.get(&key) {
+            return Ok(found);
+        }
+        let answer = upstream.describe(sql).await.ok_or("describe_lost")?;
+        let described = reply::described(&answer)?;
+        self.authorized
+            .insert(key, described.clone(), 1, BTreeSet::new());
+        Ok(described)
+    }
+
+    /// The identity a SHOW or DESCRIBE statement's answer is cached under: the session, user,
+    /// roles, warehouse, current names, session parameters and the statement's exact text.
+    pub fn metadata_key(&self, sql: &str, cx: &Context<'_>) -> Option<MetadataKey> {
+        let first = sql.split_whitespace().next()?.to_ascii_uppercase();
+        if !matches!(first.as_str(), "SHOW" | "DESCRIBE" | "DESC") {
+            return None;
+        }
+        Some(MetadataKey(Key::of(&(
+            cx.session,
+            cx.warehouse,
+            cx.user,
+            cx.role,
+            cx.secondary_roles,
+            cx.database,
+            cx.schema,
+            cx.parameters,
+            sql,
+        ))))
+    }
+
+    /// A cached answer to a metadata statement, once Snowflake accepts the statement as
+    /// describe-only on the session's token.
+    pub async fn metadata(
+        &self,
+        key: MetadataKey,
+        sql: &str,
+        upstream: &impl Upstream,
+    ) -> Option<Vec<u8>> {
+        let body = self.metadata.get(&key.0)?;
+        self.authorize(sql, Key::of(&("metadata", key.0)), upstream)
+            .await
+            .ok()?;
+        Some(body)
+    }
+
+    /// Keeps Snowflake's answer to a metadata statement when it succeeded and carries its
+    /// whole result inline.
+    pub fn remember_metadata(&self, key: MetadataKey, answer: &Json) {
+        let inline = answer.get("success") == Some(&Json::Bool(true))
+            && answer
+                .pointer("/data/chunks")
+                .and_then(Json::as_array)
+                .is_none_or(Vec::is_empty);
+        if !inline {
+            return;
+        }
+        let body = serde_json::to_vec(answer).expect("JSON values always serialize");
+        let bytes = body.len();
+        self.metadata.insert(key.0, body, bytes, BTreeSet::new());
+    }
+}
+
+fn last_name(table: &TableRef) -> Option<String> {
+    table.path.last().map(|p| p.0.to_ascii_uppercase())
+}
+
+fn display(table: &TableRef) -> String {
+    table
+        .path
+        .iter()
+        .map(|p| p.0.as_str())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Whether Snowflake's result columns are the types the translated statement produces: the
+/// same count, and each typed column of the same kind and scale.
+fn compatible(rowtype: &[RowType], output: &[OutputColumn]) -> bool {
+    rowtype.len() == output.len()
+        && rowtype.iter().zip(output).all(|(r, o)| {
+            let Some(ty) = o.ty else { return true };
+            let (kind, scale) = match ty {
+                SqlType::Number { scale, .. } => ("fixed", Some(u32::from(scale))),
+                SqlType::Float => ("real", None),
+                SqlType::Varchar => ("text", None),
+                SqlType::Binary => ("binary", None),
+                SqlType::Boolean => ("boolean", None),
+                SqlType::Date => ("date", None),
+                SqlType::Time { precision } => ("time", Some(u32::from(precision))),
+                SqlType::TimestampNtz { precision } => {
+                    ("timestamp_ntz", Some(u32::from(precision)))
+                }
+                SqlType::TimestampLtz { precision } => {
+                    ("timestamp_ltz", Some(u32::from(precision)))
+                }
+                SqlType::TimestampTz { precision } => ("timestamp_tz", Some(u32::from(precision))),
+                SqlType::Variant => ("variant", None),
+                SqlType::Object => ("object", None),
+                SqlType::Array => ("array", None),
+            };
+            r.kind.eq_ignore_ascii_case(kind) && scale.is_none_or(|s| r.scale == Some(s))
+        })
+}
+
+fn encode(
+    format: Format,
+    rowtype: Vec<RowType>,
+    batches: &[RecordBatch],
+    rows: usize,
+) -> Result<Encoded, superheavy_snowflake::ResultError> {
+    let (rowset, bytes) = match format {
+        Format::Json => {
+            let rowset = json_rowset(&rowtype, batches)?;
+            let bytes = rowset
+                .iter()
+                .flatten()
+                .map(|v| v.as_ref().map_or(4, |s| s.len() + 3))
+                .sum::<usize>()
+                + rows * 3;
+            (
+                serde_json::to_value(rowset).expect("rows always serialize"),
+                bytes,
+            )
+        }
+        Format::Arrow => {
+            let ipc = arrow_rowset(&rowtype, batches)?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(ipc);
+            let bytes = encoded.len();
+            (Json::String(encoded), bytes)
+        }
+    };
+    Ok(Encoded {
+        rowtype,
+        format,
+        rowset,
+        rows,
+        bytes,
+    })
+}

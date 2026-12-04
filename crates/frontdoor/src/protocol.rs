@@ -367,6 +367,23 @@ pub struct QueryRequest<'a> {
     pub sql_text: &'a RawValue,
     #[serde(default)]
     pub async_exec: bool,
+    #[serde(default)]
+    pub describe_only: bool,
+    #[serde(default, borrow)]
+    pub bindings: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub parameters: Option<&'a RawValue>,
+}
+
+impl QueryRequest<'_> {
+    /// Whether the request asks for something beyond running its text as it stands: bind
+    /// values, statement parameters or a describe-only answer.
+    pub fn qualified(&self) -> bool {
+        let given = |raw: Option<&RawValue>| {
+            raw.is_some_and(|r| !matches!(r.get().trim(), "null" | "{}" | "[]"))
+        };
+        self.describe_only || given(self.bindings) || given(self.parameters)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -379,6 +396,7 @@ struct QueryData {
     final_schema_name: Option<Json>,
     final_warehouse_name: Option<Json>,
     final_role_name: Option<Json>,
+    query_result_format: Option<String>,
 }
 
 /// Snowflake's answer to a statement, or to a poll for one.
@@ -389,6 +407,8 @@ pub struct QueryResponse {
     /// The session's context after the statement, when the response reports it.
     pub context: Option<Context>,
     pub parameters: BTreeMap<String, Json>,
+    /// The result format the answer carries its rows in, when it carries rows.
+    pub result_format: Option<String>,
 }
 
 const RUNNING: [&str; 2] = ["333333", "333334"];
@@ -427,6 +447,7 @@ pub fn query_response(json: Json) -> Option<QueryResponse> {
             schema: name(data.final_schema_name),
         }),
         parameters: parameters(data.parameters),
+        result_format: data.query_result_format,
     })
 }
 
