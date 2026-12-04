@@ -826,7 +826,11 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         let rows: Vec<Option<u64>> = paths
             .iter()
             .zip(&observed)
-            .map(|(path, observation)| {
+            .zip(&lost)
+            .map(|((path, observation), lost_since)| {
+                if lost_since.is_some() {
+                    return None;
+                }
                 let o = observation.as_ref().filter(|o| o.counted.is_some())?;
                 let earlier = counts.pending.get(path)?;
                 (earlier.after <= started && earlier.version == o.version).then_some(earlier.rows)
@@ -850,7 +854,7 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
                         lost_since,
                     };
                 };
-                if let Some(rows) = o.counted {
+                if let Some(rows) = o.counted.filter(|_| lost_since.is_none()) {
                     counts.pending.insert(
                         path,
                         Pending {
@@ -1882,6 +1886,146 @@ mod tests {
         assert_eq!(present_rows(&x.unwrap()[0]), None);
         assert_eq!(present_rows(&y.unwrap()[0]), None);
         assert_eq!(present_rows(&source.poll(&a).await.unwrap()[0]), Some(0));
+    }
+
+    #[tokio::test]
+    async fn swap_in_the_gap_before_second_facts_start() {
+        let (source, _) = world(
+            vec![empty("A", "1000"), empty("B", "2000")],
+            |show, tables| match show {
+                2 => {
+                    tables[0].rows = 1;
+                    tables[0].token = 1;
+                }
+                3 => {
+                    tables[0].name = "B";
+                    tables[1].name = "A";
+                }
+                _ => {}
+            },
+            |_, _| {},
+        )
+        .await;
+        let a = [in_d("A")];
+        let first = source.poll(&a).await.unwrap();
+        let second = source.poll(&a).await.unwrap();
+        let third = source.poll(&a).await.unwrap();
+        assert_eq!(present_rows(&first[0]), None);
+        assert_eq!(present_rows(&second[0]), None);
+        assert_eq!(present_rows(&third[0]), Some(0));
+        match (&first[0].observed, &second[0].observed, &third[0].observed) {
+            (
+                Observed::Present { version: old, .. },
+                Observed::Present { version: new, .. },
+                Observed::Present {
+                    version: paired, ..
+                },
+            ) => {
+                assert_ne!(old, new);
+                assert_eq!(new, paired);
+            }
+            observations => panic!("{observations:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_after_token_keeps_unaffected_observations() {
+        let (source, requests) = world(
+            vec![empty("A", "1000"), empty("B", "2000")],
+            |show, tables| {
+                if show == 2 {
+                    tables.remove(0);
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        let tables = [in_d("A"), in_d("B")];
+        let first = source.poll(&tables).await.unwrap();
+        assert!(matches!(
+            first[0].observed,
+            Observed::Present { rows: None, .. }
+        ));
+        assert!(!first[0].confirms);
+        assert!(matches!(
+            first[1].observed,
+            Observed::Present { rows: None, .. }
+        ));
+        let second = source.poll(&tables).await.unwrap();
+        assert_eq!(second[0].observed, Observed::Missing);
+        assert_eq!(present_rows(&second[1]), Some(0));
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.starts_with(&format!("{CLOCK}, ")))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reported_loss_cannot_pair_a_pre_loss_count() {
+        let a = in_d("A");
+        let b = in_d("B");
+        let (source, _) = world(
+            vec![
+                Tab {
+                    rows: 1,
+                    ..empty("A", "1000")
+                },
+                Tab {
+                    rows: 9,
+                    ..empty("B", "2000")
+                },
+            ],
+            |show, tables| {
+                if show == 3 {
+                    tables[0].rows = 2;
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        let first = source.poll(&[a.clone(), b.clone()]).await.unwrap();
+        let prior_version = match &first[0].observed {
+            Observed::Present {
+                version,
+                rows: None,
+            } => version,
+            other => panic!("{other:?}"),
+        };
+        *source.census.lock().unwrap() = Some(Census {
+            at: SourceInstant(1000),
+            tables: HashMap::new(),
+            containers: None,
+            generation: 1,
+            lost: HashMap::from([(
+                a.path.clone().try_into().unwrap(),
+                siblings::Lost {
+                    since: SourceInstant(999),
+                    raised: 1,
+                    copying: None,
+                },
+            )]),
+        });
+
+        let second = source.poll(&[b.clone(), a.clone()]).await.unwrap();
+        assert_eq!(second[0].table, b);
+        assert_eq!(second[0].lost_since, None);
+        assert_eq!(present_rows(&second[0]), Some(9));
+        assert_eq!(second[1].table, a);
+        assert_eq!(second[1].lost_since, Some(SourceInstant(999)));
+        let Observed::Present { version, .. } = &second[1].observed else {
+            panic!("{second:?}");
+        };
+        assert_eq!(version, prior_version);
+        assert_eq!(
+            present_rows(&second[1]),
+            None,
+            "A now has 2 rows; {second:?}"
+        );
     }
 
     #[derive(Clone)]
