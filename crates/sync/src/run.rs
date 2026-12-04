@@ -827,9 +827,20 @@ mod tests {
         unexpected: Arc<Mutex<Vec<String>>>,
         knobs: Knobs,
     ) -> superheavy_snowflake::Client {
+        account_recording(store, unexpected, knobs).await.0
+    }
+
+    async fn account_recording(
+        store: PathBuf,
+        unexpected: Arc<Mutex<Vec<String>>>,
+        knobs: Knobs,
+    ) -> (
+        superheavy_snowflake::Client,
+        superheavy_snowflake::fake::Requests,
+    ) {
         let loaded = staged_file(&ROWS);
         let changed = staged_file(&CHANGED_ROWS);
-        let (client, _) = superheavy_snowflake::fake::fake_account(move |sql| {
+        superheavy_snowflake::fake::fake_account(move |sql| {
             let file = if knobs.renamed.load(Ordering::SeqCst) {
                 &changed
             } else {
@@ -926,8 +937,7 @@ mod tests {
                 return Err("000904".into());
             })
         })
-        .await;
-        client
+        .await
     }
 
     fn table() -> TableRef {
@@ -1446,6 +1456,73 @@ mod tests {
                 .copy
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn census_statements_run_under_the_policy_role_only_when_one_is_set() {
+        let census = |sent: &superheavy_snowflake::fake::Requests| {
+            sent.lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| {
+                    sql.starts_with("SHOW TABLES HISTORY IN ACCOUNT")
+                        || sql.starts_with("SHOW DATABASES HISTORY")
+                        || sql.starts_with("SHOW SCHEMAS HISTORY")
+                })
+                .count()
+        };
+        for policy_role in [Some("POLICY_READER"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let (main, main_sent) =
+                account_recording(root.join("store"), unexpected.clone(), Knobs::new()).await;
+            let (policy, policy_sent) =
+                account_recording(root.join("store"), unexpected.clone(), Knobs::new()).await;
+            let stop = wait_for(root, |log| kind(log, "census").len() >= 2);
+            let daemon = run(
+                root,
+                approved_table(),
+                |store| {
+                    crate::daemon_source(
+                        |name| {
+                            policy_role
+                                .filter(|_| name == "SNOWFLAKE_POLICY_ROLE")
+                                .map(String::from)
+                        },
+                        main,
+                        policy,
+                        SourceId("acct".into()),
+                        store,
+                        external_stage(),
+                    )
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+                },
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                stop,
+            );
+            tokio::time::timeout(Duration::from_secs(20), daemon)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+            assert!(
+                kind(&events(root), "census")
+                    .iter()
+                    .all(|line| line["error"].is_null())
+            );
+            let (census_side, other) = if policy_role.is_some() {
+                (&policy_sent, &main_sent)
+            } else {
+                (&main_sent, &policy_sent)
+            };
+            assert!(census(census_side) > 0, "{policy_role:?}");
+            assert_eq!(census(other), 0, "{policy_role:?}");
+        }
     }
 
     #[tokio::test]

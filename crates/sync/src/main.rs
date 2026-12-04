@@ -14,6 +14,7 @@ use superheavy_snowflake::{
     created_on_siblings, list_tables, live_policies, missing_policy_privileges, parse_table_name,
     read_policies, read_usage, table_name, warehouse_credits_per_hour,
 };
+use superheavy_store::DirectoryStore;
 
 #[cfg(test)]
 mod adversarial;
@@ -462,7 +463,7 @@ async fn approve(
 async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
     let plan = read_plan(path)?;
     let approved = plan.approved()?;
-    let (client, _) = connect(SYNC_QUERY_TAG)?;
+    let (client, policy_client) = connect(SYNC_QUERY_TAG)?;
     let account = connected_account(&client).await?;
     if plan.source != account.0 {
         return Err(format!(
@@ -484,11 +485,35 @@ async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
     run::run(
         root,
         approved,
-        |store| SnowflakeSource::new(client, account, store, stage),
+        |store| {
+            daemon_source(
+                |name| std::env::var(name).ok(),
+                client,
+                policy_client,
+                account,
+                store,
+                stage,
+            )
+        },
         run::Timing::default(),
         stop,
     )
     .await
+}
+
+fn daemon_source(
+    var: impl Fn(&str) -> Option<String>,
+    client: Client,
+    policy_client: Client,
+    account: SourceId,
+    store: DirectoryStore,
+    stage: Stage,
+) -> SnowflakeSource<DirectoryStore> {
+    let source = SnowflakeSource::new(client, account, store, stage);
+    match var("SNOWFLAKE_POLICY_ROLE") {
+        Some(_) => source.with_census_client(policy_client),
+        None => source,
+    }
 }
 
 fn now() -> String {
