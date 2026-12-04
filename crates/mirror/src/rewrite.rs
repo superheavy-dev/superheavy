@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use duckdb::{Config, Connection};
-use superheavy_core::{Ident, MirrorColumn, MirrorType};
+use superheavy_core::{Ident, MirrorColumn, MirrorType, ObjectPath};
 
 use crate::{ColumnStats, Error, Resources, stats};
 
@@ -13,7 +12,7 @@ const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 pub(crate) struct Job {
     pub columns: Vec<MirrorColumn>,
     pub sort_by: Vec<Ident>,
-    pub staged: Vec<PathBuf>,
+    pub staged: Vec<(ObjectPath, PathBuf)>,
     pub out: PathBuf,
     pub spill: PathBuf,
     pub resources: Resources,
@@ -32,31 +31,48 @@ impl Job {
             return Ok(Vec::new());
         }
         let db = connect(&self.resources, &self.spill, None)?;
-        let source = format!(
-            "read_parquet([{}], union_by_name = true)",
-            self.staged
-                .iter()
-                .map(|p| literal(&p.to_string_lossy()))
+        let mut selects = Vec::with_capacity(self.staged.len());
+        for (path, local) in &self.staged {
+            let file = literal(&local.to_string_lossy());
+            let found = db
+                .prepare(&format!(
+                    "SELECT name FROM parquet_schema({file}) WHERE num_children IS NULL ORDER BY column_id"
+                ))?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !found.iter().eq(self.columns.iter().map(|c| &c.name.0)) {
+                return Err(Error::StagedColumns {
+                    file: path.clone(),
+                    found,
+                });
+            }
+            let staged_types = db
+                .prepare(&format!("DESCRIBE SELECT * FROM read_parquet({file})"))?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let positional = (1..=self.columns.len())
+                .map(|i| format!("#{i} AS c{i}"))
                 .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let staged_types = db
-            .prepare(&format!("DESCRIBE SELECT * FROM {source}"))?
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<HashMap<_, _>, _>>()?;
-        let select = self
-            .columns
-            .iter()
-            .map(|c| {
-                let staged = staged_types
-                    .get(&c.name.0)
-                    .map_or("VARCHAR", String::as_str);
-                format!("{} AS {}", cast(c, staged), ident(&c.name))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+                .join(", ");
+            let casts = self
+                .columns
+                .iter()
+                .zip(&staged_types)
+                .zip(1..)
+                .map(|((c, staged), i)| {
+                    format!(
+                        "{} AS {}",
+                        cast(c, &format!("c{i}"), staged),
+                        ident(&c.name)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            selects.push(format!(
+                "SELECT {casts} FROM (SELECT {positional} FROM read_parquet({file}))"
+            ));
+        }
+        let source = selects.join(" UNION ALL ");
         let order = if self.sort_by.is_empty() {
             String::new()
         } else {
@@ -77,7 +93,7 @@ impl Job {
             .collect::<Vec<_>>()
             .join(", ");
         db.execute_batch(&format!(
-            "COPY (SELECT {select} FROM {source}{order}) TO {out} (FORMAT parquet, \
+            "COPY (SELECT * FROM ({source}){order}) TO {out} (FORMAT parquet, \
              COMPRESSION zstd, ROW_GROUP_SIZE {ROW_GROUP_ROWS}, FILE_SIZE_BYTES {FILE_BYTES}, \
              FIELD_IDS {{{field_ids}}}, FILENAME_PATTERN 'part_{{i}}')",
             out = literal(&self.out.to_string_lossy()),
@@ -130,8 +146,7 @@ pub(crate) fn connect(
     })
 }
 
-fn cast(column: &MirrorColumn, staged: &str) -> String {
-    let c = ident(&column.name);
+fn cast(column: &MirrorColumn, c: &str, staged: &str) -> String {
     let name = literal(&column.name.0);
     let fail = |what: &str| {
         format!(

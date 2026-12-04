@@ -424,3 +424,124 @@ async fn large_inputs_sort_across_row_groups_with_bounded_row_groups() {
     assert!(groups >= 3, "{groups} row groups");
     assert_eq!(previous, rows - 1);
 }
+
+fn string_batch(names: &[&str], rows: &[&[&str]]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(
+            names
+                .iter()
+                .map(|n| Field::new(*n, DataType::Utf8, true))
+                .collect::<Vec<_>>(),
+        )),
+        (0..names.len())
+            .map(|i| {
+                Arc::new(rows.iter().map(|r| Some(r[i])).collect::<StringArray>())
+                    as arrow_array::ArrayRef
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn string_columns(names: &[&str]) -> Vec<MirrorColumn> {
+    names
+        .iter()
+        .map(|n| MirrorColumn {
+            name: Ident((*n).into()),
+            mirror_type: MirrorType::String,
+            source: None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn columns_whose_names_differ_only_in_case_are_rejected_before_any_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let staged = put_staged(&store, &string_batch(&["a", "A"], &[&["lower", "upper"]])).await;
+    let dest = destination(&root.join("store"), "CASE");
+    let mut copy = copy_of(&store, string_columns(&["a", "A"]), 1, vec![staged]).await;
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::CaseCollision(a, b) if a.0 == "a" && b.0 == "A"),
+        "{err}"
+    );
+    copy.files = vec![ObjectPath("staging/never-written.parquet".into())];
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::CaseCollision(..)), "{err}");
+    assert!(store.list(&dest.root).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn staged_columns_are_read_by_position_and_must_carry_the_declared_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let dest = destination(&root.join("store"), "ORDER");
+    let first = put_staged(&store, &string_batch(&["A", "B"], &[&["a1", "b1"]])).await;
+    let swapped = put_staged(&store, &string_batch(&["B", "A"], &[&["b2", "a2"]])).await;
+    let copy = copy_of(
+        &store,
+        string_columns(&["A", "B"]),
+        2,
+        vec![first.clone(), swapped.clone()],
+    )
+    .await;
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::StagedColumns { file, found } if *file == swapped && found == &["B", "A"]),
+        "{err}"
+    );
+    let extra = put_staged(
+        &store,
+        &string_batch(&["A", "B", "C"], &[&["a3", "b3", "c3"]]),
+    )
+    .await;
+    let copy = copy_of(
+        &store,
+        string_columns(&["A", "B"]),
+        2,
+        vec![first.clone(), extra.clone()],
+    )
+    .await;
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::StagedColumns { file, .. } if *file == extra),
+        "{err}"
+    );
+    assert!(store.list(&dest.root).await.unwrap().is_empty());
+
+    let second = put_staged(&store, &string_batch(&["A", "B"], &[&["a2", "b2"]])).await;
+    let copy = copy_of(&store, string_columns(&["A", "B"]), 2, vec![first, second]).await;
+    let snapshot = write_snapshot(&store, &copy, &layout(&["A"]), &dest, &root, resources())
+        .await
+        .unwrap();
+    let mut pairs = Vec::new();
+    for file in &snapshot.files {
+        for batch in read_parquet(&store, &file.path).await {
+            let (a, b) = (
+                batch.column(0).as_string::<i32>(),
+                batch.column(1).as_string::<i32>(),
+            );
+            pairs.extend(
+                (0..batch.num_rows()).map(|i| (a.value(i).to_string(), b.value(i).to_string())),
+            );
+        }
+    }
+    assert_eq!(
+        pairs,
+        [
+            ("a1".to_string(), "b1".to_string()),
+            ("a2".into(), "b2".into())
+        ]
+    );
+}

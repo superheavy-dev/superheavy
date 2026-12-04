@@ -93,6 +93,15 @@ pub struct ColumnStats {
 pub enum Error {
     #[error("layout column {0:?} is not a column of the copy")]
     UnknownColumn(Ident),
+    /// The serving engine resolves names without regard to case, so it cannot tell these
+    /// columns apart.
+    #[error("columns {0:?} and {1:?} differ only in case")]
+    CaseCollision(Ident, Ident),
+    #[error("staged file {file:?} has columns {found:?}, not the copy's columns in order")]
+    StagedColumns {
+        file: ObjectPath,
+        found: Vec<String>,
+    },
     #[error("the source reports {reported} rows but the staged files hold {written}")]
     RowCount { reported: u64, written: u64 },
     #[error(transparent)]
@@ -167,6 +176,14 @@ async fn rewrite<S: ObjectStore + Sync>(
     work_dir: &Path,
     resources: Resources,
 ) -> Result<Vec<DataFile>, Error> {
+    for (i, a) in copy.columns.iter().enumerate() {
+        if let Some(b) = copy.columns[i + 1..]
+            .iter()
+            .find(|b| b.name.0.to_lowercase() == a.name.0.to_lowercase())
+        {
+            return Err(Error::CaseCollision(a.name.clone(), b.name.clone()));
+        }
+    }
     for ident in layout.sort_by.iter().chain(&layout.index_on) {
         if !copy.columns.iter().any(|c| c.name == *ident) {
             return Err(Error::UnknownColumn(ident.clone()));
@@ -181,7 +198,7 @@ async fn rewrite<S: ObjectStore + Sync>(
     for (i, file) in copy.files.iter().enumerate() {
         let local = staged_dir.join(format!("{i}.parquet"));
         tokio::fs::write(&local, store.get(file).await?.bytes).await?;
-        staged.push(local);
+        staged.push((file.clone(), local));
     }
     let job = rewrite::Job {
         columns: copy.columns.clone(),
