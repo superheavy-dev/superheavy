@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 use superheavy_core::selection::{
@@ -34,9 +34,13 @@ re-plan keeps the include and exclude lists, and the approvals of tables that we
 recreated and are still selected. plan and approve re-read the policies of each table they
 select or approve, so a policy set since the access logs were last refreshed blocks it. approve
 records the owner's approval of selected tables; nothing is mirrored until it is approved.
-run mirrors the approved tables into <dir> until SIGTERM or SIGINT, polling every 20 s, and
-appends every poll, copy, row-count check and commit to <dir>/events.jsonl. On a stop the poll
-and copy in flight finish first; a run started on the same <dir> resumes from its state.
+run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
+copy, row-count check and commit to <dir>/events.jsonl. On a stop the poll and copy in flight
+finish first; a run started on the same <dir> resumes from its state. It polls every 60 s and
+lists the account for cloned siblings every 600 s; SUPERHEAVY_POLL_EVERY_SECONDS and
+SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers of seconds from 1 to 86400. Each poll and
+listing runs metadata statements that Snowflake bills as cloud services, so these intervals set
+the fixed cost of keeping the mirror fresh. plan prices copies on the same poll interval.
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
@@ -65,7 +69,10 @@ const DEFAULT_DAYS: u32 = 7;
 const PLAN_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"plan"}"#;
 const SYNC_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"sync"}"#;
 const STAGE: &str = "SYNC_STAGE";
-const POLL_INTERVAL_SECONDS: f64 = 20.0;
+const POLL_EVERY_SECONDS: u64 = 60;
+const CENSUS_EVERY_SECONDS: u64 = 600;
+const LONGEST_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
+const POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const RESUME_MINIMUM_SECONDS: f64 = 60.0;
 const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
 
@@ -256,6 +263,7 @@ async fn plan_tables(
     path: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let _lock = Lock::take(path)?;
+    let every = intervals(&|name: &str| std::env::var(name).ok())?;
     let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
     let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
     let source = connected_account(&client).await?;
@@ -314,7 +322,7 @@ async fn plan_tables(
         credits_per_hour,
         unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
         resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
-        poll_interval_seconds: POLL_INTERVAL_SECONDS,
+        poll_interval_seconds: every.poll.as_secs_f64(),
     };
     let blind_spot = policy_blind_spot(&policy_client).await;
     let selection = select_checked(
@@ -461,12 +469,17 @@ async fn approve(
 }
 
 async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
+    let every = intervals(&|name: &str| std::env::var(name).ok())?;
     daemon(
         path,
         root,
         |name| std::env::var(name).ok(),
         || connect(SYNC_QUERY_TAG),
-        run::Timing::default(),
+        run::Timing {
+            poll_every: every.poll,
+            poll_timeout: POLL_TIMEOUT,
+        },
+        every.census,
         run::shutdown,
     )
     .await
@@ -478,6 +491,7 @@ async fn daemon<S: Future<Output = ()>>(
     var: impl Fn(&str) -> Option<String>,
     connect: impl FnOnce() -> Result<(Client, Client), Box<dyn Error>>,
     timing: run::Timing,
+    census_every: Duration,
     stop: impl FnOnce() -> std::io::Result<S>,
 ) -> Result<(), Box<dyn Error>> {
     let plan = read_plan(path)?;
@@ -509,12 +523,14 @@ async fn daemon<S: Future<Output = ()>>(
     let stop = stop()?;
     match s3 {
         Some((store, _)) => {
-            let source = |store| daemon_source(store, client, census_client, account, stage);
+            let source =
+                |store| daemon_source(store, client, census_client, account, stage, census_every);
             run::run(root, approved, store, source, timing, stop).await
         }
         None => {
             let store = run::directory_store(root)?;
-            let source = |store| daemon_source(store, client, census_client, account, stage);
+            let source =
+                |store| daemon_source(store, client, census_client, account, stage, census_every);
             run::run(root, approved, store, source, timing, stop).await
         }
     }
@@ -559,12 +575,42 @@ fn daemon_source<S>(
     census_client: Option<Client>,
     account: SourceId,
     stage: Stage,
+    census_every: Duration,
 ) -> SnowflakeSource<S> {
-    let source = SnowflakeSource::new(client, account, store, stage);
+    let source = SnowflakeSource::new(client, account, store, stage)
+        .check_siblings_every(census_every, Duration::MAX)
+        .expect("intervals are above zero and at most a day");
     match census_client {
         Some(census_client) => source.with_census_client(census_client),
         None => source,
     }
+}
+
+#[derive(Debug, PartialEq)]
+struct Intervals {
+    poll: Duration,
+    census: Duration,
+}
+
+fn intervals(var: &impl Fn(&str) -> Option<String>) -> Result<Intervals, String> {
+    let seconds = |name: &str, default: u64| {
+        let Some(value) = var(name) else {
+            return Ok(Duration::from_secs(default));
+        };
+        match value.parse::<u64>() {
+            Ok(seconds) if (1..=LONGEST_INTERVAL_SECONDS).contains(&seconds) => {
+                Ok(Duration::from_secs(seconds))
+            }
+            _ => Err(format!(
+                "{name} must be a whole number of seconds from 1 to {LONGEST_INTERVAL_SECONDS}, \
+                 not {value:?}"
+            )),
+        }
+    };
+    Ok(Intervals {
+        poll: seconds("SUPERHEAVY_POLL_EVERY_SECONDS", POLL_EVERY_SECONDS)?,
+        census: seconds("SUPERHEAVY_CENSUS_EVERY_SECONDS", CENSUS_EVERY_SECONDS)?,
+    })
 }
 
 fn now() -> String {
@@ -669,7 +715,7 @@ mod tests {
             credits_per_hour: 1.0,
             unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
             resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
-            poll_interval_seconds: POLL_INTERVAL_SECONDS,
+            poll_interval_seconds: 60.0,
         };
         let mut asked = Vec::new();
         let selection = runtime().block_on(select_checked(
@@ -715,6 +761,76 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn unset_intervals_poll_every_minute_and_list_siblings_every_ten_minutes() {
+        assert_eq!(
+            intervals(&|_: &str| None),
+            Ok(Intervals {
+                poll: Duration::from_secs(60),
+                census: Duration::from_secs(600),
+            })
+        );
+    }
+
+    #[test]
+    fn intervals_are_read_in_whole_seconds_from_the_environment() {
+        let set = |poll: &'static str, census: &'static str| {
+            intervals(&move |name: &str| match name {
+                "SUPERHEAVY_POLL_EVERY_SECONDS" => Some(poll.into()),
+                "SUPERHEAVY_CENSUS_EVERY_SECONDS" => Some(census.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            set("300", "3600"),
+            Ok(Intervals {
+                poll: Duration::from_secs(300),
+                census: Duration::from_secs(3600),
+            })
+        );
+        assert_eq!(
+            set("1", "86400"),
+            Ok(Intervals {
+                poll: Duration::from_secs(1),
+                census: Duration::from_secs(86400),
+            })
+        );
+        assert_eq!(
+            set("120", "30"),
+            Ok(Intervals {
+                poll: Duration::from_secs(120),
+                census: Duration::from_secs(30),
+            })
+        );
+    }
+
+    #[test]
+    fn an_interval_that_is_not_whole_seconds_from_one_to_a_day_is_refused_by_name() {
+        for name in [
+            "SUPERHEAVY_POLL_EVERY_SECONDS",
+            "SUPERHEAVY_CENSUS_EVERY_SECONDS",
+        ] {
+            for value in [
+                "0",
+                "-5",
+                "1.5",
+                "60s",
+                "",
+                " 60",
+                "1e3",
+                "86401",
+                "18446744073709551616",
+            ] {
+                let error = intervals(&|asked: &str| (asked == name).then(|| value.to_string()))
+                    .unwrap_err();
+                assert!(
+                    error.starts_with(name) && error.contains(&format!("{value:?}")),
+                    "{name}={value:?}: {error}"
+                );
+            }
+        }
     }
 
     #[test]
