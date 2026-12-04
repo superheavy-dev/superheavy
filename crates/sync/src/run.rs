@@ -2173,10 +2173,23 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| {
+            let brief = |root: &Path| {
+                events(root)
+                    .iter()
+                    .rev()
+                    .take(40)
+                    .map(|e| {
+                        let mut line = format!("{} {} {}", e["event"], e["result"], e["error"]);
+                        line.truncate(300);
+                        line
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
             panic!(
-                "both daemons stop in time\nfirst: {:?}\nsecond: {:?}",
-                events(first),
-                events(second)
+                "both daemons stop in time; newest events first: {} ;; second: {}",
+                brief(first),
+                brief(second)
             )
         });
 
