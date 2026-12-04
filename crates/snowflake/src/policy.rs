@@ -112,8 +112,17 @@ impl PolicyPoller {
             .collect())
     }
 
-    /// Each table's policies, or why none can be trusted this cycle.
+    /// Each table's policies, or why none can be trusted this cycle. The privileges are
+    /// checked before and after the reads, because a role that loses them reads every table as
+    /// having no policy, without an error.
     async fn read(&self, tables: &[TableRef]) -> Result<Vec<TablePolicies>, String> {
+        self.privileges().await?;
+        let read = self.read_attached(tables).await?;
+        self.privileges().await?;
+        Ok(read)
+    }
+
+    async fn privileges(&self) -> Result<(), String> {
         let missing = missing_policy_privileges(&self.client).await.map_err(|e| {
             format!(
                 "the policy role's privileges could not be read: {}",
@@ -126,6 +135,10 @@ impl PolicyPoller {
                 missing.join(", ")
             ));
         }
+        Ok(())
+    }
+
+    async fn read_attached(&self, tables: &[TableRef]) -> Result<Vec<TablePolicies>, String> {
         let paths: Vec<Result<[Ident; 3], String>> = tables
             .iter()
             .map(|t| match t.path.as_slice() {

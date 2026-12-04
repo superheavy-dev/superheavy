@@ -683,3 +683,5 @@ async fn a_table_the_role_cannot_read_is_unknown_and_the_rest_of_its_batch_is_re
     assert_eq!(read(&states["P"]).excluded, idents(&["EMAIL", "PHONE"]));
     assert_eq!(read(&states["CUST"]).excluded, idents(&["EMAIL", "PHONE"]));
 }
+
+mod adversarial;
