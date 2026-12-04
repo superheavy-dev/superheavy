@@ -10,10 +10,11 @@ use superheavy_translate::{SqlType, TimestampMapping};
 
 pub const NULL: &str = "\\N";
 
-/// Snowflake's answer to one statement: its rowtype and rows as text, or its error.
+/// Snowflake's answer to one statement: its rowtype and rows as text (`None` for SQL NULL),
+/// or its error.
 pub struct Expected {
     pub columns: Vec<[String; 2]>,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<Vec<Option<String>>>,
     pub error: Option<String>,
 }
 
@@ -75,7 +76,7 @@ pub fn decimal_digits(text: &str) -> Option<(bool, String, String)> {
     ))
 }
 
-/// The value in Snowflake's canonical text for \`ty\`, or why DuckDB's value cannot be
+/// The value in Snowflake's canonical text for `ty`, or why DuckDB's value cannot be
 /// encoded in that type without loss.
 /// Whether DuckDB's column type can carry Snowflake's type without loss of meaning, checked
 /// on the column so an all-NULL column of the wrong type still fails.
@@ -110,21 +111,30 @@ pub enum ErrorClass {
 }
 
 /// The class of a Snowflake or DuckDB error message; two errors agree only when both have
-/// the same known class. Snowflake's codes are from
-/// https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses.
+/// the same known class. A Snowflake error is classed by its leading error code, from
+/// https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses; a DuckDB error by
+/// its leading error type and, where that type is shared, its first diagnostic. Bind, parse
+/// and catalog errors have no class.
 pub fn error_class(message: &str) -> Option<ErrorClass> {
-    let lower = message.to_ascii_lowercase();
-    if lower.starts_with("100051") || lower.contains("division by zero") {
-        Some(ErrorClass::DivisionByZero)
-    } else if lower.starts_with("100046")
-        || lower.contains("overflow")
-        || lower.contains("out of range")
-    {
+    let code = message.split_once(' ').map_or(message, |(code, _)| code);
+    match code {
+        "100051" => return Some(ErrorClass::DivisionByZero),
+        "100046" => return Some(ErrorClass::Overflow),
+        "100037" | "100038" | "100040" => return Some(ErrorClass::Conversion),
+        _ => {}
+    }
+    let first = message.lines().next().unwrap_or("");
+    if first.starts_with("Out of Range Error: ") {
         Some(ErrorClass::Overflow)
-    } else if lower.contains("is not recognized")
-        || lower.contains("conversion error")
-        || lower.contains("could not convert")
-    {
+    } else if let Some(rest) = first.strip_prefix("Conversion Error: ") {
+        if rest.ends_with("out of range!") || rest.starts_with("Could not cast value ") {
+            Some(ErrorClass::Overflow)
+        } else {
+            Some(ErrorClass::Conversion)
+        }
+    } else if first == "Invalid Input Error: Division by zero" {
+        Some(ErrorClass::DivisionByZero)
+    } else if first == "Invalid Input Error: Boolean value is not recognized" {
         Some(ErrorClass::Conversion)
     } else {
         None
@@ -236,35 +246,37 @@ pub fn compare(
         let mut out = Vec::new();
         for (value, (duck, ty)) in row.iter().zip(&types) {
             out.push(match value {
-                None => NULL.to_string(),
-                Some(v) => canonical(v, duck, *ty)?,
+                None => None,
+                Some(v) => Some(canonical(v, duck, *ty)?),
             });
         }
         ours.push(out);
     }
-    let mut theirs: Vec<Vec<String>> = expected
+    let mut theirs: Vec<Vec<Option<String>>> = expected
         .rows
         .iter()
         .map(|row| {
             row.iter()
                 .zip(&types)
-                .map(|(v, (_, ty))| {
-                    if v == NULL {
-                        v.clone()
-                    } else {
-                        snowflake_canonical(v, *ty)
-                    }
-                })
+                .map(|(v, (_, ty))| v.as_ref().map(|v| snowflake_canonical(v, *ty)))
                 .collect()
         })
         .collect();
     if !ordered {
-        ours.sort();
-        theirs.sort();
+        ours.sort_by_cached_key(|r| (shown(r), r.clone()));
+        theirs.sort_by_cached_key(|r| (shown(r), r.clone()));
     }
     if ours == theirs {
         Ok(())
     } else {
+        let ours: Vec<Vec<String>> = ours.iter().map(|r| shown(r)).collect();
+        let theirs: Vec<Vec<String>> = theirs.iter().map(|r| shown(r)).collect();
         Err(format!("rows {ours:?} where Snowflake returns {theirs:?}"))
     }
+}
+
+fn shown(row: &[Option<String>]) -> Vec<String> {
+    row.iter()
+        .map(|v| v.clone().unwrap_or_else(|| NULL.to_string()))
+        .collect()
 }

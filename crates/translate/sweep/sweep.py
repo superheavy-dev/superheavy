@@ -15,10 +15,9 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-import time
+import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-NULL = "\\N"
 GATE = "SUPERHEAVY_SNOWFLAKE_SWEEP"
 SESSIONS = 8
 QUERY_TAG = "superheavy-composition-sweep"
@@ -47,23 +46,67 @@ def rowtype(type_name: str, precision, scale) -> str:
     return type_name
 
 
-def value(v, ty: str) -> str:
-    if v is None:
-        return NULL
-    if ty.startswith("NUMBER("):
-        scale = int(ty.split(",")[1].rstrip(")"))
+EPOCH = datetime.date(1970, 1, 1)
+UNIT_NANOS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
+
+
+class HarnessError(Exception):
+    """A failure of the runner or the connector, never recorded as Snowflake's answer."""
+
+
+def number(v, scale: int) -> str:
+    if isinstance(v, float):
+        raise HarnessError(f"NUMBER value {v!r} arrived as a float")
+    with decimal.localcontext() as context:
+        context.prec = 80
+        context.traps[decimal.Inexact] = True
         d = decimal.Decimal(v)
         text = format(d.quantize(decimal.Decimal(1).scaleb(-scale)) if scale else d, "f")
-        return text[1:] if text.startswith("-") and set(text) <= set("-0.") else text
-    if ty == "FLOAT":
-        return repr(float(v))
-    if ty == "DATE":
-        return v.isoformat()
+    return text[1:] if text.startswith("-") and set(text) <= set("-0.") else text
+
+
+def ntz(nanos: int) -> str:
+    days, rest = divmod(nanos, 86_400 * 10**9)
+    seconds, fraction = divmod(rest, 10**9)
+    day = EPOCH + datetime.timedelta(days=days)
+    return f"{day.isoformat()} {seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}.{fraction:09}"
+
+
+def column_values(column, ty: str) -> list:
+    """One Arrow column of a result in the golden-file text of its Snowflake type, None for NULL."""
+    import pyarrow as pa
+
     if ty.startswith("TIMESTAMP_NTZ"):
-        return v.strftime("%Y-%m-%d %H:%M:%S.%f") + "000"
-    if ty == "BOOLEAN":
-        return "true" if v else "false"
-    return str(v)
+        if not pa.types.is_timestamp(column.type):
+            raise HarnessError(f"{ty} arrived as {column.type}")
+        unit = UNIT_NANOS[column.type.unit]
+        return [None if v is None else ntz(v * unit) for v in column.cast(pa.int64()).to_pylist()]
+    if ty == "DATE" and pa.types.is_integer(column.type):
+        return [None if v is None else (EPOCH + datetime.timedelta(days=v)).isoformat() for v in column.to_pylist()]
+    out = []
+    for v in column.to_pylist():
+        if v is None:
+            out.append(None)
+        elif ty.startswith("NUMBER("):
+            out.append(number(v, int(ty.split(",")[1].rstrip(")"))))
+        elif ty == "FLOAT":
+            out.append(repr(float(v)))
+        elif ty == "DATE":
+            out.append(v.isoformat())
+        elif ty == "BOOLEAN":
+            out.append("true" if v else "false")
+        elif ty == "VARCHAR":
+            out.append(str(v))
+        else:
+            raise HarnessError(f"no golden text for {ty}")
+    return out
+
+
+def answer(table, types: list) -> list:
+    if table.num_columns != len(types):
+        raise HarnessError(f"{table.num_columns} Arrow columns for {len(types)} result columns")
+    columns = [column_values(table.column(i), ty) for i, ty in enumerate(types)]
+    return [list(row) for row in zip(*columns)] if columns else []
 
 
 def literal(v: str) -> str:
@@ -83,6 +126,7 @@ def connect(session: dict, schema=None):
         database=os.environ["SNOWFLAKE_DATABASE"],
         schema=schema,
         session_parameters=parameters,
+        arrow_number_to_decimal=True,
     )
 
 
@@ -99,6 +143,7 @@ def create_tables(cur, tables: list) -> None:
 
 def run_group(schema: str, session: dict, queries: list) -> list:
     from snowflake.connector.constants import FIELD_ID_TO_NAME
+    from snowflake.connector.errors import ProgrammingError
 
     conn = connect(session, schema)
     out = []
@@ -108,11 +153,15 @@ def run_group(schema: str, session: dict, queries: list) -> list:
             record = {"id": q["id"], "seed": q["seed"], "index": q["index"], "sql": q["sql"]}
             try:
                 cur.execute(q["sql"])
-                types = [rowtype(FIELD_ID_TO_NAME[m.type_code], m.precision, m.scale) for m in cur.description]
-                record["columns"] = [[m.name, t] for m, t in zip(cur.description, types)]
-                record["rows"] = [[value(v, t) for v, t in zip(row, types)] for row in cur.fetchall()]
-            except Exception as e:
-                record["error"] = f"{getattr(e, 'errno', '')} ({getattr(e, 'sqlstate', '')}): {getattr(e, 'raw_msg', str(e))}".strip()
+            except ProgrammingError as e:
+                if not e.errno or not e.sqlstate:
+                    raise HarnessError(f"{q['id']}: {e}") from e
+                record["error"] = f"{e.errno} ({e.sqlstate}): {e.raw_msg}"
+                out.append(record)
+                continue
+            types = [rowtype(FIELD_ID_TO_NAME[m.type_code], m.precision, m.scale) for m in cur.description]
+            record["columns"] = [[m.name, t] for m, t in zip(cur.description, types)]
+            record["rows"] = answer(cur.fetch_arrow_all(force_return_table=True), types)
             out.append(record)
     finally:
         conn.close()
@@ -154,35 +203,73 @@ def sweep(args) -> int:
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     corpus = export(args.start, args.count, out / "batch.json")
-    schema = "COMPOSITION_" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+    schema = "COMPOSITION_" + uuid.uuid4().hex.upper()
     started = datetime.datetime.now(datetime.timezone.utc)
+    results = []
     admin = connect({})
-    cur = admin.cursor()
     try:
-        cur.execute(f'CREATE SCHEMA "{schema}"')
-        cur.execute(f'USE SCHEMA "{schema}"')
-        create_tables(cur, corpus["tables"])
-        results = []
-        with concurrent.futures.ThreadPoolExecutor(SESSIONS) as pool:
-            futures = [pool.submit(run_group, schema, session, qs) for session, qs in groups(corpus["queries"])]
-            for f in concurrent.futures.as_completed(futures):
-                results.extend(f.result())
+        cur = admin.cursor()
+        created = False
+        try:
+            cur.execute(f'CREATE SCHEMA "{schema}"')
+            created = True
+            cur.execute(f'USE SCHEMA "{schema}"')
+            create_tables(cur, corpus["tables"])
+            with concurrent.futures.ThreadPoolExecutor(SESSIONS) as pool:
+                futures = [pool.submit(run_group, schema, session, qs) for session, qs in groups(corpus["queries"])]
+                try:
+                    for f in concurrent.futures.as_completed(futures):
+                        results.extend(f.result())
+                except BaseException:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+        finally:
+            cleanup(cur, schema if created else None, os.environ["SNOWFLAKE_WAREHOUSE"])
     finally:
-        cur.execute(f'DROP SCHEMA IF EXISTS "{schema}"')
-        cur.execute(f'ALTER WAREHOUSE "{os.environ["SNOWFLAKE_WAREHOUSE"]}" SUSPEND')
         admin.close()
+    check_complete(corpus["queries"], results)
     results.sort(key=lambda r: (r["seed"], r["index"]))
     path = out / "snowflake.jsonl"
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results))
     elapsed = datetime.datetime.now(datetime.timezone.utc) - started
     print(f"{len(results)} answers in {elapsed.total_seconds():.0f} s written to {path}")
     print(f"metered credits: conformance/run credits --since {started:%Y-%m-%dT%H:%M:%SZ}")
-    cargo_test("compare_with_snowflake", {"SUPERHEAVY_COMPOSE_RESULTS": str(path.resolve())})
+    run_compare(path, out / "batch.json")
     return 0
 
 
+def cleanup(cur, schema, warehouse: str) -> None:
+    """Drops the sweep's own schema and suspends the warehouse, attempting both even when one fails."""
+    failures = []
+    if schema is not None:
+        try:
+            cur.execute(f'DROP SCHEMA IF EXISTS "{schema}"')
+        except Exception as e:
+            failures.append(e)
+    try:
+        cur.execute(f'ALTER WAREHOUSE "{warehouse}" SUSPEND')
+    except Exception as e:
+        if "already suspended" not in str(e):
+            failures.append(e)
+    if failures:
+        raise HarnessError(f"cleanup failed: {failures}") from failures[0]
+
+
+def check_complete(queries: list, results: list) -> None:
+    ids = [r["id"] for r in results]
+    if len(set(ids)) != len(ids):
+        raise HarnessError("a statement was answered twice")
+    if set(ids) != {q["id"] for q in queries}:
+        raise HarnessError(f"{len(ids)} answers for {len(queries)} statements")
+
+
+def run_compare(results: pathlib.Path, batch: pathlib.Path) -> None:
+    cargo_test("compare_with_snowflake", {"SUPERHEAVY_COMPOSE_RESULTS": str(results.resolve()), "SUPERHEAVY_COMPOSE_BATCH": str(batch.resolve())})
+
+
 def compare(args) -> int:
-    cargo_test("compare_with_snowflake", {"SUPERHEAVY_COMPOSE_RESULTS": str(pathlib.Path(args.results).resolve())})
+    results = pathlib.Path(args.results)
+    run_compare(results, pathlib.Path(args.batch) if args.batch else results.with_name("batch.json"))
     return 0
 
 
@@ -201,9 +288,13 @@ def main(argv) -> int:
         p.set_defaults(handler=handler)
     c = commands.add_parser("compare", help="compare recorded answers with DuckDB, offline")
     c.add_argument("results", help="a snowflake.jsonl that a sweep wrote")
+    c.add_argument("--batch", help="the batch.json it answers (default: next to the results)")
     c.set_defaults(handler=compare)
     args = parser.parse_args(argv)
     try:
         return args.handler(args)
     except subprocess.CalledProcessError as e:
         return e.returncode or 1
+    except HarnessError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1

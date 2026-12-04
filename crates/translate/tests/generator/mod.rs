@@ -1,8 +1,13 @@
 //! A seeded generator of Snowflake SELECT statements composed from allowlisted constructs, over
 //! a fixed schema of two generated tables.
 //!
-//! Query \`i\` of seed \`s\` depends only on \`(s, i)\`, so any batch of a corpus can be regenerated
+//! Query `i` of seed `s` depends only on `(s, i)`, so any batch of a corpus can be regenerated
 //! on its own.
+
+#![allow(
+    dead_code,
+    reason = "each test binary uses a different part of the generator"
+)]
 
 use superheavy_core::{Ident, SourceId, TableRef};
 use superheavy_translate::{

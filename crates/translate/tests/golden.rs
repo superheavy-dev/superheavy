@@ -267,7 +267,11 @@ fn duckdb_with(area: &Area, null_order: &str) -> Connection {
 fn compare(case: &Case, recorded: &Recorded, result: Result<EngineResult, String>) -> Verdict {
     let expected = Expected {
         columns: recorded.columns.clone(),
-        rows: recorded.rows.clone(),
+        rows: recorded
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|v| (v != NULL).then(|| v.clone())).collect())
+            .collect(),
         error: recorded.error.clone(),
     };
     match oracle::compare(&case.name, &expected, case.ordered, result) {

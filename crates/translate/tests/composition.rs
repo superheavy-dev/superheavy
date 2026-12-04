@@ -50,20 +50,23 @@ enum Outcome {
 }
 
 /// Translator defects this suite has found: DuckDB rejects the translation of an admitted
-/// statement, so the router's engine-error fallback answers it from Snowflake. Each entry is
-/// the DuckDB error text and the defect; the suite fails when an entry stops occurring.
-const KNOWN_REJECTIONS: [(&str, &str); 2] = [
+/// statement, so the router's engine-error fallback answers it from Snowflake.
+/// Each entry is DuckDB's first error line, the defect, and how many compositions of the
+/// default corpus hit it; the suite fails when a count changes.
+const KNOWN_REJECTIONS: [(&str, &str, usize); 2] = [
     (
-        "ORDER BY non-integer literal has no effect",
+        "Binder Error: ORDER BY non-integer literal has no effect.",
         "a constant string sort key is passed through, which DuckDB rejects",
+        103,
     ),
     (
-        "ORDER BY window expressions cannot be volatile",
+        "Binder Error: ORDER BY window expressions cannot be volatile",
         "a division in a window ORDER BY becomes a CASE with error(), which DuckDB treats as volatile",
+        53,
     ),
 ];
 
-/// Translates \`query\` and admits it through the shipped allowlist.
+/// Translates `query` and admits it through the shipped allowlist.
 fn admit(
     query: &Query,
     catalog: &MemoryCatalog,
@@ -184,9 +187,9 @@ fn classify(
             (Some(x), Some(y)) if x == y => Ok(Outcome::Error(x)),
             _ => match KNOWN_REJECTIONS
                 .iter()
-                .find(|(signature, _)| a.contains(signature))
+                .find(|(signature, _, _)| a.lines().next() == Some(*signature))
             {
-                Some((_, defect)) if b == a => Ok(Outcome::Rejected(defect)),
+                Some((_, defect, _)) if b == a => Ok(Outcome::Rejected(defect)),
                 _ => fail(format!("DuckDB rejects the translation: {a}")),
             },
         },
@@ -399,11 +402,17 @@ fn every_composition_translates_admits_and_runs_cleanly() {
         "allowlist coverage gaps:\n{}",
         gaps.join("\n")
     );
-    for (_, defect) in KNOWN_REJECTIONS {
-        assert!(
-            outcomes.contains_key(&format!("known defect: {defect}")),
-            "the known defect no longer occurs, so remove it from KNOWN_REJECTIONS: {defect}"
-        );
+    if count == PER_SEED {
+        for (_, defect, expected) in KNOWN_REJECTIONS {
+            let found = outcomes
+                .get(&format!("known defect: {defect}"))
+                .copied()
+                .unwrap_or(0);
+            assert_eq!(
+                found, expected,
+                "the known defect now hits {found} compositions, not {expected}: {defect}"
+            );
+        }
     }
     assert!(compositions >= 10_000, "{compositions} compositions");
 }
@@ -442,8 +451,8 @@ fn env_u64(name: &str, default: u64) -> u64 {
 }
 
 /// Writes the schema and a batch of the corpus as JSON for a Snowflake sweep: queries
-/// \`SUPERHEAVY_COMPOSE_START\` to \`START + SUPERHEAVY_COMPOSE_COUNT\` of every seed, to the
-/// file \`SUPERHEAVY_COMPOSE_EXPORT\` names.
+/// `SUPERHEAVY_COMPOSE_START` to `START + SUPERHEAVY_COMPOSE_COUNT` of every seed, to the
+/// file `SUPERHEAVY_COMPOSE_EXPORT` names.
 #[test]
 #[ignore = "writes a sweep batch; run with SUPERHEAVY_COMPOSE_EXPORT set"]
 fn export_batch() {
@@ -494,6 +503,17 @@ fn export_batch() {
     eprintln!("{n} queries written to {}", path.display());
 }
 
+/// The statements a sweep batch holds, as `export_batch` writes them.
+#[derive(Deserialize)]
+struct Batch {
+    queries: Vec<BatchQuery>,
+}
+
+#[derive(Deserialize)]
+struct BatchQuery {
+    id: String,
+}
+
 /// One statement's answer from Snowflake, as the sweep runner records it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -505,7 +525,7 @@ struct Recorded {
     #[serde(default)]
     columns: Vec<[String; 2]>,
     #[serde(default)]
-    rows: Vec<Vec<String>>,
+    rows: Vec<Vec<Option<String>>>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -518,7 +538,7 @@ struct Comparison {
 
 /// Compares each recorded Snowflake answer, one JSON object per line, with DuckDB's answer to
 /// the same statement's translation.
-fn compare_lines(text: &str) -> Comparison {
+fn compare_lines(text: &str, batch: &BTreeSet<String>) -> Result<Comparison, String> {
     let catalog = generator::catalog();
     let allowlist = Allowlist::shipped();
     let conn = duckdb("nulls_last");
@@ -527,8 +547,18 @@ fn compare_lines(text: &str) -> Comparison {
         mismatches: Vec::new(),
         per_construct: BTreeMap::new(),
     };
+    let mut answered = BTreeSet::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let recorded: Recorded = serde_json::from_str(line).expect("result line");
+        if !batch.contains(&recorded.id) {
+            return Err(format!(
+                "{}: an answer to a statement outside the batch",
+                recorded.id
+            ));
+        }
+        if !answered.insert(recorded.id.clone()) {
+            return Err(format!("{}: answered twice", recorded.id));
+        }
         let query = generator::query(recorded.seed, recorded.index);
         assert_eq!(
             query.sql, recorded.sql,
@@ -569,7 +599,16 @@ fn compare_lines(text: &str) -> Comparison {
             ));
         }
     }
-    comparison
+    let missing: Vec<&String> = batch.difference(&answered).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} of {} statements in the batch have no answer, e.g. {:?}",
+            missing.len(),
+            batch.len(),
+            &missing[..missing.len().min(5)]
+        ));
+    }
+    Ok(comparison)
 }
 
 /// Compares every answer in the JSON Lines file `SUPERHEAVY_COMPOSE_RESULTS` names with
@@ -581,11 +620,20 @@ fn compare_with_snowflake() {
         std::env::var("SUPERHEAVY_COMPOSE_RESULTS").expect("SUPERHEAVY_COMPOSE_RESULTS"),
     );
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let batch_path =
+        PathBuf::from(std::env::var("SUPERHEAVY_COMPOSE_BATCH").expect("SUPERHEAVY_COMPOSE_BATCH"));
+    let batch: Batch = serde_json::from_str(
+        &std::fs::read_to_string(&batch_path)
+            .unwrap_or_else(|e| panic!("{}: {e}", batch_path.display())),
+    )
+    .expect("batch JSON");
+    let ids: BTreeSet<String> = batch.queries.into_iter().map(|q| q.id).collect();
+    assert!(!ids.is_empty(), "{}: an empty batch", batch_path.display());
     let Comparison {
         compared,
         mismatches,
         per_construct,
-    } = compare_lines(&text);
+    } = compare_lines(&text, &ids).unwrap_or_else(|e| panic!("{e}"));
     eprintln!(
         "{compared} statements compared, {} mismatch",
         mismatches.len()
@@ -622,13 +670,13 @@ fn compare_with_snowflake() {
 /// Two answers written by hand from the STORES rows in the generator, in the form the sweep
 /// runner records: the first is Snowflake's answer, the second changes one value.
 const STORES_ANSWERS: &str = r#"
-{"id": "5eed0001-10", "seed": 1592590337, "index": 10, "sql": "SELECT * FROM stores ORDER BY id", "columns": [["ID", "NUMBER(38,0)"], ["REGION", "VARCHAR"], ["NAME", "VARCHAR"], ["OPENED_ON", "DATE"]], "rows": [["1", "US-East", "Boston", "2019-03-01"], ["2", "LATAM", "São Paulo", "2020-02-29"], ["3", "US-West", "Austin", "2018-12-31"], ["4", "EMEA", "Zürich", "\\N"], ["5", "\\N", "Mexico City", "2024-01-31"], ["6", "US-East", "New York", "2021-07-04"]]}
-{"id": "5eed0001-7", "seed": 1592590337, "index": 7, "sql": "SELECT * FROM stores", "columns": [["ID", "NUMBER(38,0)"], ["REGION", "VARCHAR"], ["NAME", "VARCHAR"], ["OPENED_ON", "DATE"]], "rows": [["6", "US-East", "New York", "2021-07-04"], ["5", "\\N", "Mexico City", "2024-01-31"], ["4", "EMEA", "Zürich", "\\N"], ["3", "US-West", "Austin", "2018-12-31"], ["2", "LATAM", "Sao Paulo", "2020-02-29"], ["1", "US-East", "Boston", "2019-03-01"]]}
+{"id": "5eed0001-10", "seed": 1592590337, "index": 10, "sql": "SELECT * FROM stores ORDER BY id", "columns": [["ID", "NUMBER(38,0)"], ["REGION", "VARCHAR"], ["NAME", "VARCHAR"], ["OPENED_ON", "DATE"]], "rows": [["1", "US-East", "Boston", "2019-03-01"], ["2", "LATAM", "São Paulo", "2020-02-29"], ["3", "US-West", "Austin", "2018-12-31"], ["4", "EMEA", "Zürich", null], ["5", null, "Mexico City", "2024-01-31"], ["6", "US-East", "New York", "2021-07-04"]]}
+{"id": "5eed0001-7", "seed": 1592590337, "index": 7, "sql": "SELECT * FROM stores", "columns": [["ID", "NUMBER(38,0)"], ["REGION", "VARCHAR"], ["NAME", "VARCHAR"], ["OPENED_ON", "DATE"]], "rows": [["6", "US-East", "New York", "2021-07-04"], ["5", null, "Mexico City", "2024-01-31"], ["4", "EMEA", "Zürich", null], ["3", "US-West", "Austin", "2018-12-31"], ["2", "LATAM", "Sao Paulo", "2020-02-29"], ["1", "US-East", "Boston", "2019-03-01"]]}
 "#;
 
 #[test]
 fn the_sweep_comparison_reports_a_wrong_answer_against_its_constructs() {
-    let comparison = compare_lines(STORES_ANSWERS);
+    let comparison = compare_lines(STORES_ANSWERS, &stores_batch()).expect("complete answers");
     assert_eq!(comparison.compared, 2);
     assert_eq!(
         comparison.mismatches.len(),
@@ -648,5 +696,77 @@ fn the_sweep_comparison_reports_a_wrong_answer_against_its_constructs() {
     assert_eq!(
         comparison.per_construct["sort(NUMBER(*,0))"],
         (1, Vec::new())
+    );
+}
+
+fn stores_batch() -> BTreeSet<String> {
+    ["5eed0001-7", "5eed0001-10"].map(String::from).into()
+}
+
+#[test]
+fn the_sweep_comparison_rejects_incomplete_or_repeated_answers() {
+    let lines: Vec<&str> = STORES_ANSWERS
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let empty = compare_lines("", &stores_batch())
+        .err()
+        .expect("empty answers");
+    assert!(
+        empty.starts_with("2 of 2 statements in the batch have no answer"),
+        "{empty}"
+    );
+    let missing = compare_lines(lines[0], &stores_batch())
+        .err()
+        .expect("one answer");
+    assert!(missing.starts_with("1 of 2 statements"), "{missing}");
+    let twice = format!("{}\n{}\n{}", lines[0], lines[0], lines[1]);
+    let repeated = compare_lines(&twice, &stores_batch())
+        .err()
+        .expect("a repeated answer");
+    assert_eq!(repeated, "5eed0001-10: answered twice");
+    let outside = compare_lines(STORES_ANSWERS, &["5eed0001-10".to_string()].into())
+        .err()
+        .expect("an answer outside the batch");
+    assert_eq!(
+        outside,
+        "5eed0001-7: an answer to a statement outside the batch"
+    );
+}
+
+#[test]
+fn a_bind_error_is_never_a_runtime_error_class() {
+    let conn = Connection::open_in_memory().expect("in-memory DuckDB");
+    let bind = run_engine(&conn, "SELECT 1 AS \"X\" ORDER BY 2")
+        .err()
+        .expect("a bind error");
+    assert!(
+        bind.starts_with("Binder Error: ORDER term out of range"),
+        "{bind}"
+    );
+    assert_eq!(error_class(&bind), None);
+    let volatile = "Binder Error: ORDER BY window expressions cannot be volatile\n\nLINE 1: ... error('Division by zero') ...";
+    assert_eq!(error_class(volatile), None);
+    let expected = Expected {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        error: Some("100046 (22003): Numeric value is out of range".into()),
+    };
+    assert!(oracle::compare("bind", &expected, false, Err(bind)).is_err());
+    let overflow = run_engine(&conn, "SELECT CAST(1e40 AS DECIMAL(38,0)) AS \"X\"")
+        .err()
+        .expect("an overflow");
+    assert_eq!(
+        error_class(&overflow),
+        Some(ErrorClass::Overflow),
+        "{overflow}"
+    );
+    let zero = run_engine(&conn, "SELECT error('Division by zero') AS \"X\"")
+        .err()
+        .expect("a division by zero");
+    assert_eq!(
+        error_class(&zero),
+        Some(ErrorClass::DivisionByZero),
+        "{zero}"
     );
 }
