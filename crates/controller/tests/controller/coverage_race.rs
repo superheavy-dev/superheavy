@@ -114,9 +114,8 @@ async fn a_poll_in_flight_does_not_confirm_a_newly_refused_snapshot() {
     interleave.release_poll.notify_one();
     let _ = polling.await.unwrap();
     let latest = env.latest().await.unwrap();
-    let state = env.state("A").await.unwrap();
     if latest.requested_at > before
-        && let Watermark::Copied { equal_at, .. } = state.watermark(Some(&latest))
+        && let Some(Watermark::Copied { equal_at, .. }) = env.watermark("A").await
     {
         assert!(
             !equal_at.contains(&latest.requested_at),

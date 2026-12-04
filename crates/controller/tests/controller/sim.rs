@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use superheavy_controller::{Config, Controller, Layout, SnapshotWriter, Written};
@@ -194,6 +195,9 @@ pub struct Faults {
     /// Polls report one row more than the table holds, as a source whose metadata count
     /// drifted from its content would.
     pub miscount: bool,
+    /// Polls report that their reads may not confirm a copy, as a source that cannot rule out
+    /// another table sharing the read version would.
+    pub unconfirmed: bool,
 }
 
 struct Clock {
@@ -272,6 +276,8 @@ impl SourceAdapter for SimAdapter {
             .map(|t| Poll {
                 table: t.clone(),
                 requested_at: SourceInstant(at),
+                observed_at: SourceInstant(at),
+                confirms: !faults.unconfirmed,
                 observed: match self.sim.log.at(name_of(t), at) {
                     Some(snap) => Observed::Present {
                         version: version(snap),
@@ -332,8 +338,9 @@ impl SourceAdapter for SimAdapter {
                         staged: StagedCopy {
                             read_at: SourceInstant(read_at),
                             before: version(&before),
+                            before_at: SourceInstant(read_at),
                             after: version(&after),
-                            after_requested_at: SourceInstant(after_requested_at),
+                            after_at: SourceInstant(after_requested_at),
                             columns: Vec::new(),
                             rows: read.rows.len() as u64,
                             bytes: 8 * read.rows.len() as u64,
@@ -632,7 +639,20 @@ impl Env {
         self.controller_with(store, Config::new("1".into())).await
     }
 
+    /// A controller with `config`, except that it gives up on polls at once: the simulated
+    /// source answers every poll before it returns.
     pub async fn controller_with(&self, store: &TestStore, config: Config) -> Ctl {
+        self.controller_timed(
+            store,
+            Config {
+                poll_timeout: Duration::ZERO,
+                ..config
+            },
+        )
+        .await
+    }
+
+    pub async fn controller_timed(&self, store: &TestStore, config: Config) -> Ctl {
         let approved = self
             .names
             .iter()
@@ -669,6 +689,14 @@ impl Env {
             .map(|(s, _)| s)
     }
 
+    pub async fn watermark(&self, name: &str) -> Option<Watermark> {
+        self.catalog()
+            .reading(&table(name))
+            .await
+            .unwrap()
+            .map(|r| r.watermark())
+    }
+
     pub async fn latest(&self) -> Option<superheavy_core::PollRecord> {
         self.catalog()
             .latest_poll(&table("x").source)
@@ -681,17 +709,18 @@ impl Env {
     /// and every instant its watermark names holds the same content per the commit log.
     pub async fn assert_claims_hold(&self) -> usize {
         let mut claims = 0;
-        let latest = self.latest().await;
         for name in &self.names {
-            let Some(state) = self.state(name).await else {
+            let Some(reading) = self.catalog().reading(&table(name)).await.unwrap() else {
                 continue;
             };
-            let Some(copy) = &state.copy else { continue };
+            let Some(copy) = &reading.state().copy else {
+                continue;
+            };
             let rows = read_mirror(&self.store.healthy(), &copy.metadata)
                 .await
                 .unwrap_or_else(|e| panic!("{name}: the state points at a missing {e}"));
             assert_eq!(rows.len() as u64, copy.rows, "{name}: row count");
-            let Watermark::Copied { equal_at, .. } = state.watermark(latest.as_ref()) else {
+            let Watermark::Copied { equal_at, .. } = reading.watermark() else {
                 unreachable!()
             };
             for t in equal_at {
@@ -738,7 +767,7 @@ impl Env {
                 .as_ref()
                 .unwrap_or_else(|| panic!("{name}: no copy"));
             assert_eq!(copy.source_version, Some(version(snap)), "{name}: version");
-            let Watermark::Copied { equal_at, .. } = state.watermark(Some(&latest)) else {
+            let Some(Watermark::Copied { equal_at, .. }) = self.watermark(name).await else {
                 unreachable!()
             };
             assert!(

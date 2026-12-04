@@ -27,6 +27,8 @@ impl SourceAdapter for Changing {
             .map(|t| Poll {
                 table: t.clone(),
                 requested_at: SourceInstant(at),
+                observed_at: SourceInstant(at),
+                confirms: true,
                 observed: Observed::Present {
                     version: SourceVersion::new(vec![rows]),
                     rows: rows.into(),
@@ -47,8 +49,9 @@ impl SourceAdapter for Changing {
         Ok(CopyOutcome::Staged(StagedCopy {
             read_at: SourceInstant(13),
             before: SourceVersion::new(vec![2]),
+            before_at: SourceInstant(11),
             after: SourceVersion::new(vec![3]),
-            after_requested_at: SourceInstant(14),
+            after_at: SourceInstant(14),
             columns: Vec::new(),
             rows: 3,
             bytes: 24,

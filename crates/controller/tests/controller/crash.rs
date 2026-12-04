@@ -60,7 +60,7 @@ async fn run_to_end(env: &Env, ctl: &mut Ctl) -> Final {
         ctl.cycle().await.unwrap();
         env.assert_claims_hold().await;
     }
-    for _ in 0..2 {
+    for _ in 0..3 {
         ctl.cycle().await.unwrap();
         env.assert_claims_hold().await;
     }

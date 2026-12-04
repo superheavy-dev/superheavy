@@ -5,6 +5,11 @@
 //! the polls that confirm every other table: [`Controller::run`] polls on an interval while one
 //! copy at a time runs beside it. One poll and one copy run at a time per controller.
 //!
+//! A poll that fails or goes unanswered past the poll timeout may still have read the source,
+//! so every table counts as changed from the send of the last answered poll and is copied again.
+//! A controller that takes over publishes its records with the replaced poller's in-flight mark
+//! until a poll timeout after its first publish, then gives up on those polls the same way.
+//!
 //! Besides the catalog, the controller writes these objects:
 //! - `_superheavy/staging/<key>/<uuid>/`: a copy's staged files, deleted once the copy ends;
 //! - `_superheavy/copies/<key>/<instant>-<attempt>.json`: one [`CopyRecord`] per copy attempt;
@@ -45,8 +50,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use superheavy_core::{
     Catalog, CatalogError, CommitToken, CopyOutcome, Ident, Ineligible, MirrorTable, ObjectPath,
-    ObjectStore, Observation, Observed, Poll, PollRecord, PutMode, SourceAdapter, SourceId,
-    SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef, TableState,
+    ObjectStore, Observation, Observed, Poll, PollRecord, PutMode, Sighting, SourceAdapter,
+    SourceId, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef, TableState,
 };
 
 /// How the writer lays out a table's data files.
@@ -99,6 +104,8 @@ pub enum ControllerError {
     /// published, and the next poll tries again.
     #[error("another poller claimed this poll's send time")]
     ClaimTaken,
+    #[error("the poll went unanswered past the poll timeout")]
+    PollTimedOut,
     #[error(transparent)]
     Catalog(#[from] CatalogError),
     #[error(transparent)]
@@ -201,14 +208,18 @@ pub struct Config {
     /// How long, on the source's clock, a verdict that a table cannot be mirrored stands before
     /// the table is judged again.
     pub rejudge_ineligible_after: Duration,
+    /// How long a poll may go unanswered before the poller gives up on it. A poller that takes
+    /// over holds back confirmations until the polls of the poller it replaced have timed out.
+    pub poll_timeout: Duration,
 }
 
 impl Config {
-    /// Judges ineligible tables again after 24 hours.
+    /// Judges ineligible tables again after 24 hours and gives up on a poll after 2 minutes.
     pub fn new(rules: String) -> Self {
         Self {
             rules,
             rejudge_ineligible_after: Duration::from_secs(24 * 60 * 60),
+            poll_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -233,6 +244,16 @@ struct Poller {
     unsure_publish: Option<PollRecord>,
     claimed: Option<ObjectPath>,
     deposed: bool,
+    /// The send instant of the latest poll answered; every later poll was sent after it.
+    last_sent: Option<SourceInstant>,
+    hold: Option<Hold>,
+}
+
+/// Confirmations held back after a takeover, from `mark` on, because the replaced poller's
+/// polls may still be unanswered. It ends `poll_timeout` after this poller first published.
+struct Hold {
+    mark: SourceInstant,
+    until: Option<tokio::time::Instant>,
 }
 
 /// What the latest published poll saw of one present table.
@@ -244,7 +265,8 @@ struct Polled {
 }
 
 enum Stored {
-    Yes,
+    /// The change is stored, in this state under this token.
+    Yes(Box<TableState>, CommitToken),
     /// The change no longer applies to the reloaded state.
     Refused,
     /// The table holds another attempt now, or its state is gone.
@@ -270,7 +292,15 @@ where
         writer: W,
     ) -> Result<Self, ControllerError> {
         assert!(approved.keys().all(|t| t.source == source));
-        let record_token = catalog.latest_poll(&source).await?.map(|(_, token)| token);
+        let latest = catalog.latest_poll(&source).await?;
+        let hold = latest.as_ref().map(|(record, _)| Hold {
+            mark: record
+                .in_flight_since
+                .map_or(record.requested_at, |m| m.min(record.requested_at)),
+            until: None,
+        });
+        let last_sent = latest.as_ref().map(|(record, _)| record.requested_at);
+        let record_token = latest.map(|(_, token)| token);
         Ok(Self {
             source,
             config,
@@ -285,6 +315,8 @@ where
                 unsure_publish: None,
                 claimed: None,
                 deposed: false,
+                last_sent,
+                hold,
             }),
             copier: tokio::sync::Mutex::new(()),
             published: Mutex::default(),
@@ -353,11 +385,20 @@ where
         let latest = latest.map(|(record, _)| record);
 
         let tables: Vec<TableRef> = self.approved.keys().cloned().collect();
-        let polls = self
-            .adapter
-            .poll(&tables)
+        let sent = poller.last_sent.unwrap_or(SourceInstant(i64::MIN));
+        let polls = match tokio::time::timeout(self.config.poll_timeout, self.adapter.poll(&tables))
             .await
-            .map_err(|e| ControllerError::Poll(e.into()))?;
+        {
+            Ok(Ok(polls)) => polls,
+            Ok(Err(e)) => {
+                self.lose(sent, latest.as_ref()).await?;
+                return Err(ControllerError::Poll(e.into()));
+            }
+            Err(_) => {
+                self.lose(sent, latest.as_ref()).await?;
+                return Err(ControllerError::PollTimedOut);
+            }
+        };
         let Some(requested_at) = polls.first().map(|p| p.requested_at) else {
             return Ok(());
         };
@@ -367,8 +408,10 @@ where
                 .zip(&tables)
                 .any(|(p, t)| p.table != *t || p.requested_at != requested_at)
         {
+            self.lose(sent, latest.as_ref()).await?;
             return Err(ControllerError::UnexpectedPoll);
         }
+        poller.last_sent = Some(requested_at);
         let mut failed = None;
         let mut unreadable = BTreeSet::new();
         for poll in &polls {
@@ -391,15 +434,33 @@ where
                 verdict.is_some_and(|v| v.rules == self.config.rules && !v.reasons.is_empty())
             });
             if !refused {
-                tables.insert(poll.table.clone(), seen(poll).cloned());
+                tables.insert(
+                    poll.table.clone(),
+                    Sighting {
+                        at: poll.observed_at,
+                        version: seen(poll).cloned(),
+                        confirms: poll.confirms,
+                    },
+                );
             }
         }
 
-        let record = PollRecord {
-            source: self.source.clone(),
+        if let Some(Hold {
+            mark,
+            until: Some(until),
+        }) = poller.hold
+            && tokio::time::Instant::now() >= until
+        {
+            self.lose(mark, latest.as_ref()).await?;
+            poller.hold = None;
+        }
+        let record = PollRecord::new(
+            self.source.clone(),
             requested_at,
+            poller.hold.as_ref().map(|h| h.mark),
             tables,
-        };
+            latest.as_ref(),
+        );
         let claim = self.claim(requested_at).await?;
         let token = match self
             .catalog
@@ -420,6 +481,10 @@ where
             }
         };
         poller.record_token = Some(token);
+        if let Some(hold) = &mut poller.hold {
+            hold.until
+                .get_or_insert(tokio::time::Instant::now() + self.config.poll_timeout);
+        }
         *self.published.lock().expect("lock poisoned") = polls
             .iter()
             .filter_map(|p| match &p.observed {
@@ -562,6 +627,32 @@ where
         }
     }
 
+    /// Gives up, in every approved table, on a poll sent at `sent` whose answer never arrived.
+    async fn lose(
+        &self,
+        sent: SourceInstant,
+        latest: Option<&PollRecord>,
+    ) -> Result<(), ControllerError> {
+        for table in self.approved.keys() {
+            loop {
+                let (mut state, token) = match self.catalog.load(table).await {
+                    Ok(Some(loaded)) => loaded,
+                    Ok(None) | Err(CatalogError::Corrupt { .. }) => break,
+                    Err(e) => return Err(e.into()),
+                };
+                if state.lose(sent, latest) == Observation::Unchanged {
+                    break;
+                }
+                match self.catalog.commit(&state, Some(&token)).await {
+                    Ok(_) => break,
+                    Err(CatalogError::Conflict(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn poll_guard(&self, state: &mut TableState, poll: &Poll) -> Option<GuardEvent> {
         let Observed::Present { version, rows } = &poll.observed else {
             return None;
@@ -613,7 +704,7 @@ where
                 PutMode::Overwrite,
             )
             .await?;
-        state.begin_copy(Some(polled.version.clone()));
+        state.begin_copy(polled.at);
         let token = match self.catalog.commit(&state, token.as_ref()).await {
             Ok(token) => token,
             Err(CatalogError::Conflict(_)) => return Ok(()),
@@ -686,14 +777,39 @@ where
                         s.revision += 1;
                         true
                     };
-                    self.store_attempt(table, attempt, state, withdraw, |_| false)
-                        .await?;
+                    self.store_attempt(
+                        table,
+                        attempt,
+                        state,
+                        attempt.token.clone(),
+                        withdraw,
+                        |_| false,
+                    )
+                    .await?;
                 }
                 return self
                     .record_verdict(table, &version, attempt.polled.at, &reasons)
                     .await;
             }
             Ok(CopyOutcome::Staged(staged)) => staged,
+        };
+        let opened = Sighting {
+            at: staged.before_at,
+            version: Some(staged.before.clone()),
+            confirms: false,
+        };
+        let open = |s: &mut TableState| s.open_copy(opened.clone()).is_ok();
+        let recorded = |s: &TableState| {
+            s.copying
+                .as_ref()
+                .is_some_and(|c| c.opened.as_ref() == Some(&opened))
+        };
+        let Stored::Yes(state, token) = self
+            .store_attempt(table, attempt, state, attempt.token.clone(), open, recorded)
+            .await?
+        else {
+            record.result = CopyResult::Refused;
+            return Ok(());
         };
         record.read_at = Some(staged.read_at.0);
         record.staged_rows = Some(staged.rows);
@@ -753,10 +869,10 @@ where
                 .is_some_and(|copy| copy.mirror.snapshot == snapshot)
         };
         record.result = match self
-            .store_attempt(table, attempt, state, commit, landed)
+            .store_attempt(table, attempt, *state, token, commit, landed)
             .await?
         {
-            Stored::Yes => {
+            Stored::Yes(..) => {
                 self.record_verdict(table, &staged.before, attempt.polled.at, &[])
                     .await?;
                 CopyResult::Committed
@@ -775,10 +891,10 @@ where
         table: &TableRef,
         attempt: &Attempt,
         mut state: TableState,
+        mut token: CommitToken,
         change: impl Fn(&mut TableState) -> bool,
         landed: impl Fn(&TableState) -> bool,
     ) -> Result<Stored, ControllerError> {
-        let mut token = attempt.token.clone();
         loop {
             if !change(&mut state) {
                 return Ok(Stored::Refused);
@@ -787,7 +903,7 @@ where
                 return Ok(Stored::Replaced);
             }
             match self.catalog.commit(&state, Some(&token)).await {
-                Ok(_) => return Ok(Stored::Yes),
+                Ok(token) => return Ok(Stored::Yes(Box::new(state), token)),
                 Err(CatalogError::Conflict(_)) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -795,7 +911,7 @@ where
                 return Ok(Stored::Replaced);
             };
             if landed(&reloaded.0) {
-                return Ok(Stored::Yes);
+                return Ok(Stored::Yes(Box::new(reloaded.0), reloaded.1));
             }
             if self.store.get(&attempt_path(table)).await?.bytes != attempt.id.as_bytes() {
                 return Ok(Stored::Replaced);
@@ -924,6 +1040,15 @@ where
                     Ineligible::UnsupportedObject { kind } => {
                         ("unsupported_object", None, kind.clone())
                     }
+                    Ineligible::CaseCollision { columns } => (
+                        "case_collision",
+                        None,
+                        columns
+                            .iter()
+                            .map(|c| c.0.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
                 };
                 IneligibleReason {
                     kind: kind.into(),

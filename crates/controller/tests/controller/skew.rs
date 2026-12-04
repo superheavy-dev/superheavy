@@ -57,6 +57,8 @@ impl SourceAdapter for SkewedSource {
             .map(|t| Poll {
                 table: t.clone(),
                 requested_at: SourceInstant(at),
+                observed_at: SourceInstant(at),
+                confirms: true,
                 observed: match self.sim.log.at(name_of(t), at) {
                     Some(snap) => Observed::Present {
                         version: version(snap),
@@ -109,8 +111,9 @@ impl SourceAdapter for SkewedSource {
         Ok(CopyOutcome::Staged(StagedCopy {
             read_at: SourceInstant(read_at),
             before: version(&before),
+            before_at: SourceInstant(read_at),
             after: version(after),
-            after_requested_at: SourceInstant(after_requested_at),
+            after_at: SourceInstant(after_requested_at),
             columns: Vec::new(),
             rows: before.rows.len() as u64,
             bytes: 8 * before.rows.len() as u64,
@@ -185,10 +188,7 @@ async fn run_with_host_skew(host_ahead_by: i64) {
         for _ in 0..RUN / 20 {
             tokio::time::sleep(INTERVAL).await;
             env.assert_claims_hold().await;
-            let latest = env.latest().await;
-            if let Some(Watermark::Copied { equal_at, .. }) =
-                env.state("A").await.map(|s| s.watermark(latest.as_ref()))
-            {
+            if let Some(Watermark::Copied { equal_at, .. }) = env.watermark("A").await {
                 for at in equal_at {
                     assert!(source_range(at.0), "claimed {} off the source clock", at.0);
                 }

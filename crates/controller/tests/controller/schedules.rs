@@ -141,10 +141,15 @@ async fn the_guard_fires_when_a_copy_reads_another_instant_than_its_version() {
     while ctl.guard_events() == 0 && env.sim.now() < 400 {
         ctl.cycle().await.unwrap();
     }
-    assert_eq!(ctl.guard_events(), 1);
     let events = guard_events(&env, "A").await;
-    assert_eq!(events[0].check, GuardCheck::Staged);
-    assert_eq!((events[0].expected_rows, events[0].actual_rows), (3, 2));
+    assert_eq!(ctl.guard_events(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.check, e.expected_rows, e.actual_rows))
+            .collect::<Vec<_>>(),
+        vec![(GuardCheck::Poll, 2, 3), (GuardCheck::Staged, 3, 2)]
+    );
 
     env.sim.set_faults(Faults::default());
     for _ in 0..2 {

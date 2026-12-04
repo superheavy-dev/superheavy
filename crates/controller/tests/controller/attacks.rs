@@ -99,6 +99,8 @@ impl SourceAdapter for Scripted {
             .map(|t| Poll {
                 table: t.clone(),
                 requested_at: SourceInstant(at),
+                observed_at: SourceInstant(at),
+                confirms: true,
                 observed: match self.log().at(name_of(t), at) {
                     Some(snap) => Observed::Present {
                         version: version(snap),
@@ -160,8 +162,9 @@ impl SourceAdapter for Scripted {
         Ok(CopyOutcome::Staged(StagedCopy {
             read_at: SourceInstant(read),
             before: version(&b),
+            before_at: SourceInstant(before),
             after: version(&a),
-            after_requested_at: SourceInstant(after),
+            after_at: SourceInstant(after),
             columns: Vec::new(),
             rows: r.rows.len() as u64,
             bytes: 8 * r.rows.len() as u64,

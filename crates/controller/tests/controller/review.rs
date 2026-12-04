@@ -4,7 +4,9 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use superheavy_controller::{Config, Controller, ControllerError, Layout, SnapshotWriter, Written};
+use superheavy_controller::{
+    Config, Controller, ControllerError, CopyRecord, CopyResult, Layout, SnapshotWriter, Written,
+};
 use superheavy_core::{
     Catalog, CopyOutcome, ETag, FileCatalog, Object, ObjectPath, ObjectStore, Observed, Poll,
     PutMode, SourceAdapter, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef,
@@ -41,6 +43,8 @@ impl SourceAdapter for Script {
                 Poll {
                     table: table.clone(),
                     requested_at: SourceInstant(at),
+                    observed_at: SourceInstant(at),
+                    confirms: true,
                     observed: Observed::Present {
                         version: SourceVersion::new(vec![ver]),
                         rows,
@@ -69,8 +73,9 @@ impl SourceAdapter for Script {
         Ok(CopyOutcome::Staged(StagedCopy {
             read_at: SourceInstant(if self.stagger { 2 } else { 11 }),
             before: SourceVersion::new(vec![1]),
+            before_at: SourceInstant(if self.stagger { 2 } else { 11 }),
             after: SourceVersion::new(vec![1]),
-            after_requested_at: SourceInstant(if self.stagger { 3 } else { 12 }),
+            after_at: SourceInstant(if self.stagger { 3 } else { 12 }),
             columns: Vec::new(),
             rows: data.len() as u64,
             bytes: 8 * data.len() as u64,
@@ -112,8 +117,8 @@ async fn a_poll_without_one_send_time_publishes_nothing() {
         .await
         .unwrap()
         .unwrap();
-    let (state, _) = catalog.load(&table("B")).await.unwrap().unwrap();
-    let Watermark::Copied { equal_at, .. } = state.watermark(Some(&poll)) else {
+    let reading = catalog.reading(&table("B")).await.unwrap().unwrap();
+    let Watermark::Copied { equal_at, .. } = reading.watermark() else {
         panic!("healthy copy vanished")
     };
     assert!(
@@ -190,13 +195,17 @@ async fn a_committed_copy_keeps_its_cost_record_across_a_crash() {
     for _ in 0..3 {
         restarted.cycle().await.unwrap();
     }
+    let mut committed = Vec::new();
+    for path in env.objects("_superheavy/copies/").await {
+        let record: CopyRecord =
+            serde_json::from_slice(&env.store.healthy().get(&path).await.unwrap().bytes).unwrap();
+        if record.snapshot == Some(before.mirror.snapshot.0) {
+            committed.push(record.result);
+        }
+    }
     assert_eq!(
-        env.state("A").await.unwrap().copy.unwrap().mirror,
-        before.mirror
-    );
-    assert_eq!(
-        env.objects("_superheavy/copies/").await.len(),
-        1,
+        committed,
+        vec![CopyResult::Committed],
         "the durably published copy has no cost record after restart"
     );
 }
@@ -360,6 +369,8 @@ impl SourceAdapter for TimedScript {
             .map(|table| Poll {
                 table: table.clone(),
                 requested_at: SourceInstant(self.tick),
+                observed_at: SourceInstant(self.tick),
+                confirms: true,
                 observed: Observed::Present {
                     version: SourceVersion::new(vec![self.tick as u8]),
                     rows: 1,
@@ -383,8 +394,9 @@ impl SourceAdapter for TimedScript {
         Ok(CopyOutcome::Staged(StagedCopy {
             read_at: SourceInstant(self.tick + 1),
             before: SourceVersion::new(vec![self.tick as u8]),
+            before_at: SourceInstant(self.tick + 1),
             after: SourceVersion::new(vec![self.tick as u8]),
-            after_requested_at: SourceInstant(self.tick + 2),
+            after_at: SourceInstant(self.tick + 2),
             columns: Vec::new(),
             rows: 1,
             bytes: 8,

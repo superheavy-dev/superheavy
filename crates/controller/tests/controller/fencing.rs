@@ -68,8 +68,7 @@ async fn a_durable_refusal_has_no_new_coverage_even_while_awaiting_copy_recovery
     let restarted = env.controller_with(&env.store.healthy(), rules).await;
     restarted.poll().await.unwrap();
     let latest = env.latest().await.unwrap();
-    let state = env.state("A").await.unwrap();
-    if let Watermark::Copied { equal_at, .. } = state.watermark(Some(&latest)) {
+    if let Some(Watermark::Copied { equal_at, .. }) = env.watermark("A").await {
         assert!(
             !equal_at.contains(&latest.requested_at),
             "publish after restart reconfirmed a snapshot whose refusal was already durable: {:?}",
