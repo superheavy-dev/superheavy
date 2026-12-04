@@ -59,7 +59,12 @@ pub enum Ineligible {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CopyOutcome {
     Staged(StagedCopy),
-    Ineligible(Vec<Ineligible>),
+    /// The table cannot be mirrored while it is at `version`, the version the source reported
+    /// for the table it judged.
+    Ineligible {
+        version: SourceVersion,
+        reasons: Vec<Ineligible>,
+    },
 }
 
 /// The interface between the core and one kind of source.
