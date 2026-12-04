@@ -849,6 +849,9 @@ where
         if !unwithdrawn && (refused_now || (!state.needs_copy() && judged_now)) {
             return Ok(());
         }
+        if !self.holds_epoch().await? {
+            return Ok(());
+        }
         let id = uuid::Uuid::new_v4().to_string();
         state.begin_copy(polled.at);
         if let Some(copying) = &mut state.copying {
@@ -1181,6 +1184,9 @@ where
             return Ok(());
         }
         let holder = self.epoch_holder().await?;
+        if holder.as_deref() != Some(self.publisher.as_bytes()) {
+            return Ok(());
+        }
         let mut kept = BTreeMap::new();
         for table in self.catalog.tables().await? {
             let owner = self

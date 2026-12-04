@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use superheavy_controller::{Config, Controller, Layout, SnapshotWriter};
+use superheavy_controller::{Config, Controller, Layout, SnapshotWriter, Written};
 use superheavy_core::{
-    Catalog, ETag, FileCatalog, Object, ObjectPath, ObjectStore, PutMode, SourceInstant, StoreError,
+    Catalog, ETag, FileCatalog, Object, ObjectPath, ObjectStore, PutMode, SourceInstant,
+    StagedCopy, StoreError, TableRef,
 };
 use tokio::sync::Notify;
 
@@ -402,4 +403,91 @@ async fn a_crash_mid_copy_of_a_table_later_dropped_from_the_plan_leaves_nothing_
         restarted.cycle().await.unwrap();
     }
     assert_eq!(env.objects(&staging).await, Vec::new());
+}
+
+struct HeldOnTable {
+    inner: FakeWriter,
+    table: TableRef,
+    gate: Gate,
+}
+
+impl SnapshotWriter for HeldOnTable {
+    type Error = StoreError;
+
+    async fn write(
+        &self,
+        staged: &StagedCopy,
+        layout: &Layout,
+        table: &TableRef,
+    ) -> Result<Written, StoreError> {
+        if *table == self.table {
+            self.gate.pause().await;
+        }
+        self.inner.write(staged, layout, table).await
+    }
+}
+
+#[tokio::test]
+async fn a_copier_deposed_mid_round_leaves_the_next_table_to_the_new_holder() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let store = TestStore::new();
+        let approved = || {
+            BTreeMap::from([
+                (table("A"), Layout::default()),
+                (table("B"), Layout::default()),
+            ])
+        };
+        let start = |tick, held: &str, gate: &Gate| {
+            Controller::start(
+                table("A").source,
+                Config::new("1".into()),
+                approved(),
+                TimedScript {
+                    store: store.clone(),
+                    tick,
+                },
+                FileCatalog::new(store.clone()),
+                store.clone(),
+                HeldOnTable {
+                    inner: FakeWriter {
+                        store: store.clone(),
+                        drop_row: Arc::default(),
+                    },
+                    table: table(held),
+                    gate: gate.clone(),
+                },
+            )
+        };
+
+        let first_gate = Gate::default();
+        let first = start(10, "A", &first_gate).await.unwrap();
+        let first_task = tokio::spawn(async move { first.cycle().await });
+        first_gate.entered.notified().await;
+
+        let second_gate = Gate::default();
+        let second = start(20, "B", &second_gate).await.unwrap();
+        let second_task = tokio::spawn(async move { second.cycle().await });
+        second_gate.entered.notified().await;
+
+        let b_staging = ObjectPath(staging_of("B"));
+        let staged = store.list(&b_staging).await.unwrap();
+        assert_eq!(staged.len(), 1);
+
+        first_gate.resume.notify_one();
+        first_task.await.unwrap().unwrap();
+        assert_eq!(store.list(&b_staging).await.unwrap(), staged);
+
+        second_gate.resume.notify_one();
+        second_task.await.unwrap().unwrap();
+        let b = FileCatalog::new(store.clone())
+            .load(&table("B"))
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(b.copy.map(|c| c.read_at), Some(SourceInstant(21)));
+        assert!(b.copying.is_none());
+    })
+    .await
+    .unwrap();
 }
