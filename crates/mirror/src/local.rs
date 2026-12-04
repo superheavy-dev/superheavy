@@ -30,6 +30,10 @@ pub struct LocalCopy {
 /// back; it fails with [`Error::Superseded`] instead. Copies older than the one this call
 /// replaces are removed. Data files are downloaded into a fresh directory below `work_dir`,
 /// which is removed afterwards.
+///
+/// The copy is installed only if `still_committed`, called while the table's copies are
+/// locked as by [`lock_local_copies`], returns true; otherwise the build is discarded and the
+/// call fails with [`Error::Withdrawn`].
 pub async fn build_local_copy<S: ObjectStore + Sync>(
     store: &S,
     snapshot: &Snapshot,
@@ -37,6 +41,7 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
     root: &Path,
     work_dir: &Path,
     resources: Resources,
+    still_committed: impl FnOnce() -> bool + Send + 'static,
 ) -> Result<LocalCopy, Error> {
     for column in &layout.index_on {
         if !snapshot.columns.iter().any(|c| c.name == *column) {
@@ -52,6 +57,7 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
         tokio::fs::write(&local, store.get(&file.path).await?.bytes).await?;
         files.push(local);
     }
+    let root = root.to_path_buf();
     let dir = root.join(snapshot.table_uuid.to_string());
     tokio::fs::create_dir_all(&dir).await?;
     let copy = LocalCopy {
@@ -113,7 +119,7 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
                 copy.sequence_number,
             ))?;
             drop(conn);
-            publish(&dir, &building, &copy)
+            publish(&root, &dir, &building, &copy, still_committed)
         })();
         if built.is_err() {
             for path in [&building, &wal] {
@@ -154,9 +160,26 @@ fn current(dir: &Path) -> Result<Option<(i64, SnapshotId)>, Error> {
         })
 }
 
-fn publish(dir: &Path, building: &Path, copy: &LocalCopy) -> Result<(), Error> {
-    let lock = std::fs::File::create(dir.join(LOCK))?;
+/// Locks every local copy of the table whose copies live below `root`: until the returned file
+/// is dropped, no copy is installed there.
+pub fn lock_local_copies(root: &Path) -> Result<std::fs::File, Error> {
+    std::fs::create_dir_all(root)?;
+    let lock = std::fs::File::create(root.join(LOCK))?;
     lock.lock()?;
+    Ok(lock)
+}
+
+fn publish(
+    root: &Path,
+    dir: &Path,
+    building: &Path,
+    copy: &LocalCopy,
+    still_committed: impl FnOnce() -> bool,
+) -> Result<(), Error> {
+    let _lock = lock_local_copies(root)?;
+    if !still_committed() {
+        return Err(Error::Withdrawn(copy.snapshot));
+    }
     let previous = current(dir)?;
     if let Some((sequence, snapshot)) = previous
         && copy.sequence_number <= sequence

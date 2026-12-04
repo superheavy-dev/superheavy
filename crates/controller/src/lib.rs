@@ -50,9 +50,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use superheavy_core::{
     Catalog, CatalogError, CommitToken, CopyOutcome, Ident, Ineligible, MirrorTable, ObjectPath,
-    ObjectStore, Observation, Observed, Poll, PollRecord, PutMode, Sighting, SourceAdapter,
-    SourceId, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef, TableState,
-    Watermark,
+    ObjectStore, Observation, Observed, Poll, PollRecord, PutMode, Sighting, SnapshotId,
+    SourceAdapter, SourceId, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef,
+    TableState, Watermark,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -298,7 +298,10 @@ pub struct Controller<A, C, S, W> {
     published: Mutex<BTreeMap<TableRef, Polled>>,
     guard_events: AtomicU64,
     events: Box<dyn Fn(&Event) + Send + Sync>,
+    withdrawing: Box<WithdrawalHook>,
 }
+
+type WithdrawalHook = dyn Fn(&TableRef, SnapshotId) + Send + Sync;
 
 struct Poller {
     record_token: Option<CommitToken>,
@@ -376,12 +379,25 @@ where
             published: Mutex::default(),
             guard_events: AtomicU64::new(0),
             events: Box::new(|_| {}),
+            withdrawing: Box::new(|_, _| {}),
         })
     }
 
     /// Reports every [`Event`] to `sink`, on the task that caused it.
     pub fn with_events(mut self, sink: impl Fn(&Event) + Send + Sync + 'static) -> Self {
         self.events = Box::new(sink);
+        self
+    }
+
+    /// Calls `hook` with a table and its committed snapshot before every write that withdraws
+    /// that snapshot, on the task that withdraws it. The snapshot stays committed until the hook
+    /// returns, so a hook that takes the snapshot out of service is done before any reader of
+    /// the catalog can see it withdrawn. A write retried after a conflict calls it again.
+    pub fn with_withdrawals(
+        mut self,
+        hook: impl Fn(&TableRef, SnapshotId) + Send + Sync + 'static,
+    ) -> Self {
+        self.withdrawing = Box::new(hook);
         self
     }
 
@@ -701,6 +717,7 @@ where
             let Some((mut state, token)) = self.catalog.load(&poll.table).await? else {
                 return Ok(());
             };
+            let committed = state.copy.as_ref().map(|copy| copy.mirror.snapshot);
             let checked = self.poll_guard(&mut state, poll);
             let fired = checked.as_ref().filter(|(_, fired)| *fired);
             if state.observe(poll, latest) == Observation::Unchanged && fired.is_none() {
@@ -708,6 +725,9 @@ where
                 return Ok(());
             }
             if let Some((event, _)) = fired {
+                if let Some(snapshot) = committed {
+                    (self.withdrawing)(&poll.table, snapshot);
+                }
                 self.record_guard(&poll.table, event).await?;
             }
             match self.catalog.commit(&state, Some(&token)).await {
@@ -907,6 +927,9 @@ where
                 record.result = CopyResult::Ineligible;
                 if state.copy.is_some() {
                     let withdraw = |s: &mut TableState| {
+                        if let Some(copy) = &s.copy {
+                            (self.withdrawing)(table, copy.mirror.snapshot);
+                        }
                         s.copy = None;
                         s.copying = None;
                         s.revision += 1;

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
@@ -9,14 +9,15 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value as Json, json};
 use superheavy_controller::{
-    Config, Controller, ControllerError, Event, GuardCheck, Layout, SnapshotWriter, Written,
+    Config, Controller, ControllerError, Event, Layout, SnapshotWriter, Written,
 };
 use superheavy_core::{
-    Catalog, CatalogError, FileCatalog, IcebergLocation, Ident, ObjectPath, SnapshotId, SourceId,
-    StagedCopy, TableRef,
+    Catalog, CatalogError, FileCatalog, IcebergLocation, ObjectPath, SnapshotId, StagedCopy,
+    TableRef,
 };
 use superheavy_mirror::{
-    Destination, Resources, Snapshot, build_local_copy, local_copy, write_snapshot,
+    Destination, Resources, Snapshot, build_local_copy, local_copy, lock_local_copies,
+    write_snapshot,
 };
 use superheavy_snowflake::SnowflakeSource;
 use superheavy_store::DirectoryStore;
@@ -79,9 +80,9 @@ pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
 /// resumes from its state, however the root is spelled. On STOP the poll and the copy round in
 /// flight finish and nothing new starts.
 ///
-/// A table's local copies hold only its committed snapshot: a copy withdrawn by the row-count
-/// guard is removed from local disk as soon as the withdrawal is stored, and every other one by
-/// the end of the copy round that follows the change.
+/// A table's local copies hold only its committed snapshot: a withdrawn snapshot is removed from
+/// local disk, and never installed again, before its withdrawal is stored, and a copy replaced
+/// by a newer snapshot is removed by the end of the copy round that follows the change.
 pub(crate) async fn run(
     root: &Path,
     approved: BTreeMap<TableRef, Layout>,
@@ -135,6 +136,7 @@ pub(crate) async fn run(
     }));
 
     let written: Arc<Mutex<BTreeMap<i64, (Snapshot, superheavy_mirror::Layout)>>> = Arc::default();
+    let withdrawn: Arc<Mutex<BTreeSet<i64>>> = Arc::default();
     let committed: Arc<Mutex<Vec<i64>>> = Arc::default();
     let writer = MirrorWriter {
         store: open()?,
@@ -157,7 +159,6 @@ pub(crate) async fn run(
     .await?
     .with_events({
         let (log, written, committed) = (log.clone(), written.clone(), committed.clone());
-        let local = dirs.local.clone();
         move |event| {
             let mut line = serde_json::to_value(event).expect("events always serialize");
             if let Event::Commit { snapshot, .. } = event {
@@ -171,20 +172,19 @@ pub(crate) async fn run(
                 committed.lock().expect("lock poisoned").push(*snapshot);
             }
             log.write(line);
-            if let Event::Guard { check, fired: true } = event
-                && check.check == GuardCheck::Poll
-            {
-                let table = TableRef {
-                    source: SourceId(check.source.clone()),
-                    path: check.table.iter().cloned().map(Ident).collect(),
-                };
-                log.write_some(remove_local_copies(&local, &table, None));
-            }
+        }
+    })
+    .with_withdrawals({
+        let (log, withdrawn) = (log.clone(), withdrawn.clone());
+        let local = dirs.local.clone();
+        move |table, snapshot| {
+            withdrawn.lock().expect("lock poisoned").insert(snapshot.0);
+            log.write_some(remove_local_copies(&local, table, None));
         }
     });
 
     let local_store = open()?;
-    let local_catalog = FileCatalog::new(open()?);
+    let local_catalog = Arc::new(FileCatalog::new(open()?));
     let (stopping, stopped) = watch::channel(false);
     let polling = async {
         let mut stopped = stopped.clone();
@@ -219,6 +219,20 @@ pub(crate) async fn run(
                 built
             };
             for (snapshot, layout) in built {
+                let still_committed = {
+                    let (catalog, withdrawn) = (local_catalog.clone(), withdrawn.clone());
+                    let (table, id) = (snapshot.mirror.table.clone(), snapshot.mirror.snapshot);
+                    let runtime = tokio::runtime::Handle::current();
+                    move || {
+                        !withdrawn.lock().expect("lock poisoned").contains(&id.0)
+                            && runtime
+                                .block_on(catalog.load(&table))
+                                .ok()
+                                .flatten()
+                                .and_then(|(state, _)| state.copy)
+                                .is_some_and(|copy| copy.mirror.snapshot == id)
+                    }
+                };
                 let built = build_local_copy(
                     &local_store,
                     &snapshot,
@@ -226,6 +240,7 @@ pub(crate) async fn run(
                     &dirs.local.join(snapshot.mirror.table.key()),
                     &dirs.work,
                     Resources::default(),
+                    still_committed,
                 )
                 .await;
                 log.write(match built {
@@ -308,24 +323,30 @@ pub(crate) async fn run(
     Ok(outcome?)
 }
 
-/// Removes every local copy of TABLE that does not hold KEEP, and returns the event that
-/// reports it, if any was removed.
+/// Removes, while no copy can be installed, every local copy of TABLE that does not hold KEEP,
+/// and returns the event that reports it, if any was removed.
 fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>) -> Option<Json> {
     let dir = local.join(table.key());
-    let removed = (|| -> std::io::Result<Vec<PathBuf>> {
+    let removed = (|| -> Result<Vec<PathBuf>, superheavy_mirror::Error> {
+        let _lock = lock_local_copies(&dir)?;
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         let mut removed = Vec::new();
         for entry in entries {
             let path = entry?.path();
-            let holds = path
+            let Some(uuid) = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(|name| uuid::Uuid::parse_str(name).ok())
-                .and_then(|uuid| local_copy(&dir, uuid).ok().flatten())
+            else {
+                continue;
+            };
+            let holds = local_copy(&dir, uuid)
+                .ok()
+                .flatten()
                 .map(|copy| copy.snapshot);
             if keep.is_none() || holds != keep {
                 std::fs::remove_dir_all(&path)?;
@@ -529,7 +550,7 @@ mod tests {
 
     use arrow_array::{ArrayRef, Decimal128Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
-    use superheavy_core::{ObjectStore, PutMode};
+    use superheavy_core::{Ident, ObjectStore, PutMode, SourceId};
     use superheavy_snowflake::{Rows, Stage, StageKind};
 
     use super::*;
@@ -614,6 +635,18 @@ mod tests {
             row.push(None);
         }
         rows(&columns, &[&row])
+    }
+
+    /// LISTED, a SHOW TABLES answer holding T, with a table like T for each of OTHERS.
+    fn with_others(mut listed: Rows, others: &[&str]) -> Rows {
+        for (n, name) in others.iter().enumerate() {
+            let mut row = listed.rows[0].clone();
+            row[0] = Some(format!("17963450{:02}.933", n + 10));
+            row[1] = Some(name.to_string());
+            row[7] = Some("3".into());
+            listed.rows.push(row);
+        }
+        listed
     }
 
     fn show_columns() -> Rows {
@@ -716,6 +749,8 @@ mod tests {
         renamed: Arc<AtomicBool>,
         /// Whether an unload fails.
         fail_copy: Arc<AtomicBool>,
+        /// Tables in D.S besides T, each like T.
+        others: &'static [&'static str],
     }
 
     impl Knobs {
@@ -725,6 +760,7 @@ mod tests {
                 rows: Arc::new(AtomicU64::new(3)),
                 renamed: Arc::default(),
                 fail_copy: Arc::default(),
+                others: &[],
             }
         }
     }
@@ -752,13 +788,13 @@ mod tests {
                     &[&[Some("QUOTED_IDENTIFIERS_IGNORE_CASE"), Some("false")]],
                 )
             } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
-                let mut listed = show_tables(false);
+                let mut listed = with_others(show_tables(false), knobs.others);
                 listed.rows[0][7] = Some(knobs.rows.load(Ordering::SeqCst).to_string());
                 listed
             } else if sql.starts_with("SHOW TABLES HISTORY IN SCHEMA")
                 || sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000"
             {
-                show_tables(true)
+                with_others(show_tables(true), knobs.others)
             } else if sql == "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" {
                 rows(&["database_name", "name"], &[&[Some("D"), Some("S")]])
             } else if sql.starts_with("SHOW DATABASES HISTORY") {
@@ -784,7 +820,23 @@ mod tests {
                     ]],
                 )
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
-                show_columns()
+                let mut listed = show_columns();
+                if let Some(name) = sql.split('"').rev().nth(1) {
+                    for row in &mut listed.rows {
+                        row[0] = Some(name.into());
+                    }
+                }
+                listed
+            } else if sql.starts_with("SHOW COLUMNS IN SCHEMA") {
+                let mut listed = show_columns();
+                let sample = listed.rows.clone();
+                for name in knobs.others {
+                    listed.rows.extend(sample.iter().cloned().map(|mut row| {
+                        row[0] = Some(name.to_string());
+                        row
+                    }));
+                }
+                listed
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
                 let mut row = vec![now().to_string()];
                 row.extend(calls.split(", ").map(|_| token.to_string()));
@@ -1127,8 +1179,8 @@ mod tests {
             return Vec::new();
         };
         entries
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter_map(|name| local_copy(dir, uuid::Uuid::parse_str(&name).unwrap()).unwrap())
+            .filter_map(|entry| uuid::Uuid::parse_str(entry.unwrap().file_name().to_str()?).ok())
+            .filter_map(|uuid| local_copy(dir, uuid).unwrap())
             .collect()
     }
 
@@ -1216,6 +1268,128 @@ mod tests {
             .query_row("SELECT NAME FROM T WHERE ID = 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(name, "Denver");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_withdrawn_while_its_local_copy_waits_to_be_built_is_never_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            others: &["U", "V", "W", "X", "Y", "Z"],
+            ..Knobs::new()
+        };
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs.clone()).await;
+        let mut approved = approved_table();
+        for name in knobs.others {
+            let mut other = table();
+            other.path[2] = Ident(name.to_string());
+            approved.insert(other, approved[&table()].clone());
+        }
+        let target = json!(["D", "S", "T"]);
+        let committed = |log: &[Json]| {
+            kind(log, "commit")
+                .iter()
+                .find(|line| line["table"] == target)
+                .map(|line| line["snapshot"].as_i64().unwrap())
+        };
+        let fired = |log: &[Json]| {
+            kind(log, "guard").iter().any(|line| {
+                line["table"] == target && line["check"] == "poll" && line["fired"] == true
+            })
+        };
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let copies = root.join("local").join(table().key());
+        let stop = async {
+            wait_for(root, |log| committed(log).is_some()).await;
+            assert!(local_copies(&copies).is_empty());
+            knobs.rows.store(4, Ordering::SeqCst);
+            wait_for(root, |log| {
+                fired(log) && kind(log, "local_copy").len() > knobs.others.len()
+            })
+            .await;
+        };
+        let daemon = run(
+            root,
+            approved,
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Timing {
+                poll_every: Duration::from_millis(40),
+                poll_timeout: Duration::from_secs(2),
+            },
+            stop,
+        );
+        let reader = async {
+            let mut checked = 0;
+            loop {
+                let log = events(root);
+                if let Some(withdrawn) = committed(&log)
+                    && fired(&log)
+                    && catalog
+                        .load(&table())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .copy
+                        .is_none()
+                {
+                    checked += 1;
+                    let visible: Vec<_> = local_copies(&copies)
+                        .into_iter()
+                        .filter(|copy| copy.snapshot.0 == withdrawn)
+                        .collect();
+                    assert!(
+                        visible.is_empty(),
+                        "the catalog withdrew {withdrawn}, but a reader can open {visible:?}"
+                    );
+                }
+                if !kind(&log, "stopped").is_empty() {
+                    return checked;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (result, checked) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(daemon, reader)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        assert!(checked > 0);
+        let log = events(root);
+        let withdrew = log
+            .iter()
+            .position(|line| {
+                line["event"] == "guard"
+                    && line["table"] == target
+                    && line["check"] == "poll"
+                    && line["fired"] == true
+            })
+            .unwrap();
+        let installed: Vec<_> = log[withdrew..]
+            .iter()
+            .filter(|line| {
+                line["event"] == "local_copy" && line["table"] == target && line["error"].is_null()
+            })
+            .collect();
+        assert!(installed.is_empty(), "{installed:?}");
+        assert!(local_copies(&copies).is_empty());
+        assert!(
+            catalog
+                .load(&table())
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .copy
+                .is_none()
+        );
     }
 
     #[tokio::test]
