@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use superheavy_controller::{Config, Controller, Layout};
+use superheavy_controller::{Config, Controller, Layout, SnapshotWriter, Written};
 use superheavy_core::{
     Catalog, CopyOutcome, FileCatalog, ObjectPath, ObjectStore, Observed, Poll, PutMode,
     SourceAdapter, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef, Watermark,
@@ -141,7 +141,8 @@ enum Ending {
 }
 
 /// Copies A at 11 and confirms it at 20. A poll at 30 sees another version, and the copy after
-/// it stages with a loss since 15 that no poll carried, then ends as `ending` says.
+/// it stages with a loss since 15 that no poll carried, then ends as `ending` says. As
+/// [`SourceAdapter::copy_ended`] requires, polls carry the loss once that copy ends uncommitted.
 struct LossInCopy {
     store: TestStore,
     ending: Ending,
@@ -159,7 +160,12 @@ impl SourceAdapter for LossInCopy {
         Ok(tables
             .iter()
             .map(|t| Poll {
-                lost_since: None,
+                lost_since: self
+                    .ended
+                    .lock()
+                    .unwrap()
+                    .contains(&false)
+                    .then_some(SourceInstant(15)),
                 table: t.clone(),
                 requested_at: at,
                 observed_at: at,
@@ -266,5 +272,74 @@ async fn a_loss_a_staged_copy_carries_withdraws_confirmations_however_the_copy_e
             ),
             other => panic!("{ending:?}: {other:?}"),
         }
+    }
+}
+
+/// A writer that never returns once `stuck` is set.
+struct Sticks {
+    inner: FakeWriter,
+    stuck: Arc<AtomicBool>,
+}
+
+impl SnapshotWriter for Sticks {
+    type Error = StoreError;
+
+    async fn write(
+        &self,
+        staged: &StagedCopy,
+        layout: &Layout,
+        table: &TableRef,
+    ) -> Result<Written, StoreError> {
+        if self.stuck.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.write(staged, layout, table).await
+    }
+}
+
+/// The second copy stages with the loss, and its attempt is abandoned while the writer runs.
+#[tokio::test]
+async fn an_abandoned_copy_attempt_returns_its_loss_to_the_polls() {
+    let store = TestStore::new();
+    let stuck = Arc::new(AtomicBool::new(false));
+    let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let controller = Controller::start(
+        table("A").source,
+        Config::new("1".into()),
+        BTreeMap::from([(table("A"), Layout::default())]),
+        LossInCopy {
+            store: store.clone(),
+            ending: Ending::Committed,
+            polls: AtomicUsize::new(0),
+            copies: AtomicUsize::new(0),
+            ended: ended.clone(),
+        },
+        FileCatalog::new(store.clone()),
+        store.clone(),
+        Sticks {
+            inner: FakeWriter {
+                store: store.clone(),
+                drop_row: Arc::new(AtomicBool::new(false)),
+            },
+            stuck: stuck.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    controller.cycle().await.unwrap();
+    controller.poll().await.unwrap();
+    stuck.store(true, Ordering::SeqCst);
+    let abandoned =
+        tokio::time::timeout(std::time::Duration::from_millis(200), controller.cycle()).await;
+    assert!(abandoned.is_err(), "the writer never returns");
+    assert_eq!(*ended.lock().unwrap(), [true, false]);
+    controller.poll().await.unwrap();
+    let catalog = FileCatalog::new(store.healthy());
+    let reading = catalog.reading(&table("A")).await.unwrap().unwrap();
+    match reading.watermark() {
+        Watermark::Copied { equal_at, .. } => {
+            assert!(!equal_at.contains(&SourceInstant(20)), "{equal_at:?}")
+        }
+        other => panic!("{other:?}"),
     }
 }

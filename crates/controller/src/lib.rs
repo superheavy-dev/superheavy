@@ -720,11 +720,16 @@ where
             result: CopyResult::SourceFailed,
             error: None,
         };
+        let mut ended = CopyEnded {
+            adapter: &self.adapter,
+            table,
+            committed: false,
+        };
         let finished = self
             .copy_staged(table, &attempt, &staging, state, &mut record)
             .await;
-        self.adapter
-            .copy_ended(table, record.result == CopyResult::Committed);
+        ended.committed = record.result == CopyResult::Committed;
+        drop(ended);
         let cleaned = self.delete_prefix(&staging).await;
         finished?;
         cleaned?;
@@ -1084,6 +1089,20 @@ where
             self.delete(&path).await?;
         }
         Ok(())
+    }
+}
+
+/// Reports the end of a copy attempt to the adapter when dropped, so an attempt abandoned
+/// midway reports itself uncommitted.
+struct CopyEnded<'a, A: SourceAdapter> {
+    adapter: &'a A,
+    table: &'a TableRef,
+    committed: bool,
+}
+
+impl<A: SourceAdapter> Drop for CopyEnded<'_, A> {
+    fn drop(&mut self) {
+        self.adapter.copy_ended(self.table, self.committed);
     }
 }
 
