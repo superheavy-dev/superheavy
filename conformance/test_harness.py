@@ -860,6 +860,51 @@ class NodejsRunTest(unittest.TestCase):
         self.assertFalse(alive)
 
 
+CONFORMANCE_MOCHA = pathlib.Path(__file__).resolve().parent / "mocha" / "node_modules"
+
+SETUP_ERROR_SUITE = """
+describe("S", () => {
+  beforeEach(() => { throw new Error("known setup error"); });
+  it("a", () => {});
+  it("b", () => {});
+});
+"""
+
+SETUP_AND_TEARDOWN_ERROR_SUITE = """
+describe("S", () => {
+  beforeEach(() => { throw new Error("known setup error"); });
+  it("a", () => {});
+  it("b", () => {});
+  after(() => { throw new Error("teardown failed"); });
+});
+"""
+
+
+@unittest.skipUnless(os.environ.get("CI") or (CONFORMANCE_MOCHA / "mocha").is_dir(), "needs Mocha: npm ci --prefix conformance/mocha")
+class NodejsReporterTest(unittest.TestCase):
+    def run_mocha(self, suite):
+        from harness.suites import nodejs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            source = tmp / "source"
+            (source / nodejs.TEST_DIR).mkdir(parents=True)
+            (source / "node_modules").symlink_to(CONFORMANCE_MOCHA)
+            (source / nodejs.TEST_DIR / "testX.js").write_text(suite)
+            out = tmp / "out"
+            out.mkdir()
+            tests = {"testX.js::S > a": ["S", "a"], "testX.js::S > b": ["S", "b"]}
+            env = dict(os.environ, PATH=NODE_PATH)
+            return nodejs.run_files(types.SimpleNamespace(out=out), source, env, {"testX.js": tests}, {"testX.js": "S"}, lambda text: text, 60, "tests")
+
+    def test_tests_cut_short_by_a_failed_setup_hook_are_errors(self):
+        self.assertEqual(self.run_mocha(SETUP_ERROR_SUITE), {"testX.js::S > a": "error", "testX.js::S > b": "error"})
+
+    def test_a_failed_teardown_hook_beside_a_setup_error_fails_the_run(self):
+        with self.assertRaisesRegex(RuntimeError, "teardown hook failed"):
+            self.run_mocha(SETUP_AND_TEARDOWN_ERROR_SUITE)
+
+
 class NodejsSelectionTest(unittest.TestCase):
     def test_two_tests_with_one_id_fail_the_run(self):
         from harness.suites import nodejs
