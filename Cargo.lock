@@ -2319,6 +2319,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "superheavy-sync"
+version = "0.0.0"
+dependencies = [
+ "humantime",
+ "serde",
+ "serde_json",
+ "superheavy-core",
+ "superheavy-snowflake",
+ "tokio",
+]
+
+[[package]]
 name = "superheavy-testdata"
 version = "0.0.0"
 dependencies = [
