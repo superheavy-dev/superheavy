@@ -1,8 +1,3 @@
-//! Live swaps and undrops between tables cloned together, which share created_on and change
-//! token, around a full copy.
-//!
-//! Runs with the same environment as live_copy. Each test clones its own scratch schema.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -48,7 +43,6 @@ struct Live {
     clones: String,
 }
 
-/// Clones a schema holding A and B, set up by `tables`, so A and B share created_on.
 async fn clones(suffix: &str, tables: &[&str]) -> Option<Live> {
     let client = connect()?;
     let database = std::env::var("SNOWFLAKE_DATABASE").unwrap();
@@ -158,7 +152,6 @@ fn sighting(poll: &Poll) -> Sighting {
     }
 }
 
-/// The record of a poll that read only `poll`'s table.
 fn record(poll: &Poll, previous: Option<&PollRecord>) -> PollRecord {
     PollRecord::new(
         poll.table.source.clone(),
@@ -169,7 +162,6 @@ fn record(poll: &Poll, previous: Option<&PollRecord>) -> PollRecord {
     )
 }
 
-/// The watermark a reader of the catalog sees for `state` under `latest`.
 async fn watermark(state: &TableState, latest: &PollRecord) -> Watermark {
     let catalog = FileCatalog::new(MemoryStore::default());
     catalog.publish_poll(latest, None).await.unwrap();
@@ -187,8 +179,6 @@ fn refused(error: &dyn std::error::Error) -> bool {
     text.contains("changed during the copy") || text.contains("shares its created_on")
 }
 
-/// A SWAP of A with its clone sibling B while A is copied makes `A AT(t0)` read B's past, and
-/// the two share created_on and token, so the reads around the copy cannot tell them apart.
 #[tokio::test]
 async fn a_swap_with_a_clone_sibling_during_a_copy_never_stages_or_judges_the_sibling() {
     let tables = [
@@ -230,9 +220,6 @@ async fn a_swap_with_a_clone_sibling_during_a_copy_never_stages_or_judges_the_si
     println!("{refusals} of 6 copies refused");
 }
 
-/// Clones whose data moved apart after the clone keep a shared created_on but not a shared
-/// token, so the checks around a copy find no collision, yet a SWAP after the copy's read still
-/// moves B's past under `A AT(read_at)`.
 #[tokio::test]
 async fn a_swap_with_a_written_clone_sibling_during_a_copy_never_stages_the_sibling() {
     let Some(live) = clones(
@@ -282,9 +269,6 @@ async fn a_swap_with_a_written_clone_sibling_during_a_copy_never_stages_the_sibl
     println!("{after_read} of 12 copies staged with the swap after their read");
 }
 
-/// The census the plan reads lists, for a table, the other tables with its created_on: its live
-/// clone sibling, and the sibling again once it is dropped, but not the table it was cloned from.
-/// Neither clone is written, so their change tokens match and the sibling stops every copy.
 #[tokio::test]
 async fn the_census_lists_a_clone_sibling_live_and_dropped() {
     let Some(live) = clones(
@@ -319,8 +303,6 @@ async fn the_census_lists_a_clone_sibling_live_and_dropped() {
     assert_eq!(census.get(&a), Some(&vec![sibling(true)]), "{census:?}");
 }
 
-/// A clone sibling dropped while A is copied, then undropped and renamed into A's place after A
-/// is dropped, carries A's created_on and token.
 #[tokio::test]
 async fn a_dropped_clone_sibling_restored_in_place_never_confirms_the_copy() {
     let Some(live) = clones(
@@ -394,10 +376,6 @@ async fn a_dropped_clone_sibling_restored_in_place_never_confirms_the_copy() {
     }
 }
 
-/// After a copy of A, A becomes another object with A's created_on: by a SWAP with its clone
-/// sibling B, or by dropping A and restoring a dropped B in its place. Polls in the cycle of a
-/// sibling check before and after that change either see different versions or confirm
-/// nothing, and the core claims exactly what the polls confirm.
 #[tokio::test]
 async fn clone_sibling_routes_after_the_census() {
     let tables = [

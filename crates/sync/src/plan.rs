@@ -17,8 +17,6 @@ pub struct Plan {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub not_priced: Vec<String>,
-    /// Why the source could not list every table, when it could not. The tables sharing each
-    /// selected table's created_on are then unknown, not absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_sibling_census: Option<String>,
     pub tables: Vec<PlanTable>,
@@ -67,10 +65,6 @@ pub struct PlanTable {
     pub bytes: Option<u64>,
     pub layout: PlanLayout,
     pub approved: Option<Approval>,
-    /// For a selected table, every other table the source lists with its created_on, a dropped
-    /// one marked "(dropped)", each with what it does to copies of the table: a dropped one, or a
-    /// live one whose change token equals the table's or could not be read, stops every copy;
-    /// any other live one gets a copy the table is written to during refused and retried.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares_created_on_with: Vec<String>,
 }
@@ -161,8 +155,6 @@ pub struct Inputs<'a> {
     pub sync_warehouse: &'a str,
     pub lists: &'a Lists,
     pub listed: &'a BTreeMap<TableRef, ListedTable>,
-    /// The tables sharing each selected table's created_on, or why the source could not list
-    /// them all.
     pub siblings: &'a Result<BTreeMap<TableRef, Vec<CreatedOnSibling>>, String>,
     pub unattributed_queries: u64,
 }
