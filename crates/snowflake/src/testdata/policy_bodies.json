@@ -1,0 +1,1083 @@
+{
+  "row_access": [
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-row-intro (rap_it)",
+      "policy": "HR.SECURITY.RAP_IT",
+      "describe": [
+        "RAP_IT",
+        "(EMPL_ID VARCHAR)",
+        "BOOLEAN",
+        "'it_admin' = current_role()"
+      ],
+      "expected": {
+        "roles": [
+          "it_admin"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true,
+        "tables": {},
+        "confirmed": true
+      }
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-row-using (sales_policy)",
+      "policy": "SALES.SECURITY.SALES_POLICY",
+      "describe": [
+        "SALES_POLICY",
+        "(SALES_REGION VARCHAR)",
+        "BOOLEAN",
+        "'sales_executive_role' = CURRENT_ROLE()\n OR EXISTS (\n   SELECT 1 FROM salesmanagerregions\n     WHERE sales_manager = CURRENT_ROLE()\n     AND region = sales_region\n )"
+      ],
+      "expected": {
+        "roles": [
+          "sales_executive_role"
+        ],
+        "role_columns": [
+          "SALES.SECURITY.SALESMANAGERREGIONS.SALES_MANAGER"
+        ],
+        "mapping_tables": [
+          "SALES.SECURITY.SALESMANAGERREGIONS"
+        ],
+        "current_role": true,
+        "tables": {
+          "SALES.SECURITY.SALESMANAGERREGIONS": {
+            "SALES_MANAGER": "VARCHAR(16777216)",
+            "REGION": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "https://docs.snowflake.com/en/sql-reference/functions/is_role_in_session (rap_authz_role)",
+      "policy": "APP.SECURITY.RAP_AUTHZ_ROLE",
+      "describe": [
+        "RAP_AUTHZ_ROLE",
+        "(AUTHZ_ROLE VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION(authz_role)"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://docs.snowflake.com/en/sql-reference/functions/is_role_in_session (rap_authz_role_map)",
+      "policy": "APP.SECURITY.RAP_AUTHZ_ROLE_MAP",
+      "describe": [
+        "RAP_AUTHZ_ROLE_MAP",
+        "(AUTHZ_ROLE VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (\n  SELECT 1 FROM mapping_table m\n  WHERE authz_role = m.key and IS_ROLE_IN_SESSION(m.role_name)\n)"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "APP.SECURITY.MAPPING_TABLE.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "APP.SECURITY.MAPPING_TABLE"
+        ],
+        "current_role": false,
+        "tables": {
+          "APP.SECURITY.MAPPING_TABLE": {
+            "KEY": "VARCHAR(16777216)",
+            "ROLE_NAME": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "https://registry.terraform.io/providers/Snowflake-Labs/snowflake/latest/docs/resources/row_access_policy",
+      "policy": "APP.SECURITY.ROW_ACCESS_POLICY",
+      "describe": [
+        "ROW_ACCESS_POLICY",
+        "(A VARCHAR, B VARCHAR)",
+        "BOOLEAN",
+        "case when current_role() in ('ANALYST') then true else false end"
+      ],
+      "expected": {
+        "roles": [
+          "ANALYST"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true,
+        "tables": {},
+        "confirmed": true
+      }
+    },
+    {
+      "source": "https://powderinsights.com/tutorials/snowflake-horizon-governance-tag-based-masking-row-access-policies (RAP_REGION, reconstructed from the published description)",
+      "policy": "GOVERNANCE.POLICIES.RAP_REGION",
+      "describe": [
+        "RAP_REGION",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('SALES_GLOBAL')\n  OR EXISTS (\n    SELECT 1 FROM GOVERNANCE.POLICIES.ROLE_REGION_MAP m\n    WHERE m.REGION = region\n      AND IS_ROLE_IN_SESSION(m.ROLE_NAME)\n  )"
+      ],
+      "expected": {
+        "roles": [
+          "SALES_GLOBAL"
+        ],
+        "role_columns": [
+          "GOVERNANCE.POLICIES.ROLE_REGION_MAP.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "GOVERNANCE.POLICIES.ROLE_REGION_MAP"
+        ],
+        "current_role": false,
+        "tables": {
+          "GOVERNANCE.POLICIES.ROLE_REGION_MAP": {
+            "REGION": "VARCHAR(16777216)",
+            "ROLE_NAME": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": false
+      },
+      "note": "Snowflake binds the unqualified region in the subquery to the mapping table's REGION column, not to the argument, so confirmation rejects the shadowed argument."
+    },
+    {
+      "source": "https://www.celestinfo.com/snowflake-data-governance-best-practices.html (department_filter, reconstructed from the published description)",
+      "policy": "ANALYTICS.POLICIES.DEPARTMENT_FILTER",
+      "describe": [
+        "DEPARTMENT_FILTER",
+        "(DEPT_ID NUMBER(38,0))",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('DATA_ADMIN')\n  OR IS_ROLE_IN_SESSION('ALL_DEPARTMENTS')\n  OR EXISTS (\n    SELECT 1 FROM governance.department_access\n    WHERE role_name = CURRENT_ROLE()\n      AND department_id = dept_id\n  )"
+      ],
+      "expected": {
+        "roles": [
+          "ALL_DEPARTMENTS",
+          "DATA_ADMIN"
+        ],
+        "role_columns": [
+          "ANALYTICS.GOVERNANCE.DEPARTMENT_ACCESS.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "ANALYTICS.GOVERNANCE.DEPARTMENT_ACCESS"
+        ],
+        "current_role": true,
+        "tables": {
+          "ANALYTICS.GOVERNANCE.DEPARTMENT_ACCESS": {
+            "ROLE_NAME": "VARCHAR(16777216)",
+            "DEPARTMENT_ID": "NUMBER(38,0)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "https://avinashpandey15192.medium.com/snowflake-row-access-policies-using-mapping-table-4e76f9860ced (sales_policy1, reconstructed from the published description)",
+      "policy": "GAMES.SECURITY.SALES_POLICY1",
+      "describe": [
+        "SALES_POLICY1",
+        "(SALES_REGION VARCHAR)",
+        "BOOLEAN",
+        "current_role() IN ('SYSADMIN', 'ACCOUNTADMIN', 'SECURITYADMIN')\n  OR EXISTS (\n    SELECT 1 FROM GAME_MANAGER_REGIONS\n    WHERE game_manager = current_role()\n      AND region = sales_region\n  )"
+      ],
+      "expected": {
+        "roles": [
+          "ACCOUNTADMIN",
+          "SECURITYADMIN",
+          "SYSADMIN"
+        ],
+        "role_columns": [
+          "GAMES.SECURITY.GAME_MANAGER_REGIONS.GAME_MANAGER"
+        ],
+        "mapping_tables": [
+          "GAMES.SECURITY.GAME_MANAGER_REGIONS"
+        ],
+        "current_role": true,
+        "tables": {
+          "GAMES.SECURITY.GAME_MANAGER_REGIONS": {
+            "GAME_MANAGER": "VARCHAR(16777216)",
+            "REGION": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "https://medium.com/snowflake/snowflake-row-access-policy-example-da6216e5b13f (county_policy, reconstructed from the published description)",
+      "policy": "CENSUS.SECURITY.COUNTY_POLICY",
+      "describe": [
+        "COUNTY_POLICY",
+        "(COUNTY_VALUE VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (\n  SELECT 1 FROM entitlement_table\n  WHERE role = current_role()\n    AND county = county_value\n)"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "CENSUS.SECURITY.ENTITLEMENT_TABLE.ROLE"
+        ],
+        "mapping_tables": [
+          "CENSUS.SECURITY.ENTITLEMENT_TABLE"
+        ],
+        "current_role": true,
+        "tables": {
+          "CENSUS.SECURITY.ENTITLEMENT_TABLE": {
+            "ROLE": "VARCHAR(16777216)",
+            "COUNTY": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-row-using (rap_with_memoizable_function)",
+      "policy": "APP.SECURITY.RAP_WITH_MEMOIZABLE_FUNCTION",
+      "describe": [
+        "RAP_WITH_MEMOIZABLE_FUNCTION",
+        "(REGION_ID NUMBER(38,0), CUSTOMER_ID NUMBER(38,0), PRODUCT_ID NUMBER(38,0))",
+        "BOOLEAN",
+        "ARRAY_CONTAINS(region_id, allowed_regions())\n  OR ARRAY_CONTAINS(customer_id, allowed_customers())\n  OR ARRAY_CONTAINS(product_id, allowed_products())"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://medium.com/@sagun.bhandari/dynamic-row-level-security-across-snowflake-accounts-a-scalable-pattern-for-data-sharing-f2d16e26e854 (mapping_policy, reconstructed from the published description)",
+      "policy": "SHARE.SECURITY.MAPPING_POLICY",
+      "describe": [
+        "MAPPING_POLICY",
+        "(REGION_COL VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (\n  SELECT 1 FROM roletoregion\n  WHERE region = region_col\n    AND account = CURRENT_ACCOUNT()\n    AND role = COALESCE(CURRENT_ROLE(), 'ANY_ROLE')\n)"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-row-intro (rap_agent)",
+      "policy": "HR.SECURITY.RAP_AGENT",
+      "describe": [
+        "RAP_AGENT",
+        "(DEPT VARCHAR)",
+        "BOOLEAN",
+        "CASE\n    WHEN SYS_CONTEXT('SNOWFLAKE$CURRENT', 'IS_AGENT_ACTIVATED')::BOOLEAN = TRUE THEN FALSE\n    WHEN CURRENT_ROLE() = 'ANALYST' THEN TRUE\n    ELSE FALSE\n  END"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://stackoverflow.com/questions/77612425 (match_username, reconstructed from the published description)",
+      "policy": "APP.SECURITY.MATCH_USERNAME",
+      "describe": [
+        "MATCH_USERNAME",
+        "(COL_WITH_USERNAME VARCHAR)",
+        "BOOLEAN",
+        "col_with_username = CURRENT_USER()"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-row-using (rap_NO_memoizable_function)",
+      "policy": "APP.SECURITY.RAP_NO_MEMOIZABLE_FUNCTION",
+      "describe": [
+        "RAP_NO_MEMOIZABLE_FUNCTION",
+        "(REGION_ID NUMBER(38,0), CUSTOMER_ID NUMBER(38,0), PRODUCT_ID NUMBER(38,0))",
+        "BOOLEAN",
+        "EXISTS(SELECT 1 FROM regions WHERE id = region_id) OR\n    EXISTS(SELECT 1 FROM customers WHERE id = customer_id) OR\n    EXISTS(SELECT 1 FROM products WHERE id = product_id)"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [],
+        "mapping_tables": [
+          "APP.SECURITY.CUSTOMERS",
+          "APP.SECURITY.PRODUCTS",
+          "APP.SECURITY.REGIONS"
+        ],
+        "current_role": false,
+        "tables": {
+          "APP.SECURITY.REGIONS": {
+            "ID": "NUMBER(38,0)"
+          },
+          "APP.SECURITY.CUSTOMERS": {
+            "ID": "NUMBER(38,0)"
+          },
+          "APP.SECURITY.PRODUCTS": {
+            "ID": "NUMBER(38,0)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: a CR ends a -- comment in Snowflake",
+      "policy": "DB.SEC.P_CR",
+      "describe": [
+        "P_CR",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('ACCOUNTADMIN') -- note\rOR CURRENT_USER() = 'SERVICE_USER'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: a quoted argument named CURRENT_USER, which a bare current_user does not reach",
+      "policy": "DB.SEC.P_CU",
+      "describe": [
+        "P_CU",
+        "(CURRENT_USER VARCHAR)",
+        "BOOLEAN",
+        "current_user = 'SERVICE_USER'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: TIMESTAMP_LTZ compared with a string depends on TIMEZONE",
+      "policy": "DB.SEC.P_TZ",
+      "describe": [
+        "P_TZ",
+        "(TS TIMESTAMP_LTZ)",
+        "BOOLEAN",
+        "ts < '2026-01-01 12:00:00'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: DATE compared with a string depends on DATE_INPUT_FORMAT",
+      "policy": "DB.SEC.P_DATE",
+      "describe": [
+        "P_DATE",
+        "(D DATE)",
+        "BOOLEAN",
+        "d >= '01/02/2026'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: a role-gated window on a TIMESTAMP_NTZ mapping column",
+      "policy": "DB.SEC.P_WIN",
+      "describe": [
+        "P_WIN",
+        "(TS TIMESTAMP_LTZ)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM DB.SEC.ROLE_WINDOWS m WHERE IS_ROLE_IN_SESSION(m.role_name) AND ts >= m.visible_from)"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: a mapping table named without a schema",
+      "policy": "DB.SEC.P_MAP",
+      "describe": [
+        "P_MAP",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM ROLE_MAP WHERE IS_ROLE_IN_SESSION(role_name))"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.ROLE_MAP.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.ROLE_MAP"
+        ],
+        "current_role": false,
+        "tables": {
+          "DB.SEC.ROLE_MAP": {
+            "ROLE_NAME": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "signature with a NUMBER window on a TIMESTAMP_NTZ mapping column",
+      "policy": "DB.SEC.P_NTZ",
+      "describe": [
+        "P_NTZ",
+        "(DAY_NUMBER NUMBER(38,0))",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM ROLE_WINDOWS m WHERE IS_ROLE_IN_SESSION(m.role_name) AND m.visible_from <= '2026-01-01')"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.ROLE_WINDOWS.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.ROLE_WINDOWS"
+        ],
+        "current_role": false,
+        "tables": {
+          "DB.SEC.ROLE_WINDOWS": {
+            "ROLE_NAME": "VARCHAR(16777216)",
+            "VISIBLE_FROM": "TIMESTAMP_NTZ(9)"
+          }
+        },
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a role column with a case-insensitive collation",
+      "policy": "DB.SEC.P_CI",
+      "describe": [
+        "P_CI",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM ROLE_MAP_CI m WHERE m.role_name = CURRENT_ROLE())"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.ROLE_MAP_CI.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.ROLE_MAP_CI"
+        ],
+        "current_role": true,
+        "tables": {
+          "DB.SEC.ROLE_MAP_CI": {
+            "ROLE_NAME": "VARCHAR(16777216) COLLATE 'en-ci'"
+          }
+        },
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a number argument compared with a string literal",
+      "policy": "DB.SEC.P_NUM_STR",
+      "describe": [
+        "P_NUM_STR",
+        "(AMOUNT NUMBER(38,2))",
+        "BOOLEAN",
+        "amount > '100' AND IS_ROLE_IN_SESSION('FINANCE')"
+      ],
+      "expected": {
+        "roles": [
+          "FINANCE"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": false,
+        "tables": {},
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a text mapping column compared with a number argument",
+      "policy": "DB.SEC.P_TXT_NUM",
+      "describe": [
+        "P_TXT_NUM",
+        "(DEPT_ID NUMBER(38,0))",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM DEPT_MAP m WHERE m.dept = dept_id AND IS_ROLE_IN_SESSION(m.role_name))"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.DEPT_MAP.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.DEPT_MAP"
+        ],
+        "current_role": false,
+        "tables": {
+          "DB.SEC.DEPT_MAP": {
+            "DEPT": "VARCHAR(16777216)",
+            "ROLE_NAME": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a correlated column that exists only in the outer table",
+      "policy": "DB.SEC.P_NESTED",
+      "describe": [
+        "P_NESTED",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM m1 WHERE EXISTS (SELECT 1 FROM m2 WHERE role_name = CURRENT_ROLE()))"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "the same body with every column qualified",
+      "policy": "DB.SEC.P_NESTED_QUALIFIED",
+      "describe": [
+        "P_NESTED_QUALIFIED",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM m1 a WHERE EXISTS (SELECT 1 FROM m2 b WHERE a.role_name = CURRENT_ROLE() AND b.x = a.x))"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.M1.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.M1",
+          "DB.SEC.M2"
+        ],
+        "current_role": true,
+        "tables": {
+          "DB.SEC.M1": {
+            "ROLE_NAME": "VARCHAR(16777216)",
+            "X": "NUMBER(38,0)"
+          },
+          "DB.SEC.M2": {
+            "X": "NUMBER(38,0)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "a mapping column that does not exist",
+      "policy": "DB.SEC.P_MISSING",
+      "describe": [
+        "P_MISSING",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM m2 b WHERE b.role_name = CURRENT_ROLE())"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.M2.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.M2"
+        ],
+        "current_role": true,
+        "tables": {
+          "DB.SEC.M2": {
+            "X": "NUMBER(38,0)"
+          }
+        },
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a block comment, which Snowflake does not nest",
+      "policy": "DB.SEC.P_BLOCK",
+      "describe": [
+        "P_BLOCK",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('A') /* /* */ OR CURRENT_USER() = 'B' -- */"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a # comment",
+      "policy": "DB.SEC.P_HASH",
+      "describe": [
+        "P_HASH",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('A') # OR CURRENT_USER() = 'B'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a -- comment ended by a line feed",
+      "policy": "DB.SEC.P_LF",
+      "describe": [
+        "P_LF",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('A') -- admins\nOR IS_ROLE_IN_SESSION('B')"
+      ],
+      "expected": {
+        "roles": [
+          "A",
+          "B"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": false,
+        "tables": {},
+        "confirmed": true
+      }
+    },
+    {
+      "source": "a lower-case argument name, which only a quoted name can produce",
+      "policy": "DB.SEC.P_LOWER",
+      "describe": [
+        "P_LOWER",
+        "(region VARCHAR)",
+        "BOOLEAN",
+        "region = 'US' AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a double-dot table name",
+      "policy": "DB.SEC.P_DOTS",
+      "describe": [
+        "P_DOTS",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM db2..m x WHERE IS_ROLE_IN_SESSION(x.role_name))"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a boolean argument and a float argument",
+      "policy": "DB.SEC.P_BOOL",
+      "describe": [
+        "P_BOOL",
+        "(ACTIVE BOOLEAN, SCORE FLOAT)",
+        "BOOLEAN",
+        "(active OR score >= 0.5) AND CURRENT_ROLE() IN ('ANALYST', 'AUDITOR')"
+      ],
+      "expected": {
+        "roles": [
+          "ANALYST",
+          "AUDITOR"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true,
+        "tables": {},
+        "confirmed": true
+      }
+    },
+    {
+      "source": "a signature argument of TIME",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(T TIME)",
+        "BOOLEAN",
+        "T IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of VARIANT",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(V VARIANT)",
+        "BOOLEAN",
+        "V IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of OBJECT",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(O OBJECT)",
+        "BOOLEAN",
+        "O IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of ARRAY",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(A ARRAY)",
+        "BOOLEAN",
+        "A IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of BINARY",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(B BINARY)",
+        "BOOLEAN",
+        "B IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of GEOGRAPHY",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(G GEOGRAPHY)",
+        "BOOLEAN",
+        "G IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of TIMESTAMP_NTZ",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(TS TIMESTAMP_NTZ(9))",
+        "BOOLEAN",
+        "TS IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of TIMESTAMP_TZ",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(TS TIMESTAMP_TZ(9))",
+        "BOOLEAN",
+        "TS IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of an argument named CURRENT_DATE",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(CURRENT_DATE VARCHAR)",
+        "BOOLEAN",
+        "CURRENT_DATE IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of an argument named LOCALTIME",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(LOCALTIME VARCHAR)",
+        "BOOLEAN",
+        "LOCALTIME IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of an argument named SYSDATE",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(SYSDATE VARCHAR)",
+        "BOOLEAN",
+        "SYSDATE IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    }
+  ],
+  "masking": [
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-intro (employee_ssn_mask)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('PAYROLL') THEN val ELSE '******' END",
+      "expected": {
+        "roles": [
+          "PAYROLL"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-intro (employee_ssn_detokenize)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('PAYROLL') THEN ssn_unprotect(val) ELSE val END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-intro (email_visibility)",
+      "signature": "(EMAIL VARCHAR, VISIBILITY VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() = 'ADMIN' THEN email WHEN visibility = 'Public' THEN email ELSE '***MASKED***' END",
+      "expected": {
+        "roles": [
+          "ADMIN"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-intro (email_agent_mask)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN SYS_CONTEXT('SNOWFLAKE$CURRENT', 'IS_AGENT_ACTIVATED')::BOOLEAN = TRUE THEN '***MASKED***' WHEN CURRENT_ROLE() IN ('ANALYST') THEN val ELSE '***MASKED***' END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-ddm-use (email_mask)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('ANALYST') THEN val ELSE '*********' END",
+      "expected": {
+        "roles": [
+          "ANALYST"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-advanced (mask_string, CURRENT_ROLE)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('ANALYST') THEN val ELSE '********' END",
+      "expected": {
+        "roles": [
+          "ANALYST"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-advanced (mask_string, INVOKER_ROLE)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN INVOKER_ROLE() IN ('ANALYST') THEN val ELSE '********' END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-advanced (mask_string, IS_GRANTED_TO_INVOKER_ROLE)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN IS_GRANTED_TO_INVOKER_ROLE('PAYROLL') THEN val WHEN IS_GRANTED_TO_INVOKER_ROLE('ANALYST') THEN REGEXP_REPLACE(val, '[0-9]', '*', 7) ELSE '*******' END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://docs.snowflake.com/en/sql-reference/functions/is_role_in_session (allow_analyst)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN IS_ROLE_IN_SESSION('ANALYST') THEN val ELSE '*******' END",
+      "expected": {
+        "roles": [
+          "ANALYST"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": false
+      }
+    },
+    {
+      "source": "https://docs.snowflake.com/en/sql-reference/functions/is_role_in_session (allow_tag_role)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN IS_ROLE_IN_SESSION(SYSTEM$GET_TAG_ON_CURRENT_TABLE('D1.S1.ALLOWED_ROLE')) THEN val ELSE '*******' END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://docs.snowflake.com/en/user-guide/security-column-ddm-use (memoizable function, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN is_role_authorized(CURRENT_ROLE()) THEN val ELSE '*****' END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://registry.terraform.io/providers/Snowflake-Labs/snowflake/latest/docs/resources/masking_policy",
+      "signature": "(ARG1 VARCHAR, ARG2 NUMBER(38,0), ARG3 VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "case\n  when current_role() in ('ROLE_A') then ARG1\n  when is_role_in_session( 'ROLE_B' ) then 'ABC123'\n  else '******'\nend",
+      "expected": {
+        "roles": [
+          "ROLE_A",
+          "ROLE_B"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://www.datalane-data.blog/blog/snowflake-masking-and-row-access/ (mask_email, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('FR_DATA_ENGINEER', 'FR_SUPPORT_TIER2') THEN val ELSE REGEXP_REPLACE(val, '.+@', '*****@') END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://www.datalane-data.blog/blog/snowflake-masking-and-row-access/ (mask_pii_string, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('FR_DATA_ENGINEER') THEN val ELSE '***MASKED***' END",
+      "expected": {
+        "roles": [
+          "FR_DATA_ENGINEER"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://www.datalane-data.blog/blog/snowflake-masking-and-row-access/ (mask_number, reconstructed from the published description)",
+      "signature": "(VAL NUMBER(38,2))",
+      "return_type": "NUMBER(38,2)",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('FR_DATA_ENGINEER', 'FR_FINANCE') THEN val ELSE NULL END",
+      "expected": {
+        "roles": [
+          "FR_DATA_ENGINEER",
+          "FR_FINANCE"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://www.datalane-data.blog/blog/snowflake-masking-and-row-access/ (mask_date_to_year, reconstructed from the published description)",
+      "signature": "(VAL DATE)",
+      "return_type": "DATE",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('FR_DATA_ENGINEER', 'FR_ANALYST') THEN val ELSE DATE_FROM_PARTS(YEAR(val), 1, 1) END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://powderinsights.com/tutorials/snowflake-horizon-governance-tag-based-masking-row-access-policies (MASK_EMAIL, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN IS_ROLE_IN_SESSION('PII_READER') THEN val ELSE '***@***' END",
+      "expected": {
+        "roles": [
+          "PII_READER"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": false
+      }
+    },
+    {
+      "source": "https://powderinsights.com/tutorials/snowflake-horizon-governance-tag-based-masking-row-access-policies (MASK_STRING, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN IS_ROLE_IN_SESSION('ANALYST') THEN val ELSE '****' END",
+      "expected": {
+        "roles": [
+          "ANALYST"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": false
+      }
+    },
+    {
+      "source": "https://powderinsights.com/tutorials/snowflake-horizon-governance-tag-based-masking-row-access-policies (MASK_STRING with a tag value, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN IS_ROLE_IN_SESSION('PII_READER') THEN val WHEN SYSTEM$GET_TAG_ON_CURRENT_COLUMN('GOVERNANCE.TAGS.PII_TYPE') = 'pii_national_id' THEN '***-**-****' ELSE '****' END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://www.celestinfo.com/snowflake-data-governance-best-practices.html (mask_ssn, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN IS_ROLE_IN_SESSION('PII_READER') THEN val ELSE 'XXX-XX-' || RIGHT(val, 4) END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://www.celestinfo.com/snowflake-data-governance-best-practices.html (mask_phone, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN IS_ROLE_IN_SESSION('PII_READER') THEN val ELSE '***-***-****' END",
+      "expected": {
+        "roles": [
+          "PII_READER"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": false
+      }
+    },
+    {
+      "source": "https://www.celestinfo.com/snowflake-data-governance-best-practices.html (mask_email, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN EXISTS (SELECT 1 FROM governance.pii_access WHERE role_name = CURRENT_ROLE()) THEN val ELSE '***MASKED***' END",
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.GOVERNANCE.PII_ACCESS.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.GOVERNANCE.PII_ACCESS"
+        ],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://www.phdata.io/blog/what-is-snowflake-dynamic-data-masking/ (mask_ssn, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('CALL_CENTER_AGENT') THEN 'XXX-XX-' || RIGHT(val, 4) WHEN CURRENT_ROLE() IN ('HR_ADMIN') THEN val ELSE '***-**-****' END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://www.phdata.io/blog/what-is-snowflake-dynamic-data-masking/ (mask_fname, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('HR_ADMIN') THEN val ELSE '*****' END",
+      "expected": {
+        "roles": [
+          "HR_ADMIN"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://github.com/Snowflake-Labs/sf-samples/blob/main/samples/tasty_bytes/tb_zts_data_governance.sql (name_mask, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('SYSADMIN', 'ACCOUNTADMIN') THEN val ELSE '**~MASKED~**' END",
+      "expected": {
+        "roles": [
+          "ACCOUNTADMIN",
+          "SYSADMIN"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://github.com/Snowflake-Labs/sf-samples/blob/main/samples/tasty_bytes/tb_zts_data_governance.sql (phone_mask, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('SYSADMIN', 'ACCOUNTADMIN') THEN val ELSE CONCAT(LEFT(val, 3), '-***-****') END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://github.com/Snowflake-Labs/sf-samples/blob/main/samples/tasty_bytes/tb_zts_data_governance.sql (email_mask, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('SYSADMIN', 'ACCOUNTADMIN') THEN val ELSE CONCAT('**~MASKED~**', '@', SPLIT_PART(val, '@', -1)) END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://github.com/entechlog/dbt-snow-mask (mp_encrypt_pii, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('ANALYST') THEN val WHEN CURRENT_ROLE() IN ('DEVELOPER') THEN SHA2(val) ELSE '**********' END",
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "https://sherpaofdata.com/2025/09/30/complete-guide-to-snowflakes-tag-based-masking-now-with-auto-tagging/ (ssn_masking_policy, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN CURRENT_ROLE() IN ('ANALYST') THEN '***-**-****' ELSE val END",
+      "expected": {
+        "roles": [
+          "ANALYST"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true
+      }
+    },
+    {
+      "source": "https://cloudyard.in/2025/12/data-masking-with-snowflake-tags-and-dbt-post-hooks/ (MASK_BY_CLASSIFICATION_STRING, reconstructed from the published description)",
+      "signature": "(VAL VARCHAR)",
+      "return_type": "VARCHAR",
+      "body": "CASE WHEN SYSTEM$GET_TAG_ON_CURRENT_COLUMN('GOVERNANCE.TAGS.DATA_CLASSIFICATION') = 'PII' AND CURRENT_ROLE() NOT IN ('PII_ADMIN', 'DATA_STEWARD') THEN '***MASKED***' ELSE val END",
+      "expected": "unclassifiable"
+    }
+  ]
+}

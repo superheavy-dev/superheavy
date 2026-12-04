@@ -495,7 +495,7 @@ fn last_name(name: &ObjectName) -> Option<String> {
 }
 
 /// Snowflake stores unquoted identifiers in upper case and quoted ones exactly as written.
-fn normalize(ident: &sqlparser::ast::Ident) -> String {
+pub(crate) fn normalize(ident: &sqlparser::ast::Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
     } else {
