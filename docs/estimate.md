@@ -1,0 +1,220 @@
+# Estimate your savings
+
+`superheavy-estimate` reads your Snowflake account's own usage logs and prints what Superheavy would
+save on your bill, in dollars a month, as a conservative range. It changes nothing in the account,
+sends nothing anywhere but your account's `snowflakecomputing.com` host, and writes no SQL text or
+literal to its output: the text of one query per query shape is checked in memory and dropped.
+
+## Set up a read-only role
+
+Run this once as a role that can grant database roles in the `SNOWFLAKE` database (for example
+`ACCOUNTADMIN`). Replace the user and warehouse names with yours.
+
+```sql
+create role superheavy_estimate;
+grant database role snowflake.usage_viewer to role superheavy_estimate;
+grant database role snowflake.governance_viewer to role superheavy_estimate;
+grant usage on warehouse my_xsmall_wh to role superheavy_estimate;
+grant role superheavy_estimate to user my_user;
+
+-- Optional: client tools in the read breakdown, and each warehouse's AUTO_SUSPEND.
+grant database role snowflake.security_viewer to role superheavy_estimate;
+grant monitor on warehouse analytics_wh to role superheavy_estimate;
+```
+
+The role uses the `SNOWFLAKE` database roles rather than `IMPORTED PRIVILEGES` on the `SNOWFLAKE`
+database, so it can read only the usage and governance views below and nothing else in
+`ACCOUNT_USAGE`. `USAGE_VIEWER` alone is not enough, because the views that describe individual
+queries belong to the other roles:
+
+| View in `SNOWFLAKE.ACCOUNT_USAGE` | Database role that grants it |
+| --- | --- |
+| `WAREHOUSE_METERING_HISTORY`, `METERING_HISTORY`, `TABLE_STORAGE_METRICS` | `USAGE_VIEWER` |
+| `QUERY_ATTRIBUTION_HISTORY`, `TAG_REFERENCES` | `USAGE_VIEWER` or `GOVERNANCE_VIEWER` |
+| `QUERY_HISTORY`, `ACCESS_HISTORY` | `GOVERNANCE_VIEWER` |
+| `POLICY_REFERENCES` | `GOVERNANCE_VIEWER` or `SECURITY_VIEWER` |
+| `SESSIONS` (optional, client tools) | `SECURITY_VIEWER` |
+
+Without `MONITOR` on a warehouse the estimate cannot read its `AUTO_SUSPEND` and assumes 600 seconds
+for it. The estimate's own queries run on the warehouse you name; an X-Small one is enough.
+
+## Run it
+
+```sh
+cargo build --release -p superheavy-estimate
+
+export SNOWFLAKE_ACCOUNT=myorg-myaccount
+export SNOWFLAKE_USER=my_user
+export SNOWFLAKE_ROLE=superheavy_estimate
+export SNOWFLAKE_WAREHOUSE=my_xsmall_wh
+export SNOWFLAKE_PRIVATE_KEY_PATH=~/.snowflake/rsa_key.p8   # unencrypted PKCS#8, readable only by you
+
+target/release/superheavy-estimate --credit-price 2.60
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--credit-price <usd>` | Your price per credit. Defaults to the on-demand Enterprise list price in AWS us-east-1 ($3). |
+| `--days <n>` | Lookback, default 30. The newest 8 hours are always left out, because `QUERY_ATTRIBUTION_HISTORY` and the other views lag by up to 8 hours. |
+| `--commitment <usd a year>` and `--commitment-end <YYYY-MM-DD>` | Adds what the savings do inside a prepaid capacity commitment and at renewal. |
+| `--out <file>` | Where to write every figure with its formula, default `superheavy-estimate.csv`. |
+| `--show-sql` | Prints every statement the estimate runs, with the figure it feeds, and exits without connecting. |
+
+The estimate tags its session with `QUERY_TAG = '{"app":"superheavy","purpose":"estimate"}'`, so you
+can find its queries in `QUERY_HISTORY`. Any `ALTER WAREHOUSE` statement in the output is a
+suggestion for you to review; the estimate never runs one.
+
+## How the numbers are built
+
+**Current spend.** Over the lookback the bill is split into six lines that add up to what you were
+billed, then scaled to a 30.44-day month:
+
+- reads: `QUERY_ATTRIBUTION_HISTORY` compute of successful `SELECT`s that ran on a warehouse;
+- other queries: the rest of the attributed compute;
+- attributed to warehouses but to no query: `WAREHOUSE_METERING_HISTORY.credits_attributed_compute_queries`
+  minus the per-query attribution, kept on its own line rather than hidden in either side;
+- idle: `credits_used_compute` minus `credits_attributed_compute_queries`, Snowflake's own definition;
+- cloud services above the daily 10% allowance, day by day from `METERING_HISTORY`;
+- serverless and other services.
+
+The same views give spend by warehouse, by role and user (and client tool with `SECURITY_VIEWER`),
+and by day.
+
+**Eligible share.** A read is eligible only if it ran on a warehouse, read base tables only,
+touched no table under a row access or masking policy, and used only constructs on a short
+allowlist. Reads the result cache answered cost nothing today and are not counted. Eligible reads
+are served only when they save at least twice the sync cost of the tables they need, and only while
+those tables fit in 500 GB.
+
+**Savings per warehouse hour, not per query.** A read moved off Snowflake saves money only if the
+warehouse it ran on then stops sooner, shrinks to fewer clusters, or never resumes. For each
+warehouse the estimate replays its uptime from the query log twice, with and without the served
+reads, using a 60-second minimum per resume and the warehouse's `AUTO_SUSPEND`. The difference is
+the gross saving. Snowflake checks for suspension about every 30 seconds, so a warehouse stops
+somewhere between 0 and 30 seconds after `AUTO_SUSPEND`; the replay runs across that delay, and the
+range keeps the least and the most avoided compute it finds.
+
+**Net range.** The low end takes the least avoided warehouse time, counts no cloud-services saving
+but every increase, and doubles the sync cost. The high end takes the most avoided time, the
+cloud-services saving net of polling and the allowance, and the sync cost once. Infrastructure
+(two instances and a load balancer at AWS us-east-1 on-demand prices, plus S3 for the copies) is
+subtracted from both. A negative result is printed as negative, never rounded to zero.
+
+## Worked example
+
+An illustration with round numbers, not an account's real figures. Credits cost $3.
+
+1. **Eligible share.** `ANALYTICS_WH` (Medium, 4 credits an hour) answers dashboard reads with
+   $2,000 a month of attributed compute. $1,200 of it (60%) is eligible and worth serving.
+2. **Gross avoided warehouse hours.** Replayed without those reads, `ANALYTICS_WH` is up 80 to 90
+   fewer hours a month: 320 to 360 credits, or $960 to $1,080. This is less than the $1,200 of
+   eligible read compute, because the warehouse still resumes for the reads that stay.
+3. **Cloud services.** Fewer queries lower cloud services by 10 credits at the high end; the low end
+   counts nothing.
+4. **Minus sync.** Keeping the copies current costs 15 credits a month, doubled to 30 at the low end.
+   Snowflake saving: 320 - 30 = 290 credits ($870) to 360 + 10 - 15 = 355 credits ($1,065).
+5. **Minus infrastructure.** Two c8gd.xlarge instances and a load balancer cost
+   (2 x $0.196 + $0.0225) x 730 h = $303, plus 120 GB in S3 at $0.023, for $305 a month.
+6. **Net per month:** $870 - $305 = **$565** to $1,065 - $305 = **$760**.
+
+The CSV holds every one of these steps with its formula, for example:
+
+```text
+savings,snowflake_saved_low_credits_per_month,...,avoided_compute_low + min(0, cloud_services_saved) - 2 x sync
+savings,snowflake_saved_high_credits_per_month,...,avoided_compute_high + cloud_services_saved - sync
+savings,net_low_usd_per_month,...,snowflake_saved_low x credit_price - infrastructure
+savings,net_high_usd_per_month,...,snowflake_saved_high x credit_price - infrastructure
+```
+
+## Sample report
+
+From a development account, with names changed. Its reads are mostly generated test queries
+(`GENERATOR`, views and shared sample data), so nothing is eligible and the savings are zero.
+
+```text
+Superheavy savings estimate
+
+Lookback: 2026-12-03T09:00:00.000Z to 2026-12-03T22:00:00.000Z UTC (0.5 days), scaled to a 30.44-day month. Region AWS_AP_NORTHEAST_2.
+The newest 8 hours are left out because the attribution views lag by up to 8 hours.
+Credit price: $3.00 (assumed: on-demand Enterprise list price in us-east-1; pass --credit-price with yours).
+All dollar figures are per month unless marked.
+
+1. Current Snowflake spend
+   Dashboard and agent reads (successful SELECTs)             $285   20%
+   Other queries (loads, transforms, DML)                     $292   21%
+   Attributed to warehouses but to no query                     $1    0%
+   Idle warehouse time                                        $339   24%
+   Cloud services above the daily 10% allowance               $502   35%
+   Serverless and other services                                $0    0%
+   Total                                                    $1,420
+   26656 successful SELECTs were answered without a warehouse (result cache or metadata) and cost nothing.
+
+   Reads by role, user:
+     ANALYST / APP_SVC                                              $273     36123 queries
+     ACCOUNTADMIN / APP_SVC                                          $10        28 queries
+     ACCOUNTADMIN / ALICE                                             $0         2 queries
+     SNOWFLAKE / SYSTEM                                               $0      2085 queries
+     Client tools need the optional SNOWFLAKE.SECURITY_VIEWER database role.
+
+2. Spend by warehouse, role and day
+   Warehouse                             compute         idle   cloud services
+   TRANSFORM_WH                             $381          $84             $385
+   ANALYTICS_WH                             $331         $102             $148
+   DASHBOARD_IWH                            $101          $88              $19
+   ADHOC_WH                                  $67          $27              $38
+   COMPUTE_WH                                $38          $38               $0
+   CLOUD_SERVICES_ONLY                        $0           $0               $3
+   Cloud services here are before the daily allowance.
+   Role / user, compute attributed to all their queries:
+     ANALYST / APP_SVC                                              $566
+     ACCOUNTADMIN / APP_SVC                                          $10
+     ACCOUNTADMIN / ALICE                                             $0
+     SNOWFLAKE / SYSTEM                                               $0
+   Billed by day (actual, not scaled to a month):
+     2026-12-03       8.425 credits         $25
+
+3. Eligible share (estimate)
+   A read is eligible only if it is a successful SELECT that ran on a warehouse, reads base tables
+   only, touches no table or data under a row or column policy, and uses only constructs on a
+   conservative allowlist. Served reads are the eligible ones that save at least twice the sync
+   cost of their tables while the mirror stays within 500 GB. Reads answered by the result cache
+   are already free and are not counted.
+   reads a view or other non-table object, or has no lineage          $186   65%
+   uses a construct outside the allowlist                               $4    1%
+   reads a table of unknown size (shared database or dropped)          $96   34%
+   eligible, but saves less than twice its sync cost                    $0    0%
+   Eligible: $0 of $285 attributed read spend (0%).
+   Constructs keeping the most read spend on Snowflake: TableFunction in FROM ($151), function argument kind ($151), function GENERATOR ($145), function RANDSTR ($55), cast ($40).
+
+4. Net savings (conservative range)
+   Served reads, attributed compute                                                   $0
+   Gross: warehouse time that stops (0.0 to 0.0 X-Small hours)                  $0 to $0
+   Cloud services saved, net of polling and allowance                           $0 to $0
+   Minus sync (0.0 credits of full copies, doubled at the low end)             $0 to $0
+   Minus infrastructure (no deployment needed)                                        $0
+   Net                                                                          $0 to $0
+   Mirroring 0 tables. Infrastructure uses AWS us-east-1 on-demand prices and leaves out the
+   sync controller, NAT, CloudWatch and data transfer.
+
+5. Warehouses
+   Warehouse                        billed       idle              saved  Outcome
+   TRANSFORM_WH                       $381        $84           $0 to $0  unchanged: no served reads
+   ANALYTICS_WH                       $331       $102           $0 to $0  unchanged: no served reads
+   DASHBOARD_IWH                      $101        $88           $0 to $0  not modelled: interactive warehouse
+   ADHOC_WH                            $67        $27           $0 to $0  unchanged: no served reads
+   COMPUTE_WH                          $38        $38           $0 to $0  unchanged: no served reads
+   Idle is billed time with no query running. Statements are for you to review and run; the
+   estimate changes nothing. Smaller sizes are not estimated: a size change alters runtimes the
+   logs cannot predict.
+
+6. Capacity commitment ($120,000 a year, ends 2027-06-30, 6.9 months left), at the low end of the savings
+   Unused capacity now / after cutover                               $8,580 / $8,580
+   Spend above the commitment now / after                                    $0 / $0
+   Until the end date: capacity freed but still paid (total)                      $0
+   Until the end date: change in cash (total)                                     $0
+   Renewal sized to spend after cutover (a year)                             $17,044
+   Cash a year from renewal, after infrastructure                           $102,956
+   Rollover of unused capacity and discount-tier changes depend on your contract and are not modelled.
+
+Every figure and its formula: superheavy-estimate.csv
+```

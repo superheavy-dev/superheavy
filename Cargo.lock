@@ -2906,6 +2906,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "superheavy-estimate"
+version = "0.0.0"
+dependencies = [
+ "rand",
+ "rsa",
+ "superheavy-core",
+ "superheavy-snowflake",
+ "tokio",
+]
+
+[[package]]
 name = "superheavy-frontdoor"
 version = "0.0.0"
 dependencies = [

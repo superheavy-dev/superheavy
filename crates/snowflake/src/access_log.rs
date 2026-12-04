@@ -8,7 +8,7 @@ use crate::{Client, Error};
 
 const SHOW_PAGE: usize = 10_000;
 const SCHEMA_DROPPED: &str = "002043";
-const TIMESTAMP: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS.FF3TZH:TZM'"#;
+pub(crate) const TIMESTAMP: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS.FF3TZH:TZM'"#;
 
 /// The period the access logs were read over. It ends at the newest entry both the access
 /// history and the query history hold, because both lag the queries they record.
@@ -639,7 +639,7 @@ pub async fn warehouse_credits_per_hour(client: &Client, warehouse: &str) -> Res
     credits_per_hour(&size).ok_or_else(|| malformed("warehouse size", &size))
 }
 
-fn credits_per_hour(size: &str) -> Option<f64> {
+pub(crate) fn credits_per_hour(size: &str) -> Option<f64> {
     const SIZES: [&str; 10] = [
         "X-Small", "Small", "Medium", "Large", "X-Large", "2X-Large", "3X-Large", "4X-Large",
         "5X-Large", "6X-Large",
@@ -733,22 +733,22 @@ pub fn table_name(table: &TableRef) -> String {
         .join(".")
 }
 
-fn quote(ident: &str) -> String {
+pub(crate) fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-fn string_literal(value: &str) -> String {
+pub(crate) fn string_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
-fn malformed(what: &str, value: &str) -> Error {
+pub(crate) fn malformed(what: &str, value: &str) -> Error {
     Error::Response {
         status: 200,
         body: format!("unexpected {what}: {value:?}"),
     }
 }
 
-fn first_row<'a, const N: usize>(
+pub(crate) fn first_row<'a, const N: usize>(
     rows: &'a [Vec<Option<String>>],
     sql: &str,
 ) -> Result<&'a [Option<String>; N], Error> {
@@ -761,7 +761,7 @@ fn first_row<'a, const N: usize>(
     }
 }
 
-fn fixed<'a, const N: usize>(
+pub(crate) fn fixed<'a, const N: usize>(
     row: &'a [Option<String>],
     what: &str,
 ) -> Result<&'a [Option<String>; N], Error> {
@@ -769,16 +769,16 @@ fn fixed<'a, const N: usize>(
         .map_err(|_| malformed(what, &format!("{} columns", row.len())))
 }
 
-fn text(value: &Option<String>, what: &str) -> Result<String, Error> {
+pub(crate) fn text(value: &Option<String>, what: &str) -> Result<String, Error> {
     value.clone().ok_or_else(|| malformed(what, "NULL"))
 }
 
-fn number<T: std::str::FromStr>(value: &Option<String>, what: &str) -> Result<T, Error> {
+pub(crate) fn number<T: std::str::FromStr>(value: &Option<String>, what: &str) -> Result<T, Error> {
     let value = text(value, what)?;
     value.parse().map_err(|_| malformed(what, &value))
 }
 
-fn optional_json<T: serde::de::DeserializeOwned + Default>(
+pub(crate) fn optional_json<T: serde::de::DeserializeOwned + Default>(
     value: &Option<String>,
     what: &str,
 ) -> Result<T, Error> {
@@ -834,7 +834,7 @@ left join qa on qa.query_id = qh.query_id
 group by 1, 2
 "#;
 
-const WRITES: &str = r#"
+pub(crate) const WRITES: &str = r#"
 select obj.value:"objectName"::string, count(distinct ah.query_id)
 from snowflake.account_usage.access_history ah, lateral flatten(ah.objects_modified) obj
 where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timestamp_tz
@@ -842,13 +842,13 @@ where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timest
 group by 1
 "#;
 
-const POLICY_REFERENCES: &str = r#"
+pub(crate) const POLICY_REFERENCES: &str = r#"
 select ref_database_name, ref_schema_name, ref_entity_name, ref_entity_domain, policy_kind,
        policy_db || '.' || policy_schema || '.' || policy_name
 from snowflake.account_usage.policy_references
 "#;
 
-const TAG_REFERENCES: &str = r#"
+pub(crate) const TAG_REFERENCES: &str = r#"
 select tag_database, tag_schema, tag_name, domain, object_database, object_schema, object_name
 from snowflake.account_usage.tag_references
 where object_deleted is null

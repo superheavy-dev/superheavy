@@ -1,0 +1,538 @@
+//! The savings estimate: what Superheavy would take off a Snowflake bill, priced from the
+//! account's own usage logs.
+//!
+//! Everything here is a pure function of what the logs report; the binary reads them and
+//! prints the result.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use superheavy_core::TableRef;
+use superheavy_core::rightsizing::{self, Assessment};
+use superheavy_core::selection::{
+    CostModel, FamilyDecision, Policy, Selection, TableFacts, select,
+};
+use superheavy_snowflake::account_usage::{Exclusion, Lookback, Metering, ReadFamily, Workload};
+
+pub mod report;
+
+pub const DAYS_PER_MONTH: f64 = 365.25 / 12.0;
+pub const HOURS_PER_MONTH: f64 = 730.0;
+
+/// The on-demand Enterprise credit price in AWS us-east-1
+/// (https://www.snowflake.com/en/pricing-options/, accessed 2026-12-03).
+pub const LIST_CREDIT_PRICE_USD: f64 = 3.0;
+
+/// Sync runs full copies on a dedicated X-Small warehouse, which bills one credit an hour.
+pub const SYNC_CREDITS_PER_HOUR: f64 = 1.0;
+/// Unload throughput measured on an X-Small warehouse.
+pub const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
+/// How often Superheavy polls a mirrored table for changes.
+pub const POLL_INTERVAL_SECONDS: f64 = 20.0;
+/// Cloud-services credits a day that change polling costs per mirrored table at the poll
+/// interval, from SHOW TABLES and change-token calls measured on a trial account.
+pub const POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY: f64 = 0.0023;
+/// Snowflake bills cloud services only above this share of the day's warehouse compute.
+pub const CLOUD_SERVICES_ALLOWANCE: f64 = 0.10;
+
+/// The largest mirror hot set the priced sizing tiers cover.
+pub const MAX_HOT_SET_BYTES: u64 = 500_000_000_000;
+
+/// AWS us-east-1 on-demand list prices (AWS Price List, read 2026-12-03).
+pub const NLB_USD_PER_HOUR: f64 = 0.0225;
+pub const S3_USD_PER_GB_MONTH: f64 = 0.023;
+
+/// A worker sizing tier: two instances for availability behind a load balancer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tier {
+    pub name: &'static str,
+    pub instance: &'static str,
+    pub instance_usd_per_hour: f64,
+    pub max_hot_set_bytes: u64,
+}
+
+pub const TIERS: [Tier; 2] = [
+    Tier {
+        name: "up to 100 GB",
+        instance: "c8gd.xlarge",
+        instance_usd_per_hour: 0.196,
+        max_hot_set_bytes: 100_000_000_000,
+    },
+    Tier {
+        name: "100 to 500 GB",
+        instance: "m7gd.2xlarge",
+        instance_usd_per_hour: 0.427,
+        max_hot_set_bytes: MAX_HOT_SET_BYTES,
+    },
+];
+
+impl Tier {
+    pub fn usd_per_month(&self, hot_set_bytes: u64) -> f64 {
+        (2.0 * self.instance_usd_per_hour + NLB_USD_PER_HOUR) * HOURS_PER_MONTH
+            + hot_set_bytes as f64 / 1e9 * S3_USD_PER_GB_MONTH
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CreditPrice {
+    pub usd: f64,
+    /// The list price was assumed because none was given.
+    pub assumed: bool,
+}
+
+/// A prepaid capacity commitment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Commitment {
+    pub annual_usd: f64,
+    pub end: String,
+    pub months_left: f64,
+}
+
+/// Why a read's spend is or is not counted as servable, in the order the rules apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Share {
+    /// It touches a table or data under a row or column policy.
+    Policy,
+    /// It reads a view or another object that is not a base table, or has no lineage.
+    NotBaseTable,
+    /// It uses a construct outside the conservative allowlist.
+    Construct,
+    /// It reads a table the storage metrics do not list: one in a shared database, or one
+    /// dropped since.
+    Unlisted,
+    /// Eligible, but its tables would push the mirror past the largest priced tier.
+    TooLarge,
+    /// Eligible, but it removes less than twice what syncing its tables costs.
+    BelowRatio,
+    /// Eligible and recommended.
+    Served,
+}
+
+impl Share {
+    pub fn eligible(self) -> bool {
+        self >= Share::TooLarge
+    }
+}
+
+/// Everything the estimate reads from the account.
+pub struct Inputs {
+    pub lookback: Lookback,
+    pub region: String,
+    pub price: CreditPrice,
+    pub metering: Metering,
+    pub workload: Workload,
+    pub families: Vec<ReadFamily>,
+    pub table_bytes: BTreeMap<TableRef, u64>,
+    pub table_writes: BTreeMap<TableRef, u64>,
+    pub policies: BTreeMap<TableRef, Policy>,
+    pub commitment: Option<Commitment>,
+}
+
+/// Which reads Superheavy would serve and what mirroring their tables costs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    /// Attributed compute credits of the reads in each share over the lookback.
+    pub shares: BTreeMap<Share, f64>,
+    /// Attributed compute credits of the reads using each construct outside the allowlist.
+    pub constructs: BTreeMap<String, f64>,
+    /// Parameterised hashes whose every family is served.
+    pub served_hashes: BTreeSet<String>,
+    pub served_cloud_services: f64,
+    pub tables: BTreeSet<TableRef>,
+    pub hot_set_bytes: u64,
+    pub tier: Option<Tier>,
+    pub sync_credits_per_day: f64,
+}
+
+pub fn cost_model(price: CreditPrice) -> CostModel {
+    CostModel {
+        credit_price_usd: price.usd,
+        credits_per_hour: SYNC_CREDITS_PER_HOUR,
+        unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
+        resume_minimum_seconds: rightsizing::RESUME_MINIMUM_SECONDS,
+        poll_interval_seconds: POLL_INTERVAL_SECONDS,
+    }
+}
+
+/// Picks the reads to serve: families with no exclusion whose tables are listed and carry no
+/// policy, picked by the table selection while they remove at least twice their sync cost,
+/// until the mirror would outgrow the largest priced tier.
+pub fn plan(inputs: &Inputs) -> Plan {
+    let tables: BTreeSet<&TableRef> = inputs
+        .families
+        .iter()
+        .flat_map(|f| &f.family.tables)
+        .collect();
+    let facts: Vec<TableFacts> = tables
+        .iter()
+        .filter_map(|&table| {
+            Some(TableFacts {
+                table: table.clone(),
+                bytes: *inputs.table_bytes.get(table)?,
+                writes: inputs.table_writes.get(table).copied().unwrap_or(0),
+                policy: inputs.policies.get(table).cloned().unwrap_or(Policy::None),
+                ineligible: Vec::new(),
+            })
+        })
+        .collect();
+    let families: Vec<_> = inputs
+        .families
+        .iter()
+        .map(|f| {
+            let mut family = f.family.clone();
+            family.unsupported = f.exclusions.iter().map(|e| format!("{e:?}")).collect();
+            family
+        })
+        .collect();
+    let model = cost_model(inputs.price);
+    let selection = select(
+        &families,
+        &facts,
+        &Default::default(),
+        &model,
+        inputs.lookback.days,
+    );
+    let (kept, too_large) = fit(&selection, &inputs.table_bytes);
+
+    let mut shares: BTreeMap<Share, f64> = BTreeMap::new();
+    let mut constructs: BTreeMap<String, f64> = BTreeMap::new();
+    let mut hash_served: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut served_cloud_services = 0.0;
+    for (read, choice) in inputs.families.iter().zip(&selection.families) {
+        let share = share(read, &choice.decision, &kept, &too_large, &selection);
+        *shares.entry(share).or_default() += read.family.credits;
+        for exclusion in &read.exclusions {
+            if let Exclusion::Construct(name) = exclusion {
+                *constructs.entry(name.clone()).or_default() += read.family.credits;
+            }
+        }
+        let hash = read.family.id.split('-').next().unwrap_or_default();
+        let served = share == Share::Served;
+        *hash_served.entry(hash).or_insert(true) &= served;
+        if served {
+            served_cloud_services += read.cloud_services;
+        }
+    }
+    let tables: BTreeSet<TableRef> = selection
+        .families
+        .iter()
+        .filter(|f| kept.contains(f.id.as_str()))
+        .flat_map(|f| f.tables.iter().cloned())
+        .collect();
+    let hot_set_bytes = tables
+        .iter()
+        .map(|t| inputs.table_bytes.get(t).copied().unwrap_or(0))
+        .sum();
+    let sync_credits_per_day = tables
+        .iter()
+        .filter_map(|t| selection.tables.get(t)?.sync)
+        .map(|s| s.credits_per_day)
+        .sum::<f64>();
+    Plan {
+        shares,
+        constructs,
+        served_hashes: hash_served
+            .into_iter()
+            .filter(|(_, served)| *served)
+            .map(|(hash, _)| hash.to_string())
+            .collect(),
+        served_cloud_services,
+        tier: if tables.is_empty() {
+            None
+        } else {
+            TIERS
+                .iter()
+                .find(|t| hot_set_bytes <= t.max_hot_set_bytes)
+                .copied()
+        },
+        tables,
+        hot_set_bytes,
+        sync_credits_per_day,
+    }
+}
+
+/// The picked families that fit in [MAX_HOT_SET_BYTES], taken in the order they were picked,
+/// and the picked families that do not.
+fn fit<'a>(
+    selection: &'a Selection,
+    bytes: &BTreeMap<TableRef, u64>,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    let mut picked: Vec<(usize, &str, &BTreeSet<TableRef>)> = selection
+        .families
+        .iter()
+        .filter_map(|f| match f.decision {
+            FamilyDecision::Picked { order, .. } => Some((order, f.id.as_str(), &f.tables)),
+            _ => None,
+        })
+        .collect();
+    picked.sort();
+    let mut mirrored: BTreeSet<&TableRef> = BTreeSet::new();
+    let mut total = 0u64;
+    let (mut kept, mut too_large) = (BTreeSet::new(), BTreeSet::new());
+    for (_, id, tables) in picked {
+        let added: u64 = tables
+            .iter()
+            .filter(|t| !mirrored.contains(t))
+            .map(|t| bytes.get(t).copied().unwrap_or(0))
+            .sum();
+        if total + added > MAX_HOT_SET_BYTES {
+            too_large.insert(id);
+            continue;
+        }
+        total += added;
+        mirrored.extend(tables);
+        kept.insert(id);
+    }
+    (kept, too_large)
+}
+
+fn share(
+    read: &ReadFamily,
+    decision: &FamilyDecision,
+    kept: &BTreeSet<&str>,
+    too_large: &BTreeSet<&str>,
+    selection: &Selection,
+) -> Share {
+    let id = read.family.id.as_str();
+    let table_blocked = |wanted: fn(&superheavy_core::selection::Block) -> bool| {
+        read.family.tables.iter().any(|t| {
+            matches!(
+                selection.tables.get(t).map(|c| &c.decision),
+                Some(superheavy_core::selection::Decision::Blocked(blocks)) if blocks.iter().any(wanted)
+            )
+        })
+    };
+    let has = |wanted: fn(&Exclusion) -> bool| read.exclusions.iter().any(wanted);
+    if has(|e| matches!(e, Exclusion::Policy))
+        || table_blocked(|b| matches!(b, superheavy_core::selection::Block::Policy(_)))
+    {
+        Share::Policy
+    } else if has(|e| matches!(e, Exclusion::NotBaseTable(_) | Exclusion::NoLineage(_))) {
+        Share::NotBaseTable
+    } else if has(|e| matches!(e, Exclusion::Construct(_))) {
+        Share::Construct
+    } else if matches!(decision, FamilyDecision::Blocked { .. }) {
+        Share::Unlisted
+    } else if kept.contains(id) {
+        Share::Served
+    } else if too_large.contains(id) {
+        Share::TooLarge
+    } else {
+        Share::BelowRatio
+    }
+}
+
+/// The current bill over the lookback, in credits, split so that the parts add up to the
+/// total billed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spend {
+    /// Warehouse compute attributed to successful SELECTs: the dashboard and agent reads.
+    pub reads: f64,
+    /// Warehouse compute attributed to every other query.
+    pub other_queries: f64,
+    /// Compute Snowflake attributes to warehouses' queries but to no query in the attribution
+    /// history over the lookback.
+    pub unattributed: f64,
+    /// Warehouse compute with no query running, by Snowflake's formula: metered compute minus
+    /// compute attributed to queries.
+    pub idle: f64,
+    /// Cloud services above the daily allowance.
+    pub cloud_services: f64,
+    /// Compute of every other service.
+    pub other_services: f64,
+}
+
+impl Spend {
+    pub fn total(&self) -> f64 {
+        self.reads
+            + self.other_queries
+            + self.unattributed
+            + self.idle
+            + self.cloud_services
+            + self.other_services
+    }
+}
+
+/// Cloud services billed on one day: usage above [CLOUD_SERVICES_ALLOWANCE] of the day's
+/// warehouse compute.
+pub fn billed_cloud_services(cloud_services: f64, warehouse_compute: f64) -> f64 {
+    (cloud_services - CLOUD_SERVICES_ALLOWANCE * warehouse_compute).max(0.0)
+}
+
+/// What the commitment does with the low end of the savings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommitmentEffect {
+    pub monthly_capacity_usd: f64,
+    /// Capacity left unused each month at today's Snowflake spend and after cutover.
+    pub unused_now_usd_per_month: f64,
+    pub unused_after_usd_per_month: f64,
+    /// Spend above the commitment each month at today's spend and after cutover.
+    pub overage_now_usd_per_month: f64,
+    pub overage_after_usd_per_month: f64,
+    /// Until the end date: capacity freed but still paid for, and the change in cash.
+    pub freed_capacity_until_end_usd: f64,
+    pub cash_until_end_usd: f64,
+    /// The annual capacity that covers Snowflake spend after cutover.
+    pub renewal_usd: f64,
+    /// Cash a year at renewal: the larger of today's commitment and spend, minus the renewal,
+    /// minus a year of infrastructure.
+    pub cash_per_year_at_renewal_usd: f64,
+}
+
+/// A conservative band: the low end assumes everything uncertain goes against the saving.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Range {
+    pub low: f64,
+    pub high: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Estimate {
+    pub months_per_window: f64,
+    pub spend: Spend,
+    pub warehouses: Vec<Assessment>,
+    /// Compute the served reads would stop billing over the lookback, at the expected suspend
+    /// delay and over the range of delays.
+    pub avoided_compute: f64,
+    pub avoided_compute_range: Range,
+    /// Billed cloud services saved over the lookback; negative when the shrinking allowance
+    /// and polling cost more than the served reads saved.
+    pub cloud_services_saved: f64,
+    pub sync_credits_per_month: f64,
+    pub infrastructure_usd_per_month: f64,
+    pub commitment: Option<CommitmentEffect>,
+}
+
+impl Estimate {
+    pub fn per_month(&self, credits_over_window: f64) -> f64 {
+        credits_over_window * self.months_per_window
+    }
+
+    /// Snowflake credits saved a month. The low end takes the least avoided compute, counts no
+    /// cloud-services saving but every cloud-services increase, and doubles sync for copies
+    /// that run at half the measured unload rate. The high end takes the most avoided compute
+    /// and the modelled cloud services and sync.
+    pub fn snowflake_saved_credits_per_month(&self) -> Range {
+        Range {
+            low: self
+                .per_month(self.avoided_compute_range.low + self.cloud_services_saved.min(0.0))
+                - 2.0 * self.sync_credits_per_month,
+            high: self.per_month(self.avoided_compute_range.high + self.cloud_services_saved)
+                - self.sync_credits_per_month,
+        }
+    }
+
+    pub fn net_usd_per_month(&self, price: f64) -> Range {
+        let saved = self.snowflake_saved_credits_per_month();
+        Range {
+            low: saved.low * price - self.infrastructure_usd_per_month,
+            high: saved.high * price - self.infrastructure_usd_per_month,
+        }
+    }
+}
+
+/// Prices PLAN against the account's bill, with the warehouses replayed with and without the
+/// served reads.
+pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehouse]) -> Estimate {
+    let months_per_window = if inputs.lookback.days > 0.0 {
+        DAYS_PER_MONTH / inputs.lookback.days
+    } else {
+        0.0
+    };
+    let warehouses: Vec<Assessment> = warehouses.iter().map(rightsizing::assess).collect();
+    let metered: f64 = inputs.metering.warehouses.iter().map(|w| w.compute).sum();
+    let attributed_to_warehouses: f64 = inputs
+        .metering
+        .warehouses
+        .iter()
+        .map(|w| w.attributed_compute)
+        .sum();
+    let attributed: f64 = inputs.workload.attributed_by_warehouse.values().sum();
+    let reads: f64 = inputs
+        .workload
+        .groups
+        .iter()
+        .filter(|g| g.read)
+        .map(|g| g.compute)
+        .sum();
+    let days = &inputs.metering.days;
+    let cloud_services_billed: f64 = days
+        .iter()
+        .map(|d| billed_cloud_services(d.cloud_services, d.warehouse_compute))
+        .sum();
+    let spend = Spend {
+        reads,
+        other_queries: attributed - reads,
+        unattributed: attributed_to_warehouses - attributed,
+        idle: metered - attributed_to_warehouses,
+        cloud_services: cloud_services_billed,
+        other_services: days.iter().map(|d| d.other_compute).sum(),
+    };
+
+    let avoided_compute: f64 = warehouses.iter().map(|w| w.avoided_compute).sum();
+    let avoided_compute_range = Range {
+        low: warehouses.iter().map(|w| w.avoided_compute_low).sum(),
+        high: warehouses.iter().map(|w| w.avoided_compute_high).sum(),
+    };
+    let warehouse_compute: f64 = days.iter().map(|d| d.warehouse_compute).sum();
+    let cloud_services: f64 = days.iter().map(|d| d.cloud_services).sum();
+    let compute_left = if warehouse_compute > 0.0 {
+        1.0 - avoided_compute / warehouse_compute
+    } else {
+        1.0
+    };
+    let cloud_left = if cloud_services > 0.0 {
+        1.0 - plan.served_cloud_services / cloud_services
+    } else {
+        1.0
+    };
+    let spread = |per_day: f64| per_day * inputs.lookback.days / days.len().max(1) as f64;
+    let polls = spread(plan.tables.len() as f64 * POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY);
+    let sync = spread(plan.sync_credits_per_day);
+    let after: f64 = days
+        .iter()
+        .map(|d| {
+            billed_cloud_services(
+                d.cloud_services * cloud_left + polls,
+                d.warehouse_compute * compute_left + sync,
+            )
+        })
+        .sum();
+    let sync_credits_per_month = plan.sync_credits_per_day * DAYS_PER_MONTH;
+    let infrastructure_usd_per_month = plan
+        .tier
+        .map_or(0.0, |t| t.usd_per_month(plan.hot_set_bytes));
+    let mut estimate = Estimate {
+        months_per_window,
+        spend,
+        warehouses,
+        avoided_compute,
+        avoided_compute_range,
+        cloud_services_saved: cloud_services_billed - after,
+        sync_credits_per_month,
+        infrastructure_usd_per_month,
+        commitment: None,
+    };
+    estimate.commitment = inputs.commitment.as_ref().map(|c| {
+        let price = inputs.price.usd;
+        let now = estimate.per_month(estimate.spend.total()) * price;
+        let after = now - estimate.snowflake_saved_credits_per_month().low * price;
+        let capacity = c.annual_usd / 12.0;
+        let infra = estimate.infrastructure_usd_per_month;
+        let overage = |spend: f64| (spend - capacity).max(0.0);
+        let unused = |spend: f64| (capacity - spend).max(0.0);
+        CommitmentEffect {
+            monthly_capacity_usd: capacity,
+            unused_now_usd_per_month: unused(now),
+            unused_after_usd_per_month: unused(after),
+            overage_now_usd_per_month: overage(now),
+            overage_after_usd_per_month: overage(after),
+            freed_capacity_until_end_usd: (unused(after) - unused(now)) * c.months_left,
+            cash_until_end_usd: (overage(now) - overage(after) - infra) * c.months_left,
+            renewal_usd: after * 12.0,
+            cash_per_year_at_renewal_usd: c.annual_usd.max(now * 12.0)
+                - after * 12.0
+                - infra * 12.0,
+        }
+    });
+    estimate
+}
