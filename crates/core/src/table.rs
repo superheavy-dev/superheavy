@@ -126,7 +126,10 @@ pub enum Watermark {
         /// The version the source reported before and after the copy's read, if they agreed.
         source_version: Option<SourceVersion>,
         /// The source instants at which the mirror equals the source: the copy's read, and
-        /// the send times of polls that saw `source_version`. Nothing is claimed between them.
+        /// the send times of polls that saw `source_version` before any poll saw another
+        /// version. Once a poll sees a change, a later poll that sees `source_version` again
+        /// confirms nothing, because the change back may have happened after its send time.
+        /// Nothing is claimed between these instants.
         /// Confirmation assumes the source never takes a table from one version to another
         /// and back to the same version between two reads, including during a copy's own
         /// reads or while a poll is in flight: such a round trip (a swap or rename and back)

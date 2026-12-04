@@ -111,7 +111,9 @@ impl TableState {
         };
         let mut equal_at = BTreeSet::from([copy.read_at]);
         equal_at.extend(copy.confirmed_at);
-        if let Some(record) = latest.filter(|r| r.confirms(copy, &self.table)) {
+        if let Some(record) = latest.filter(|r| {
+            r.confirms(copy, &self.table) && self.behind_since.is_none_or(|b| r.requested_at < b)
+        }) {
             equal_at.insert(record.requested_at);
         }
         Watermark::Copied {
@@ -369,6 +371,27 @@ mod tests {
     fn a_missing_table_falls_behind() {
         let mut state = committed(10, 1, 1, 20);
         assert_eq!(state.observe(&poll(30, None), None), Observation::Changed);
+        assert!(state.needs_copy());
+    }
+
+    #[test]
+    fn a_poll_after_a_change_never_confirms_the_copy_again() {
+        let mut state = committed(10, 1, 1, 12);
+        assert_eq!(
+            state.observe(&poll(20, Some(1)), None),
+            Observation::Unchanged
+        );
+        let first = record(20, Some(1));
+        assert_eq!(
+            state.observe(&poll(30, Some(2)), Some(&first)),
+            Observation::Changed
+        );
+        assert_eq!(
+            state.observe(&poll(40, Some(1)), Some(&record(30, Some(2)))),
+            Observation::Unchanged
+        );
+        assert_eq!(equal_at(&state, Some(&record(40, Some(1)))), vec![10, 20]);
+        assert_eq!(equal_at(&state, Some(&first)), vec![10, 20]);
         assert!(state.needs_copy());
     }
 
