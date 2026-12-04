@@ -1,31 +1,44 @@
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
-use duckdb::{AccessMode, Config, Connection};
 use superheavy_core::{MirrorType, ObjectStore, SnapshotId};
 
 use crate::rewrite::{connect, ident, literal};
 use crate::{Error, Layout, Resources, Snapshot};
 
-/// Builds a DuckDB database at `db` holding `snapshot`'s rows, for a worker that serves the
-/// table from local disk.
+const POINTER: &str = "current";
+const LOCK: &str = "lock";
+
+/// A local copy of one snapshot of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCopy {
+    pub snapshot: SnapshotId,
+    pub sequence_number: i64,
+    /// The copy's database file, which never changes once installed.
+    pub path: PathBuf,
+}
+
+/// Builds a DuckDB database holding `snapshot`'s rows below `root`, for a worker that serves
+/// the table from local disk, and makes it the table's current copy.
 ///
 /// The table is named after the last part of the mirrored table's path and keeps the data
 /// files' row order, so it is sorted like them. Each `index_on` column gets an ART index. The
-/// database is built at a path of its own beside `db` and renamed into place, replacing any
-/// earlier copy, so a reader never opens a partial one and concurrent builds never share a
-/// file. The database records the snapshot it holds in
-/// `superheavy.snapshot(snapshot_id, sequence_number)`. A build never replaces a copy of a later
-/// snapshot of the table, so a slow or abandoned build cannot roll the copy back; it fails with
-/// [`Error::Superseded`] instead. Returns the id of the snapshot this call installed. Data
+/// database records the snapshot it holds in `superheavy.snapshot(snapshot_id,
+/// sequence_number)`. Each snapshot gets its own file, `<table uuid>/<sequence number>.duckdb`,
+/// built under a name of its own and never changed once installed. Sequence numbers only order
+/// the snapshots of one Iceberg table, so each table UUID has its own directory, where a pointer
+/// file names the current copy and [`local_copy`] resolves it. Installing never replaces a copy of the same or a later
+/// snapshot, so a slow or abandoned build cannot roll the table back; it fails with
+/// [`Error::Superseded`] instead. Copies older than the one this call replaces are removed. Data
 /// files are downloaded into a fresh directory below `work_dir`, which is removed afterwards.
 pub async fn build_local_copy<S: ObjectStore + Sync>(
     store: &S,
     snapshot: &Snapshot,
     layout: &Layout,
-    db: &Path,
+    root: &Path,
     work_dir: &Path,
     resources: Resources,
-) -> Result<SnapshotId, Error> {
+) -> Result<LocalCopy, Error> {
     for column in &layout.index_on {
         if !snapshot.columns.iter().any(|c| c.name == *column) {
             return Err(Error::UnknownColumn(column.clone()));
@@ -40,18 +53,27 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
         tokio::fs::write(&local, store.get(&file.path).await?.bytes).await?;
         files.push(local);
     }
-    let building = db.with_file_name(format!(
-        "{}.{}.building",
-        db.file_name()
-            .map_or_else(Default::default, |n| n.to_string_lossy()),
+    let dir = root.join(snapshot.table_uuid.to_string());
+    tokio::fs::create_dir_all(&dir).await?;
+    let copy = LocalCopy {
+        snapshot: snapshot.mirror.snapshot,
+        sequence_number: snapshot.sequence_number,
+        path: dir.join(format!("{}.duckdb", snapshot.sequence_number)),
+    };
+    let building = dir.join(format!(
+        "{}.duckdb.{}.building",
+        snapshot.sequence_number,
         uuid::Uuid::new_v4()
     ));
-    let table = snapshot
-        .mirror
-        .table
-        .path
-        .last()
-        .map_or_else(|| ident(&superheavy_core::Ident("mirror".into())), ident);
+    let table = format!(
+        "building_copy.main.{}",
+        snapshot
+            .mirror
+            .table
+            .path
+            .last()
+            .map_or_else(|| ident(&superheavy_core::Ident("mirror".into())), ident)
+    );
     let columns = snapshot
         .columns
         .iter()
@@ -77,56 +99,100 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
         )
     };
     let spill = work.path().join("spill");
-    let target = db.to_owned();
-    let snapshot_id = snapshot.mirror.snapshot;
-    let sequence_number = snapshot.sequence_number;
-    tokio::task::spawn_blocking(move || -> Result<SnapshotId, Error> {
+    tokio::task::spawn_blocking(move || -> Result<LocalCopy, Error> {
         let wal = building.with_extension("building.wal");
         let built = (|| {
-            let conn = connect(&resources, &spill, Some(&building))?;
+            let conn = connect(&resources, &spill, None)?;
             conn.execute_batch(&format!(
-                "CREATE TABLE {table} ({columns}); {insert} {indexes} \
-                 CREATE SCHEMA superheavy; \
-                 CREATE TABLE superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id, \
-                 CAST({sequence_number} AS BIGINT) AS sequence_number; \
-                 CHECKPOINT;",
-                snapshot_id.0
+                "ATTACH {} AS building_copy; CREATE TABLE {table} ({columns}); {insert} {indexes} \
+                 CREATE SCHEMA building_copy.superheavy; \
+                 CREATE TABLE building_copy.superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id, \
+                 CAST({} AS BIGINT) AS sequence_number; \
+                 CHECKPOINT building_copy; DETACH building_copy;",
+                literal(&building.to_string_lossy()),
+                copy.snapshot.0,
+                copy.sequence_number,
             ))?;
             drop(conn);
-            let directory = std::fs::File::open(
-                target
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new(".")),
-            )?;
-            directory.lock()?;
-            let installed = Config::default()
-                .access_mode(AccessMode::ReadOnly)
-                .and_then(|config| Connection::open_with_flags(&target, config))
-                .and_then(|conn| {
-                    conn.query_row(
-                        "SELECT snapshot_id, sequence_number FROM superheavy.snapshot",
-                        [],
-                        |row| Ok((SnapshotId(row.get(0)?), row.get::<_, i64>(1)?)),
-                    )
-                });
-            if let Ok((later, installed)) = installed
-                && installed > sequence_number
-            {
-                return Err(Error::Superseded(later));
-            }
-            std::fs::rename(&building, &target)?;
-            Ok(snapshot_id)
+            publish(&dir, &building, &copy)
         })();
         if built.is_err() {
             for path in [&building, &wal] {
                 let _ = std::fs::remove_file(path);
             }
         }
-        built
+        built.map(|()| copy)
     })
     .await
     .map_err(|e| Error::Io(std::io::Error::other(e)))?
+}
+
+/// The current local copy below `root` of the Iceberg table `table_uuid`, if one has been
+/// installed.
+pub fn local_copy(root: &Path, table_uuid: uuid::Uuid) -> Result<Option<LocalCopy>, Error> {
+    let dir = root.join(table_uuid.to_string());
+    Ok(current(&dir)?.map(|(sequence_number, snapshot)| LocalCopy {
+        snapshot,
+        sequence_number,
+        path: dir.join(format!("{sequence_number}.duckdb")),
+    }))
+}
+
+fn current(dir: &Path) -> Result<Option<(i64, SnapshotId)>, Error> {
+    let path = dir.join(POINTER);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    text.trim()
+        .split_once(' ')
+        .and_then(|(sequence, snapshot)| {
+            Some((sequence.parse().ok()?, SnapshotId(snapshot.parse().ok()?)))
+        })
+        .map(Some)
+        .ok_or(Error::LocalPointer {
+            path,
+            contents: text,
+        })
+}
+
+fn publish(dir: &Path, building: &Path, copy: &LocalCopy) -> Result<(), Error> {
+    let lock = std::fs::File::create(dir.join(LOCK))?;
+    lock.lock()?;
+    let previous = current(dir)?;
+    if let Some((sequence, snapshot)) = previous
+        && copy.sequence_number <= sequence
+    {
+        return Err(Error::Superseded(snapshot));
+    }
+    std::fs::rename(building, &copy.path)?;
+    let temp = dir.join(format!("{POINTER}.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut file = std::fs::File::create(&temp)?;
+        writeln!(file, "{} {}", copy.sequence_number, copy.snapshot.0)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, dir.join(POINTER))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
+    if let Some((replaced, _)) = previous {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let older = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".duckdb"))
+                .and_then(|n| n.parse::<i64>().ok())
+                .is_some_and(|sequence| sequence < replaced);
+            if older {
+                std::fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn duckdb_type(ty: &MirrorType) -> String {

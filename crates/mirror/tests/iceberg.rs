@@ -759,13 +759,13 @@ async fn extreme_values_survive_and_an_emptied_table_is_the_next_snapshot() {
         &store,
         &first,
         &layout,
-        &root.join("matrix.duckdb"),
+        &root.join("local"),
         &root,
         Resources::default(),
     )
     .await
     .unwrap();
-    assert_eq!(installed, first.mirror.snapshot);
+    assert_eq!(installed.snapshot, first.mirror.snapshot);
     let mut empty = copy.clone();
     empty.rows = 0;
     empty.bytes = 0;

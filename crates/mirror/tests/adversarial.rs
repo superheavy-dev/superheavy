@@ -15,7 +15,7 @@ use superheavy_core::{
     SourceInstant, SourceVersion, StagedCopy, TableRef,
 };
 use superheavy_mirror::{
-    Destination, Error, Layout, Resources, Snapshot, build_local_copy, write_snapshot,
+    Destination, Error, Layout, Resources, Snapshot, build_local_copy, local_copy, write_snapshot,
 };
 use superheavy_store::DirectoryStore;
 
@@ -205,8 +205,16 @@ async fn mirror(
         RESOURCES,
     )
     .await?;
-    let local = root.join("t.duckdb");
-    build_local_copy(&store, &snapshot, &layout, &local, &root, RESOURCES).await?;
+    let local = build_local_copy(
+        &store,
+        &snapshot,
+        &layout,
+        &root.join("local"),
+        &root,
+        RESOURCES,
+    )
+    .await?
+    .path;
     Ok(Mirrored {
         _dir: dir,
         root,
@@ -786,7 +794,7 @@ async fn a_cancelled_local_build_leaves_the_retry_whole() {
     .unwrap();
     let store = DirectoryStore::open(&m.root.join("store")).unwrap();
     let layout = layout(&["ID"], &["ID", "S"]);
-    let target = m.root.join("retry.duckdb");
+    let target = m.root.join("retry");
     let first = tokio::time::timeout(
         Duration::from_millis(20),
         build_local_copy(&store, &m.snapshot, &layout, &target, &m.root, RESOURCES),
@@ -797,9 +805,14 @@ async fn a_cancelled_local_build_leaves_the_retry_whole() {
         "the first build finished before it was cancelled"
     );
     let second = build_local_copy(&store, &m.snapshot, &layout, &target, &m.root, RESOURCES).await;
-    assert!(second.is_ok(), "retry: {second:?}, first: {first:?}");
+    assert!(
+        matches!(&second, Ok(copy) if copy.snapshot == m.snapshot.mirror.snapshot)
+            || matches!(second, Err(Error::Superseded(id)) if id == m.snapshot.mirror.snapshot),
+        "retry: {second:?}, first: {first:?}"
+    );
+    let directory = target.join(m.snapshot.table_uuid.to_string());
     let building = || {
-        std::fs::read_dir(&m.root)
+        std::fs::read_dir(&directory)
             .unwrap()
             .filter(|e| {
                 e.as_ref()
@@ -817,7 +830,9 @@ async fn a_cancelled_local_build_leaves_the_retry_whole() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(building(), 0, "a build in progress was left behind");
-    let rows: i64 = read_only(&target)
+    let installed = local_copy(&target, m.snapshot.table_uuid).unwrap().unwrap();
+    assert_eq!(installed.snapshot, m.snapshot.mirror.snapshot);
+    let rows: i64 = read_only(&installed.path)
         .unwrap()
         .query_row("SELECT count(*) FROM \"T\"", [], |r| r.get(0))
         .unwrap();

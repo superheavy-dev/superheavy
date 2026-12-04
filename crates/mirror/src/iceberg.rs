@@ -72,6 +72,7 @@ const DELETED: i32 = 2;
 
 /// One snapshot's metadata files, in the order they must be written.
 pub(crate) struct Written {
+    pub table_uuid: uuid::Uuid,
     pub sequence_number: i64,
     pub manifests: Vec<(ObjectPath, Vec<u8>)>,
     pub manifest_list: (ObjectPath, Vec<u8>),
@@ -477,13 +478,21 @@ impl Table<'_> {
             .and_then(|p| p.metadata["last-column-id"].as_i64())
             .unwrap_or(0)
             .max(self.field_ids.iter().copied().max().map_or(0, i64::from));
-        let table_uuid = self.previous.map_or_else(
-            || json!(self.new_table_uuid.to_string()),
-            |p| p.metadata["table-uuid"].clone(),
-        );
+        let table_uuid = match self.previous {
+            Some(p) => p.metadata["table-uuid"]
+                .as_str()
+                .and_then(|uuid| uuid::Uuid::parse_str(uuid).ok())
+                .ok_or_else(|| {
+                    Error::PreviousMetadata(format!("{}: table-uuid is not a UUID", p.uri))
+                })?,
+            None => self.new_table_uuid,
+        };
         let metadata = json!({
             "format-version": 2,
-            "table-uuid": table_uuid,
+            "table-uuid": self.previous.map_or_else(
+                || json!(table_uuid.to_string()),
+                |p| p.metadata["table-uuid"].clone(),
+            ),
             "location": self.location,
             "last-sequence-number": sequence_number,
             "last-updated-ms": timestamp_ms,
@@ -503,6 +512,7 @@ impl Table<'_> {
             "metadata-log": metadata_log,
         });
         Ok(Written {
+            table_uuid,
             sequence_number,
             manifests,
             manifest_list: (manifest_list_path, manifest_list),

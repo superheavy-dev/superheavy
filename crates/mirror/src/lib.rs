@@ -11,7 +11,7 @@ mod stats;
 
 use std::path::Path;
 
-pub use local::build_local_copy;
+pub use local::{LocalCopy, build_local_copy, local_copy};
 
 use sha2::{Digest, Sha256};
 use superheavy_core::{
@@ -61,6 +61,8 @@ pub struct Snapshot {
     pub mirror: MirrorTable,
     /// The snapshot's Iceberg metadata file, the one a catalog points at.
     pub metadata: ObjectPath,
+    /// The Iceberg table's UUID, the same for every snapshot of one table lineage.
+    pub table_uuid: uuid::Uuid,
     /// The snapshot's Iceberg sequence number: each later commit of the table has a larger one.
     pub sequence_number: i64,
     pub columns: Vec<MirrorColumn>,
@@ -117,8 +119,15 @@ pub enum Error {
     RowCount { reported: u64, written: u64 },
     #[error("the source reports {reported} bytes but the staged files hold {found}")]
     ByteCount { reported: u64, found: u64 },
-    #[error("the local copy already holds later snapshot {0:?}")]
+    #[error("the local copy already holds snapshot {0:?}, which is not earlier")]
     Superseded(SnapshotId),
+    #[error(
+        "local copy pointer {path:?} holds {contents:?}, not a sequence number and snapshot id"
+    )]
+    LocalPointer {
+        path: std::path::PathBuf,
+        contents: String,
+    },
     #[error("previous metadata {0}")]
     PreviousMetadata(String),
     #[error(transparent)]
@@ -223,6 +232,7 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
             snapshot: SnapshotId(snapshot_id),
         },
         metadata: written.metadata.0,
+        table_uuid: written.table_uuid,
         sequence_number: written.sequence_number,
         columns: copy.columns.clone(),
         files,

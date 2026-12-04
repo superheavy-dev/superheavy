@@ -7,7 +7,7 @@ use arrow_schema::{DataType, Field, Schema};
 use common::*;
 use duckdb::{AccessMode, Config, Connection};
 use superheavy_core::{Ident, MirrorColumn, MirrorType};
-use superheavy_mirror::{Error, Layout, Resources, build_local_copy, write_snapshot};
+use superheavy_mirror::{Error, Layout, Resources, build_local_copy, local_copy, write_snapshot};
 use superheavy_store::DirectoryStore;
 
 fn layout(sort_by: &[&str], index_on: &[&str]) -> Layout {
@@ -57,10 +57,17 @@ async fn the_local_copy_holds_the_snapshot_sorted_with_index_scans_for_lookups()
     let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
         .await
         .unwrap();
-    let path = root.join("type_matrix.duckdb");
-    build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
-        .await
-        .unwrap();
+    let path = build_local_copy(
+        &store,
+        &snapshot,
+        &layout,
+        &root.join("local"),
+        &root,
+        resources(),
+    )
+    .await
+    .unwrap()
+    .path;
 
     let db = open(&path);
     let batches: Vec<RecordBatch> = db
@@ -128,7 +135,7 @@ async fn the_local_copy_holds_the_snapshot_sorted_with_index_scans_for_lookups()
 }
 
 #[tokio::test]
-async fn a_large_local_copy_uses_its_index_for_point_lookups_and_replaces_the_old_copy() {
+async fn a_large_local_copy_uses_its_index_for_point_lookups() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let store = DirectoryStore::open(&root.join("store")).unwrap();
@@ -177,14 +184,20 @@ async fn a_large_local_copy_uses_its_index_for_point_lookups_and_replaces_the_ol
     .await;
     let dest = destination(&root.join("store"), "BIG");
     let layout = layout(&["K"], &["S"]);
-    let path = root.join("big.duckdb");
-    std::fs::write(&path, b"an older copy").unwrap();
     let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
         .await
         .unwrap();
-    build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
-        .await
-        .unwrap();
+    let path = build_local_copy(
+        &store,
+        &snapshot,
+        &layout,
+        &root.join("local"),
+        &root,
+        resources(),
+    )
+    .await
+    .unwrap()
+    .path;
     let db = open(&path);
     let sql = "SELECT K FROM \"BIG\" WHERE S = 'value 12345'";
     let plan = explain(&db, sql);
@@ -201,7 +214,12 @@ async fn a_large_local_copy_uses_its_index_for_point_lookups_and_replaces_the_ol
         .query_row("SELECT count(*) FROM \"BIG\"", [], |r| r.get(0))
         .unwrap();
     assert_eq!(i128::from(n), rows);
-    assert!(!root.join("big.duckdb.building").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".building"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[tokio::test]
@@ -217,10 +235,17 @@ async fn an_empty_snapshot_builds_an_empty_table() {
     let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
         .await
         .unwrap();
-    let path = root.join("empty.duckdb");
-    build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
-        .await
-        .unwrap();
+    let path = build_local_copy(
+        &store,
+        &snapshot,
+        &layout,
+        &root.join("local"),
+        &root,
+        resources(),
+    )
+    .await
+    .unwrap()
+    .path;
     let db = open(&path);
     let n: i64 = db
         .query_row("SELECT count(*) FROM \"TYPE_MATRIX\"", [], |r| r.get(0))
@@ -269,19 +294,22 @@ async fn racing_builders_install_one_whole_snapshot_and_report_it() {
             .unwrap(),
         );
     }
-    let path = root.join("race.duckdb");
-    for _ in 0..4 {
+    for i in 0..4 {
+        let local = root.join(format!("race-{i}"));
         let (a, b) = tokio::join!(
-            build_local_copy(&store, &snapshots[0], &layout, &path, &root, resources()),
-            build_local_copy(&store, &snapshots[1], &layout, &path, &root, resources()),
+            build_local_copy(&store, &snapshots[0], &layout, &local, &root, resources()),
+            build_local_copy(&store, &snapshots[1], &layout, &local, &root, resources()),
         );
         match a {
-            Ok(id) => assert_eq!(id, snapshots[0].mirror.snapshot),
+            Ok(copy) => assert_eq!(copy.snapshot, snapshots[0].mirror.snapshot),
             Err(Error::Superseded(id)) => assert_eq!(id, snapshots[1].mirror.snapshot),
             Err(e) => panic!("{e}"),
         }
-        assert_eq!(b.unwrap(), snapshots[1].mirror.snapshot);
-        let db = open(&path);
+        assert_eq!(b.unwrap().snapshot, snapshots[1].mirror.snapshot);
+        let current = local_copy(&local, snapshots[1].table_uuid)
+            .unwrap()
+            .unwrap();
+        let db = open(&current.path);
         let installed: i64 = db
             .query_row("SELECT snapshot_id FROM superheavy.snapshot", [], |r| {
                 r.get(0)
@@ -300,10 +328,10 @@ async fn racing_builders_install_one_whole_snapshot_and_report_it() {
             by_id(expected_rows(table))
         );
         drop(db);
-        let leftovers: Vec<_> = std::fs::read_dir(&root)
+        let leftovers: Vec<_> = std::fs::read_dir(current.path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("race.duckdb."))
+            .filter(|n| n.ends_with(".building"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
@@ -321,23 +349,27 @@ async fn an_abandoned_build_beside_the_copy_does_not_disturb_the_next_one() {
     let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
         .await
         .unwrap();
-    let path = root.join("mirror.duckdb");
-    let old = Connection::open(&path).unwrap();
+    let local = root.join("local");
+    let table_dir = local.join(snapshot.table_uuid.to_string());
+    std::fs::create_dir_all(&table_dir).unwrap();
+    let stale = table_dir.join(format!("{}.duckdb", snapshot.sequence_number));
+    let old = Connection::open(&stale).unwrap();
     old.execute_batch("CREATE TABLE \"SEMI_STRUCTURED\" AS SELECT 'old' AS DOC; CHECKPOINT;")
         .unwrap();
     drop(old);
-    for name in ["mirror.duckdb.building", "mirror.duckdb.0.building"] {
-        let abandoned = Connection::open(root.join(name)).unwrap();
+    for name in ["1.duckdb.building", "1.duckdb.0.building"] {
+        let abandoned = Connection::open(table_dir.join(name)).unwrap();
         abandoned
             .execute_batch("BEGIN; CREATE TABLE \"SEMI_STRUCTURED\" AS SELECT 'abandoned' AS DOC;")
             .unwrap();
         std::mem::forget(abandoned);
     }
-    let installed = build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
+    let installed = build_local_copy(&store, &snapshot, &layout, &local, &root, resources())
         .await
         .unwrap();
-    assert_eq!(installed, snapshot.mirror.snapshot);
-    let db = open(&path);
+    assert_eq!(installed.snapshot, snapshot.mirror.snapshot);
+    assert_eq!(installed.path, stale);
+    let db = open(&installed.path);
     let batches: Vec<RecordBatch> = db
         .prepare("SELECT * FROM \"SEMI_STRUCTURED\"")
         .unwrap()
@@ -432,22 +464,22 @@ async fn a_cancelled_build_of_an_older_snapshot_never_replaces_a_newer_copy() {
     )
     .await
     .unwrap();
-    let path = root.join("served.duckdb");
+    let local = root.join("local");
     let cancelled = tokio::time::timeout(
         std::time::Duration::from_millis(300),
-        build_local_copy(&store, &older, &layout, &path, &root, resources()),
+        build_local_copy(&store, &older, &layout, &local, &root, resources()),
     )
     .await;
     assert!(
         cancelled.is_err(),
         "the older build finished before it was cancelled"
     );
-    let installed = build_local_copy(&store, &newer, &layout, &path, &root, resources())
+    let installed = build_local_copy(&store, &newer, &layout, &local, &root, resources())
         .await
         .unwrap();
-    assert_eq!(installed, newer.mirror.snapshot);
+    assert_eq!(installed.snapshot, newer.mirror.snapshot);
     let building = || {
-        std::fs::read_dir(&root)
+        std::fs::read_dir(installed.path.parent().unwrap())
             .unwrap()
             .filter(|e| {
                 e.as_ref()
@@ -464,7 +496,8 @@ async fn a_cancelled_build_of_an_older_snapshot_never_replaces_a_newer_copy() {
         waited += 1;
     }
     assert_eq!(building(), 0, "the cancelled build never finished");
-    let db = open(&path);
+    let current = local_copy(&local, newer.table_uuid).unwrap().unwrap();
+    let db = open(&current.path);
     let held: i64 = db
         .query_row("SELECT snapshot_id FROM superheavy.snapshot", [], |r| {
             r.get(0)
@@ -474,4 +507,229 @@ async fn a_cancelled_build_of_an_older_snapshot_never_replaces_a_newer_copy() {
         .query_row("SELECT count(*) FROM \"T\"", [], |r| r.get(0))
         .unwrap();
     assert_eq!((held, count), (newer.mirror.snapshot.0, 3));
+}
+
+async fn two_commits(
+    store: &DirectoryStore,
+    root: &std::path::Path,
+    name: &str,
+) -> (superheavy_mirror::Snapshot, superheavy_mirror::Snapshot) {
+    let original = table("SEMI_STRUCTURED");
+    let mut empty = original.clone();
+    empty.rows.clear();
+    let dest = destination(&root.join("store"), name);
+    let older = write_snapshot(
+        store,
+        &stage(store, &original, 1).await,
+        &Layout::default(),
+        &dest,
+        root,
+        None,
+        resources(),
+    )
+    .await
+    .unwrap();
+    let newer = write_snapshot(
+        store,
+        &stage(store, &empty, 1).await,
+        &Layout::default(),
+        &dest,
+        root,
+        Some(&older.metadata),
+        resources(),
+    )
+    .await
+    .unwrap();
+    (older, newer)
+}
+
+fn installed_sequence(local: &std::path::Path, snapshot: &superheavy_mirror::Snapshot) -> i64 {
+    let current = local_copy(local, snapshot.table_uuid).unwrap().unwrap();
+    open(&current.path)
+        .query_row("SELECT sequence_number FROM superheavy.snapshot", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_table_named_like_the_metadata_schema_installs_and_an_older_install_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let (older, newer) = two_commits(&store, &root, "superheavy").await;
+    let local = root.join("local");
+    let installed = build_local_copy(
+        &store,
+        &newer,
+        &Layout::default(),
+        &local,
+        &root,
+        resources(),
+    )
+    .await
+    .unwrap();
+    let rejected = build_local_copy(
+        &store,
+        &older,
+        &Layout::default(),
+        &local,
+        &root,
+        resources(),
+    )
+    .await;
+    assert!(
+        matches!(rejected, Err(Error::Superseded(id)) if id == newer.mirror.snapshot),
+        "{rejected:?}"
+    );
+    assert_eq!(installed_sequence(&local, &newer), newer.sequence_number);
+    let rows: i64 = open(&installed.path)
+        .query_row("SELECT count(*) FROM main.\"superheavy\"", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn a_process_holding_the_installed_copy_does_not_let_an_older_install_through() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let (older, newer) = two_commits(&store, &root, "HELD").await;
+    let local = root.join("local");
+    let installed = build_local_copy(
+        &store,
+        &newer,
+        &Layout::default(),
+        &local,
+        &root,
+        resources(),
+    )
+    .await
+    .unwrap();
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "hold_a_local_copy_open", "--nocapture"])
+        .env("MIRROR_TEST_HOLD", &installed.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(holder.stdout.take().unwrap());
+    assert!(
+        (&mut stdout)
+            .lines()
+            .map_while(Result::ok)
+            .any(|l| l == "HOLDING")
+    );
+    let rejected = build_local_copy(
+        &store,
+        &older,
+        &Layout::default(),
+        &local,
+        &root,
+        resources(),
+    )
+    .await;
+    drop(holder.stdin.take());
+    std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
+    assert!(holder.wait().unwrap().success());
+    assert!(
+        matches!(rejected, Err(Error::Superseded(id)) if id == newer.mirror.snapshot),
+        "{rejected:?}"
+    );
+    assert_eq!(installed_sequence(&local, &newer), newer.sequence_number);
+}
+
+#[test]
+fn hold_a_local_copy_open() {
+    let Some(path) = std::env::var_os("MIRROR_TEST_HOLD") else {
+        return;
+    };
+    let _holder = Connection::open(std::path::Path::new(&path)).unwrap();
+    println!("HOLDING");
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+}
+
+#[tokio::test]
+async fn table_lineages_keep_their_own_copies_and_old_copies_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let (first, second) = two_commits(&store, &root, "FIRST").await;
+    let (other, _) = two_commits(&store, &root, "OTHER").await;
+    assert_ne!(first.table_uuid, other.table_uuid);
+    let local = root.join("local");
+    for snapshot in [&first, &second] {
+        build_local_copy(
+            &store,
+            snapshot,
+            &Layout::default(),
+            &local,
+            &root,
+            resources(),
+        )
+        .await
+        .unwrap();
+    }
+    let installed = build_local_copy(
+        &store,
+        &other,
+        &Layout::default(),
+        &local,
+        &root,
+        resources(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((other.sequence_number, second.sequence_number), (1, 2));
+    assert_eq!(installed.snapshot, other.mirror.snapshot);
+    for (snapshot, sequence) in [(&second, 2), (&other, 1)] {
+        let current = local_copy(&local, snapshot.table_uuid).unwrap().unwrap();
+        assert_eq!(current.snapshot, snapshot.mirror.snapshot);
+        assert_eq!(installed_sequence(&local, snapshot), sequence);
+    }
+
+    let third = write_snapshot(
+        &store,
+        &stage(&store, &table("SEMI_STRUCTURED"), 1).await,
+        &Layout::default(),
+        &destination(&root.join("store"), "FIRST"),
+        &root,
+        Some(&second.metadata),
+        resources(),
+    )
+    .await
+    .unwrap();
+    build_local_copy(
+        &store,
+        &third,
+        &Layout::default(),
+        &local,
+        &root,
+        resources(),
+    )
+    .await
+    .unwrap();
+    let mut copies: Vec<String> = std::fs::read_dir(local.join(first.table_uuid.to_string()))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".duckdb"))
+        .collect();
+    copies.sort();
+    assert_eq!(copies, ["2.duckdb", "3.duckdb"]);
+    assert_eq!(installed_sequence(&local, &third), 3);
+}
+
+#[test]
+fn an_unreadable_pointer_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_uuid = uuid::Uuid::from_u128(7);
+    let table_dir = dir.path().join(table_uuid.to_string());
+    std::fs::create_dir_all(&table_dir).unwrap();
+    std::fs::write(table_dir.join("current"), "not a pointer").unwrap();
+    assert!(matches!(
+        local_copy(dir.path(), table_uuid),
+        Err(Error::LocalPointer { .. })
+    ));
 }
