@@ -108,6 +108,12 @@ impl ClassSession<'_> {
         if held.len() != self.tests.roles.len() {
             return Err(unexpected());
         }
+        if *current != self.role.0 {
+            return Err(SourceError::Unexpected(format!(
+                "the session for serve-as role {:?} runs as {current:?}",
+                self.role.0
+            )));
+        }
         let in_session = self
             .tests
             .roles

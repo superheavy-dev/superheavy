@@ -1178,6 +1178,7 @@ mod tests {
         /// IS_ROLE_IN_SESSION(tested) in a session whose current role is `current`, before and
         /// after the first COPY INTO.
         in_session: fn(current: &str, tested: &str, after_copy: bool) -> bool,
+        resolve_role: fn(&str) -> String,
         /// The row count SHOW TABLES reports from its second read on.
         rows_after_first_read: Option<&'static str>,
         /// The change token every token read reports from the second on.
@@ -1263,6 +1264,7 @@ mod tests {
                 column_added_after_first_read: false,
                 more_columns_of_a: &[],
                 in_session: |_, _, _| false,
+                resolve_role: str::to_owned,
                 containers: std::sync::Arc::new(std::sync::Mutex::new((
                     Ok(databases(&[("SUPERHEAVY_TEST", "0.000000001", None)])),
                     Ok(schemas(&[(
@@ -1389,7 +1391,7 @@ mod tests {
                 copied.store(true, std::sync::atomic::Ordering::SeqCst);
                 rows(&["FILE_NAME", "FILE_SIZE", "ROW_COUNT"], &[])
             } else if let Some(role) = sql.strip_prefix("USE ROLE ") {
-                *current_role.lock().unwrap() = role.trim_matches('"').to_string();
+                *current_role.lock().unwrap() = (account.resolve_role)(role.trim_matches('"'));
                 rows(&["status"], &[])
             } else if sql == "USE SECONDARY ROLES NONE" {
                 rows(&["status"], &[])
@@ -3061,6 +3063,30 @@ mod tests {
             assert!(requests[at - 2].starts_with("SELECT CURRENT_ROLE()"));
             assert!(requests[at + 1].starts_with("SELECT CURRENT_ROLE()"));
         }
+    }
+
+    #[tokio::test]
+    async fn class_copy_rejects_a_different_primary_role() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, requests) = source(Account {
+            resolve_role: str::to_ascii_uppercase,
+            ignore_case: vec!["true"],
+            in_session: regions,
+            ..created_at(one_table_account("A", false), "0.000000100")
+        })
+        .await;
+        let source = source.with_policy_states(Duration::from_secs(60));
+        superheavy_core::policy::PolicyStates::new(&source.store)
+            .write(&class_state(&t, false, "5", "h1"))
+            .await
+            .unwrap();
+
+        let result = source.class_copies(&t, &roles(&["bi_east"]), staging).await;
+
+        assert!(
+            result.is_err() && unload(&requests).is_none(),
+            "a request for bi_east must not stage a copy as BI_EAST: {result:?}"
+        );
     }
 
     #[tokio::test]
