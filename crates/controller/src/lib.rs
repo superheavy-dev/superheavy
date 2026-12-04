@@ -9,12 +9,16 @@
 //! - `_superheavy/staging/<key>/<uuid>/`: a copy's staged files, deleted once the copy ends;
 //! - `_superheavy/copies/<key>/<instant>-<attempt>.json`: one [`CopyRecord`] per copy attempt;
 //! - `_superheavy/pending-copies/<key>/<instant>-<attempt>.json`: the record of a copy whose
-//!   state commit is in flight, settled into `copies/` by the next copy round if the controller
-//!   stopped before it learned the outcome;
+//!   state commit is in flight. If the controller stopped before it learned the outcome, the
+//!   next controller to publish a poll record settles it: Committed when the table's state holds
+//!   its snapshot, otherwise Interrupted after rewriting the state so the attempt can no longer
+//!   commit;
 //! - `_superheavy/guard/<key>/<instant>-<check>.json`: one [`GuardEvent`] per guard fire;
 //! - `_superheavy/publishes/<source key>/<instant>.json`: the poller that publishes the poll
 //!   record sent at that instant, claimed create-only before the publish, so a stored record equal
-//!   to the one this controller tried to publish was published by this controller;
+//!   to the one this controller tried to publish was published by this controller. The
+//!   controller that published the latest poll record holds the epoch: only it copies, commits
+//!   copies and settles pending records;
 //! - `_superheavy/attempts/<key>.json`: the copy attempt that last began on the table, written
 //!   before its `begin_copy`, so a copier whose state write conflicts commits only into its own
 //!   attempt;
@@ -22,7 +26,8 @@
 //!   version and the revision of its eligibility rules it was judged at. A table judged
 //!   ineligible is skipped while its version and the rules are unchanged, for at most the
 //!   configured re-judgement interval. A mirrored table judged under other rules is copied again
-//!   so the current rules judge it, and a copy the current rules refuse is withdrawn.
+//!   so the current rules judge it, and a copy the current rules refuse is withdrawn. A table the
+//!   current rules refuse is left out of every poll record, so no poll confirms its copy.
 //!
 //! The row-count guard compares counts that equal versions make equal: the staged count with
 //! the count of the poll the copy began from when the copy read that version, the writer's count
@@ -380,14 +385,20 @@ where
             .iter()
             .filter(|p| !unreadable.contains(&p.table))
             .collect();
+        let mut tables = BTreeMap::new();
+        for poll in &polls {
+            let refused = self.verdict(&poll.table).await.map_or(true, |verdict| {
+                verdict.is_some_and(|v| v.rules == self.config.rules && !v.reasons.is_empty())
+            });
+            if !refused {
+                tables.insert(poll.table.clone(), seen(poll).cloned());
+            }
+        }
 
         let record = PollRecord {
             source: self.source.clone(),
             requested_at,
-            tables: polls
-                .iter()
-                .map(|p| (p.table.clone(), seen(p).cloned()))
-                .collect(),
+            tables,
         };
         let claim = self.claim(requested_at).await?;
         let token = match self
@@ -436,6 +447,9 @@ where
     /// round returns the first such error after every other table had its turn.
     pub async fn copy(&self) -> Result<(), ControllerError> {
         let _copying = self.copier.lock().await;
+        if !self.holds_epoch().await? {
+            return Ok(());
+        }
         self.settle_pending_copies().await?;
         let mut failed = None;
         for table in self.approved.keys() {
@@ -457,15 +471,7 @@ where
     /// Claims the right to publish the poll record sent at `requested_at`. Only the claim's
     /// holder publishes a record with that send time, so a stored record equal to ours is ours.
     async fn claim(&self, requested_at: SourceInstant) -> Result<ObjectPath, ControllerError> {
-        let key = TableRef {
-            source: self.source.clone(),
-            path: Vec::new(),
-        }
-        .key();
-        let path = ObjectPath(format!(
-            "_superheavy/publishes/{key}/{}.json",
-            requested_at.0
-        ));
+        let path = self.claim_path(requested_at);
         let ours = self.publisher.as_bytes().to_vec();
         match self.store.put(&path, ours.clone(), PutMode::Create).await {
             Ok(_) => return Ok(path),
@@ -476,6 +482,64 @@ where
             return Ok(path);
         }
         Err(ControllerError::ClaimTaken)
+    }
+
+    fn claim_path(&self, requested_at: SourceInstant) -> ObjectPath {
+        let key = TableRef {
+            source: self.source.clone(),
+            path: Vec::new(),
+        }
+        .key();
+        ObjectPath(format!(
+            "_superheavy/publishes/{key}/{}.json",
+            requested_at.0
+        ))
+    }
+
+    /// Whether this controller published the source's latest poll record, and so holds the
+    /// epoch its copy attempts run in.
+    async fn holds_epoch(&self) -> Result<bool, ControllerError> {
+        loop {
+            let Some((record, _)) = self.catalog.latest_poll(&self.source).await? else {
+                return Ok(false);
+            };
+            match self.store.get(&self.claim_path(record.requested_at)).await {
+                Ok(claim) => return Ok(claim.bytes == self.publisher.as_bytes()),
+                Err(StoreError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let moved = self
+                .catalog
+                .latest_poll(&self.source)
+                .await?
+                .is_some_and(|(latest, _)| latest.requested_at != record.requested_at);
+            if !moved {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Whether the table's state holds `snapshot`. When it does not, the state is rewritten
+    /// first, so an attempt that has not committed `snapshot` yet never can.
+    async fn fence(&self, table: &TableRef, snapshot: i64) -> Result<bool, ControllerError> {
+        loop {
+            let Some((mut state, token)) = self.catalog.load(table).await? else {
+                return Ok(false);
+            };
+            if state
+                .copy
+                .as_ref()
+                .is_some_and(|copy| copy.mirror.snapshot.0 == snapshot)
+            {
+                return Ok(true);
+            }
+            state.revision += 1;
+            match self.catalog.commit(&state, Some(&token)).await {
+                Ok(_) => return Ok(false),
+                Err(CatalogError::Conflict(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     async fn apply(&self, poll: &Poll, latest: Option<&PollRecord>) -> Result<(), ControllerError> {
@@ -585,6 +649,9 @@ where
         let cleaned = self.delete_prefix(&staging).await;
         finished?;
         cleaned?;
+        if record.result != CopyResult::Committed && !self.holds_epoch().await? {
+            return Ok(());
+        }
         let instant = record.read_at.unwrap_or(polled.at.0);
         self.put_record(COPIES, &record, instant).await?;
         if record.snapshot.is_some() {
@@ -716,6 +783,9 @@ where
             if !change(&mut state) {
                 return Ok(Stored::Refused);
             }
+            if !self.holds_epoch().await? {
+                return Ok(Stored::Replaced);
+            }
             match self.catalog.commit(&state, Some(&token)).await {
                 Ok(_) => return Ok(Stored::Yes),
                 Err(CatalogError::Conflict(_)) => {}
@@ -775,20 +845,16 @@ where
                 source: self.source.clone(),
                 path: record.table.iter().cloned().map(Ident).collect(),
             };
-            let committed = self
-                .catalog
-                .load(&table)
-                .await?
-                .and_then(|(state, _)| state.copy)
-                .is_some_and(|copy| copy.mirror.snapshot.0 == snapshot);
-            record.result = if committed {
-                CopyResult::Committed
+            let mode = if self.fence(&table, snapshot).await? {
+                record.result = CopyResult::Committed;
+                PutMode::Overwrite
             } else {
-                CopyResult::Interrupted
+                record.result = CopyResult::Interrupted;
+                PutMode::Create
             };
             let bytes = serde_json::to_vec(&record).expect("copy records always serialize");
             let settled = record_path(COPIES, &table, read_at, &record.attempt);
-            match self.store.put(&settled, bytes, PutMode::Create).await {
+            match self.store.put(&settled, bytes, mode).await {
                 Ok(_) | Err(StoreError::PreconditionFailed(_)) => {}
                 Err(e) => return Err(e.into()),
             }
