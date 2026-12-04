@@ -19,37 +19,111 @@ rows = [
 [[case]]
 name = "rank-with-ties"
 sql = "SELECT id, RANK() OVER (ORDER BY amount DESC) AS r, DENSE_RANK() OVER (PARTITION BY region ORDER BY amount) AS d FROM sales"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:29Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["R", "NUMBER(18,0)"], ["D", "NUMBER(18,0)"]]
+rows = [
+    ["4", "1", "1"],
+    ["3", "5", "1"],
+    ["5", "4", "2"],
+    ["1", "2", "1"],
+    ["2", "2", "1"],
+]
 [[case]]
 name = "running-sum-default-frame"
 sql = "SELECT id, SUM(amount) OVER (ORDER BY amount) AS s FROM sales"
-expect = "pending"
+expect = "recorded"
 documented = "the default frame with ORDER BY includes peers"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:29Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["S", "NUMBER(24,2)"]]
+rows = [
+    ["1", "325.75"],
+    ["2", "325.75"],
+    ["3", "50.50"],
+    ["4", "325.75"],
+    ["5", "125.75"],
+]
 [[case]]
 name = "qualify-rank"
 sql = "SELECT region, id FROM sales QUALIFY RANK() OVER (PARTITION BY region ORDER BY amount DESC) = 1"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:29Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["ID", "NUMBER(38,0)"]]
+rows = [
+    ["eu-west", "4"],
+    ["us-east", "5"],
+    ["us-west", "1"],
+    ["us-west", "2"],
+]
 [[case]]
 name = "limit-that-cuts-ties"
 sql = "SELECT id FROM sales ORDER BY amount DESC LIMIT 1"
-expect = "pending"
+expect = "recorded"
 documented = "either 1 or 2; the router serves it only when fewer rows than the LIMIT come back"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:29Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["4"],
+]
 [[case]]
 name = "limit-larger-than-result"
 sql = "SELECT id FROM sales ORDER BY id LIMIT 10"
 ordered = true
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:29Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+    ["3"],
+    ["4"],
+    ["5"],
+]
 [[case]]
 name = "group-by-all-and-having"
 sql = "SELECT region, SUM(amount) AS total FROM sales GROUP BY ALL HAVING COUNT(*) > 1"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:29Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["TOTAL", "NUMBER(24,2)"]]
+rows = [
+    ["us-west", "200.00"],
+    ["us-east", "125.75"],
+]
 [[case]]
 name = "set-operations"
 sql = "SELECT region FROM sales WHERE amount > 60 INTERSECT SELECT region FROM sales WHERE amount < 80 UNION ALL SELECT 'none' MINUS SELECT 'other'"
-expect = "pending"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:29Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"]]
+rows = [
+    ["us-east"],
+    ["none"],
+]

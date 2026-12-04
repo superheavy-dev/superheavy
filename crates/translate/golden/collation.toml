@@ -51,12 +51,31 @@ expect = "live"
 [[case]]
 name = "binary-varchar-comparison"
 sql = "SELECT id FROM people WHERE code = 'a'"
-expect = "pending"
+expect = "recorded"
 documented = "id 2 only: default comparison is case-sensitive"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:14Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["2"],
+]
 [[case]]
 name = "binary-varchar-order"
 sql = "SELECT code FROM people ORDER BY code"
 ordered = true
-expect = "pending"
+expect = "recorded"
 documented = "code-point order: A, a, b"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:14Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CODE", "VARCHAR"]]
+rows = [
+    ["A"],
+    ["a"],
+    ["b"],
+]

@@ -15,43 +15,102 @@ rows = [["1", "us-east"], ["2", "eu-west"]]
 [[case]]
 name = "unquoted-alias-folds-to-upper"
 sql = "SELECT id AS account_id FROM accounts"
-expect = "pending"
+expect = "recorded"
 documented = "column ACCOUNT_ID"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:19Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ACCOUNT_ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+]
 [[case]]
 name = "quoted-alias-keeps-case"
 sql = "SELECT id AS \"accountId\" FROM accounts"
-expect = "pending"
+expect = "recorded"
 documented = "column accountId"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:19Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["accountId", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+]
 [[case]]
 name = "quoted-mixed-case-column"
 sql = "SELECT \"Region\" FROM accounts ORDER BY id"
 ordered = true
-expect = "pending"
+expect = "recorded"
 documented = "column Region"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:20Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Region", "VARCHAR"]]
+rows = [
+    ["us-east"],
+    ["eu-west"],
+]
 [[case]]
 name = "unquoted-reference-to-mixed-case-column"
 sql = "SELECT region FROM accounts"
-expect = "pending"
+expect = "recorded"
 documented = "error: REGION does not exist"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:20Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+error = "904 (42000): SQL compilation error: error line 1 at position 7\ninvalid identifier 'REGION'"
 [[case]]
 name = "quoted-identifiers-ignore-case"
 sql = "SELECT \"id\" AS \"x\" FROM accounts"
 session = { QUOTED_IDENTIFIERS_IGNORE_CASE = "TRUE" }
-expect = "pending"
+expect = "recorded"
 documented = "column X"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:20Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["X", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+]
 [[case]]
 name = "select-alias-in-where-and-group-by"
 sql = "SELECT UPPER(\"Region\") AS area, COUNT(*) AS n FROM accounts WHERE area LIKE 'US%' GROUP BY area"
-expect = "pending"
+expect = "recorded"
 documented = "aliases are visible in WHERE and GROUP BY: one row, US-EAST"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:20Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["AREA", "VARCHAR"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["US-EAST", "1"],
+]
 [[case]]
 name = "aliases-differing-only-in-case"
 sql = "SELECT id AS \"a\", id AS \"A\" FROM accounts"
-expect = "pending"
+expect = "recorded"
 documented = "two columns, a and A"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:20Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["a", "NUMBER(38,0)"], ["A", "NUMBER(38,0)"]]
+rows = [
+    ["1", "1"],
+    ["2", "2"],
+]

@@ -1,1 +1,419 @@
-entry = []
+[[entry]]
+construct = "cast(NUMBER(*,0)->BOOLEAN)"
+cases = ["boolean-strings/number-to-boolean"]
+
+[[entry]]
+construct = "cast(NUMBER(*,0)->FLOAT)"
+cases = ["float/float-is-64-bit"]
+
+[[entry]]
+construct = "cast(NUMBER(*,1)->BOOLEAN)"
+cases = ["boolean-strings/number-to-boolean"]
+
+[[entry]]
+construct = "cast(NUMBER(*,1)->FLOAT)"
+cases = ["float/float-is-64-bit", "float/float-sum", "round/float-argument", "round/floor-and-ceil"]
+
+[[entry]]
+construct = "cast(NUMBER(*,1)->NUMBER(*,0))"
+cases = ["arithmetic-scale/cast-to-int-rounds"]
+
+[[entry]]
+construct = "cast(NUMBER(*,3)->FLOAT)"
+cases = ["round/float-argument"]
+
+[[entry]]
+construct = "cast(NUMBER(*,8)->NUMBER(*,2))"
+cases = ["arithmetic-scale/cast-to-number-scale"]
+
+[[entry]]
+construct = "cast(VARCHAR->BOOLEAN)"
+cases = ["boolean-strings/false-spellings", "boolean-strings/surrounding-spaces", "boolean-strings/true-spellings", "boolean-strings/unrecognized"]
+
+[[entry]]
+construct = "cast(VARCHAR->DATE)"
+cases = ["timestamps/date-add-month-end"]
+
+[[entry]]
+construct = "cast(VARCHAR->TIMESTAMP_NTZ(9))"
+cases = ["timestamps/varchar-to-ntz"]
+
+[[entry]]
+construct = "clause:*"
+cases = ["policy-columns/star-excluding-masked-column"]
+
+[[entry]]
+construct = "clause:* EXCLUDE"
+cases = ["policy-columns/star-excluding-masked-column"]
+
+[[entry]]
+construct = "clause:GROUP BY ALL"
+cases = ["window-and-limit/group-by-all-and-having"]
+
+[[entry]]
+construct = "clause:HAVING"
+cases = ["window-and-limit/group-by-all-and-having"]
+
+[[entry]]
+construct = "clause:LIMIT"
+cases = ["window-and-limit/limit-larger-than-result", "window-and-limit/limit-that-cuts-ties"]
+
+[[entry]]
+construct = "clause:QUALIFY"
+cases = ["window-and-limit/qualify-rank"]
+
+[[entry]]
+construct = "clause:WHERE"
+cases = ["arithmetic-scale/integer-overflow", "collation/binary-varchar-comparison", "division/division-by-zero", "division/division-in-a-filter", "division/null-by-zero", "division/number-by-number-with-scale", "float/float-compared-with-number", "float/float-overflow", "float/group-negative-zero", "float/nan-equals-nan", "identifiers/select-alias-in-where-and-group-by", "policy-columns/unmasked-columns-only", "strings/concat-with-null", "strings/ilike", "strings/like-backslash", "strings/like-underscore", "strings/like-with-escape", "strings/trim-spaces-only", "timestamps/date-add-month-end", "window-and-limit/set-operations"]
+
+[[entry]]
+construct = "fn:AVG(NUMBER(*,0))"
+cases = ["division/avg-of-integers"]
+
+[[entry]]
+construct = "fn:AVG(NUMBER(*,2))"
+cases = ["division/avg-of-decimals"]
+
+[[entry]]
+construct = "fn:CEIL(NUMBER(*,1))"
+cases = ["round/floor-and-ceil"]
+
+[[entry]]
+construct = "fn:CONCAT(VARCHAR,VARCHAR)"
+cases = ["strings/concat-with-null"]
+
+[[entry]]
+construct = "fn:COUNT()"
+cases = ["float/group-by-float", "float/group-negative-zero", "float/nan-equals-nan", "identifiers/select-alias-in-where-and-group-by", "policy-columns/aggregate-over-unmasked-columns", "window-and-limit/group-by-all-and-having"]
+
+[[entry]]
+construct = "fn:DATEADD[month](NUMBER(*,0),DATE)"
+cases = ["timestamps/date-add-month-end"]
+
+[[entry]]
+construct = "fn:DATEADD[year](NUMBER(*,0),DATE)"
+cases = ["timestamps/date-add-month-end"]
+
+[[entry]]
+construct = "fn:DATEDIFF[day](DATE,DATE)"
+cases = ["weeks-and-datediff/datediff-counts-boundaries"]
+
+[[entry]]
+construct = "fn:DATEDIFF[hour](TIMESTAMP_NTZ(6),TIMESTAMP_NTZ(6))"
+cases = ["weeks-and-datediff/datediff-time-parts"]
+
+[[entry]]
+construct = "fn:DATEDIFF[month](DATE,DATE)"
+cases = ["weeks-and-datediff/datediff-counts-boundaries"]
+
+[[entry]]
+construct = "fn:DATEDIFF[second](TIMESTAMP_NTZ(6),TIMESTAMP_NTZ(6))"
+cases = ["weeks-and-datediff/datediff-time-parts"]
+
+[[entry]]
+construct = "fn:DATEDIFF[year](DATE,DATE)"
+cases = ["weeks-and-datediff/datediff-counts-boundaries"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[month](DATE)"
+cases = ["timestamps/ntz-truncate-month"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[month](TIMESTAMP_NTZ(6))"
+cases = ["timestamps/ntz-truncate-month"]
+
+[[entry]]
+construct = "fn:DAY(DATE)"
+cases = ["timestamps/date-parts"]
+
+[[entry]]
+construct = "fn:DENSE_RANK() OVER"
+cases = ["window-and-limit/rank-with-ties"]
+
+[[entry]]
+construct = "fn:FLOOR(FLOAT)"
+cases = ["round/floor-and-ceil"]
+
+[[entry]]
+construct = "fn:FLOOR(NUMBER(*,1))"
+cases = ["round/floor-and-ceil"]
+
+[[entry]]
+construct = "fn:LENGTH(VARCHAR)"
+cases = ["strings/length-combining-character"]
+
+[[entry]]
+construct = "fn:MAX(NUMBER(*,2))"
+cases = ["null-ordering/min-max-ignore-nulls"]
+
+[[entry]]
+construct = "fn:MIN(NUMBER(*,2))"
+cases = ["null-ordering/min-max-ignore-nulls"]
+
+[[entry]]
+construct = "fn:MONTH(TIMESTAMP_NTZ(6))"
+cases = ["timestamps/date-parts"]
+
+[[entry]]
+construct = "fn:RANK() OVER"
+cases = ["null-ordering/window-rank-desc", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties"]
+
+[[entry]]
+construct = "fn:ROUND(FLOAT)"
+cases = ["round/float-argument"]
+
+[[entry]]
+construct = "fn:ROUND(FLOAT,NUMBER(*,0))"
+cases = ["round/float-argument"]
+
+[[entry]]
+construct = "fn:ROUND(NUMBER(*,1))"
+cases = ["round/half-away-from-zero"]
+
+[[entry]]
+construct = "fn:ROUND(NUMBER(*,1),NUMBER(*,0),VARCHAR)"
+cases = ["round/half-to-even"]
+
+[[entry]]
+construct = "fn:ROUND(NUMBER(*,2),NUMBER(*,0))"
+cases = ["round/scale-argument"]
+
+[[entry]]
+construct = "fn:ROUND(NUMBER(*,3),NUMBER(*,0))"
+cases = ["round/scale-argument"]
+
+[[entry]]
+construct = "fn:RTRIM(VARCHAR)"
+cases = ["strings/trim-spaces-only"]
+
+[[entry]]
+construct = "fn:SPLIT_PART(VARCHAR,VARCHAR,NUMBER(*,0))"
+cases = ["strings/split-part-indexes"]
+
+[[entry]]
+construct = "fn:SUBSTR(VARCHAR,NUMBER(*,0))"
+cases = ["strings/substr-start-zero-and-negative"]
+
+[[entry]]
+construct = "fn:SUBSTR(VARCHAR,NUMBER(*,0),NUMBER(*,0))"
+cases = ["strings/substr-start-zero-and-negative"]
+
+[[entry]]
+construct = "fn:SUM(NUMBER(*,2))"
+cases = ["policy-columns/join-on-unmasked-columns", "window-and-limit/group-by-all-and-having"]
+
+[[entry]]
+construct = "fn:SUM(NUMBER(*,2)) OVER"
+cases = ["window-and-limit/running-sum-default-frame"]
+
+[[entry]]
+construct = "fn:TRIM(VARCHAR)"
+cases = ["strings/trim-spaces-only"]
+
+[[entry]]
+construct = "fn:YEAR(DATE)"
+cases = ["timestamps/date-parts"]
+
+[[entry]]
+construct = "from:1"
+cases = ["arithmetic-scale/add-scale", "arithmetic-scale/cast-to-number-scale", "arithmetic-scale/int-column-type", "arithmetic-scale/integer-overflow", "arithmetic-scale/multiply-scale-capped-at-12", "collation/binary-varchar-comparison", "collation/binary-varchar-order", "division/avg-of-decimals", "division/avg-of-integers", "division/division-by-zero", "division/division-in-a-filter", "division/float-by-integer", "division/integer-columns", "division/modulo-sign", "division/null-by-zero", "division/number-by-number-with-scale", "division/scale-2-by-integer", "division/scale-8-by-integer", "float/float-compared-with-number", "float/float-overflow", "float/group-by-float", "float/group-negative-zero", "float/nan-equals-nan", "float/order-with-nan-and-infinity", "identifiers/aliases-differing-only-in-case", "identifiers/quoted-alias-keeps-case", "identifiers/quoted-identifiers-ignore-case", "identifiers/quoted-mixed-case-column", "identifiers/select-alias-in-where-and-group-by", "identifiers/unquoted-alias-folds-to-upper", "null-ordering/asc-default", "null-ordering/asc-nulls-first", "null-ordering/desc-default", "null-ordering/desc-nulls-last", "null-ordering/min-max-ignore-nulls", "null-ordering/session-nulls-first-asc", "null-ordering/session-nulls-first-desc", "null-ordering/window-rank-desc", "policy-columns/aggregate-over-unmasked-columns", "policy-columns/join-on-unmasked-columns", "policy-columns/star-excluding-masked-column", "policy-columns/unmasked-columns-only", "strings/concat-with-null", "strings/ilike", "strings/length-combining-character", "strings/like-backslash", "strings/like-underscore", "strings/like-with-escape", "strings/trim-spaces-only", "timestamps/date-add-month-end", "timestamps/date-parts", "timestamps/ntz-projection", "timestamps/ntz-truncate-month", "weeks-and-datediff/datediff-counts-boundaries", "weeks-and-datediff/datediff-time-parts", "window-and-limit/group-by-all-and-having", "window-and-limit/limit-larger-than-result", "window-and-limit/limit-that-cuts-ties", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties", "window-and-limit/running-sum-default-frame", "window-and-limit/set-operations"]
+
+[[entry]]
+construct = "from:table"
+cases = ["arithmetic-scale/add-scale", "arithmetic-scale/cast-to-number-scale", "arithmetic-scale/int-column-type", "arithmetic-scale/integer-overflow", "arithmetic-scale/multiply-scale-capped-at-12", "collation/binary-varchar-comparison", "collation/binary-varchar-order", "division/avg-of-decimals", "division/avg-of-integers", "division/division-by-zero", "division/division-in-a-filter", "division/float-by-integer", "division/integer-columns", "division/modulo-sign", "division/null-by-zero", "division/number-by-number-with-scale", "division/scale-2-by-integer", "division/scale-8-by-integer", "float/float-compared-with-number", "float/float-overflow", "float/group-by-float", "float/group-negative-zero", "float/nan-equals-nan", "float/order-with-nan-and-infinity", "identifiers/aliases-differing-only-in-case", "identifiers/quoted-alias-keeps-case", "identifiers/quoted-identifiers-ignore-case", "identifiers/quoted-mixed-case-column", "identifiers/select-alias-in-where-and-group-by", "identifiers/unquoted-alias-folds-to-upper", "null-ordering/asc-default", "null-ordering/asc-nulls-first", "null-ordering/desc-default", "null-ordering/desc-nulls-last", "null-ordering/min-max-ignore-nulls", "null-ordering/session-nulls-first-asc", "null-ordering/session-nulls-first-desc", "null-ordering/window-rank-desc", "policy-columns/aggregate-over-unmasked-columns", "policy-columns/join-on-unmasked-columns", "policy-columns/star-excluding-masked-column", "policy-columns/unmasked-columns-only", "strings/concat-with-null", "strings/ilike", "strings/length-combining-character", "strings/like-backslash", "strings/like-underscore", "strings/like-with-escape", "strings/trim-spaces-only", "timestamps/date-add-month-end", "timestamps/date-parts", "timestamps/ntz-projection", "timestamps/ntz-truncate-month", "weeks-and-datediff/datediff-counts-boundaries", "weeks-and-datediff/datediff-time-parts", "window-and-limit/group-by-all-and-having", "window-and-limit/limit-larger-than-result", "window-and-limit/limit-that-cuts-ties", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties", "window-and-limit/running-sum-default-frame", "window-and-limit/set-operations"]
+
+[[entry]]
+construct = "group(FLOAT)"
+cases = ["float/group-by-float"]
+
+[[entry]]
+construct = "group(VARCHAR)"
+cases = ["identifiers/select-alias-in-where-and-group-by", "policy-columns/aggregate-over-unmasked-columns", "policy-columns/join-on-unmasked-columns", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties"]
+
+[[entry]]
+construct = "join:JOIN"
+cases = ["float/nan-equals-nan", "policy-columns/join-on-unmasked-columns"]
+
+[[entry]]
+construct = "literal:NUMBER(*,0)"
+cases = ["arithmetic-scale/integer-overflow", "arithmetic-scale/literal-type", "boolean-strings/number-to-boolean", "division/division-by-zero", "division/literal-1-by-3", "division/literal-2-by-3-rounds-up", "division/literal-7-by-2", "division/literal-negative-half", "division/null-by-zero", "float/float-is-64-bit", "float/float-overflow", "float/group-negative-zero", "float/nan-equals-nan", "round/float-argument", "round/half-to-even", "round/scale-argument", "strings/concat-with-null", "strings/split-part-indexes", "strings/substr-start-zero-and-negative", "strings/trim-spaces-only", "timestamps/date-add-month-end", "window-and-limit/group-by-all-and-having", "window-and-limit/qualify-rank", "window-and-limit/set-operations"]
+
+[[entry]]
+construct = "literal:NUMBER(*,1)"
+cases = ["arithmetic-scale/cast-to-int-rounds", "boolean-strings/number-to-boolean", "float/float-is-64-bit", "float/float-sum", "round/float-argument", "round/floor-and-ceil", "round/half-away-from-zero", "round/half-to-even"]
+
+[[entry]]
+construct = "literal:NUMBER(*,2)"
+cases = ["arithmetic-scale/literal-type", "float/float-compared-with-number", "round/scale-argument"]
+
+[[entry]]
+construct = "literal:NUMBER(*,3)"
+cases = ["round/float-argument", "round/scale-argument"]
+
+[[entry]]
+construct = "literal:NUMBER(*,6)"
+cases = ["division/division-in-a-filter"]
+
+[[entry]]
+construct = "literal:VARCHAR"
+cases = ["boolean-strings/false-spellings", "boolean-strings/surrounding-spaces", "boolean-strings/true-spellings", "boolean-strings/try-cast", "boolean-strings/unrecognized", "collation/binary-varchar-comparison", "identifiers/select-alias-in-where-and-group-by", "policy-columns/unmasked-columns-only", "round/half-to-even", "strings/concat-with-null", "strings/ilike", "strings/like-backslash", "strings/like-underscore", "strings/like-with-escape", "strings/split-part-indexes", "strings/substr-start-zero-and-negative", "timestamps/date-add-month-end", "timestamps/varchar-to-ntz", "window-and-limit/set-operations"]
+
+[[entry]]
+construct = "name:select alias"
+cases = ["identifiers/select-alias-in-where-and-group-by"]
+
+[[entry]]
+construct = "op:%(NUMBER(*,0),NUMBER(*,0))"
+cases = ["division/modulo-sign"]
+
+[[entry]]
+construct = "op:*(FLOAT,NUMBER(*,0))"
+cases = ["float/float-overflow"]
+
+[[entry]]
+construct = "op:*(NUMBER(*,0),NUMBER(*,0))"
+cases = ["arithmetic-scale/integer-overflow"]
+
+[[entry]]
+construct = "op:*(NUMBER(*,8),NUMBER(*,8))"
+cases = ["arithmetic-scale/multiply-scale-capped-at-12"]
+
+[[entry]]
+construct = "op:+(FLOAT,FLOAT)"
+cases = ["float/float-sum"]
+
+[[entry]]
+construct = "op:+(NUMBER(*,8),NUMBER(*,0))"
+cases = ["arithmetic-scale/add-scale"]
+
+[[entry]]
+construct = "op:-(NUMBER(*,0),NUMBER(*,0))"
+cases = ["division/division-by-zero", "division/null-by-zero"]
+
+[[entry]]
+construct = "op:-(NUMBER(*,8),NUMBER(*,8))"
+cases = ["arithmetic-scale/add-scale"]
+
+[[entry]]
+construct = "op:/(FLOAT,NUMBER(*,0))"
+cases = ["division/float-by-integer"]
+
+[[entry]]
+construct = "op:/(NUMBER(*,0),NUMBER(*,0))"
+cases = ["division/division-by-zero", "division/division-in-a-filter", "division/integer-columns", "division/literal-1-by-3", "division/literal-2-by-3-rounds-up", "division/literal-7-by-2", "division/literal-negative-half", "division/null-by-zero"]
+
+[[entry]]
+construct = "op:/(NUMBER(*,2),NUMBER(*,0))"
+cases = ["division/scale-2-by-integer"]
+
+[[entry]]
+construct = "op:/(NUMBER(*,2),NUMBER(*,8))"
+cases = ["division/number-by-number-with-scale"]
+
+[[entry]]
+construct = "op:/(NUMBER(*,8),NUMBER(*,0))"
+cases = ["division/scale-8-by-integer"]
+
+[[entry]]
+construct = "op:<(NUMBER(*,2),NUMBER(*,0))"
+cases = ["window-and-limit/set-operations"]
+
+[[entry]]
+construct = "op:=(FLOAT,FLOAT)"
+cases = ["float/nan-equals-nan"]
+
+[[entry]]
+construct = "op:=(FLOAT,NUMBER(*,0))"
+cases = ["float/group-negative-zero"]
+
+[[entry]]
+construct = "op:=(NUMBER(*,0),NUMBER(*,0))"
+cases = ["arithmetic-scale/integer-overflow", "division/division-by-zero", "division/null-by-zero", "float/float-overflow", "float/nan-equals-nan", "policy-columns/join-on-unmasked-columns", "strings/trim-spaces-only", "timestamps/date-add-month-end", "window-and-limit/qualify-rank"]
+
+[[entry]]
+construct = "op:=(VARCHAR,VARCHAR)"
+cases = ["collation/binary-varchar-comparison"]
+
+[[entry]]
+construct = "op:>(FLOAT,NUMBER(*,2))"
+cases = ["float/float-compared-with-number"]
+
+[[entry]]
+construct = "op:>(NUMBER(*,0),NUMBER(*,0))"
+cases = ["window-and-limit/group-by-all-and-having"]
+
+[[entry]]
+construct = "op:>(NUMBER(*,2),NUMBER(*,0))"
+cases = ["window-and-limit/set-operations"]
+
+[[entry]]
+construct = "op:>(NUMBER(*,6),NUMBER(*,6))"
+cases = ["division/division-in-a-filter"]
+
+[[entry]]
+construct = "op:ILIKE"
+cases = ["strings/ilike"]
+
+[[entry]]
+construct = "op:IN(NUMBER(*,0),NUMBER(*,0))"
+cases = ["strings/concat-with-null"]
+
+[[entry]]
+construct = "op:IS NULL"
+cases = ["division/number-by-number-with-scale"]
+
+[[entry]]
+construct = "op:LIKE"
+cases = ["identifiers/select-alias-in-where-and-group-by", "policy-columns/unmasked-columns-only", "strings/like-backslash", "strings/like-underscore"]
+
+[[entry]]
+construct = "op:LIKE ESCAPE"
+cases = ["strings/like-with-escape"]
+
+[[entry]]
+construct = "op:OR"
+cases = ["strings/ilike"]
+
+[[entry]]
+construct = "op:neg(NUMBER(*,0))"
+cases = ["division/literal-negative-half", "round/scale-argument", "strings/split-part-indexes", "strings/substr-start-zero-and-negative"]
+
+[[entry]]
+construct = "op:neg(NUMBER(*,1))"
+cases = ["arithmetic-scale/cast-to-int-rounds", "round/floor-and-ceil", "round/half-away-from-zero", "round/half-to-even"]
+
+[[entry]]
+construct = "op:||(VARCHAR,VARCHAR)"
+cases = ["strings/concat-with-null"]
+
+[[entry]]
+construct = "set:EXCEPT(VARCHAR)"
+cases = ["window-and-limit/set-operations"]
+
+[[entry]]
+construct = "set:INTERSECT(VARCHAR)"
+cases = ["window-and-limit/set-operations"]
+
+[[entry]]
+construct = "set:UNION ALL(VARCHAR)"
+cases = ["window-and-limit/set-operations"]
+
+[[entry]]
+construct = "sort(FLOAT)"
+cases = ["float/order-with-nan-and-infinity"]
+
+[[entry]]
+construct = "sort(NUMBER(*,0))"
+cases = ["float/order-with-nan-and-infinity", "identifiers/quoted-mixed-case-column", "null-ordering/asc-default", "null-ordering/asc-nulls-first", "null-ordering/desc-default", "null-ordering/desc-nulls-last", "null-ordering/session-nulls-first-asc", "null-ordering/session-nulls-first-desc", "window-and-limit/limit-larger-than-result"]
+
+[[entry]]
+construct = "sort(NUMBER(*,2))"
+cases = ["null-ordering/asc-default", "null-ordering/asc-nulls-first", "null-ordering/desc-default", "null-ordering/desc-nulls-last", "null-ordering/session-nulls-first-asc", "null-ordering/session-nulls-first-desc", "null-ordering/window-rank-desc", "window-and-limit/limit-that-cuts-ties", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties", "window-and-limit/running-sum-default-frame"]
+
+[[entry]]
+construct = "sort(VARCHAR)"
+cases = ["collation/binary-varchar-order"]
+
+[[entry]]
+construct = "try_cast(VARCHAR->BOOLEAN)"
+cases = ["boolean-strings/try-cast"]

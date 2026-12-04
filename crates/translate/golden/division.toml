@@ -25,87 +25,229 @@ rows = [
 [[case]]
 name = "literal-1-by-3"
 sql = "SELECT 1/3 AS q"
-expect = "pending"
+expect = "recorded"
 documented = "0.333333 as NUMBER(7,6)"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:15Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(7,6)"]]
+rows = [
+    ["0.333333"],
+]
 [[case]]
 name = "literal-7-by-2"
 sql = "SELECT 7/2 AS q"
-expect = "pending"
+expect = "recorded"
 documented = "3.500000"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:15Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(7,6)"]]
+rows = [
+    ["3.500000"],
+]
 [[case]]
 name = "literal-2-by-3-rounds-up"
 sql = "SELECT 2/3 AS q"
-expect = "pending"
+expect = "recorded"
 documented = "0.666667"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:15Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(7,6)"]]
+rows = [
+    ["0.666667"],
+]
 [[case]]
 name = "literal-negative-half"
 sql = "SELECT -1/3000000 AS q, -1/2000000 AS h"
-expect = "pending"
+expect = "recorded"
 documented = "-0.000000 and -0.000001 if rounding is half away from zero"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:15Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(7,6)"], ["H", "NUMBER(7,6)"]]
+rows = [
+    ["0.000000", "-0.000001"],
+]
 [[case]]
 name = "integer-columns"
 sql = "SELECT id, a / b AS q FROM pairs"
-expect = "pending"
+expect = "recorded"
 documented = "scale 6"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:15Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["Q", "NUMBER(38,6)"]]
+rows = [
+    ["1", "0.333333"],
+    ["2", "-3.500000"],
+    ["3", "0.666667"],
+    ["4", "\\N"],
+    ["5", "1763668414462081127.142857"],
+]
 [[case]]
 name = "scale-2-by-integer"
 sql = "SELECT id, p / b AS q FROM pairs"
-expect = "pending"
+expect = "recorded"
 documented = "scale max(2, min(8, 12)) = 8"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["Q", "NUMBER(16,8)"]]
+rows = [
+    ["1", "3.33333333"],
+    ["2", "-0.02500000"],
+    ["3", "33333333.33000000"],
+    ["4", "\\N"],
+    ["5", "0.14285714"],
+]
 [[case]]
 name = "scale-8-by-integer"
 sql = "SELECT id, q / b AS q FROM pairs"
-expect = "pending"
+expect = "recorded"
 documented = "scale max(8, min(14, 12)) = 12"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["Q", "NUMBER(14,12)"]]
+rows = [
+    ["1", "0.041152260000"],
+    ["2", "0.500000005000"],
+    ["3", "0.000000003333"],
+    ["4", "\\N"],
+    ["5", "14.285714284286"],
+]
 [[case]]
 name = "number-by-number-with-scale"
 sql = "SELECT id, p / q AS r FROM pairs WHERE q IS NOT NULL"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["R", "NUMBER(24,8)"]]
+rows = [
+    ["1", "81.00000664"],
+    ["2", "-0.05000000"],
+    ["3", "9999999999000000.00000000"],
+    ["5", "0.01000000"],
+]
 [[case]]
 name = "float-by-integer"
 sql = "SELECT id, f / b AS q FROM pairs"
-expect = "pending"
+expect = "recorded"
 documented = "FLOAT"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["Q", "FLOAT"]]
+rows = [
+    ["1", "0.5"],
+    ["2", "-0.05"],
+    ["3", "1.0"],
+    ["4", "\\N"],
+    ["5", "1.4285714285714286e+299"],
+]
 [[case]]
 name = "avg-of-integers"
 sql = "SELECT AVG(a) AS m FROM pairs"
-expect = "pending"
+expect = "recorded"
 documented = "NUMBER with scale 6"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["M", "NUMBER(38,6)"]]
+rows = [
+    ["3086419725308641971.500000"],
+]
 [[case]]
 name = "avg-of-decimals"
 sql = "SELECT AVG(p) AS m FROM pairs"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["M", "NUMBER(28,8)"]]
+rows = [
+    ["25000002.73500000"],
+]
 [[case]]
 name = "division-by-zero"
 sql = "SELECT a / (b - b) AS q FROM pairs WHERE id = 1"
-expect = "pending"
+expect = "recorded"
 documented = "error 100051 Division by zero"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+error = "100051 (22012): Division by zero"
 [[case]]
 name = "null-by-zero"
 sql = "SELECT a / (b - b) AS q FROM pairs WHERE id = 4"
-expect = "pending"
+expect = "recorded"
 documented = "NULL"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(38,6)"]]
+rows = [
+    ["\\N"],
+]
 [[case]]
 name = "modulo-sign"
 sql = "SELECT id, a % b AS r FROM pairs"
-expect = "pending"
+expect = "recorded"
 documented = "sign of the dividend"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:16Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["R", "NUMBER(38,0)"]]
+rows = [
+    ["1", "1"],
+    ["2", "-1"],
+    ["3", "2"],
+    ["4", "\\N"],
+    ["5", "1"],
+]
 [[case]]
 name = "division-in-a-filter"
 sql = "SELECT id FROM pairs WHERE a / b > 0.333333"
-expect = "pending"
+expect = "recorded"
 documented = "ids 3 and 5; id 1 is excluded because 1/3 is exactly 0.333333 at scale 6"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:17Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["3"],
+    ["5"],
+]

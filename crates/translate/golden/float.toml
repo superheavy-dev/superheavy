@@ -18,44 +18,129 @@ rows = [
 [[case]]
 name = "float-is-64-bit"
 sql = "SELECT 1.1::FLOAT AS a, CAST(0.1 AS REAL) AS b, 16777217::FLOAT4 AS c"
-expect = "pending"
+expect = "recorded"
 documented = "every FLOAT spelling is 64-bit, so 16777217 survives"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:17Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["A", "FLOAT"], ["B", "FLOAT"], ["C", "FLOAT"]]
+rows = [
+    ["1.1", "0.1", "16777217.0"],
+]
 [[case]]
 name = "float-sum"
 sql = "SELECT 0.1::FLOAT + 0.2::FLOAT AS s"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:18Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["S", "FLOAT"]]
+rows = [
+    ["0.30000000000000004"],
+]
 [[case]]
 name = "nan-equals-nan"
 sql = "SELECT COUNT(*) AS n FROM measures a JOIN measures b ON a.v = b.v WHERE a.id = 4"
-expect = "pending"
+expect = "recorded"
 documented = "NaN = NaN is TRUE in Snowflake"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:18Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["N", "NUMBER(18,0)"]]
+rows = [
+    ["2"],
+]
 [[case]]
 name = "order-with-nan-and-infinity"
 sql = "SELECT id FROM measures ORDER BY v, id"
 ordered = true
-expect = "pending"
+expect = "recorded"
 documented = "NaN sorts above +inf; NULL last"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:18Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["6"],
+    ["2"],
+    ["3"],
+    ["9"],
+    ["1"],
+    ["8"],
+    ["5"],
+    ["4"],
+    ["10"],
+    ["7"],
+]
 [[case]]
 name = "group-negative-zero"
 sql = "SELECT COUNT(*) AS n FROM measures WHERE v = 0"
-expect = "pending"
+expect = "recorded"
 documented = "-0.0 = 0.0"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:18Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["N", "NUMBER(18,0)"]]
+rows = [
+    ["2"],
+]
 [[case]]
 name = "group-by-float"
 sql = "SELECT v, COUNT(*) AS n FROM measures GROUP BY v"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:18Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["V", "FLOAT"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["0.1", "1"],
+    ["-0.0", "2"],
+    ["nan", "2"],
+    ["inf", "1"],
+    ["-inf", "1"],
+    ["\\N", "1"],
+    ["1.7976931348623157e+308", "1"],
+    ["5e-324", "1"],
+]
 [[case]]
 name = "float-overflow"
 sql = "SELECT v * 10 AS big FROM measures WHERE id = 8"
-expect = "pending"
+expect = "recorded"
 
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:18Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["BIG", "FLOAT"]]
+rows = [
+    ["inf"],
+]
 [[case]]
 name = "float-compared-with-number"
 sql = "SELECT id FROM measures WHERE v > 0.05"
-expect = "pending"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:09:18Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["4"],
+    ["5"],
+    ["8"],
+    ["10"],
+]

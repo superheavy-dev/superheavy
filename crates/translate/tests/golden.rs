@@ -47,6 +47,8 @@ struct ColumnSpec {
     source_type: String,
     #[serde(default)]
     collation: Option<String>,
+    #[serde(default)]
+    protected: bool,
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,9 +72,18 @@ struct Case {
     #[serde(default)]
     ordered: bool,
     #[serde(default)]
-    mismatch: Option<String>,
+    mismatch: Option<Mismatch>,
     #[serde(default)]
     snowflake: Option<Recorded>,
+}
+
+/// A recorded difference from Snowflake, and the constructs that cause it. Those constructs
+/// cannot enter the allowlist while the mismatch is open.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mismatch {
+    involves: Vec<String>,
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +98,8 @@ struct Recorded {
     rows: Vec<Vec<String>>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,6 +116,7 @@ struct Outcome {
     verdict: Verdict,
     candidate: Option<Candidate>,
     documented: Option<String>,
+    involves: Vec<String>,
 }
 
 fn golden_dir() -> PathBuf {
@@ -154,7 +168,7 @@ fn catalog(area: &Area) -> MemoryCatalog {
                         name: Ident(c.name.clone()),
                         source_type: c.source_type.clone(),
                         collation: c.collation.clone(),
-                        protected: false,
+                        protected: c.protected,
                     })
                     .collect(),
             }),
@@ -197,6 +211,7 @@ fn duckdb_with(area: &Area, null_order: &str) -> Connection {
     conn.execute_batch(&format!("SET default_null_order = '{null_order}'"))
         .expect("setting");
     for table in &area.table {
+        let mirrored: Vec<bool> = table.columns.iter().map(|c| !c.protected).collect();
         let types: Vec<String> = table
             .columns
             .iter()
@@ -210,6 +225,7 @@ fn duckdb_with(area: &Area, null_order: &str) -> Connection {
             .columns
             .iter()
             .zip(&types)
+            .filter(|(c, _)| !c.protected)
             .map(|(c, t)| format!("\"{}\" {t}", c.name))
             .collect();
         let mut ddl = format!(
@@ -222,7 +238,9 @@ fn duckdb_with(area: &Area, null_order: &str) -> Connection {
             let values: Vec<String> = row
                 .iter()
                 .zip(&types)
-                .map(|(v, t)| {
+                .zip(&mirrored)
+                .filter(|(_, mirrored)| **mirrored)
+                .map(|((v, t), _)| {
                     if v == NULL {
                         "NULL".into()
                     } else {
@@ -339,7 +357,10 @@ fn error_class(message: &str) -> Option<ErrorClass> {
     let lower = message.to_ascii_lowercase();
     if lower.starts_with("100051") || lower.contains("division by zero") {
         Some(ErrorClass::DivisionByZero)
-    } else if lower.contains("overflow") || lower.contains("out of range") {
+    } else if lower.starts_with("100046")
+        || lower.contains("overflow")
+        || lower.contains("out of range")
+    {
         Some(ErrorClass::Overflow)
     } else if lower.contains("is not recognized")
         || lower.contains("conversion error")
@@ -500,6 +521,17 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
                 "{id}: a recording names the Snowflake version, the time and the behaviour-change bundle status"
             ));
         }
+        (Expect::Recorded, Some(r))
+            if r.roles.len() < 3
+                && area
+                    .table
+                    .iter()
+                    .any(|t| t.columns.iter().any(|c| c.protected)) =>
+        {
+            return Err(format!(
+                "{id}: a statement over a masked table is recorded under at least three roles with different mask outcomes"
+            ));
+        }
         (Expect::Live | Expect::Pending, Some(_)) => {
             return Err(format!(
                 "{id}: a Snowflake result on a case that is not recorded"
@@ -515,7 +547,7 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
         };
         if !refusals
             .iter()
-            .any(|r| matches!(r, Refusal::Unsupported(_)))
+            .any(|r| matches!(r, Refusal::Unsupported(_) | Refusal::PolicyColumn(_)))
         {
             return Err(format!("{id}: must go live, refused only for {refusals:?}"));
         }
@@ -524,6 +556,7 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
             verdict: Verdict::Live,
             candidate: None,
             documented: case.documented.clone(),
+            involves: Vec::new(),
         });
     }
     let candidate = match translation.outcome {
@@ -535,6 +568,7 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
                 verdict: Verdict::Refused(reasons.join(", ")),
                 candidate: None,
                 documented: case.documented.clone(),
+                involves: Vec::new(),
             });
         }
     };
@@ -579,17 +613,38 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
         }
         _ => {}
     }
+    let mut involves = Vec::new();
+    if let Some(m) = &case.mismatch {
+        if m.involves.is_empty() {
+            return Err(format!(
+                "{id}: the mismatch ({}) names no construct",
+                m.reason
+            ));
+        }
+        if let Some(k) = m
+            .involves
+            .iter()
+            .find(|k| !candidate.constructs().iter().any(|c| &c.0 == *k))
+        {
+            return Err(format!(
+                "{id}: the mismatch ({}) involves {k}, which the case does not use",
+                m.reason
+            ));
+        }
+        involves = m.involves.clone();
+    }
     Ok(Outcome {
         id,
         verdict,
         candidate: Some(candidate),
         documented: case.documented.clone(),
+        involves,
     })
 }
 
 /// The parts of the allowlist rule that recorded results can check: every entry cites
-/// recorded cases that equal Snowflake and use the construct, and no case with an open
-/// mismatch uses it.
+/// recorded cases that equal Snowflake and use the construct, and no open mismatch involves
+/// it.
 fn allowlist_violations(allowlist: &Allowlist, outcomes: &[Outcome]) -> Vec<String> {
     let by_id: BTreeMap<&str, &Outcome> = outcomes.iter().map(|o| (o.id.as_str(), o)).collect();
     let mut violations = Vec::new();
@@ -616,11 +671,7 @@ fn allowlist_violations(allowlist: &Allowlist, outcomes: &[Outcome]) -> Vec<Stri
             }
         }
         for o in outcomes {
-            if matches!(o.verdict, Verdict::Mismatch(_))
-                && o.candidate
-                    .as_ref()
-                    .is_some_and(|c| c.constructs().contains(construct))
-            {
+            if matches!(o.verdict, Verdict::Mismatch(_)) && o.involves.contains(&construct.0) {
                 violations.push(format!("{construct}: open mismatch in {}", o.id));
             }
         }
@@ -668,10 +719,7 @@ fn golden_cases_hold_at_this_head() {
         count(|v| matches!(v, Verdict::Refused(_))),
         count(|v| *v == Verdict::Pending),
     );
-    for o in outcomes
-        .iter()
-        .filter(|o| matches!(o.verdict, Verdict::Pending | Verdict::Refused(_)))
-    {
+    for o in outcomes.iter().filter(|o| o.verdict == Verdict::Pending) {
         println!(
             "  needs recording: {} ({:?}); documented: {}",
             o.id,
@@ -683,11 +731,13 @@ fn golden_cases_hold_at_this_head() {
 
 #[test]
 fn the_allowlist_rule_rejects_entries_without_recorded_evidence() {
-    let (outcomes, _) = evaluate_all();
+    let (mut outcomes, _) = evaluate_all();
     let pending = outcomes
-        .iter()
-        .find(|o| o.verdict == Verdict::Pending && o.candidate.is_some())
-        .expect("a pending case with a candidate");
+        .iter_mut()
+        .find(|o| o.candidate.is_some())
+        .expect("a case with a candidate");
+    pending.verdict = Verdict::Pending;
+    let pending = &*pending;
     let construct = pending
         .candidate
         .as_ref()
