@@ -64,7 +64,6 @@ const MANIFEST_FILE: &str = r#"{
   ]
 }"#;
 
-const SEQUENCE_NUMBER: i64 = 1;
 const SORTED: i64 = 1;
 const UNSORTED: i64 = 0;
 
@@ -75,14 +74,109 @@ pub(crate) struct Written {
     pub metadata: (ObjectPath, Vec<u8>),
 }
 
+/// A table's current metadata, which the next snapshot extends.
+pub(crate) struct Previous {
+    metadata: Json,
+    uri: String,
+}
+
+impl Previous {
+    pub fn parse(bytes: &[u8], uri: String, location: &str) -> Result<Self, Error> {
+        let invalid = |why: &str| Error::PreviousMetadata(format!("{uri}: {why}"));
+        let metadata: Json = serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
+        if metadata["format-version"] != 2 {
+            return Err(invalid("not format version 2"));
+        }
+        if metadata["location"] != location {
+            return Err(invalid(&format!("location is not {location}")));
+        }
+        if metadata["partition-specs"]
+            .as_array()
+            .is_none_or(|specs| specs.iter().any(|s| s["fields"] != json!([])))
+        {
+            return Err(invalid("the table is partitioned"));
+        }
+        for key in [
+            "table-uuid",
+            "last-sequence-number",
+            "last-column-id",
+            "last-updated-ms",
+        ] {
+            if metadata[key].is_null() {
+                return Err(invalid(&format!("{key} is missing")));
+            }
+        }
+        for key in [
+            "schemas",
+            "snapshots",
+            "snapshot-log",
+            "metadata-log",
+            "sort-orders",
+        ] {
+            if !metadata[key].is_array() {
+                return Err(invalid(&format!("{key} is not a list")));
+            }
+        }
+        Ok(Self { metadata, uri })
+    }
+
+    fn list(&self, key: &str) -> Vec<Json> {
+        self.metadata[key].as_array().cloned().unwrap_or_default()
+    }
+
+    fn current_snapshot(&self) -> Option<&Json> {
+        let id = &self.metadata["current-snapshot-id"];
+        self.metadata["snapshots"]
+            .as_array()?
+            .iter()
+            .find(|s| s["snapshot-id"] == *id)
+    }
+}
+
+/// Field ids for `columns`: a column keeps the id of the current field with its name and
+/// type, and any other column gets a new id, so data files of earlier snapshots never map onto
+/// another column.
+pub(crate) fn field_ids(columns: &[MirrorColumn], previous: Option<&Previous>) -> Vec<i32> {
+    let current: Vec<Json> = previous
+        .map(|p| {
+            let id = &p.metadata["current-schema-id"];
+            p.list("schemas")
+                .into_iter()
+                .find(|s| s["schema-id"] == *id)
+                .and_then(|s| s["fields"].as_array().cloned())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let mut next = previous
+        .and_then(|p| p.metadata["last-column-id"].as_i64())
+        .and_then(|n| i32::try_from(n).ok())
+        .unwrap_or(0);
+    columns
+        .iter()
+        .map(|c| {
+            current
+                .iter()
+                .find(|f| f["name"] == c.name.0 && f["type"] == iceberg_type(&c.mirror_type))
+                .and_then(|f| f["id"].as_i64())
+                .and_then(|id| i32::try_from(id).ok())
+                .unwrap_or_else(|| {
+                    next += 1;
+                    next
+                })
+        })
+        .collect()
+}
+
 pub(crate) struct Table<'a> {
     pub columns: &'a [MirrorColumn],
+    pub field_ids: &'a [i32],
     pub sort_by: &'a [superheavy_core::Ident],
     pub root: &'a ObjectPath,
     pub location: &'a str,
-    pub table_uuid: uuid::Uuid,
+    pub previous: Option<&'a Previous>,
+    pub new_table_uuid: uuid::Uuid,
     pub snapshot_id: i64,
-    pub timestamp_ms: i64,
+    pub now_ms: i64,
     pub files: &'a [DataFile],
 }
 
@@ -97,11 +191,45 @@ impl Table<'_> {
                 path.0.strip_prefix(&self.root.0).expect("below the root")
             )
         };
-        let schema = self.schema();
-        let sort_order_id = if self.sort_by.is_empty() {
-            UNSORTED
-        } else {
-            SORTED
+        let prev = |key: &str| self.previous.map(|p| p.list(key)).unwrap_or_default();
+        let sequence_number = self
+            .previous
+            .and_then(|p| p.metadata["last-sequence-number"].as_i64())
+            .unwrap_or(0)
+            + 1;
+        let parent = self
+            .previous
+            .and_then(|p| p.current_snapshot())
+            .map(|s| s["snapshot-id"].clone());
+        let timestamp_ms = self
+            .previous
+            .and_then(|p| p.metadata["last-updated-ms"].as_i64())
+            .map_or(self.now_ms, |last| self.now_ms.max(last));
+
+        let fields = self.schema_fields();
+        let mut schemas = prev("schemas");
+        let schema_id = match schemas.iter().find(|s| s["fields"] == fields) {
+            Some(s) => s["schema-id"].as_i64().unwrap_or(0),
+            None => {
+                let id = next_id(&schemas, "schema-id");
+                schemas.push(json!({"type": "struct", "schema-id": id, "fields": fields}));
+                id
+            }
+        };
+        let schema = json!({"type": "struct", "schema-id": schema_id, "fields": fields});
+
+        let mut sort_orders = prev("sort-orders");
+        if sort_orders.is_empty() {
+            sort_orders.push(json!({"order-id": UNSORTED, "fields": []}));
+        }
+        let order_fields = self.sort_fields();
+        let sort_order_id = match sort_orders.iter().find(|o| o["fields"] == order_fields) {
+            Some(o) => o["order-id"].as_i64().unwrap_or(UNSORTED),
+            None => {
+                let id = next_id(&sort_orders, "order-id").max(SORTED);
+                sort_orders.push(json!({"order-id": id, "fields": order_fields}));
+                id
+            }
         };
 
         let manifest_path = key(format!("{name}-m0.avro"));
@@ -113,7 +241,7 @@ impl Table<'_> {
                 Codec::Deflate(DeflateSettings::default()),
             )?;
             writer.add_user_metadata("schema".into(), schema.to_string())?;
-            writer.add_user_metadata("schema-id".into(), "0")?;
+            writer.add_user_metadata("schema-id".into(), schema_id.to_string())?;
             writer.add_user_metadata("partition-spec".into(), "[]")?;
             writer.add_user_metadata("partition-spec-id".into(), "0")?;
             writer.add_user_metadata("format-version".into(), "2")?;
@@ -133,8 +261,13 @@ impl Table<'_> {
                 Codec::Deflate(DeflateSettings::default()),
             )?;
             writer.add_user_metadata("snapshot-id".into(), self.snapshot_id.to_string())?;
-            writer.add_user_metadata("parent-snapshot-id".into(), "null")?;
-            writer.add_user_metadata("sequence-number".into(), SEQUENCE_NUMBER.to_string())?;
+            writer.add_user_metadata(
+                "parent-snapshot-id".into(),
+                parent
+                    .as_ref()
+                    .map_or_else(|| "null".into(), Json::to_string),
+            )?;
+            writer.add_user_metadata("sequence-number".into(), sequence_number.to_string())?;
             writer.add_user_metadata("format-version".into(), "2")?;
             if !self.files.is_empty() {
                 writer.append_value(Value::Record(vec![
@@ -142,8 +275,8 @@ impl Table<'_> {
                     ("manifest_length".into(), Value::Long(len(manifest.len()))),
                     ("partition_spec_id".into(), Value::Int(0)),
                     ("content".into(), Value::Int(0)),
-                    ("sequence_number".into(), Value::Long(SEQUENCE_NUMBER)),
-                    ("min_sequence_number".into(), Value::Long(SEQUENCE_NUMBER)),
+                    ("sequence_number".into(), Value::Long(sequence_number)),
+                    ("min_sequence_number".into(), Value::Long(sequence_number)),
                     ("added_snapshot_id".into(), Value::Long(self.snapshot_id)),
                     (
                         "added_files_count".into(),
@@ -167,50 +300,97 @@ impl Table<'_> {
         let bytes = self.files.iter().map(|f| f.bytes).sum::<u64>().to_string();
         let files = self.files.len().to_string();
         let rows = self.rows().to_string();
+        let mut summary = json!({
+            "operation": "append",
+            "added-data-files": files,
+            "added-records": rows,
+            "added-files-size": bytes,
+            "total-data-files": files,
+            "total-records": rows,
+            "total-files-size": bytes,
+            "total-delete-files": "0",
+            "total-position-deletes": "0",
+            "total-equality-deletes": "0",
+        });
+        if let Some(previous) = self.previous {
+            summary["operation"] = json!("overwrite");
+            if let Some(totals) = previous.current_snapshot().map(|s| &s["summary"]) {
+                for (removed, total) in [
+                    ("deleted-data-files", "total-data-files"),
+                    ("deleted-records", "total-records"),
+                    ("removed-files-size", "total-files-size"),
+                ] {
+                    if totals[total].is_string() {
+                        summary[removed] = totals[total].clone();
+                    }
+                }
+            }
+        }
+        let mut snapshot = json!({
+            "snapshot-id": self.snapshot_id,
+            "sequence-number": sequence_number,
+            "timestamp-ms": timestamp_ms,
+            "manifest-list": uri(&manifest_list_path),
+            "schema-id": schema_id,
+            "summary": summary,
+        });
+        if let Some(parent) = &parent {
+            snapshot["parent-snapshot-id"] = parent.clone();
+        }
+        let mut snapshots = prev("snapshots");
+        snapshots.push(snapshot);
+        let mut snapshot_log = prev("snapshot-log");
+        snapshot_log.push(json!({"snapshot-id": self.snapshot_id, "timestamp-ms": timestamp_ms}));
+        let mut metadata_log = prev("metadata-log");
+        if let Some(previous) = self.previous {
+            metadata_log.push(json!({
+                "metadata-file": previous.uri,
+                "timestamp-ms": previous.metadata["last-updated-ms"],
+            }));
+        }
+        let mut properties = self
+            .previous
+            .and_then(|p| p.metadata["properties"].as_object().cloned())
+            .unwrap_or_default();
+        properties.insert(
+            "superheavy.field-kinds".into(),
+            json!(self.field_kinds().to_string()),
+        );
+        let last_column_id = self
+            .previous
+            .and_then(|p| p.metadata["last-column-id"].as_i64())
+            .unwrap_or(0)
+            .max(self.field_ids.iter().copied().max().map_or(0, i64::from));
+        let table_uuid = self.previous.map_or_else(
+            || json!(self.new_table_uuid.to_string()),
+            |p| p.metadata["table-uuid"].clone(),
+        );
         let metadata = json!({
             "format-version": 2,
-            "table-uuid": self.table_uuid.to_string(),
+            "table-uuid": table_uuid,
             "location": self.location,
-            "last-sequence-number": SEQUENCE_NUMBER,
-            "last-updated-ms": self.timestamp_ms,
-            "last-column-id": self.columns.len(),
-            "current-schema-id": 0,
-            "schemas": [schema],
+            "last-sequence-number": sequence_number,
+            "last-updated-ms": timestamp_ms,
+            "last-column-id": last_column_id,
+            "current-schema-id": schema_id,
+            "schemas": schemas,
             "default-spec-id": 0,
             "partition-specs": [{"spec-id": 0, "fields": []}],
             "last-partition-id": 999,
             "default-sort-order-id": sort_order_id,
-            "sort-orders": self.sort_orders(),
-            "properties": {"superheavy.field-kinds": self.field_kinds().to_string()},
+            "sort-orders": sort_orders,
+            "properties": properties,
             "current-snapshot-id": self.snapshot_id,
             "refs": {"main": {"snapshot-id": self.snapshot_id, "type": "branch"}},
-            "snapshots": [{
-                "snapshot-id": self.snapshot_id,
-                "sequence-number": SEQUENCE_NUMBER,
-                "timestamp-ms": self.timestamp_ms,
-                "manifest-list": uri(&manifest_list_path),
-                "schema-id": 0,
-                "summary": {
-                    "operation": "append",
-                    "added-data-files": files,
-                    "added-records": rows,
-                    "added-files-size": bytes,
-                    "total-data-files": files,
-                    "total-records": rows,
-                    "total-files-size": bytes,
-                    "total-delete-files": "0",
-                    "total-position-deletes": "0",
-                    "total-equality-deletes": "0",
-                },
-            }],
-            "snapshot-log": [{"snapshot-id": self.snapshot_id, "timestamp-ms": self.timestamp_ms}],
-            "metadata-log": [],
+            "snapshots": snapshots,
+            "snapshot-log": snapshot_log,
+            "metadata-log": metadata_log,
         });
         Ok(Written {
             manifest: (manifest_path, manifest),
             manifest_list: (manifest_list_path, manifest_list),
             metadata: (
-                key(format!("{:013}-{name}.metadata.json", self.timestamp_ms)),
+                key(format!("{timestamp_ms:013}-{name}.metadata.json")),
                 serde_json::to_vec_pretty(&metadata).expect("JSON values serialize"),
             ),
         })
@@ -220,31 +400,29 @@ impl Table<'_> {
         len(self.files.iter().map(|f| f.rows).sum::<u64>())
     }
 
-    fn field_id(&self, ident: &superheavy_core::Ident) -> usize {
-        1 + self
+    fn field_id(&self, ident: &superheavy_core::Ident) -> i32 {
+        self.field_ids[self
             .columns
             .iter()
             .position(|c| c.name == *ident)
-            .expect("layout columns are checked before the rewrite")
+            .expect("layout columns are checked before the rewrite")]
     }
 
-    fn schema(&self) -> Json {
-        let fields: Vec<Json> = self
-            .columns
-            .iter()
-            .zip(1..)
-            .map(|(c, id)| {
-                json!({"id": id, "name": c.name.0, "required": false, "type": iceberg_type(&c.mirror_type)})
-            })
-            .collect();
-        json!({"type": "struct", "schema-id": 0, "fields": fields})
+    fn schema_fields(&self) -> Json {
+        Json::Array(
+            self.columns
+                .iter()
+                .zip(self.field_ids)
+                .map(|(c, id)| {
+                    json!({"id": id, "name": c.name.0, "required": false, "type": iceberg_type(&c.mirror_type)})
+                })
+                .collect(),
+        )
     }
 
-    fn sort_orders(&self) -> Json {
-        let mut orders = vec![json!({"order-id": UNSORTED, "fields": []})];
-        if !self.sort_by.is_empty() {
-            let fields: Vec<Json> = self
-                .sort_by
+    fn sort_fields(&self) -> Json {
+        Json::Array(
+            self.sort_by
                 .iter()
                 .map(|c| {
                     json!({
@@ -254,10 +432,8 @@ impl Table<'_> {
                         "null-order": "nulls-first",
                     })
                 })
-                .collect();
-            orders.push(json!({"order-id": SORTED, "fields": fields}));
-        }
-        Json::Array(orders)
+                .collect(),
+        )
     }
 
     /// Marks the fields whose Iceberg type alone does not say how to read them: `"json"` for
@@ -266,8 +442,8 @@ impl Table<'_> {
         let kinds: serde_json::Map<String, Json> = self
             .columns
             .iter()
-            .zip(1..)
-            .filter_map(|(c, id): (_, usize)| {
+            .zip(self.field_ids)
+            .filter_map(|(c, id)| {
                 let kind = match &c.mirror_type {
                     MirrorType::Json => json!("json"),
                     MirrorType::OffsetMinutes { of } => {
@@ -354,6 +530,14 @@ fn iceberg_type(ty: &MirrorType) -> String {
         MirrorType::TimestampUtc => "timestamptz".into(),
         MirrorType::OffsetMinutes { .. } => "int".into(),
     }
+}
+
+fn next_id(items: &[Json], key: &str) -> i64 {
+    items
+        .iter()
+        .filter_map(|i| i[key].as_i64())
+        .max()
+        .map_or(0, |id| id + 1)
 }
 
 fn len(n: impl TryInto<i64>) -> i64 {

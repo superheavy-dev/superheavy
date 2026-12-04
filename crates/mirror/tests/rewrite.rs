@@ -44,6 +44,7 @@ async fn type_matrix_rewrites_to_the_generator_rows_sorted_with_declared_types()
         &layout(&["D", "ID"]),
         &dest,
         &root,
+        None,
         resources(),
     )
     .await
@@ -212,10 +213,18 @@ async fn semi_structured_json_stays_text() {
     let table = table("SEMI_STRUCTURED");
     let copy = stage(&store, &table, 1).await;
     let dest = destination(&root.join("store"), "SEMI_STRUCTURED");
-    let files = write_snapshot(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
-        .await
-        .unwrap()
-        .files;
+    let files = write_snapshot(
+        &store,
+        &copy,
+        &layout(&["ID"]),
+        &dest,
+        &root,
+        None,
+        resources(),
+    )
+    .await
+    .unwrap()
+    .files;
     let mut batches = Vec::new();
     for file in &files {
         batches.extend(read_parquet(&store, &file.path).await);
@@ -234,7 +243,7 @@ async fn sub_microsecond_values_fail_and_upload_nothing() {
         let table = project(&full, &[0, i]);
         let copy = stage(&store, &table, 1).await;
         let dest = destination(&root.join("store"), name);
-        let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+        let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
             .await
             .unwrap_err();
         let text = err.to_string();
@@ -278,7 +287,7 @@ async fn a_decimal_the_declared_type_cannot_hold_fails() {
     )
     .await;
     let dest = destination(&root.join("store"), "N");
-    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
         .await
         .unwrap_err()
         .to_string();
@@ -299,20 +308,36 @@ async fn empty_copies_write_no_files() {
     let mut copy = stage(&store, &table, 1).await;
     assert_eq!(copy.files.len(), 0);
     assert!(
-        write_snapshot(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
-            .await
-            .unwrap()
-            .files
-            .is_empty()
+        write_snapshot(
+            &store,
+            &copy,
+            &layout(&["ID"]),
+            &dest,
+            &root,
+            None,
+            resources()
+        )
+        .await
+        .unwrap()
+        .files
+        .is_empty()
     );
 
     copy.files = vec![put_staged(&store, &staged_batch(&table, &[])).await];
     assert!(
-        write_snapshot(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
-            .await
-            .unwrap()
-            .files
-            .is_empty()
+        write_snapshot(
+            &store,
+            &copy,
+            &layout(&["ID"]),
+            &dest,
+            &root,
+            None,
+            resources()
+        )
+        .await
+        .unwrap()
+        .files
+        .is_empty()
     );
     let data = ObjectPath(format!("{}/data/", dest.root.0));
     assert!(store.list(&data).await.unwrap().is_empty());
@@ -327,7 +352,7 @@ async fn a_row_count_other_than_the_source_reports_fails() {
     let mut copy = stage(&store, &table, 2).await;
     copy.files.pop();
     let dest = destination(&root.join("store"), "SHORT");
-    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
         .await
         .unwrap_err();
     assert!(
@@ -344,9 +369,17 @@ async fn unknown_layout_columns_are_rejected() {
     let store = DirectoryStore::open(&root.join("store")).unwrap();
     let copy = stage(&store, &table("SEMI_STRUCTURED"), 1).await;
     let dest = destination(&root.join("store"), "X");
-    let err = write_snapshot(&store, &copy, &layout(&["NOPE"]), &dest, &root, resources())
-        .await
-        .unwrap_err();
+    let err = write_snapshot(
+        &store,
+        &copy,
+        &layout(&["NOPE"]),
+        &dest,
+        &root,
+        None,
+        resources(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, Error::UnknownColumn(Ident(ref c)) if c == "NOPE"));
 }
 
@@ -399,10 +432,18 @@ async fn large_inputs_sort_across_row_groups_with_bounded_row_groups() {
     )
     .await;
     let dest = destination(&root.join("store"), "BIG");
-    let files = write_snapshot(&store, &copy, &layout(&["K"]), &dest, &root, resources())
-        .await
-        .unwrap()
-        .files;
+    let files = write_snapshot(
+        &store,
+        &copy,
+        &layout(&["K"]),
+        &dest,
+        &root,
+        None,
+        resources(),
+    )
+    .await
+    .unwrap()
+    .files;
     let mut previous = i128::MIN;
     let mut groups = 0;
     for file in &files {
@@ -462,7 +503,7 @@ async fn columns_whose_names_differ_only_in_case_are_rejected_before_any_read() 
     let staged = put_staged(&store, &string_batch(&["a", "A"], &[&["lower", "upper"]])).await;
     let dest = destination(&root.join("store"), "CASE");
     let mut copy = copy_of(&store, string_columns(&["a", "A"]), 1, vec![staged]).await;
-    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
         .await
         .unwrap_err();
     assert!(
@@ -470,7 +511,7 @@ async fn columns_whose_names_differ_only_in_case_are_rejected_before_any_read() 
         "{err}"
     );
     copy.files = vec![ObjectPath("staging/never-written.parquet".into())];
-    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
         .await
         .unwrap_err();
     assert!(matches!(err, Error::CaseCollision(..)), "{err}");
@@ -492,7 +533,7 @@ async fn staged_columns_are_read_by_position_and_must_carry_the_declared_names()
         vec![first.clone(), swapped.clone()],
     )
     .await;
-    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
         .await
         .unwrap_err();
     assert!(
@@ -511,7 +552,7 @@ async fn staged_columns_are_read_by_position_and_must_carry_the_declared_names()
         vec![first.clone(), extra.clone()],
     )
     .await;
-    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
         .await
         .unwrap_err();
     assert!(
@@ -522,9 +563,17 @@ async fn staged_columns_are_read_by_position_and_must_carry_the_declared_names()
 
     let second = put_staged(&store, &string_batch(&["A", "B"], &[&["a2", "b2"]])).await;
     let copy = copy_of(&store, string_columns(&["A", "B"]), 2, vec![first, second]).await;
-    let snapshot = write_snapshot(&store, &copy, &layout(&["A"]), &dest, &root, resources())
-        .await
-        .unwrap();
+    let snapshot = write_snapshot(
+        &store,
+        &copy,
+        &layout(&["A"]),
+        &dest,
+        &root,
+        None,
+        resources(),
+    )
+    .await
+    .unwrap();
     let mut pairs = Vec::new();
     for file in &snapshot.files {
         for batch in read_parquet(&store, &file.path).await {

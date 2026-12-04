@@ -42,6 +42,7 @@ async fn mirror(table: &Table, sort_by: &[&str], parts: usize) -> (tempfile::Tem
         &layout,
         &dest,
         &root,
+        None,
         Resources {
             threads: 2,
             memory_limit_bytes: 1 << 30,
@@ -242,50 +243,179 @@ async fn an_empty_copy_is_a_valid_snapshot_with_no_files() {
     );
 }
 
+fn scan_at(db: &Connection, metadata: &std::path::Path, snapshot: Option<i64>) -> Vec<RecordBatch> {
+    let at = snapshot.map_or_else(String::new, |id| format!(", snapshot_from_id => {id}"));
+    db.prepare(&format!(
+        "SELECT * FROM iceberg_scan('{}'{at})",
+        metadata.display()
+    ))
+    .unwrap()
+    .query_arrow([])
+    .unwrap()
+    .collect()
+}
+
 #[tokio::test]
-async fn each_copy_writes_a_new_snapshot_and_keeps_the_old_metadata() {
+async fn each_copy_is_the_next_commit_of_one_table_and_earlier_snapshots_stay_readable() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let store = DirectoryStore::open(&root.join("store")).unwrap();
-    let table = table("SEMI_STRUCTURED");
-    let dest = destination(&root.join("store"), &table.name);
-    let mut snapshots = Vec::new();
-    for _ in 0..2 {
-        let copy = stage(&store, &table, 1).await;
+    let objects = root.join("store/objects");
+    let full = eligible(&table("TYPE_MATRIX"));
+    let mut fewer = full.clone();
+    fewer.rows.retain(|r| {
+        r[0].canonical_text()
+            .is_some_and(|id| id.parse::<u32>().unwrap() % 3 == 0)
+    });
+    let column = |name: &str| full.columns.iter().position(|c| c.name == name).unwrap();
+    let narrow = project(&fewer, &[column("ID"), column("S"), column("D")]);
+    let dest = destination(&root.join("store"), &full.name);
+    let layout = Layout {
+        sort_by: vec![Ident("ID".into())],
+        index_on: Vec::new(),
+    };
+    let mut snapshots: Vec<Snapshot> = Vec::new();
+    for table in [&full, &fewer, &narrow] {
+        let copy = stage(&store, table, 2).await;
+        let previous = snapshots.last().map(|s| &s.metadata);
         snapshots.push(
             write_snapshot(
                 &store,
                 &copy,
-                &Layout::default(),
+                &layout,
                 &dest,
                 &root,
+                previous,
                 Resources::default(),
             )
             .await
             .unwrap(),
         );
     }
-    assert_ne!(snapshots[0].mirror.snapshot, snapshots[1].mirror.snapshot);
-    assert_ne!(snapshots[0].metadata, snapshots[1].metadata);
-    let uuids: Vec<serde_json::Value> = table_uuids(&store, &snapshots).await;
-    assert_eq!(uuids[0], uuids[1]);
+    let read = |s: &Snapshot| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(objects.join(&s.metadata.0)).unwrap()).unwrap()
+    };
+    let (first, second, third) = (
+        read(&snapshots[0]),
+        read(&snapshots[1]),
+        read(&snapshots[2]),
+    );
+    let id = |i: usize| snapshots[i].mirror.snapshot.0;
+
+    assert_eq!(first["last-sequence-number"], 1);
+    assert_eq!(first["snapshots"][0]["summary"]["operation"], "append");
+    assert!(first["snapshots"][0].get("parent-snapshot-id").is_none());
+    assert_eq!(second["table-uuid"], first["table-uuid"]);
+    assert_eq!(second["last-sequence-number"], 2);
+    assert_eq!(second["current-snapshot-id"], id(1));
+    let latest = &second["snapshots"][1];
+    assert_eq!(second["snapshots"][0], first["snapshots"][0]);
+    assert_eq!(latest["sequence-number"], 2);
+    assert_eq!(latest["parent-snapshot-id"], id(0));
+    assert_eq!(latest["summary"]["operation"], "overwrite");
+    assert_eq!(
+        latest["summary"]["deleted-records"],
+        full.rows.len().to_string()
+    );
+    assert_eq!(
+        latest["summary"]["total-records"],
+        fewer.rows.len().to_string()
+    );
+    assert_eq!(
+        second["snapshot-log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["snapshot-id"].clone())
+            .collect::<Vec<_>>(),
+        [id(0), id(1)]
+    );
+    assert_eq!(
+        second["metadata-log"],
+        serde_json::json!([{
+            "metadata-file": objects.join(&snapshots[0].metadata.0).display().to_string(),
+            "timestamp-ms": first["last-updated-ms"],
+        }])
+    );
+    assert_eq!(second["schemas"], first["schemas"]);
+    assert_eq!(third["last-sequence-number"], 3);
+    assert_eq!(third["metadata-log"].as_array().unwrap().len(), 2);
+    assert_eq!(third["schemas"].as_array().unwrap().len(), 2);
+    assert_eq!(third["current-schema-id"], 1);
+    assert_eq!(third["last-column-id"], first["last-column-id"]);
+    let ids = |m: &serde_json::Value, schema: usize| -> Vec<(String, i64)> {
+        m["schemas"][schema]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap().to_string(),
+                    f["id"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let earlier = ids(&first, 0);
+    for (name, field) in ids(&third, 1) {
+        assert!(
+            earlier.contains(&(name.clone(), field)),
+            "{name} keeps its field id"
+        );
+    }
+
     let db = duckdb();
-    for snapshot in &snapshots {
+    let latest_metadata = objects.join(&snapshots[2].metadata.0);
+    for (snapshot, table) in [
+        (None, &narrow),
+        (Some(id(2)), &narrow),
+        (Some(id(1)), &fewer),
+        (Some(id(0)), &full),
+    ] {
+        let batches = scan_at(&db, &latest_metadata, snapshot);
         assert_eq!(
-            by_id(canonical_rows(&table, &scan(&db, &root, snapshot))),
-            by_id(expected_rows(&table))
+            by_id(canonical_rows(table, &batches)),
+            by_id(expected_rows(table)),
+            "snapshot {snapshot:?}"
         );
     }
 }
 
-async fn table_uuids(store: &DirectoryStore, snapshots: &[Snapshot]) -> Vec<serde_json::Value> {
-    let mut out = Vec::new();
-    for s in snapshots {
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&store.get(&s.metadata).await.unwrap().bytes).unwrap();
-        out.push(metadata["table-uuid"].clone());
-    }
-    out
+#[tokio::test]
+async fn previous_metadata_of_another_table_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let table = table("SEMI_STRUCTURED");
+    let copy = stage(&store, &table, 1).await;
+    let other = destination(&root.join("store"), "OTHER");
+    let theirs = write_snapshot(
+        &store,
+        &copy,
+        &Layout::default(),
+        &other,
+        &root,
+        None,
+        Resources::default(),
+    )
+    .await
+    .unwrap();
+    let dest = destination(&root.join("store"), &table.name);
+    let err = write_snapshot(
+        &store,
+        &copy,
+        &Layout::default(),
+        &dest,
+        &root,
+        Some(&theirs.metadata),
+        Resources::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, superheavy_mirror::Error::PreviousMetadata(_)),
+        "{err}"
+    );
 }
 
 #[tokio::test]

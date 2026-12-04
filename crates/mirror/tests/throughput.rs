@@ -95,7 +95,7 @@ async fn lineitem_rewrite_throughput() {
     };
     println!("rewrite starts");
     let started = Instant::now();
-    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, resources)
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources)
         .await
         .unwrap();
     let seconds = started.elapsed().as_secs_f64();

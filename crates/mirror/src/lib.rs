@@ -104,6 +104,8 @@ pub enum Error {
     },
     #[error("the source reports {reported} rows but the staged files hold {written}")]
     RowCount { reported: u64, written: u64 },
+    #[error("previous metadata {0}")]
+    PreviousMetadata(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -131,19 +133,49 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
     layout: &Layout,
     destination: &Destination,
     work_dir: &Path,
+    previous: Option<&ObjectPath>,
     resources: Resources,
 ) -> Result<Snapshot, Error> {
-    let files = rewrite(store, copy, layout, destination, work_dir, resources).await?;
+    let previous = match previous {
+        Some(path) => {
+            let uri = format!(
+                "{}{}",
+                destination.location.0,
+                path.0.strip_prefix(&destination.root.0).ok_or_else(|| {
+                    Error::PreviousMetadata(format!("{path:?} is not below {:?}", destination.root))
+                })?
+            );
+            Some(iceberg::Previous::parse(
+                &store.get(path).await?.bytes,
+                uri,
+                &destination.location.0,
+            )?)
+        }
+        None => None,
+    };
+    let field_ids = iceberg::field_ids(&copy.columns, previous.as_ref());
+    let files = rewrite(
+        store,
+        copy,
+        layout,
+        destination,
+        work_dir,
+        &field_ids,
+        resources,
+    )
+    .await?;
     let digest = Sha256::digest(destination.location.0.as_bytes());
     let snapshot_id = i64::try_from(uuid::Uuid::new_v4().as_u64_pair().0 >> 1).expect("63 bits");
     let written = iceberg::Table {
         columns: &copy.columns,
+        field_ids: &field_ids,
         sort_by: &layout.sort_by,
         root: &destination.root,
         location: &destination.location.0,
-        table_uuid: uuid::Uuid::new_v8(*digest.first_chunk().expect("32 bytes")),
+        previous: previous.as_ref(),
+        new_table_uuid: uuid::Uuid::new_v8(*digest.first_chunk().expect("32 bytes")),
         snapshot_id,
-        timestamp_ms: std::time::SystemTime::now()
+        now_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
         files: &files,
@@ -174,6 +206,7 @@ async fn rewrite<S: ObjectStore + Sync>(
     layout: &Layout,
     destination: &Destination,
     work_dir: &Path,
+    field_ids: &[i32],
     resources: Resources,
 ) -> Result<Vec<DataFile>, Error> {
     for (i, a) in copy.columns.iter().enumerate() {
@@ -202,6 +235,7 @@ async fn rewrite<S: ObjectStore + Sync>(
     }
     let job = rewrite::Job {
         columns: copy.columns.clone(),
+        field_ids: field_ids.to_vec(),
         sort_by: layout.sort_by.clone(),
         staged,
         out: work.path().join("out"),

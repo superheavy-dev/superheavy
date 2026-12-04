@@ -54,7 +54,7 @@ async fn the_local_copy_holds_the_snapshot_sorted_with_index_scans_for_lookups()
     let copy = stage(&store, &table, 3).await;
     let dest = destination(&root.join("store"), &table.name);
     let layout = layout(&["D", "ID"], &["ID", "S"]);
-    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, resources())
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
         .await
         .unwrap();
     let path = root.join("type_matrix.duckdb");
@@ -179,7 +179,7 @@ async fn a_large_local_copy_uses_its_index_for_point_lookups_and_replaces_the_ol
     let layout = layout(&["K"], &["S"]);
     let path = root.join("big.duckdb");
     std::fs::write(&path, b"an older copy").unwrap();
-    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, resources())
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
         .await
         .unwrap();
     build_local_copy(&store, &snapshot, &layout, &path, &root, resources())
@@ -214,7 +214,7 @@ async fn an_empty_snapshot_builds_an_empty_table() {
     let copy = stage(&store, &table, 1).await;
     let dest = destination(&root.join("store"), &table.name);
     let layout = layout(&["ID"], &["ID"]);
-    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, resources())
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
         .await
         .unwrap();
     let path = root.join("empty.duckdb");

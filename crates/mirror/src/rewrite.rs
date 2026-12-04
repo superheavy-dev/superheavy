@@ -11,6 +11,7 @@ const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
 pub(crate) struct Job {
     pub columns: Vec<MirrorColumn>,
+    pub field_ids: Vec<i32>,
     pub sort_by: Vec<Ident>,
     pub staged: Vec<(ObjectPath, PathBuf)>,
     pub out: PathBuf,
@@ -88,7 +89,7 @@ impl Job {
         let field_ids = self
             .columns
             .iter()
-            .zip(1..)
+            .zip(&self.field_ids)
             .map(|(c, id)| format!("{}: {id}", literal(&c.name.0)))
             .collect::<Vec<_>>()
             .join(", ");
@@ -113,7 +114,7 @@ impl Job {
         parts.sort();
         let mut written = Vec::with_capacity(parts.len());
         for (_, local) in parts {
-            let (rows, columns) = stats::read(&local, &self.columns)?;
+            let (rows, columns) = stats::read(&local, &self.columns, &self.field_ids)?;
             if rows == 0 {
                 continue;
             }

@@ -15,6 +15,7 @@ enum Bound {
 pub(crate) fn read(
     file: &Path,
     columns: &[MirrorColumn],
+    field_ids: &[i32],
 ) -> Result<(u64, Vec<ColumnStats>), Error> {
     let metadata = ParquetMetaDataReader::new().parse_and_finish(&std::fs::File::open(file)?)?;
     let rows = u64::try_from(metadata.file_metadata().num_rows()).unwrap_or(0);
@@ -23,7 +24,7 @@ pub(crate) fn read(
         .enumerate()
         .map(|(i, column)| {
             let mut out = ColumnStats {
-                field_id: i32::try_from(i + 1).expect("fewer than 2^31 columns"),
+                field_id: field_ids[i],
                 bytes: 0,
                 values: 0,
                 nulls: Some(0),
