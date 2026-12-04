@@ -1,15 +1,16 @@
-//! Simulated source with a ground-truth commit log, driven through random schedules of
-//! writes, swaps and swaps back, polls whose send and answer are separate events (some failing,
-//! with writes and swaps landing while they are in flight), copies that span several polls, and
-//! readers holding stale readings taken from a catalog. Every instant a watermark names must be
-//! one at which the source's content equalled the copy's content.
+//! Simulated source with a ground-truth commit log, driven through random schedules of writes,
+//! swaps and swaps back, up to three overlapping polls whose send, read and answer are separate
+//! events (answers arrive in any order and some never arrive), copies whose opening read, data
+//! read and closing read span other events and that some copiers abandon, and readers holding
+//! stale readings taken from a catalog. Every instant a watermark names must be one at which the
+//! source's content equalled the copy's content.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use superheavy_core::{
     Catalog, CommitToken, FileCatalog, IcebergLocation, Ident, MirrorTable, ObjectPath,
-    Observation, Observed, Poll, PollRecord, Reading, SnapshotId, SourceId, SourceInstant,
-    SourceVersion, StagedCopy, TableRef, TableState, Watermark,
+    Observation, Observed, Poll, PollRecord, Reading, Sighting, SnapshotId, SourceId,
+    SourceInstant, SourceVersion, StagedCopy, TableRef, TableState, Watermark,
 };
 use superheavy_store::MemoryStore;
 
@@ -26,23 +27,24 @@ impl Rng {
 
 /// The source's history: at each change time, the content id and the version token. A write
 /// that changes nothing still moves the version, as Snowflake's token does. A swap back (SWAP
-/// WITH twice) returns both the content and the version to an earlier pair. It happens only
-/// after a poll read the version it undoes, and never between a copy's opening and closing
-/// reads, so consecutive polls, and a copy's two reads, always disagree across it: a round trip
-/// those reads cannot see is the one limit the model keeps.
+/// WITH twice) returns both the content and the version to an earlier pair, at any time, copies
+/// included, but only once a read whose result reached the state saw the change it undoes while
+/// that change was current: a round trip no read sees is the one limit the model keeps.
 struct Source {
     changes: Vec<(i64, u64, u64)>,
 }
 
 impl Source {
-    fn at(&self, t: i64) -> (u64, u64) {
-        let (_, content, version) = self
-            .changes
+    fn index_at(&self, t: i64) -> usize {
+        self.changes
             .iter()
-            .rev()
-            .find(|(at, _, _)| *at <= t)
-            .expect("history starts at 0");
-        (*content, *version)
+            .rposition(|(at, _, _)| *at <= t)
+            .expect("history starts at 0")
+    }
+
+    fn at(&self, t: i64) -> (u64, u64) {
+        let (_, content, version) = self.changes[self.index_at(t)];
+        (content, version)
     }
 }
 
@@ -57,19 +59,19 @@ fn version(n: u64) -> SourceVersion {
     SourceVersion::new(n.to_be_bytes().to_vec())
 }
 
-/// The catalog readers go through: the simulation's current state and poll record are
-/// written to it, and every reader takes a `Reading` from it.
+/// The catalog readers go through: the simulation's current state and poll record are written
+/// to it, and every reader takes a `Reading` from it.
 struct Published {
     catalog: FileCatalog<MemoryStore>,
     state: Option<CommitToken>,
     poll: Option<CommitToken>,
-    record: Option<SourceInstant>,
+    record: u64,
 }
 
 impl Published {
-    async fn read(&mut self, stored: &TableState, latest: Option<&PollRecord>) -> Reading {
-        if let Some(record) = latest
-            && self.record != Some(record.requested_at)
+    async fn read(&mut self, stored: &TableState, latest: &Option<(u64, PollRecord)>) -> Reading {
+        if let Some((generation, record)) = latest
+            && self.record != *generation
         {
             self.poll = Some(
                 self.catalog
@@ -77,7 +79,7 @@ impl Published {
                     .await
                     .unwrap(),
             );
-            self.record = Some(record.requested_at);
+            self.record = *generation;
         }
         self.state = Some(
             self.catalog
@@ -89,10 +91,17 @@ impl Published {
     }
 }
 
+struct Flight {
+    requested_at: i64,
+    read: Option<(i64, u64, usize)>,
+    lost: bool,
+}
+
 struct Copy {
-    revision: u64,
-    staged: StagedCopy,
-    content: u64,
+    before_at: i64,
+    before: u64,
+    read_at: i64,
+    after_at: i64,
 }
 
 async fn run(seed: u64) -> usize {
@@ -102,29 +111,25 @@ async fn run(seed: u64) -> usize {
     };
     let (mut next_content, mut next_version) = (1, 1);
     let mut stored = TableState::new(table(), SourceInstant(0));
-    let mut latest: Option<PollRecord> = None;
+    let mut latest: Option<(u64, PollRecord)> = None;
+    let mut generation = 0;
     let mut contents: BTreeMap<i64, u64> = BTreeMap::new();
     let mut copy: Option<Copy> = None;
-    let mut bracket_until = i64::MIN;
+    let mut applied: BTreeSet<usize> = BTreeSet::new();
+    let mut flights: Vec<Flight> = Vec::new();
     let mut published = Published {
         catalog: FileCatalog::new(MemoryStore::default()),
         state: None,
         poll: None,
-        record: None,
+        record: 0,
     };
     let mut stale_view: Option<Reading> = None;
-    let mut in_flight: Option<i64> = None;
-    let mut last_read = i64::MIN;
     let mut checks = 0;
     let mut now = 0i64;
     while now < 3_000 {
-        now += 1 + rng.below(5) as i64;
-        let in_bracket = now <= bracket_until;
-        match rng.below(12) {
-            0 if !in_bracket
-                && source.changes.len() >= 2
-                && last_read >= source.changes[source.changes.len() - 1].0 =>
-            {
+        now += 1 + rng.below(4) as i64;
+        match rng.below(16) {
+            0 if source.changes.len() >= 2 && applied.contains(&(source.changes.len() - 1)) => {
                 let (_, content, v) = source.changes[source.changes.len() - 2];
                 source.changes.push((now, content, v));
             }
@@ -138,87 +143,118 @@ async fn run(seed: u64) -> usize {
                 next_version += 1;
                 source.changes.push((now, content, next_version));
             }
-            3..=5 if in_flight.is_none() => in_flight = Some(now),
-            3..=5 => {
-                let requested_at = in_flight.take().unwrap();
-                if rng.below(6) == 0 {
+            3 if flights.len() < 3 => flights.push(Flight {
+                requested_at: now,
+                read: None,
+                lost: rng.below(6) == 0,
+            }),
+            4 => {
+                let unread: Vec<usize> = (0..flights.len())
+                    .filter(|i| flights[*i].read.is_none())
+                    .collect();
+                if !unread.is_empty() {
+                    let i = unread[rng.below(unread.len() as u64) as usize];
+                    flights[i].read = Some((now, source.at(now).1, source.index_at(now)));
+                }
+            }
+            5 | 6 => {
+                let answered: Vec<usize> = (0..flights.len())
+                    .filter(|i| flights[*i].read.is_some())
+                    .collect();
+                if answered.is_empty() {
                     continue;
                 }
-                let (_, v) = source.at(now);
-                last_read = now;
+                let flight = flights.remove(answered[rng.below(answered.len() as u64) as usize]);
+                let (observed_at, v, index) = flight.read.unwrap();
+                if flight.lost {
+                    continue;
+                }
+                let confirms = rng.below(4) != 0;
                 let poll = Poll {
                     table: table(),
-                    requested_at: SourceInstant(requested_at),
+                    requested_at: SourceInstant(flight.requested_at),
+                    observed_at: SourceInstant(observed_at),
+                    confirms,
                     observed: Observed::Present {
                         version: version(v),
                         rows: 0,
                     },
                 };
                 let mut next = stored.clone();
-                if next.observe(&poll, latest.as_ref()) == Observation::Changed {
+                if next.observe(&poll, latest.as_ref().map(|(_, r)| r)) == Observation::Changed {
                     stored = next;
                 }
-                latest = Some(PollRecord {
-                    source: SourceId("sim".into()),
-                    requested_at: SourceInstant(requested_at),
-                    tables: BTreeMap::from([(table(), Some(version(v)))]),
-                });
-            }
-            6 if copy.is_none() => {
-                let expected = latest
-                    .as_ref()
-                    .and_then(|r| r.tables.get(&table()).cloned().flatten());
-                stored.begin_copy(expected);
-                let before_at = now;
-                let read_at = before_at + 1 + rng.below(3) as i64;
-                let after_requested_at = read_at + 1 + rng.below(10) as i64;
-                let after_read = after_requested_at + rng.below(4) as i64;
-                bracket_until = after_read;
-                copy = Some(Copy {
-                    revision: stored.revision,
-                    staged: StagedCopy {
-                        read_at: SourceInstant(read_at),
-                        before: version(source.at(before_at).1),
-                        after: version(0),
-                        after_requested_at: SourceInstant(after_requested_at),
-                        columns: Vec::new(),
-                        rows: 0,
-                        bytes: 0,
-                        files: Vec::new(),
+                applied.insert(index);
+                generation += 1;
+                latest = Some((
+                    generation,
+                    PollRecord {
+                        source: SourceId("sim".into()),
+                        requested_at: SourceInstant(flight.requested_at),
+                        tables: BTreeMap::from([(
+                            table(),
+                            Sighting {
+                                at: SourceInstant(observed_at),
+                                version: Some(version(v)),
+                                confirms,
+                            },
+                        )]),
                     },
-                    content: 0,
+                ));
+            }
+            7 if copy.is_none() => {
+                stored.begin_copy();
+                let before = source.at(now).1;
+                stored
+                    .open_copy(Sighting {
+                        at: SourceInstant(now),
+                        version: Some(version(before)),
+                        confirms: false,
+                    })
+                    .unwrap();
+                applied.insert(source.index_at(now));
+                let read_at = now + 1 + rng.below(3) as i64;
+                copy = Some(Copy {
+                    before_at: now,
+                    before,
+                    read_at,
+                    after_at: read_at + 1 + rng.below(10) as i64,
                 });
             }
-            7 if copy.is_some() && !in_bracket => {
-                let mut c = copy.take().unwrap();
-                c.staged.after = version(source.at(bracket_until).1);
-                c.content = source.at(c.staged.read_at.0).0;
-                if stored.revision != c.revision {
+            8 if copy.as_ref().is_some_and(|c| c.after_at < now) => {
+                let c = copy.take().unwrap();
+                if rng.below(8) == 0 {
                     continue;
                 }
-                let mut next = stored.clone();
-                let snapshot = now;
-                if next
+                let staged = StagedCopy {
+                    read_at: SourceInstant(c.read_at),
+                    before: version(c.before),
+                    before_at: SourceInstant(c.before_at),
+                    after: version(source.at(c.after_at).1),
+                    after_at: SourceInstant(c.after_at),
+                    columns: Vec::new(),
+                    rows: 0,
+                    bytes: 0,
+                    files: Vec::new(),
+                };
+                stored
                     .commit(
-                        &c.staged,
+                        &staged,
                         MirrorTable {
                             table: table(),
                             iceberg: IcebergLocation("sim".into()),
-                            snapshot: SnapshotId(snapshot),
+                            snapshot: SnapshotId(now),
                         },
                         ObjectPath("sim".into()),
                     )
-                    .is_ok()
-                {
-                    contents.insert(snapshot, c.content);
-                    stored = next;
-                }
+                    .unwrap();
+                contents.insert(now, source.at(c.read_at).0);
             }
-            8 => stale_view = Some(published.read(&stored, latest.as_ref()).await),
+            9 => stale_view = Some(published.read(&stored, &latest).await),
             _ => {
                 let view = match stale_view.take() {
                     Some(stale) if rng.below(2) == 0 => stale,
-                    _ => published.read(&stored, latest.as_ref()).await,
+                    _ => published.read(&stored, &latest).await,
                 };
                 let Watermark::Copied { equal_at, .. } = view.watermark() else {
                     continue;

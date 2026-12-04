@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use superheavy_core::{
     Catalog, CatalogError, FileCatalog, IcebergLocation, Ident, MirrorTable, ObjectPath,
-    Observation, Observed, Poll, PollRecord, Reading, SnapshotId, SourceId, SourceInstant,
-    SourceVersion, StagedCopy, TableRef, TableState, Watermark,
+    Observation, Observed, Poll, PollRecord, Reading, Sighting, SnapshotId, SourceId,
+    SourceInstant, SourceVersion, StagedCopy, TableRef, TableState, Watermark,
 };
 use superheavy_store::MemoryStore;
 
@@ -38,12 +38,21 @@ fn staged(read_at: i64, before: u8, after: u8, after_at: i64) -> StagedCopy {
     StagedCopy {
         read_at: SourceInstant(read_at),
         before: v(before),
+        before_at: SourceInstant(read_at - 1),
         after: v(after),
-        after_requested_at: SourceInstant(after_at),
+        after_at: SourceInstant(after_at),
         columns: Vec::new(),
         rows: 0,
         bytes: 0,
         files: Vec::new(),
+    }
+}
+
+fn opened(at: i64, version: u8) -> Sighting {
+    Sighting {
+        at: SourceInstant(at),
+        version: Some(v(version)),
+        confirms: false,
     }
 }
 
@@ -59,6 +68,8 @@ fn poll(at: i64, version: u8) -> Poll {
     Poll {
         table: table(),
         requested_at: SourceInstant(at),
+        observed_at: SourceInstant(at),
+        confirms: true,
         observed: Observed::Present {
             version: v(version),
             rows: 0,
@@ -70,7 +81,14 @@ fn record(at: i64, version: u8) -> PollRecord {
     PollRecord {
         source: table().source,
         requested_at: SourceInstant(at),
-        tables: BTreeMap::from([(table(), Some(v(version)))]),
+        tables: BTreeMap::from([(
+            table(),
+            Sighting {
+                at: SourceInstant(at),
+                version: Some(v(version)),
+                confirms: true,
+            },
+        )]),
     }
 }
 
@@ -92,7 +110,8 @@ fn assert_claims_hold(reading: &Reading) {
 
 async fn seeded(catalog: &FileCatalog<MemoryStore>) {
     let mut s = TableState::new(table(), SourceInstant(0));
-    s.begin_copy(None);
+    s.begin_copy();
+    s.open_copy(opened(9, 1)).unwrap();
     s.commit(&staged(10, 1, 1, 20), mirror(1), ObjectPath("m1".into()))
         .unwrap();
     catalog.commit(&s, None).await.unwrap();
@@ -123,7 +142,8 @@ async fn a_poller_crash_between_its_state_write_and_its_publish() {
     catalog.commit(&s, Some(&t)).await.unwrap();
 
     let (mut c, ct) = catalog.load(&table()).await.unwrap().unwrap();
-    c.begin_copy(Some(v(1)));
+    c.begin_copy();
+    c.open_copy(opened(30, 1)).unwrap();
     let ct = catalog.commit(&c, Some(&ct)).await.unwrap();
     c.commit(&staged(31, 1, 1, 32), mirror(2), ObjectPath("m2".into()))
         .unwrap();
@@ -156,7 +176,8 @@ async fn a_copy_begun_inside_the_state_first_window() {
     catalog.commit(&p, Some(&pt)).await.unwrap();
 
     let (mut c, ct) = catalog.load(&table()).await.unwrap().unwrap();
-    c.begin_copy(Some(v(1)));
+    c.begin_copy();
+    c.open_copy(opened(30, 1)).unwrap();
     let ct = catalog.commit(&c, Some(&ct)).await.unwrap();
 
     record_token = catalog
@@ -188,7 +209,8 @@ async fn a_poll_between_a_copy_s_check_and_its_commit_fails_the_commit() {
     seeded(&catalog).await;
 
     let (mut c, ct) = catalog.load(&table()).await.unwrap().unwrap();
-    c.begin_copy(Some(v(1)));
+    c.begin_copy();
+    c.open_copy(opened(30, 1)).unwrap();
     let ct = catalog.commit(&c, Some(&ct)).await.unwrap();
 
     let (mut p, pt) = catalog.load(&table()).await.unwrap().unwrap();

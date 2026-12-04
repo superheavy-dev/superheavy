@@ -16,7 +16,8 @@ pub use catalog::{Catalog, CatalogError, CommitToken, FileCatalog};
 pub use engine::Engine;
 pub use source::{CopyOutcome, Ineligible, Observed, Poll, SourceAdapter, StagedCopy};
 pub use state::{
-    CommitRefused, CommittedCopy, CopyInProgress, Observation, PollRecord, Reading, TableState,
+    CommitRefused, CommittedCopy, CopyInProgress, Observation, PollRecord, Reading, Sighting,
+    TableState,
 };
 pub use store::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
 pub use table::{

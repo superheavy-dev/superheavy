@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use superheavy_core::{
     Catalog, CatalogError, ColumnSpec, FileCatalog, IcebergLocation, Ident, MirrorColumn,
-    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, SnapshotId, SourceId,
-    SourceInstant, SourceType, SourceVersion, StagedCopy, TableRef, TableState,
+    MirrorTable, MirrorType, ObjectPath, ObjectStore, Observed, Poll, PollRecord, PutMode,
+    Sighting, SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StagedCopy, TableRef,
+    TableState,
 };
 use superheavy_store::{DirectoryStore, MemoryStore};
 
@@ -16,14 +17,22 @@ fn table(name: &str) -> TableRef {
 
 fn committed(name: &str) -> TableState {
     let mut state = TableState::new(table(name), SourceInstant(1));
-    state.begin_copy(None);
+    state.begin_copy();
+    state
+        .open_copy(Sighting {
+            at: SourceInstant(9),
+            version: Some(SourceVersion::new(vec![0, 255, 7])),
+            confirms: false,
+        })
+        .unwrap();
     state
         .commit(
             &StagedCopy {
                 read_at: SourceInstant(10),
                 before: SourceVersion::new(vec![0, 255, 7]),
+                before_at: SourceInstant(9),
                 after: SourceVersion::new(vec![0, 255, 7]),
-                after_requested_at: SourceInstant(20),
+                after_at: SourceInstant(20),
                 columns: vec![
                     MirrorColumn {
                         name: Ident("TS".into()),
@@ -63,7 +72,24 @@ fn committed(name: &str) -> TableState {
         )
         .unwrap();
     state.fence(SourceInstant(3));
-    state.begin_copy(Some(SourceVersion::new(vec![9])));
+    state.begin_copy();
+    state
+        .open_copy(Sighting {
+            at: SourceInstant(30),
+            version: Some(SourceVersion::new(vec![9])),
+            confirms: false,
+        })
+        .unwrap();
+    state.observe(
+        &Poll {
+            table: table(name),
+            requested_at: SourceInstant(31),
+            observed_at: SourceInstant(32),
+            confirms: true,
+            observed: Observed::Missing,
+        },
+        None,
+    );
     state
 }
 
@@ -147,8 +173,22 @@ async fn poll_records_round_trip_per_source_and_publish_conditionally() {
         source: source.clone(),
         requested_at: SourceInstant(99),
         tables: BTreeMap::from([
-            (table("T"), Some(SourceVersion::new(vec![1, 2]))),
-            (table("GONE"), None),
+            (
+                table("T"),
+                Sighting {
+                    at: SourceInstant(98),
+                    version: Some(SourceVersion::new(vec![1, 2])),
+                    confirms: true,
+                },
+            ),
+            (
+                table("GONE"),
+                Sighting {
+                    at: SourceInstant(97),
+                    version: None,
+                    confirms: false,
+                },
+            ),
         ]),
     };
     let token = catalog.publish_poll(&record, None).await.unwrap();

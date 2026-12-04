@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ColumnSpec, CommittedCopy, CopyInProgress, ETag, IcebergLocation, Ident, MirrorColumn,
-    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading, SnapshotId,
-    SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef, TableState,
+    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading, Sighting,
+    SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef,
+    TableState,
 };
 
 /// Identifies the stored object a conditional write builds on.
@@ -257,7 +258,7 @@ struct StoredState {
     revision: u64,
     copy: Option<StoredCopy>,
     copying: Option<StoredCopying>,
-    behind_since: Option<i64>,
+    changed_at: Option<i64>,
     write_fence: Option<i64>,
 }
 
@@ -269,14 +270,45 @@ struct StoredCopy {
     columns: Vec<StoredColumn>,
     rows: u64,
     source_version: Option<String>,
+    opened_at: i64,
     read_at: i64,
     confirmed_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredCopying {
-    expected: Option<String>,
-    disturbed_at: Option<i64>,
+    opened: Option<StoredSighting>,
+    seen: Vec<StoredSighting>,
+    overflowed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSighting {
+    at: i64,
+    version: Option<String>,
+    confirms: bool,
+}
+
+impl StoredSighting {
+    fn from(sighting: &Sighting) -> Self {
+        Self {
+            at: sighting.at.0,
+            version: sighting.version.as_ref().map(|v| hex(v.as_bytes())),
+            confirms: sighting.confirms,
+        }
+    }
+
+    fn into_sighting(self) -> Result<Sighting, String> {
+        Ok(Sighting {
+            at: SourceInstant(self.at),
+            version: self
+                .version
+                .map(|v| unhex(&v))
+                .transpose()?
+                .map(SourceVersion::new),
+            confirms: self.confirms,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -373,14 +405,16 @@ impl From<&TableState> for StoredState {
                     .collect(),
                 rows: c.rows,
                 source_version: c.source_version.as_ref().map(|v| hex(v.as_bytes())),
+                opened_at: c.opened_at.0,
                 read_at: c.read_at.0,
                 confirmed_at: c.confirmed_at.map(|t| t.0),
             }),
             copying: state.copying.as_ref().map(|c| StoredCopying {
-                expected: c.expected.as_ref().map(|v| hex(v.as_bytes())),
-                disturbed_at: c.disturbed_at.map(|t| t.0),
+                opened: c.opened.as_ref().map(StoredSighting::from),
+                seen: c.seen.iter().map(StoredSighting::from).collect(),
+                overflowed: c.overflowed,
             }),
-            behind_since: state.behind_since.map(|t| t.0),
+            changed_at: state.changed_at.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
         }
     }
@@ -417,6 +451,7 @@ impl StoredState {
                     .map(|v| unhex(&v))
                     .transpose()?
                     .map(SourceVersion::new),
+                opened_at: SourceInstant(c.opened_at),
                 read_at: SourceInstant(c.read_at),
                 confirmed_at: c.confirmed_at.map(SourceInstant),
             }),
@@ -424,12 +459,13 @@ impl StoredState {
         let copying = match self.copying {
             None => None,
             Some(c) => Some(CopyInProgress {
-                expected: c
-                    .expected
-                    .map(|v| unhex(&v))
-                    .transpose()?
-                    .map(SourceVersion::new),
-                disturbed_at: c.disturbed_at.map(SourceInstant),
+                opened: c.opened.map(StoredSighting::into_sighting).transpose()?,
+                seen: c
+                    .seen
+                    .into_iter()
+                    .map(StoredSighting::into_sighting)
+                    .collect::<Result<_, _>>()?,
+                overflowed: c.overflowed,
             }),
         };
         Ok(TableState {
@@ -438,7 +474,7 @@ impl StoredState {
             revision: self.revision,
             copy,
             copying,
-            behind_since: self.behind_since.map(SourceInstant),
+            changed_at: self.changed_at.map(SourceInstant),
             write_fence: self.write_fence.map(SourceInstant),
         })
     }
@@ -454,7 +490,8 @@ struct StoredPoll {
 #[derive(Serialize, Deserialize)]
 struct StoredPolledTable {
     path: Vec<String>,
-    version: Option<String>,
+    #[serde(flatten)]
+    sighting: StoredSighting,
 }
 
 impl From<&PollRecord> for StoredPoll {
@@ -465,9 +502,9 @@ impl From<&PollRecord> for StoredPoll {
             tables: record
                 .tables
                 .iter()
-                .map(|(table, version)| StoredPolledTable {
+                .map(|(table, sighting)| StoredPolledTable {
                     path: table.path.iter().map(|i| i.0.clone()).collect(),
-                    version: version.as_ref().map(|v| hex(v.as_bytes())),
+                    sighting: StoredSighting::from(sighting),
                 })
                 .collect(),
         }
@@ -483,12 +520,7 @@ impl StoredPoll {
                 source: source.clone(),
                 path: t.path.into_iter().map(Ident).collect(),
             };
-            let version = t
-                .version
-                .map(|v| unhex(&v))
-                .transpose()?
-                .map(SourceVersion::new);
-            tables.insert(table, version);
+            tables.insert(table, t.sighting.into_sighting()?);
         }
         Ok(PollRecord {
             source,
