@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use superheavy_core::{
-    CopyOutcome, Ident, Ineligible, ObjectPath, Observed, Poll, SourceAdapter, SourceId, TableRef,
+    CopyOutcome, Ident, Ineligible, ObjectPath, Observed, Poll, SourceAdapter, SourceId,
+    SourceVersion, TableRef,
 };
 use superheavy_snowflake::{
     Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind,
@@ -67,6 +68,15 @@ async fn live() -> Option<Live> {
 }
 
 impl Live {
+    fn source_stage(&self) -> Stage {
+        Stage {
+            database: Ident(self.database.clone()),
+            schema: Ident(self.schema.clone()),
+            name: Ident("SYNC_STAGE".into()),
+            kind: StageKind::Internal,
+        }
+    }
+
     fn table(&self, name: &str) -> TableRef {
         TableRef {
             source: SourceId("live".into()),
@@ -80,6 +90,14 @@ impl Live {
         let polls = self.source.poll(&[self.table(name)]).await.expect("poll");
         assert_eq!(polls.len(), 1);
         polls.into_iter().next().unwrap().observed
+    }
+
+    /// The version a poll reads, `None` for a missing table.
+    async fn version(&self, name: &str) -> Option<SourceVersion> {
+        match self.observed(name).await {
+            Observed::Present { version, .. } => Some(version),
+            Observed::Missing => None,
+        }
     }
 
     async fn created_on(&self, name: &str) -> String {
@@ -147,18 +165,15 @@ async fn version_tracks_data_identity_and_shape_but_not_metadata() {
         .unwrap();
     for (expect_change, cases) in [(true, changes), (false, unchanged)] {
         for (label, statements) in cases {
-            let before = live.observed("POLL_T").await;
+            let before = live.version("POLL_T").await;
             for statement in *statements {
                 live.client
                     .query(&s(statement), &[])
                     .await
                     .unwrap_or_else(|e| panic!("{label}: {e}"));
             }
-            let after = live.observed("POLL_T").await;
-            assert!(
-                matches!(after, Observed::Present { .. }),
-                "{label}: {after:?}"
-            );
+            let after = live.version("POLL_T").await;
+            assert!(after.is_some(), "{label}");
             assert_eq!(before != after, expect_change, "{label}");
             println!("{label}: changed={}", before != after);
         }
@@ -183,7 +198,7 @@ async fn version_tracks_data_identity_and_shape_but_not_metadata() {
         ));
     }
 
-    let before = live.observed("POLL_T").await;
+    let before = live.version("POLL_T").await;
     let created_on = live.created_on("POLL_T").await;
     live.client
         .query(&s("DROP TABLE {s}.POLL_T"), &[])
@@ -196,7 +211,7 @@ async fn version_tracks_data_identity_and_shape_but_not_metadata() {
         .unwrap();
     let undropped = live.created_on("POLL_T").await;
     println!("created_on before DROP {created_on}, after UNDROP {undropped}");
-    assert_eq!(live.observed("POLL_T").await, before, "DROP then UNDROP");
+    assert_eq!(live.version("POLL_T").await, before, "DROP then UNDROP");
 }
 
 #[tokio::test]
@@ -250,6 +265,7 @@ async fn reports_missing_tables_views_and_schemas() {
         elsewhere(&live.database, "NO_SUCH_SCHEMA_FOR_POLL"),
         elsewhere("NO_SUCH_DATABASE_FOR_POLL", "S"),
     ];
+    live.source.poll(&tables).await.expect("poll");
     let polls = live.source.poll(&tables).await.expect("poll");
     let observed: Vec<_> = polls.iter().map(|p| &p.observed).collect();
     assert!(matches!(
@@ -324,7 +340,7 @@ async fn reports_missing_tables_views_and_schemas() {
     );
 }
 
-/// A poll right after each commit pairs the commit's version with the commit's row count: the
+/// Two polls right after each commit pair the commit's version with the commit's row count: the
 /// row count SHOW TABLES reports does not lag the change token.
 #[tokio::test]
 async fn a_poll_after_each_commit_counts_the_committed_rows() {
@@ -341,6 +357,10 @@ async fn a_poll_after_each_commit_counts_the_committed_rows() {
             .query(&format!("INSERT INTO {qualified} VALUES ({n})"), &[])
             .await
             .unwrap();
+        assert!(matches!(
+            live.observed(name).await,
+            Observed::Present { rows: None, .. }
+        ));
         match live.observed(name).await {
             Observed::Present { version, rows } => {
                 assert_eq!(rows, Some(n), "after insert {n}");
@@ -350,6 +370,94 @@ async fn a_poll_after_each_commit_counts_the_committed_rows() {
             Observed::Missing => panic!("{name} is missing"),
         }
     }
+    live.client
+        .query(&format!("DROP TABLE {qualified}"), &[])
+        .await
+        .unwrap();
+}
+
+/// Two adapters poll a table while one session inserts a row at a time into it, recording the
+/// change token after each commit. Every count a poll reports must be the count the writer
+/// recorded for the poll's token. Once the writes stop, two polls must pair the final count.
+#[tokio::test]
+async fn row_counts_under_steady_inserts_match_the_writer() {
+    let Some(live) = live().await else { return };
+    let qualified = format!("{}.{}.ROWS_UNDER_INSERTS", live.database, live.schema);
+    let table = live.table("ROWS_UNDER_INSERTS");
+    let token = || async {
+        live.client
+            .query("SELECT SYSTEM$LAST_CHANGE_COMMIT_TIME(?)", &[&qualified])
+            .await
+            .unwrap()[0][0]
+            .clone()
+            .unwrap()
+    };
+    live.client
+        .query(&format!("CREATE OR REPLACE TABLE {qualified} (X INT)"), &[])
+        .await
+        .unwrap();
+    let mut counts = std::collections::HashMap::from([(token().await, 0u64)]);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let poller = || async {
+        let source = SnowflakeSource::new(
+            connect().unwrap(),
+            SourceId("live".into()),
+            MemoryStore::default(),
+            live.source_stage(),
+        );
+        let mut seen = Vec::new();
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let t = Instant::now();
+            let polls = source.poll(std::slice::from_ref(&table)).await.unwrap();
+            let Observed::Present { version, rows } = &polls[0].observed else {
+                panic!("{polls:?}")
+            };
+            let version = String::from_utf8(version.as_bytes().to_vec()).unwrap();
+            let token = version.split('/').next().unwrap().to_owned();
+            seen.push((token, *rows, t.elapsed().as_millis()));
+        }
+        seen
+    };
+    let writer = async {
+        let mut pause = 0x2545_f491_4f6c_dd1d_u64;
+        for n in 1..=16u64 {
+            live.client
+                .query(&format!("INSERT INTO {qualified} VALUES ({n})"), &[])
+                .await
+                .unwrap();
+            assert!(counts.insert(token().await, n).is_none(), "token repeated");
+            pause ^= pause << 13;
+            pause ^= pause >> 7;
+            pause ^= pause << 17;
+            tokio::time::sleep(std::time::Duration::from_millis(pause % 4 * 150)).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let (first, second, ()) = tokio::join!(poller(), poller(), writer);
+    let samples: Vec<_> = first.into_iter().chain(second).collect();
+    let counted = samples.iter().filter(|(_, rows, _)| rows.is_some()).count();
+    let mut millis: Vec<u128> = samples.iter().map(|(_, _, ms)| *ms).collect();
+    millis.sort_unstable();
+    println!(
+        "{} polls, {counted} with a count, p50 {} ms, max {} ms",
+        samples.len(),
+        millis[millis.len() / 2],
+        millis[millis.len() - 1]
+    );
+    for (token, rows, _) in &samples {
+        let written = counts.get(token).unwrap_or_else(|| panic!("token {token}"));
+        assert!(
+            rows.is_none_or(|r| r == *written),
+            "{token}: {rows:?} {written}"
+        );
+    }
+    let source = &live.source;
+    source.poll(std::slice::from_ref(&table)).await.unwrap();
+    let last = source.poll(std::slice::from_ref(&table)).await.unwrap();
+    assert!(
+        matches!(last[0].observed, Observed::Present { rows: Some(16), .. }),
+        "{last:?}"
+    );
     live.client
         .query(&format!("DROP TABLE {qualified}"), &[])
         .await

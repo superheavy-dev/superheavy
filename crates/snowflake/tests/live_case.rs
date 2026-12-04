@@ -86,6 +86,7 @@ async fn a_poll_fails_closed_when_the_user_default_ignores_the_case_of_quoted_na
         live.client.query(&s(sql), &[]).await.unwrap();
     }
     let tables = [live.table("lower.case"), live.table("LOWER.CASE")];
+    live.source.poll(&tables).await.unwrap();
     let apart = live.source.poll(&tables).await.unwrap();
     assert!(
         matches!(apart[0].observed, Observed::Present { rows: Some(1), .. })
