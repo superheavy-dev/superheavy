@@ -62,7 +62,9 @@ pub enum SourceError {
 /// sibling and the sibling dropped, both between the poll and the check of its cycle, is not
 /// seen. A copy or an eligibility verdict checks the account before its opening read and after
 /// its closing read, so a sibling cloned, dropped and purged from retention between those two
-/// checks is not seen either.
+/// checks is not seen either. A time-travel read follows the table's name, so a swap with a
+/// sibling that shares the table's created_on can move other data under the copy's read; such a
+/// copy stages only if the change token is the same at its opening and closing reads.
 ///
 /// SHOW TABLES HISTORY lists only the tables the connection's role can see, so a clone in a
 /// database hidden from that role can be swapped in unseen. The checks need a role that can see
@@ -266,16 +268,16 @@ impl<S> SnowflakeSource<S> {
 
     /// Checks the account for tables cloned together with `table` after `seen` was read, and
     /// fails unless that check saw `seen`'s created_on and change token and no other table
-    /// sharing them.
+    /// sharing them. Returns whether the check found another table with `seen`'s created_on.
     pub(crate) async fn require_unshared(
         &self,
         table: &TableRef,
         seen: &Observation,
-    ) -> Result<(), SourceError> {
+    ) -> Result<bool, SourceError> {
         let path = self.path(table)?.map(Clone::clone);
         let census = self.sibling_census(std::slice::from_ref(&path)).await?;
         match siblings::standing(&census, &path, seen.facts.table.created_on, &seen.token) {
-            Standing::Clean => Ok(()),
+            Standing::Clean => Ok(siblings::shares_created_on(&census, &path)),
             Standing::Collides | Standing::Unchecked => {
                 Err(SourceError::SharedVersion(table.clone()))
             }
@@ -1042,6 +1044,41 @@ mod tests {
         assert!(matches!(
             source.full_copy(&t, &ObjectPath("staging".into())).await,
             Err(SourceError::ChangedDuringCopy(changed)) if changed == t
+        ));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with("COPY INTO"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_of_a_table_sharing_its_created_on_needs_the_same_token_at_both_reads() {
+        static A_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut account = one_table_account("A", false);
+        let name = account
+            .account_tables
+            .columns
+            .iter()
+            .position(|c| c == "name")
+            .unwrap();
+        let mut sibling = account.account_tables.rows[0].clone();
+        sibling[name] = Some("B".into());
+        account.account_tables.rows.push(sibling);
+        account.token = |call| match call.contains("\"B\"") {
+            true => "5",
+            false => match A_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 | 1 => "7",
+                _ => "8",
+            },
+        };
+        let (source, requests) = source(account).await;
+        let t = table("M2_ADAPTER", "A");
+        assert!(matches!(
+            source.full_copy(&t, &ObjectPath("staging".into())).await,
+            Err(SourceError::SharedVersion(refused)) if refused == t
         ));
         assert!(
             requests

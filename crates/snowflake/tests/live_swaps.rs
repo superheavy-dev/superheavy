@@ -99,6 +99,20 @@ impl Live {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
+    async fn now(&self) -> i64 {
+        self.client
+            .query(
+                "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())",
+                &[],
+            )
+            .await
+            .unwrap()[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
     async fn texts(&self, staged: &StagedCopy) -> Vec<String> {
         let mut texts = Vec::new();
         for file in &staged.files {
@@ -171,6 +185,58 @@ async fn a_swap_with_a_clone_sibling_during_a_copy_never_stages_or_judges_the_si
         }
     }
     println!("{refusals} of 6 copies refused");
+}
+
+/// Clones whose data moved apart after the clone keep a shared created_on but not a shared
+/// token, so the checks around a copy find no collision, yet a SWAP after the copy's read still
+/// moves B's past under `A AT(read_at)`.
+#[tokio::test]
+async fn a_swap_with_a_written_clone_sibling_during_a_copy_never_stages_the_sibling() {
+    let Some(live) = clones(
+        "SWAP_WRITTEN",
+        &[
+            "CREATE TABLE {s}.A (ID INT, S VARCHAR, TS TIMESTAMP_NTZ(9)) AS \
+             SELECT 1, 'a-data', '2026-01-01 00:00:00.000001'::TIMESTAMP_NTZ(9)",
+            "CREATE TABLE {s}.B (ID INT, S VARCHAR, TS TIMESTAMP_NTZ(9)) AS \
+             SELECT 2, 'b-data', '2026-01-01 00:00:00.000001'::TIMESTAMP_NTZ(9)",
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    live.run("UPDATE {s}.B SET S = 'b-written'").await;
+    let a = live.table("A");
+    let mut after_read = 0;
+    for round in 0..12u64 {
+        let swap = async {
+            tokio::time::sleep(Duration::from_millis(2_000 + 250 * round)).await;
+            let from = live.now().await;
+            live.run("ALTER TABLE {s}.A SWAP WITH {s}.B").await;
+            (from, live.now().await)
+        };
+        let staging = ObjectPath(format!("swaps-written/{round}"));
+        let (outcome, (from, to)) = tokio::join!(live.source.full_copy(&a, &staging), swap);
+        live.run("ALTER TABLE {s}.A SWAP WITH {s}.B").await;
+        match outcome {
+            Ok(CopyOutcome::Staged(staged)) => {
+                let texts = live.texts(&staged).await;
+                let read_at = staged.read_at.0;
+                if from > read_at {
+                    after_read += 1;
+                    assert!(
+                        texts == ["a-data"],
+                        "round {round}: A held a-data at the copy's read, the copy staged {texts:?}"
+                    );
+                } else if to < read_at {
+                    assert!(texts == ["b-written"], "round {round}: {texts:?}");
+                }
+            }
+            Ok(other) => panic!("round {round}: A is eligible, the copy returned {other:?}"),
+            Err(e) => assert!(refused(&e), "round {round}: {e}"),
+        }
+    }
+    println!("{after_read} of 12 copies staged with the swap after their read");
 }
 
 /// A clone sibling dropped while A is copied, then undropped and renamed into A's place after A

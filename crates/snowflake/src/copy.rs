@@ -37,6 +37,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if standing != Standing::Clean {
             return Err(SourceError::SharedVersion(table.clone()));
         }
+        let opening_shared = siblings::shares_created_on(&checked, &owned);
         let before_version = before.data_version();
         let columns = match before.facts.mirror_columns() {
             Ok(columns) => columns,
@@ -92,7 +93,10 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if reshaped || (!time_travel && !unchanged) {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         }
-        self.require_unshared(table, &after).await?;
+        let closing_shared = self.require_unshared(table, &after).await?;
+        if (opening_shared || closing_shared) && !unchanged {
+            return Err(SourceError::SharedVersion(table.clone()));
+        }
         if unchanged && rows != after.facts.table.rows {
             return Err(SourceError::Unexpected(format!(
                 "unloaded {rows} rows of {table:?}, SHOW TABLES reports {}",

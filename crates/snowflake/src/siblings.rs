@@ -129,6 +129,17 @@ pub(crate) fn standing(
     }
 }
 
+/// Whether `census` found another table, live or dropped, with `path`'s created_on.
+pub(crate) fn shares_created_on(census: &Census, path: &[Ident; 3]) -> bool {
+    matches!(
+        census.tables.get(path),
+        Some(Checked {
+            shared: Shared::Yes { .. },
+            ..
+        })
+    )
+}
+
 /// Whether a poll that started at `at` falls in the cycle of `census`: from the check until one
 /// interval after it.
 pub(crate) fn in_cycle(census: &Census, every: Duration, at: SourceInstant) -> bool {
