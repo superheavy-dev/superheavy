@@ -17,7 +17,7 @@ fn table(name: &str) -> TableRef {
 
 fn committed(name: &str) -> TableState {
     let mut state = TableState::new(table(name), SourceInstant(1));
-    state.begin_copy();
+    state.begin_copy(SourceInstant(9));
     state
         .open_copy(Sighting {
             at: SourceInstant(9),
@@ -72,7 +72,7 @@ fn committed(name: &str) -> TableState {
         )
         .unwrap();
     state.fence(SourceInstant(3));
-    state.begin_copy();
+    state.begin_copy(SourceInstant(30));
     state
         .open_copy(Sighting {
             at: SourceInstant(30),
@@ -169,10 +169,11 @@ async fn poll_records_round_trip_per_source_and_publish_conditionally() {
     let catalog = FileCatalog::new(MemoryStore::default());
     let source = SourceId("acct".into());
     assert!(catalog.latest_poll(&source).await.unwrap().is_none());
-    let record = PollRecord {
-        source: source.clone(),
-        requested_at: SourceInstant(99),
-        tables: BTreeMap::from([
+    let record = PollRecord::new(
+        source.clone(),
+        SourceInstant(99),
+        Some(SourceInstant(97)),
+        BTreeMap::from([
             (
                 table("T"),
                 Sighting {
@@ -190,7 +191,8 @@ async fn poll_records_round_trip_per_source_and_publish_conditionally() {
                 },
             ),
         ]),
-    };
+        None,
+    );
     let token = catalog.publish_poll(&record, None).await.unwrap();
     assert!(matches!(
         catalog.publish_poll(&record, None).await,
@@ -200,10 +202,22 @@ async fn poll_records_round_trip_per_source_and_publish_conditionally() {
         catalog.latest_poll(&source).await.unwrap(),
         Some((record.clone(), token.clone()))
     );
-    let next = PollRecord {
-        requested_at: SourceInstant(100),
-        ..record
-    };
+    let next = PollRecord::new(
+        source.clone(),
+        SourceInstant(100),
+        None,
+        BTreeMap::from([(
+            table("T"),
+            Sighting {
+                at: SourceInstant(101),
+                version: Some(SourceVersion::new(vec![1, 2])),
+                confirms: false,
+            },
+        )]),
+        Some(&record),
+    );
+    assert_eq!(next.confirmed(&table("T")), Some(SourceInstant(98)));
+    assert_eq!(next.confirmed(&table("GONE")), None);
     catalog.publish_poll(&next, Some(&token)).await.unwrap();
     assert!(matches!(
         catalog.publish_poll(&next, Some(&token)).await,

@@ -33,7 +33,7 @@ fn state() -> TableState {
 }
 
 fn begin(s: &mut TableState, h: History, before: i64) {
-    s.begin_copy();
+    s.begin_copy(SourceInstant(before));
     s.open_copy(Sighting {
         at: SourceInstant(before),
         version: Some(version(actual(h, before))),
@@ -78,6 +78,18 @@ fn poll(
     read: i64,
     latest: Option<&PollRecord>,
 ) -> PollRecord {
+    sighted(s, h, send, read, true, None, latest)
+}
+
+fn sighted(
+    s: &mut TableState,
+    h: History,
+    send: i64,
+    read: i64,
+    confirms: bool,
+    in_flight_since: Option<i64>,
+    latest: Option<&PollRecord>,
+) -> PollRecord {
     assert!(send <= read);
     let v = version(actual(h, read));
     s.observe(
@@ -85,7 +97,7 @@ fn poll(
             table: s.table.clone(),
             requested_at: SourceInstant(send),
             observed_at: SourceInstant(read),
-            confirms: true,
+            confirms,
             observed: Observed::Present {
                 version: v.clone(),
                 rows: 0,
@@ -93,18 +105,20 @@ fn poll(
         },
         latest,
     );
-    PollRecord {
-        source: s.table.source.clone(),
-        requested_at: SourceInstant(send),
-        tables: BTreeMap::from([(
+    PollRecord::new(
+        s.table.source.clone(),
+        SourceInstant(send),
+        in_flight_since.map(SourceInstant),
+        BTreeMap::from([(
             s.table.clone(),
             Sighting {
                 at: SourceInstant(read),
                 version: Some(v),
-                confirms: true,
+                confirms,
             },
         )]),
-    }
+        latest,
+    )
 }
 
 async fn reading(s: &TableState, latest: Option<&PollRecord>) -> Reading {
@@ -172,8 +186,8 @@ async fn a_stable_copy_is_confirmed_at_each_read_after_its_own() {
     assert_eq!(claims(&s, Some(&early)).await, [20, 28]);
     let equal = poll(&mut s, h, 20, 29, Some(&early));
     assert_eq!(claims(&s, Some(&equal)).await, [20, 29]);
-    let before = poll(&mut s, h, 5, 19, Some(&equal));
-    assert_eq!(claims(&s, Some(&before)).await, [20]);
+    let late = poll(&mut s, h, 5, 19, Some(&equal));
+    assert_eq!(claims(&s, Some(&late)).await, [20, 29]);
     assert!(!s.needs_copy());
 }
 
@@ -242,6 +256,80 @@ async fn a_late_answer_that_read_between_the_opening_read_and_the_data_read_stop
     assert!(s.needs_copy());
     let p2 = poll(&mut s, h, 30, 32, Some(&p1));
     assert_eq!(claims(&s, Some(&p2)).await, [20]);
+}
+
+#[tokio::test]
+async fn a_confirmation_survives_a_read_that_may_not_confirm() {
+    let h = &[(0, 1)];
+    let mut s = state();
+    copy(&mut s, h, 5, 10, 15);
+    let good = poll(&mut s, h, 79, 80, None);
+    assert_eq!(claims(&s, Some(&good)).await, [10, 80]);
+    let plain = sighted(&mut s, h, 99, 100, false, None, Some(&good));
+    assert_eq!(claims(&s, Some(&plain)).await, [10, 80]);
+}
+
+#[tokio::test]
+async fn a_newer_confirmation_survives_an_older_matching_answer() {
+    let h = &[(0, 1)];
+    let mut s = state();
+    copy(&mut s, h, 5, 10, 15);
+    let newer = poll(&mut s, h, 70, 80, None);
+    assert_eq!(claims(&s, Some(&newer)).await, [10, 80]);
+    let older = poll(&mut s, h, 30, 40, Some(&newer));
+    assert_eq!(claims(&s, Some(&older)).await, [10, 80]);
+}
+
+#[tokio::test]
+async fn an_unanswered_poll_sent_during_a_copy_holds_back_the_claim_until_it_withdraws_it() {
+    let h = &[(0, 1), (100, 2), (120, 1)];
+    for inside in [105, 115] {
+        let mut s = state();
+        begin(&mut s, h, 90);
+        commit(&mut s, h, 90, 110, 130);
+        let after = sighted(&mut s, h, 139, 140, true, Some(inside - 1), None);
+        assert_ne!(actual(h, 110), actual(h, 140));
+        assert_eq!(claims(&s, Some(&after)).await, [110]);
+        let late = poll(&mut s, h, inside - 1, inside, Some(&after));
+        assert_eq!(s.changed_at, Some(SourceInstant(inside)));
+        let next = poll(&mut s, h, 159, 160, Some(&late));
+        assert_truth(&s, &next, h, 110).await;
+        assert_eq!(claims(&s, Some(&next)).await, [110]);
+        assert!(s.needs_copy());
+    }
+}
+
+#[tokio::test]
+async fn a_poll_given_up_on_withdraws_everything_after_its_send() {
+    let h = &[(0, 1)];
+    let mut s = state();
+    copy(&mut s, h, 5, 10, 15);
+    let at40 = poll(&mut s, h, 39, 40, None);
+    let at60 = sighted(&mut s, h, 59, 60, true, Some(50), Some(&at40));
+    assert_eq!(claims(&s, Some(&at60)).await, [10, 40]);
+    s.lose(SourceInstant(50), Some(&at60));
+    assert_eq!(s.changed_at, Some(SourceInstant(50)));
+    let at80 = poll(&mut s, h, 79, 80, Some(&at60));
+    assert_eq!(claims(&s, Some(&at80)).await, [10, 40]);
+    assert!(s.needs_copy());
+}
+
+#[tokio::test]
+async fn nothing_after_a_copy_begins_is_claimed_for_the_old_copy_until_it_commits() {
+    let h = &[(0, 1), (52, 2), (58, 1)];
+    let mut s = state();
+    copy(&mut s, h, 5, 10, 15);
+    s.begin_copy(SourceInstant(50));
+    let at40 = poll(&mut s, h, 39, 40, None);
+    let at60 = poll(&mut s, h, 59, 60, Some(&at40));
+    assert_eq!(claims(&s, Some(&at60)).await, [10, 40]);
+    s.open_copy(Sighting {
+        at: SourceInstant(55),
+        version: Some(version(actual(h, 55))),
+        confirms: false,
+    })
+    .unwrap();
+    assert_eq!(claims(&s, Some(&at60)).await, [10, 40]);
 }
 
 struct AdvanceAfterFirstGet {

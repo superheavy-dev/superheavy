@@ -28,8 +28,10 @@ impl Rng {
 /// The source's history: at each change time, the content id and the version token. A write
 /// that changes nothing still moves the version, as Snowflake's token does. A swap back (SWAP
 /// WITH twice) returns both the content and the version to an earlier pair, at any time, copies
-/// included, but only once a read whose result reached the state saw the change it undoes while
-/// that change was current: a round trip no read sees is the one limit the model keeps.
+/// included, but only once some statement read the change it undoes while that change was
+/// current, whether or not its answer has arrived or ever will: a round trip no statement saw is
+/// the one limit the model keeps. Records hold back confirmations from the oldest unanswered
+/// poll's send, and a poll that never answers is given up on with `TableState::lose`.
 struct Source {
     changes: Vec<(i64, u64, u64)>,
 }
@@ -93,7 +95,7 @@ impl Published {
 
 struct Flight {
     requested_at: i64,
-    read: Option<(i64, u64, usize)>,
+    read: Option<(i64, u64)>,
     lost: bool,
 }
 
@@ -115,7 +117,7 @@ async fn run(seed: u64) -> usize {
     let mut generation = 0;
     let mut contents: BTreeMap<i64, u64> = BTreeMap::new();
     let mut copy: Option<Copy> = None;
-    let mut applied: BTreeSet<usize> = BTreeSet::new();
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
     let mut flights: Vec<Flight> = Vec::new();
     let mut published = Published {
         catalog: FileCatalog::new(MemoryStore::default()),
@@ -129,7 +131,7 @@ async fn run(seed: u64) -> usize {
     while now < 3_000 {
         now += 1 + rng.below(4) as i64;
         match rng.below(16) {
-            0 if source.changes.len() >= 2 && applied.contains(&(source.changes.len() - 1)) => {
+            0 if source.changes.len() >= 2 && seen.contains(&(source.changes.len() - 1)) => {
                 let (_, content, v) = source.changes[source.changes.len() - 2];
                 source.changes.push((now, content, v));
             }
@@ -154,21 +156,30 @@ async fn run(seed: u64) -> usize {
                     .collect();
                 if !unread.is_empty() {
                     let i = unread[rng.below(unread.len() as u64) as usize];
-                    flights[i].read = Some((now, source.at(now).1, source.index_at(now)));
+                    flights[i].read = Some((now, source.at(now).1));
+                    seen.insert(source.index_at(now));
                 }
             }
             5 | 6 => {
                 let answered: Vec<usize> = (0..flights.len())
-                    .filter(|i| flights[*i].read.is_some())
+                    .filter(|i| flights[*i].read.is_some() || flights[*i].lost)
                     .collect();
                 if answered.is_empty() {
                     continue;
                 }
                 let flight = flights.remove(answered[rng.below(answered.len() as u64) as usize]);
-                let (observed_at, v, index) = flight.read.unwrap();
                 if flight.lost {
+                    let mut next = stored.clone();
+                    if next.lose(
+                        SourceInstant(flight.requested_at),
+                        latest.as_ref().map(|(_, r)| r),
+                    ) == Observation::Changed
+                    {
+                        stored = next;
+                    }
                     continue;
                 }
+                let (observed_at, v) = flight.read.unwrap();
                 let confirms = rng.below(4) != 0;
                 let poll = Poll {
                     table: table(),
@@ -184,14 +195,14 @@ async fn run(seed: u64) -> usize {
                 if next.observe(&poll, latest.as_ref().map(|(_, r)| r)) == Observation::Changed {
                     stored = next;
                 }
-                applied.insert(index);
                 generation += 1;
                 latest = Some((
                     generation,
-                    PollRecord {
-                        source: SourceId("sim".into()),
-                        requested_at: SourceInstant(flight.requested_at),
-                        tables: BTreeMap::from([(
+                    PollRecord::new(
+                        SourceId("sim".into()),
+                        SourceInstant(flight.requested_at),
+                        flights.iter().map(|f| SourceInstant(f.requested_at)).min(),
+                        BTreeMap::from([(
                             table(),
                             Sighting {
                                 at: SourceInstant(observed_at),
@@ -199,11 +210,12 @@ async fn run(seed: u64) -> usize {
                                 confirms,
                             },
                         )]),
-                    },
+                        latest.as_ref().map(|(_, r)| r),
+                    ),
                 ));
             }
             7 if copy.is_none() => {
-                stored.begin_copy();
+                stored.begin_copy(SourceInstant(now));
                 let before = source.at(now).1;
                 stored
                     .open_copy(Sighting {
@@ -212,7 +224,7 @@ async fn run(seed: u64) -> usize {
                         confirms: false,
                     })
                     .unwrap();
-                applied.insert(source.index_at(now));
+                seen.insert(source.index_at(now));
                 let read_at = now + 1 + rng.below(3) as i64;
                 copy = Some(Copy {
                     before_at: now,

@@ -277,9 +277,11 @@ struct StoredCopy {
 
 #[derive(Serialize, Deserialize)]
 struct StoredCopying {
+    begun_at: i64,
     opened: Option<StoredSighting>,
     seen: Vec<StoredSighting>,
     overflowed: bool,
+    lost_since: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -410,9 +412,11 @@ impl From<&TableState> for StoredState {
                 confirmed_at: c.confirmed_at.map(|t| t.0),
             }),
             copying: state.copying.as_ref().map(|c| StoredCopying {
+                begun_at: c.begun_at.0,
                 opened: c.opened.as_ref().map(StoredSighting::from),
                 seen: c.seen.iter().map(StoredSighting::from).collect(),
                 overflowed: c.overflowed,
+                lost_since: c.lost_since.map(|t| t.0),
             }),
             changed_at: state.changed_at.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
@@ -459,6 +463,7 @@ impl StoredState {
         let copying = match self.copying {
             None => None,
             Some(c) => Some(CopyInProgress {
+                begun_at: SourceInstant(c.begun_at),
                 opened: c.opened.map(StoredSighting::into_sighting).transpose()?,
                 seen: c
                     .seen
@@ -466,6 +471,7 @@ impl StoredState {
                     .map(StoredSighting::into_sighting)
                     .collect::<Result<_, _>>()?,
                 overflowed: c.overflowed,
+                lost_since: c.lost_since.map(SourceInstant),
             }),
         };
         Ok(TableState {
@@ -484,7 +490,9 @@ impl StoredState {
 struct StoredPoll {
     source: String,
     requested_at: i64,
+    in_flight_since: Option<i64>,
     tables: Vec<StoredPolledTable>,
+    confirmed: Vec<StoredPolledTable>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -499,33 +507,58 @@ impl From<&PollRecord> for StoredPoll {
         Self {
             source: record.source.0.clone(),
             requested_at: record.requested_at.0,
-            tables: record
-                .tables
-                .iter()
-                .map(|(table, sighting)| StoredPolledTable {
-                    path: table.path.iter().map(|i| i.0.clone()).collect(),
-                    sighting: StoredSighting::from(sighting),
-                })
-                .collect(),
+            in_flight_since: record.in_flight_since.map(|t| t.0),
+            tables: stored_tables(record.tables.iter()),
+            confirmed: stored_tables(
+                record
+                    .confirmed
+                    .iter()
+                    .flat_map(|(table, reads)| reads.iter().map(move |s| (table, s))),
+            ),
         }
     }
+}
+
+fn stored_tables<'a>(
+    tables: impl Iterator<Item = (&'a TableRef, &'a Sighting)>,
+) -> Vec<StoredPolledTable> {
+    tables
+        .map(|(table, sighting)| StoredPolledTable {
+            path: table.path.iter().map(|i| i.0.clone()).collect(),
+            sighting: StoredSighting::from(sighting),
+        })
+        .collect()
+}
+
+fn read_tables(
+    source: &SourceId,
+    tables: Vec<StoredPolledTable>,
+) -> Result<Vec<(TableRef, Sighting)>, String> {
+    tables
+        .into_iter()
+        .map(|t| {
+            let table = TableRef {
+                source: source.clone(),
+                path: t.path.into_iter().map(Ident).collect(),
+            };
+            Ok((table, t.sighting.into_sighting()?))
+        })
+        .collect()
 }
 
 impl StoredPoll {
     fn into_record(self) -> Result<PollRecord, String> {
         let source = SourceId(self.source);
-        let mut tables = BTreeMap::new();
-        for t in self.tables {
-            let table = TableRef {
-                source: source.clone(),
-                path: t.path.into_iter().map(Ident).collect(),
-            };
-            tables.insert(table, t.sighting.into_sighting()?);
+        let mut confirmed: BTreeMap<TableRef, Vec<Sighting>> = BTreeMap::new();
+        for (table, sighting) in read_tables(&source, self.confirmed)? {
+            confirmed.entry(table).or_default().push(sighting);
         }
         Ok(PollRecord {
-            source,
+            tables: read_tables(&source, self.tables)?.into_iter().collect(),
+            confirmed,
             requested_at: SourceInstant(self.requested_at),
-            tables,
+            in_flight_since: self.in_flight_since.map(SourceInstant),
+            source,
         })
     }
 }

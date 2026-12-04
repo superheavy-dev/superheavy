@@ -8,6 +8,9 @@ use crate::{
 /// Observations a copy in progress keeps before it gives up on knowing its version.
 const MAX_SEEN: usize = 256;
 
+/// Confirming reads at or after its in-flight mark that a poll record keeps per table.
+const MAX_PENDING: usize = 64;
+
 /// What the mirror holds for one source table and the source instants it is known to equal.
 ///
 /// Every mutation increases `revision`, so a stored state never returns to bytes it held
@@ -21,8 +24,8 @@ pub struct TableState {
     pub copy: Option<CommittedCopy>,
     pub copying: Option<CopyInProgress>,
     /// The earliest instant after the copy's opening read at which a read of the source saw
-    /// another version than `copy`'s, whatever order the reads arrived in. No instant from it
-    /// on is claimed.
+    /// another version than `copy`'s, or a poll went unanswered, whatever order the reads
+    /// arrived in. No instant from it on is claimed.
     pub changed_at: Option<SourceInstant>,
     /// The latest time a write to the table passed through Superheavy and returned. A copy
     /// that read the source before it is never served.
@@ -45,8 +48,8 @@ pub struct CommittedCopy {
     pub opened_at: SourceInstant,
     /// The instant the copy read.
     pub read_at: SourceInstant,
-    /// The latest instant recorded in this state at which a read saw `source_version`. The
-    /// latest poll record supplies a newer one (see [`Reading::watermark`]).
+    /// A confirmation a replaced poll record held before a change was seen. The latest poll
+    /// record supplies newer ones (see [`Reading::watermark`]).
     pub confirmed_at: Option<SourceInstant>,
 }
 
@@ -63,12 +66,18 @@ pub struct Sighting {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyInProgress {
+    /// A source instant taken before the copy's opening read. While the copy is in progress
+    /// its reads may still be unrecorded, so nothing at or after it is claimed.
+    pub begun_at: SourceInstant,
     /// The copy's opening read, recorded before the copy reads any data.
     pub opened: Option<Sighting>,
     /// Every poll that arrived while the copy was in progress, in arrival order.
     pub seen: Vec<Sighting>,
     /// More than [`MAX_SEEN`] polls arrived; the copy commits with no known version.
     pub overflowed: bool,
+    /// The send instant of the earliest poll that went unanswered while the copy was in
+    /// progress. Its read may have fallen anywhere after it.
+    pub lost_since: Option<SourceInstant>,
 }
 
 /// The latest complete poll of one source.
@@ -77,17 +86,87 @@ pub struct PollRecord {
     pub source: SourceId,
     /// When the poll was sent. Only scheduling uses it; claims use each table's sighting.
     pub requested_at: SourceInstant,
+    /// This poll's read of each table.
     pub tables: BTreeMap<TableRef, Sighting>,
+    /// The send instant of the oldest poll of the source that was neither applied nor given up
+    /// on when this record was published, or the start of a poller that took over while an
+    /// earlier poller's polls may still be unanswered. No confirmation at or after it is
+    /// claimed, because an unanswered poll may have read another version before it.
+    pub in_flight_since: Option<SourceInstant>,
+    /// For each table in `tables`, the latest confirming read before `in_flight_since` and
+    /// the confirming reads at or after it, carried from earlier records, so a read that may not
+    /// confirm, or an older answer that arrives late, takes back nothing it does not contradict.
+    pub(crate) confirmed: BTreeMap<TableRef, Vec<Sighting>>,
 }
 
 impl PollRecord {
-    fn confirmation(&self, copy: &CommittedCopy, table: &TableRef) -> Option<SourceInstant> {
-        let sighting = self.tables.get(table)?;
-        (sighting.confirms
-            && sighting.at > copy.read_at
-            && copy.source_version.is_some()
-            && sighting.version == copy.source_version)
-            .then_some(sighting.at)
+    /// The record of a poll that read `tables`, replacing `previous`.
+    pub fn new(
+        source: SourceId,
+        requested_at: SourceInstant,
+        in_flight_since: Option<SourceInstant>,
+        tables: BTreeMap<TableRef, Sighting>,
+        previous: Option<&PollRecord>,
+    ) -> Self {
+        let mut confirmed = BTreeMap::new();
+        for (table, sighting) in &tables {
+            let mut reads: Vec<Sighting> = previous
+                .and_then(|p| p.confirmed.get(table))
+                .cloned()
+                .unwrap_or_default();
+            if sighting.confirms {
+                reads.push(sighting.clone());
+            }
+            reads.sort_by_key(|s| s.at);
+            reads.dedup();
+            let pending = reads
+                .iter()
+                .position(|s| in_flight_since.is_some_and(|c| s.at >= c))
+                .unwrap_or(reads.len());
+            let mut kept: Vec<Sighting> = reads[..pending].last().cloned().into_iter().collect();
+            kept.extend(reads[pending..].iter().take(MAX_PENDING).cloned());
+            if !kept.is_empty() {
+                confirmed.insert(table.clone(), kept);
+            }
+        }
+        Self {
+            source,
+            requested_at,
+            tables,
+            in_flight_since,
+            confirmed,
+        }
+    }
+
+    /// The instant of the table's latest confirming read that this record can claim.
+    pub fn confirmed(&self, table: &TableRef) -> Option<SourceInstant> {
+        self.confirmed
+            .get(table)?
+            .iter()
+            .rev()
+            .map(|s| s.at)
+            .find(|t| self.in_flight_since.is_none_or(|c| *t < c))
+    }
+
+    /// The latest instant before `before` at which this record confirms `copy`.
+    fn confirmation(
+        &self,
+        copy: &CommittedCopy,
+        table: &TableRef,
+        before: Option<SourceInstant>,
+    ) -> Option<SourceInstant> {
+        let version = copy.source_version.as_ref()?;
+        self.confirmed
+            .get(table)?
+            .iter()
+            .rev()
+            .find(|s| {
+                s.at > copy.read_at
+                    && s.version.as_ref() == Some(version)
+                    && self.in_flight_since.is_none_or(|c| s.at < c)
+                    && before.is_none_or(|b| s.at < b)
+            })
+            .map(|s| s.at)
     }
 }
 
@@ -110,8 +189,9 @@ pub enum CommitRefused {
 }
 
 /// A table's state together with its source's latest poll record, loaded record first. Every
-/// poll applied before that record was published is already in the state, so the pair can name instants; a state
-/// loaded before the record cannot be paired with it. Only a catalog creates one.
+/// poll applied before that record was published is already in the state, so the pair can name
+/// instants; a state loaded before the record cannot be paired with it. Only a catalog creates
+/// one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reading {
     pub(crate) latest: Option<PollRecord>,
@@ -152,12 +232,17 @@ impl TableState {
                 since: self.tracked_since,
             };
         };
+        let until = self
+            .changed_at
+            .into_iter()
+            .chain(self.copying.as_ref().map(|c| c.begun_at))
+            .min();
         let mut equal_at = BTreeSet::from([copy.read_at]);
-        equal_at.extend(copy.confirmed_at);
         equal_at.extend(
-            latest
-                .and_then(|r| r.confirmation(copy, &self.table))
-                .filter(|t| self.changed_at.is_none_or(|c| *t < c)),
+            copy.confirmed_at
+                .into_iter()
+                .chain(latest.and_then(|r| r.confirmation(copy, &self.table, None)))
+                .filter(|t| until.is_none_or(|u| *t < u)),
         );
         Watermark::Copied {
             source_version: copy.source_version.clone(),
@@ -194,9 +279,43 @@ impl TableState {
             } else {
                 copying.overflowed = true;
             }
+            let until = self
+                .changed_at
+                .map_or(copying.begun_at, |c| c.min(copying.begun_at));
+            if let Some(copy) = &mut self.copy {
+                copy.confirmed_at = copy
+                    .confirmed_at
+                    .into_iter()
+                    .chain(latest.and_then(|r| r.confirmation(copy, &self.table, Some(until))))
+                    .max();
+            }
             changed = true;
         }
         changed |= self.apply(&sighting, latest);
+        self.changed(changed)
+    }
+
+    /// Gives up on a poll sent at `sent` that never answered. Its read may have seen
+    /// another version at any instant after `sent`, so the table counts as changed from
+    /// there. `latest` is as for [`TableState::observe`].
+    pub fn lose(&mut self, sent: SourceInstant, latest: Option<&PollRecord>) -> Observation {
+        let mut changed = false;
+        if let Some(copying) = &mut self.copying {
+            copying.lost_since = Some(copying.lost_since.map_or(sent, |l| l.min(sent)));
+            changed = true;
+        }
+        if let Some(copy) = &self.copy {
+            let unknown = Sighting {
+                at: sent.max(SourceInstant(copy.opened_at.0 + 1)),
+                version: None,
+                confirms: false,
+            };
+            changed |= self.apply(&unknown, latest);
+        }
+        self.changed(changed)
+    }
+
+    fn changed(&mut self, changed: bool) -> Observation {
         if !changed {
             return Observation::Unchanged;
         }
@@ -205,7 +324,7 @@ impl TableState {
     }
 
     /// Records a read that saw another version than the committed copy's. The record about to
-    /// be replaced keeps its confirmation in the state if it predates the change.
+    /// be replaced keeps in the state its latest confirmation before the change.
     fn apply(&mut self, sighting: &Sighting, replaced: Option<&PollRecord>) -> bool {
         let Some(copy) = &mut self.copy else {
             return false;
@@ -219,22 +338,26 @@ impl TableState {
         copy.confirmed_at = copy
             .confirmed_at
             .into_iter()
-            .chain(replaced.and_then(|r| r.confirmation(copy, &self.table)))
+            .chain(replaced.and_then(|r| r.confirmation(copy, &self.table, Some(sighting.at))))
             .filter(|t| *t < sighting.at)
             .max();
         self.changed_at = Some(sighting.at);
         true
     }
 
-    /// Marks a copy as begun. The copier stores this state, takes its opening read, records it
-    /// with [`TableState::open_copy`] and commits against the stored state; every poll that
-    /// arrives meanwhile changes the stored state, so the copier's conditional writes fail and
-    /// it retries them on the reloaded state.
-    pub fn begin_copy(&mut self) {
+    /// Marks a copy as begun at `at`, a source instant taken before its opening read. The
+    /// copier stores this state, takes its opening read, records it with
+    /// [`TableState::open_copy`] and commits against the stored state; every poll that arrives
+    /// meanwhile changes the stored state, so the copier's conditional writes fail and it retries
+    /// them on the reloaded state. A copy begun over an abandoned one keeps the earlier
+    /// instant, since the abandoned copy's reads were never all recorded.
+    pub fn begin_copy(&mut self, at: SourceInstant) {
         self.copying = Some(CopyInProgress {
+            begun_at: self.copying.as_ref().map_or(at, |c| c.begun_at.min(at)),
             opened: None,
             seen: Vec::new(),
             overflowed: false,
+            lost_since: None,
         });
         self.revision += 1;
     }
@@ -252,9 +375,10 @@ impl TableState {
     /// Replaces the committed copy with a new snapshot of `staged`.
     ///
     /// The snapshot equals the source at its read. Its version is known only when the opening
-    /// and closing reads agree and every poll read between them saw the same version;
-    /// otherwise no later read can confirm it and the table stays changed. Polls that arrived
-    /// during the copy are applied to the new snapshot by the instants they read at.
+    /// and closing reads agree, every poll read between them saw the same version and no poll
+    /// went unanswered before the closing read; otherwise no later read can confirm it and the
+    /// table stays changed. Polls that arrived during the copy are applied to the new snapshot
+    /// by the instants they read at; its confirmations come from later poll records.
     pub fn commit(
         &mut self,
         staged: &StagedCopy,
@@ -263,16 +387,17 @@ impl TableState {
     ) -> Result<(), CommitRefused> {
         debug_assert_eq!(mirror.table, self.table);
         let copying = self.copying.as_ref().ok_or(CommitRefused::NotBegun)?;
-        let Some(opened) = copying
-            .opened
-            .clone()
-            .filter(|o| o.at == staged.before_at && o.version.as_ref() == Some(&staged.before))
-        else {
+        let Some(opened) = copying.opened.clone().filter(|o| {
+            o.at == staged.before_at
+                && o.at >= copying.begun_at
+                && o.version.as_ref() == Some(&staged.before)
+        }) else {
             return Err(CommitRefused::NotOpened);
         };
         let copying = self.copying.take().expect("checked above");
         let known = staged.before == staged.after
             && !copying.overflowed
+            && copying.lost_since.is_none_or(|l| l > staged.after_at)
             && copying.seen.iter().all(|s| {
                 s.at < staged.before_at || s.at > staged.after_at || s.version == opened.version
             });
@@ -282,21 +407,14 @@ impl TableState {
             .iter()
             .filter(|s| s.at > staged.before_at && (version.is_none() || s.version != version))
             .map(|s| s.at)
+            .chain(
+                copying
+                    .lost_since
+                    .map(|l| l.max(SourceInstant(staged.before_at.0 + 1))),
+            )
             .chain((!known).then_some(staged.after_at))
             .chain(self.changed_at.filter(|c| *c > staged.before_at))
             .min();
-        let confirmed = copying
-            .seen
-            .iter()
-            .filter(|s| {
-                s.confirms
-                    && version.is_some()
-                    && s.version == version
-                    && s.at > staged.read_at
-                    && changed.is_none_or(|c| s.at < c)
-            })
-            .map(|s| s.at)
-            .max();
         self.copy = Some(CommittedCopy {
             mirror,
             metadata,
@@ -305,7 +423,7 @@ impl TableState {
             source_version: version,
             opened_at: staged.before_at,
             read_at: staged.read_at,
-            confirmed_at: confirmed,
+            confirmed_at: None,
         });
         self.changed_at = changed;
         self.revision += 1;
@@ -371,7 +489,7 @@ mod tests {
     }
 
     fn copy(state: &mut TableState, staged: &StagedCopy) {
-        state.begin_copy();
+        state.begin_copy(staged.before_at);
         state
             .open_copy(seen(staged.before_at.0, staged.before.as_bytes()[0]))
             .unwrap();
@@ -403,10 +521,11 @@ mod tests {
     }
 
     fn record(at: i64, version: Option<u8>) -> PollRecord {
-        PollRecord {
-            source: SourceId("acct".into()),
-            requested_at: SourceInstant(at - 5),
-            tables: BTreeMap::from([(
+        PollRecord::new(
+            SourceId("acct".into()),
+            SourceInstant(at - 5),
+            None,
+            BTreeMap::from([(
                 table(),
                 Sighting {
                     at: SourceInstant(at),
@@ -414,7 +533,8 @@ mod tests {
                     confirms: true,
                 },
             )]),
-        }
+            None,
+        )
     }
 
     fn equal_at(state: &TableState, latest: Option<&PollRecord>) -> Vec<i64> {
@@ -541,15 +661,22 @@ mod tests {
     #[test]
     fn a_read_that_may_not_confirm_adds_no_instant_but_still_sees_a_change() {
         let mut state = committed(10, 1, 1, 20);
-        let mut record = record(30, Some(1));
-        record.tables.values_mut().for_each(|s| s.confirms = false);
+        let mut tables = record(30, Some(1)).tables;
+        tables.values_mut().for_each(|s| s.confirms = false);
+        let record = PollRecord::new(
+            SourceId("acct".into()),
+            SourceInstant(25),
+            None,
+            tables,
+            None,
+        );
         assert_eq!(equal_at(&state, Some(&record)), vec![10]);
         let mut unconfirmed = poll(40, Some(2));
         unconfirmed.confirms = false;
         assert_eq!(state.observe(&unconfirmed, None), Observation::Changed);
         assert_eq!(state.changed_at, Some(SourceInstant(40)));
         let mut copying = committed(10, 1, 1, 20);
-        copying.begin_copy();
+        copying.begin_copy(SourceInstant(30));
         copying.open_copy(seen(30, 1)).unwrap();
         let mut inside = poll(35, Some(1));
         inside.confirms = false;
@@ -562,6 +689,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(equal_at(&copying, None), vec![31]);
+    }
+
+    #[test]
+    fn a_confirmation_survives_reads_that_may_not_confirm_and_late_older_answers() {
+        let state = committed(10, 1, 1, 20);
+        let at80 = record(80, Some(1));
+        let mut unconfirmed = BTreeMap::new();
+        unconfirmed.insert(
+            table(),
+            Sighting {
+                at: SourceInstant(100),
+                version: Some(v(1)),
+                confirms: false,
+            },
+        );
+        let at100 = PollRecord::new(
+            SourceId("acct".into()),
+            SourceInstant(95),
+            None,
+            unconfirmed,
+            Some(&at80),
+        );
+        assert_eq!(equal_at(&state, Some(&at100)), vec![10, 80]);
+        let late = PollRecord::new(
+            SourceId("acct".into()),
+            SourceInstant(45),
+            None,
+            record(50, Some(1)).tables,
+            Some(&at100),
+        );
+        assert_eq!(equal_at(&state, Some(&late)), vec![10, 80]);
+        let dropped = PollRecord::new(
+            SourceId("acct".into()),
+            SourceInstant(105),
+            None,
+            BTreeMap::new(),
+            Some(&late),
+        );
+        assert_eq!(dropped.confirmed(&table()), None);
     }
 
     #[test]
@@ -595,7 +761,7 @@ mod tests {
     #[test]
     fn a_copy_s_opening_read_of_another_version_is_a_change() {
         let mut state = committed(10, 1, 1, 20);
-        state.begin_copy();
+        state.begin_copy(SourceInstant(30));
         state.open_copy(seen(30, 2)).unwrap();
         assert_eq!(state.changed_at, Some(SourceInstant(30)));
         assert_eq!(equal_at(&state, Some(&record(40, Some(1)))), vec![10]);
@@ -620,7 +786,7 @@ mod tests {
             Err(CommitRefused::NotBegun)
         );
         assert_eq!(fresh.open_copy(seen(30, 1)), Err(CommitRefused::NotBegun));
-        fresh.begin_copy();
+        fresh.begin_copy(SourceInstant(0));
         assert_eq!(
             fresh.commit(&s, mirror(), ObjectPath("m".into())),
             Err(CommitRefused::NotOpened)
@@ -638,7 +804,7 @@ mod tests {
     #[test]
     fn a_disturbed_copy_commits_but_no_poll_can_confirm_it() {
         let mut state = committed(10, 1, 1, 20);
-        state.begin_copy();
+        state.begin_copy(SourceInstant(30));
         state.open_copy(seen(30, 1)).unwrap();
         for (at, version) in [(32, 1), (35, 2), (38, 1)] {
             assert_eq!(
@@ -661,7 +827,7 @@ mod tests {
     #[test]
     fn a_poll_inside_the_copy_that_arrives_after_commit_still_counts() {
         let mut state = committed(10, 1, 1, 20);
-        state.begin_copy();
+        state.begin_copy(SourceInstant(30));
         state.open_copy(seen(30, 1)).unwrap();
         state.observe(&poll(33, Some(1)), None);
         state
@@ -671,9 +837,11 @@ mod tests {
                 ObjectPath("m2".into()),
             )
             .unwrap();
-        assert_eq!(equal_at(&state, None), vec![31, 33]);
+        let at33 = record(33, Some(1));
+        assert_eq!(equal_at(&state, None), vec![31]);
+        assert_eq!(equal_at(&state, Some(&at33)), vec![31, 33]);
         assert_eq!(
-            state.observe(&poll(35, Some(2)), None),
+            state.observe(&poll(35, Some(2)), Some(&at33)),
             Observation::Changed
         );
         assert_eq!(equal_at(&state, Some(&record(50, Some(1)))), vec![31, 33]);
@@ -683,7 +851,7 @@ mod tests {
     #[test]
     fn a_copy_that_sees_too_many_polls_cannot_be_confirmed() {
         let mut state = TableState::new(table(), SourceInstant(0));
-        state.begin_copy();
+        state.begin_copy(SourceInstant(1));
         state.open_copy(seen(1, 1)).unwrap();
         for at in 0..=MAX_SEEN as i64 {
             state.observe(&poll(1000 + at, Some(1)), None);

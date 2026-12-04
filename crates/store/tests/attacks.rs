@@ -78,10 +78,11 @@ fn poll(at: i64, version: u8) -> Poll {
 }
 
 fn record(at: i64, version: u8) -> PollRecord {
-    PollRecord {
-        source: table().source,
-        requested_at: SourceInstant(at),
-        tables: BTreeMap::from([(
+    PollRecord::new(
+        table().source,
+        SourceInstant(at),
+        None,
+        BTreeMap::from([(
             table(),
             Sighting {
                 at: SourceInstant(at),
@@ -89,7 +90,8 @@ fn record(at: i64, version: u8) -> PollRecord {
                 confirms: true,
             },
         )]),
-    }
+        None,
+    )
 }
 
 /// Every instant the watermark names holds the content the copy read at `read_at`.
@@ -110,7 +112,7 @@ fn assert_claims_hold(reading: &Reading) {
 
 async fn seeded(catalog: &FileCatalog<MemoryStore>) {
     let mut s = TableState::new(table(), SourceInstant(0));
-    s.begin_copy();
+    s.begin_copy(SourceInstant(9));
     s.open_copy(opened(9, 1)).unwrap();
     s.commit(&staged(10, 1, 1, 20), mirror(1), ObjectPath("m1".into()))
         .unwrap();
@@ -142,7 +144,7 @@ async fn a_poller_crash_between_its_state_write_and_its_publish() {
     catalog.commit(&s, Some(&t)).await.unwrap();
 
     let (mut c, ct) = catalog.load(&table()).await.unwrap().unwrap();
-    c.begin_copy();
+    c.begin_copy(SourceInstant(30));
     c.open_copy(opened(30, 1)).unwrap();
     let ct = catalog.commit(&c, Some(&ct)).await.unwrap();
     c.commit(&staged(31, 1, 1, 32), mirror(2), ObjectPath("m2".into()))
@@ -176,7 +178,7 @@ async fn a_copy_begun_inside_the_state_first_window() {
     catalog.commit(&p, Some(&pt)).await.unwrap();
 
     let (mut c, ct) = catalog.load(&table()).await.unwrap().unwrap();
-    c.begin_copy();
+    c.begin_copy(SourceInstant(30));
     c.open_copy(opened(30, 1)).unwrap();
     let ct = catalog.commit(&c, Some(&ct)).await.unwrap();
 
@@ -209,7 +211,7 @@ async fn a_poll_between_a_copy_s_check_and_its_commit_fails_the_commit() {
     seeded(&catalog).await;
 
     let (mut c, ct) = catalog.load(&table()).await.unwrap().unwrap();
-    c.begin_copy();
+    c.begin_copy(SourceInstant(30));
     c.open_copy(opened(30, 1)).unwrap();
     let ct = catalog.commit(&c, Some(&ct)).await.unwrap();
 

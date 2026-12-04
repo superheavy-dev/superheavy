@@ -1,9 +1,11 @@
 //! Exhaustive schedules over small timelines. A source table is written and swapped; one or
 //! two pollers send, read, apply and publish polls; a copier begins, brackets, reads and commits
 //! a copy; readers pair poll records and table states. At every step, every instant a watermark
-//! names must hold the copy's content, unless the two received version reads around it, or around
-//! the copy's data read, both saw the copy's version (the accepted round trip between two
-//! consecutive reads).
+//! names must hold the copy's content, unless the version reads nearest to it, or to the copy's
+//! data read, taken by any statement whether or not its answer ever arrived, both saw the copy's
+//! version: a round trip no statement saw. A poller holds back confirmations at or after the
+//! send of its oldest unanswered poll, and one that takes over publishes a fence holding back
+//! everything from its start, since the earlier poller's polls may still be unanswered.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -98,7 +100,7 @@ fn opened(at: i64, version: u64) -> Sighting {
 
 fn initial() -> TableState {
     let mut s = TableState::new(table(), SourceInstant(0));
-    s.begin_copy();
+    s.begin_copy(SourceInstant(-1));
     s.open_copy(opened(-1, 1)).unwrap();
     s.commit(&staged(-1, 0, 1, 1, 0), mirror(0), ObjectPath("m".into()))
         .unwrap();
@@ -168,6 +170,7 @@ struct Poller {
     started: bool,
     token: Option<u64>,
     issued: usize,
+    floor: Option<i64>,
 }
 
 #[derive(Clone, Default)]
@@ -210,6 +213,7 @@ impl World {
             started,
             token: None,
             issued: 0,
+            floor: None,
         };
         World {
             now: 0,
@@ -326,6 +330,23 @@ impl World {
             }
             Act::Start(p) => {
                 self.pollers[p].started = true;
+                self.pollers[p].floor = Some(now);
+                if let Some((previous, _)) = &self.latest {
+                    let fence = PollRecord::new(
+                        previous.source.clone(),
+                        previous.requested_at,
+                        previous
+                            .in_flight_since
+                            .into_iter()
+                            .chain([SourceInstant(now)])
+                            .min(),
+                        previous.tables.clone(),
+                        Some(previous),
+                    );
+                    self.seq += 1;
+                    self.latest = Some((fence.clone(), self.seq));
+                    self.records.push(fence);
+                }
                 self.pollers[p].token = self.latest.as_ref().map(|(_, s)| *s);
                 format!(
                     "t{now} poller{p} starts holding record token {:?}",
@@ -348,11 +369,10 @@ impl World {
                 self.polls[i].read_at = now;
                 self.polls[i].version = self.cur.1;
                 self.polls[i].stage = Stage::Read;
+                self.reads.push((now, self.cur.1));
                 format!("t{now} source evaluates poll#{i}: v{}", self.cur.1)
             }
             Act::Process(i) => {
-                let q = &self.polls[i];
-                self.reads.push((q.read_at, q.version));
                 let latest = self.latest_record();
                 let mut s = self.stored.clone();
                 let o = s.observe(&self.poll_of(i), latest.as_ref());
@@ -366,8 +386,6 @@ impl World {
                 )
             }
             Act::Load(i) => {
-                let q = &self.polls[i];
-                self.reads.push((q.read_at, q.version));
                 self.polls[i].loaded = Some((self.stored.clone(), self.latest_record()));
                 self.polls[i].stage = Stage::Loaded;
                 format!("t{now} poll#{i} loads state rev {}", self.stored.revision)
@@ -400,6 +418,15 @@ impl World {
                 let q = self.polls[i].clone();
                 self.polls[i].stage = Stage::Done;
                 let current = self.latest.as_ref().map(|(_, s)| *s);
+                let in_flight = self
+                    .polls
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, p)| *j != i && p.poller == q.poller && p.stage != Stage::Done)
+                    .map(|(_, p)| p.sent)
+                    .chain(self.pollers[q.poller].floor)
+                    .min()
+                    .map(SourceInstant);
                 let poller = &mut self.pollers[q.poller];
                 if poller.token != current {
                     poller.token = current;
@@ -408,10 +435,11 @@ impl World {
                         q.poller
                     );
                 }
-                let record = PollRecord {
-                    source: table().source,
-                    requested_at: SourceInstant(q.sent),
-                    tables: BTreeMap::from([(
+                let record = PollRecord::new(
+                    table().source,
+                    SourceInstant(q.sent),
+                    in_flight,
+                    BTreeMap::from([(
                         table(),
                         Sighting {
                             at: SourceInstant(q.read_at),
@@ -419,7 +447,8 @@ impl World {
                             confirms: true,
                         },
                     )]),
-                };
+                    self.latest.as_ref().map(|(r, _)| r),
+                );
                 self.seq += 1;
                 poller.token = Some(self.seq);
                 self.latest = Some((record.clone(), self.seq));
@@ -435,7 +464,7 @@ impl World {
                 let label = match stage {
                     0 => {
                         let mut s = self.stored.clone();
-                        s.begin_copy();
+                        s.begin_copy(SourceInstant(now));
                         self.store(s);
                         format!("t{now} copy begins")
                     }
@@ -706,10 +735,11 @@ fn poll_at(sent: i64, read: i64, v: u64) -> Poll {
 }
 
 fn record_at(sent: i64, read: i64, v: u64) -> PollRecord {
-    PollRecord {
-        source: table().source,
-        requested_at: SourceInstant(sent),
-        tables: BTreeMap::from([(
+    PollRecord::new(
+        table().source,
+        SourceInstant(sent),
+        None,
+        BTreeMap::from([(
             table(),
             Sighting {
                 at: SourceInstant(read),
@@ -717,7 +747,8 @@ fn record_at(sent: i64, read: i64, v: u64) -> PollRecord {
                 confirms: true,
             },
         )]),
-    }
+        None,
+    )
 }
 
 fn claims(state: &TableState, record: &PollRecord) -> Vec<i64> {
@@ -736,7 +767,7 @@ fn a_copy_s_opening_read_of_another_version_does_not_stop_confirmation() {
     let mut s = initial();
     assert_eq!(s.observe(&poll_at(1, 1, 1), None), Observation::Unchanged);
     let first = record_at(1, 1, 1);
-    s.begin_copy();
+    s.begin_copy(SourceInstant(4));
     s.open_copy(opened(5, 2)).unwrap();
     s.observe(&poll_at(3, 7, 1), Some(&first));
     let claimed = claims(&s, &record_at(3, 7, 1));

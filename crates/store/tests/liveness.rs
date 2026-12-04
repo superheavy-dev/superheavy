@@ -73,10 +73,11 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
                     Err(e) => panic!("{e}"),
                 }
             }
-            let record = PollRecord {
-                source: source.clone(),
-                requested_at: SourceInstant(now),
-                tables: BTreeMap::from([(
+            let record = PollRecord::new(
+                source.clone(),
+                SourceInstant(now),
+                None,
+                BTreeMap::from([(
                     table(),
                     Sighting {
                         at: SourceInstant(now),
@@ -84,7 +85,8 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
                         confirms: true,
                     },
                 )]),
-            };
+                latest.as_ref().map(|(r, _)| r),
+            );
             poll_token = Some(
                 catalog
                     .publish_poll(&record, poll_token.as_ref())
@@ -95,7 +97,7 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
         if copy.is_none() {
             let (mut s, t) = catalog.load(&table()).await.unwrap().unwrap();
             if s.needs_copy() {
-                s.begin_copy();
+                s.begin_copy(SourceInstant(now));
                 s.open_copy(Sighting {
                     at: SourceInstant(now + 1),
                     version: Some(version_at(now + 1, write_every)),
