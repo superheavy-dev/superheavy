@@ -2158,6 +2158,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
+            None,
             Timing {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
