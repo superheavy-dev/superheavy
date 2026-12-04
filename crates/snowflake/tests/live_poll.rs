@@ -239,6 +239,7 @@ async fn reports_missing_tables_views_and_schemas() {
         "CREATE OR REPLACE TABLE {s}.\"poll mixed\"\"Case\" (X INT)",
         "CREATE OR REPLACE VIEW {s}.POLL_VIEW AS SELECT 1 AS X",
         "CREATE OR REPLACE TABLE {s}.POLL_COLLATED (S VARCHAR COLLATE 'en-ci')",
+        "CREATE OR REPLACE TABLE {s}.POLL_CASE (\"a\" INT, \"A\" INT)",
         "DROP TABLE IF EXISTS {s}.POLL_GONE",
     ] {
         live.client.query(&s(sql), &[]).await.unwrap();
@@ -299,6 +300,23 @@ async fn reports_missing_tables_views_and_schemas() {
             reasons: vec![Ineligible::Collation {
                 column: Ident("S".into()),
                 collation: "en-ci".into(),
+            }],
+        }
+    );
+    let case = live.table("POLL_CASE");
+    let polled = live.source.poll(std::slice::from_ref(&case)).await.unwrap();
+    let Observed::Present {
+        version: polled, ..
+    } = &polled[0].observed
+    else {
+        panic!("{polled:?}")
+    };
+    assert_eq!(
+        live.source.full_copy(&case, &unused).await.unwrap(),
+        CopyOutcome::Ineligible {
+            version: polled.clone(),
+            reasons: vec![Ineligible::CaseCollision {
+                columns: vec![Ident("a".into()), Ident("A".into())],
             }],
         }
     );

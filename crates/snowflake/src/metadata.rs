@@ -295,7 +295,25 @@ impl TableFacts {
             .iter()
             .map(|kind| Ineligible::UnsupportedObject { kind: kind.clone() })
             .collect();
-        let mut taken: HashSet<String> = self.columns.iter().map(|c| c.name.0.clone()).collect();
+        let mut by_folded_name: Vec<(String, Vec<Ident>)> = Vec::new();
+        for column in &self.columns {
+            let folded = column.name.0.to_lowercase();
+            match by_folded_name.iter_mut().find(|(name, _)| *name == folded) {
+                Some((_, names)) => names.push(column.name.clone()),
+                None => by_folded_name.push((folded, vec![column.name.clone()])),
+            }
+        }
+        ineligible.extend(
+            by_folded_name
+                .into_iter()
+                .filter(|(_, names)| names.len() > 1)
+                .map(|(_, columns)| Ineligible::CaseCollision { columns }),
+        );
+        let mut taken: HashSet<String> = self
+            .columns
+            .iter()
+            .map(|c| c.name.0.to_lowercase())
+            .collect();
         let mut staged = Vec::with_capacity(self.columns.len());
         for column in &self.columns {
             let mirror_type = match mirror_type(column) {
@@ -316,7 +334,7 @@ impl TableFacts {
             });
             if matches!(column.ty, ColumnType::TimestampTz { .. }) {
                 let mut name = format!("{}$offset", column.name.0);
-                while !taken.insert(name.clone()) {
+                while !taken.insert(name.to_lowercase()) {
                     name.push('$');
                 }
                 staged.push(MirrorColumn {
@@ -650,6 +668,52 @@ mod tests {
 
     const TZ: &str = r#"{"type":"TIMESTAMP_TZ","precision":0,"scale":9,"nullable":true}"#;
     const INT: &str = r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#;
+
+    #[test]
+    fn column_names_that_differ_only_in_case_make_a_table_ineligible() {
+        let facts = TableFacts {
+            table: tables(KINDS).remove(2),
+            columns: vec![
+                column("a", INT),
+                column("B", INT),
+                column("A", TZ),
+                column("b", INT),
+                column("C", INT),
+                column("É", INT),
+                column("é", INT),
+            ],
+        };
+        let names = |names: &[&str]| names.iter().map(|n| Ident((*n).into())).collect();
+        assert_eq!(
+            facts.mirror_columns().unwrap_err(),
+            vec![
+                Ineligible::CaseCollision {
+                    columns: names(&["a", "A"])
+                },
+                Ineligible::CaseCollision {
+                    columns: names(&["B", "b"])
+                },
+                Ineligible::CaseCollision {
+                    columns: names(&["É", "é"])
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn names_offset_columns_apart_from_existing_columns_in_any_case() {
+        let facts = TableFacts {
+            table: tables(KINDS).remove(2),
+            columns: vec![column("TS", TZ), column("ts$OFFSET", INT)],
+        };
+        let names: Vec<String> = facts
+            .mirror_columns()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name.0)
+            .collect();
+        assert_eq!(names, ["TS", "TS$offset$", "ts$OFFSET"]);
+    }
 
     #[test]
     fn names_offset_columns_apart_from_existing_columns() {
