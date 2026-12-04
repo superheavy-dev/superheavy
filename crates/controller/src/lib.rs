@@ -254,7 +254,9 @@ where
     }
 
     /// Polls every approved table, stores what changed, publishes the poll record, then
-    /// copies the tables that need a copy, one at a time.
+    /// copies the tables that need a copy, one at a time. A table whose copy fails is skipped
+    /// until the next cycle, and the cycle returns the first such error after every other table
+    /// had its turn.
     pub async fn cycle(&mut self) -> Result<(), ControllerError> {
         if self.deposed {
             return Err(ControllerError::AnotherPoller);
@@ -331,12 +333,15 @@ where
             self.delete(&previous).await?;
         }
 
+        let mut failed = None;
         for poll in &polls {
-            if let Observed::Present { version, rows } = &poll.observed {
-                self.copy(&poll.table, version, *rows, requested_at).await?;
+            if let Observed::Present { version, rows } = &poll.observed
+                && let Err(e) = self.copy(&poll.table, version, *rows, requested_at).await
+            {
+                failed.get_or_insert(e);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Claims the right to publish the poll record sent at `requested_at`. Only the claim's
