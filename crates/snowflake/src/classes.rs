@@ -261,9 +261,13 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let owned: Vec<[Ident; 3]> = paths.iter().map(|p| p.map(Clone::clone)).collect();
         let census = self.sibling_census(&owned).await?;
         for (mapping, path) in tests.mapping_tables.iter().zip(&owned) {
-            if crate::siblings::shares_created_on(&census, path) {
+            let standing =
+                crate::siblings::standing(&census, path, mapping.created_on, &mapping.change_token);
+            if standing != crate::siblings::Standing::Clean
+                || crate::siblings::shares_created_on(&census, path)
+            {
                 return Err(refused(format!(
-                    "mapping table {:?} shares its created_on with another table, so its version cannot be told apart",
+                    "mapping table {:?} is not listed once, unshared, at the recorded created_on, so its version cannot be told apart",
                     mapping.table
                 )));
             }

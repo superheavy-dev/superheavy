@@ -2980,13 +2980,14 @@ mod tests {
         SnowflakeSource<superheavy_store::MemoryStore>,
         crate::fake::Requests,
     ) {
-        class_source_with_mapping_sibling(in_session, state, false).await
+        class_source_with_mapping_sibling(in_session, state, false, true).await
     }
 
     async fn class_source_with_mapping_sibling(
         in_session: fn(&str, &str, bool) -> bool,
         state: superheavy_core::policy::PolicyState,
         mapping_sibling: bool,
+        census_contains_mapping: bool,
     ) -> (
         SnowflakeSource<superheavy_store::MemoryStore>,
         crate::fake::Requests,
@@ -3004,7 +3005,11 @@ mod tests {
             tables.rows.push(sibling);
         }
         tables.rows.push(mapping);
-        account.account_tables = with_dropped_on(tables.clone());
+        let mut listed = tables.clone();
+        if !census_contains_mapping {
+            listed.rows.pop();
+        }
+        account.account_tables = with_dropped_on(listed);
         let (source, requests) = source(Account {
             in_session,
             ..account

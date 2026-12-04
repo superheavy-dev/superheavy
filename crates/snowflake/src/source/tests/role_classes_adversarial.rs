@@ -81,10 +81,23 @@ async fn an_unpolled_mapping_change_never_stages_one_copy_for_roles_that_read_di
 
 #[tokio::test]
 async fn an_ambiguous_mapping_version_never_stages_a_shared_copy_for_different_rows() {
+    rejects_shared_mapping(true).await;
+}
+
+#[tokio::test]
+async fn a_mapping_missing_from_the_census_is_not_assumed_unique() {
+    rejects_shared_mapping(false).await;
+}
+
+async fn rejects_shared_mapping(census_contains_mapping: bool) {
     let t = table("M2_ADAPTER", "A");
-    let (source, _) =
-        class_source_with_mapping_sibling(live_hierarchy, class_state(&t, false, "7", "h1"), true)
-            .await;
+    let (source, _) = class_source_with_mapping_sibling(
+        live_hierarchy,
+        class_state(&t, false, "7", "h1"),
+        true,
+        census_contains_mapping,
+    )
+    .await;
     assert_eq!(oracle_rows("BI_NORTH"), BTreeSet::from(["NORTH"]));
     assert!(oracle_rows("BI_PLAIN").is_empty());
     let copies = source
