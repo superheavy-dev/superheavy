@@ -14,7 +14,6 @@ use superheavy_snowflake::{
     created_on_siblings, list_tables, live_policies, missing_policy_privileges, parse_table_name,
     read_policies, read_usage, table_name, warehouse_credits_per_hour,
 };
-use superheavy_store::DirectoryStore;
 
 #[cfg(test)]
 mod adversarial;
@@ -461,9 +460,28 @@ async fn approve(
 }
 
 async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
+    daemon(
+        path,
+        root,
+        |name| std::env::var(name).ok(),
+        || connect(SYNC_QUERY_TAG),
+        run::Timing::default(),
+        run::shutdown,
+    )
+    .await
+}
+
+async fn daemon<S: Future<Output = ()>>(
+    path: &Path,
+    root: &Path,
+    var: impl Fn(&str) -> Option<String>,
+    connect: impl FnOnce() -> Result<(Client, Client), Box<dyn Error>>,
+    timing: run::Timing,
+    stop: impl FnOnce() -> std::io::Result<S>,
+) -> Result<(), Box<dyn Error>> {
     let plan = read_plan(path)?;
     let approved = plan.approved()?;
-    let (client, policy_client) = connect(SYNC_QUERY_TAG)?;
+    let (client, policy_client) = connect()?;
     let account = connected_account(&client).await?;
     if plan.source != account.0 {
         return Err(format!(
@@ -474,46 +492,30 @@ async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
     let stage = Stage {
-        database: Ident(env("SNOWFLAKE_DATABASE")?),
-        schema: Ident(env("SNOWFLAKE_SCHEMA")?),
+        database: Ident(required("SNOWFLAKE_DATABASE")?),
+        schema: Ident(required("SNOWFLAKE_SCHEMA")?),
         name: Ident(STAGE.into()),
         kind: StageKind::Internal,
     };
     client.query(&stage.create_statement(), &[]).await?;
-    let stop = run::shutdown()?;
+    let census_client = var("SNOWFLAKE_POLICY_ROLE").map(|_| policy_client);
+    let stop = stop()?;
     run::run(
         root,
         approved,
         |store| {
-            daemon_source(
-                |name| std::env::var(name).ok(),
-                client,
-                policy_client,
-                account,
-                store,
-                stage,
-            )
+            let source = SnowflakeSource::new(client, account, store, stage);
+            match census_client {
+                Some(census_client) => source.with_census_client(census_client),
+                None => source,
+            }
         },
-        run::Timing::default(),
+        timing,
         stop,
     )
     .await
-}
-
-fn daemon_source(
-    var: impl Fn(&str) -> Option<String>,
-    client: Client,
-    policy_client: Client,
-    account: SourceId,
-    store: DirectoryStore,
-    stage: Stage,
-) -> SnowflakeSource<DirectoryStore> {
-    let source = SnowflakeSource::new(client, account, store, stage);
-    match var("SNOWFLAKE_POLICY_ROLE") {
-        Some(_) => source.with_census_client(policy_client),
-        None => source,
-    }
 }
 
 fn now() -> String {

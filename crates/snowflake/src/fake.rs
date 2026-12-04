@@ -22,7 +22,8 @@ struct State {
 }
 
 /// A client for a local stand-in for the SQL API that answers each statement with `answer`.
-/// An `Err` fails the statement with that Snowflake error code.
+/// An `Err` fails the statement with the Snowflake error code it starts with and the message
+/// after the first space, if any.
 pub async fn fake_account(
     answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
 ) -> (Client, Requests) {
@@ -111,10 +112,11 @@ fn respond(state: &State, request_line: &str, body: &[u8]) -> (&'static str, Jso
             json!({ "resultSetMetaData": { "rowType": row_type }, "data": rows.rows })
         })
     };
-    let failed = |code: String| {
+    let failed = |error: String| {
+        let (code, message) = error.split_once(' ').unwrap_or((&error, "failed"));
         (
             "422 Unprocessable Entity",
-            json!({ "code": code, "message": "failed", "sqlState": "02000" }),
+            json!({ "code": code, "message": message, "sqlState": "02000" }),
         )
     };
     if body["parameters"].get("MULTI_STATEMENT_COUNT").is_none() {
