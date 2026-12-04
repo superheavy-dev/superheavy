@@ -11,6 +11,9 @@ pub trait Engine {
 
     /// Runs `sql`, written in the engine's own dialect, reading each table in `pins` at its
     /// pinned snapshot and no other.
+    ///
+    /// The caller consumes the whole stream before any byte reaches a client, so a failure at
+    /// any batch can still be answered from the source.
     fn execute(
         &self,
         sql: &str,
