@@ -176,6 +176,12 @@ impl Client {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_base_url(mut self, base_url: String) -> Self {
+        self.base_url = base_url;
+        self
+    }
+
     /// Runs one statement with `?` placeholders bound to `bindings` as text, in a session with
     /// the UTC time zone, and returns every row of the result as text (`None` for SQL NULL).
     pub async fn query(

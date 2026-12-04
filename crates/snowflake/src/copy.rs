@@ -1,6 +1,6 @@
 use superheavy_core::{
-    CopyOutcome, Ident, Ineligible, MirrorColumn, MirrorType, ObjectPath, ObjectStore,
-    SourceInstant, StagedCopy, TableRef,
+    CopyOutcome, Ident, Ineligible, MirrorColumn, MirrorType, ObjectPath, ObjectStore, StagedCopy,
+    TableRef,
 };
 
 use crate::source::{SnowflakeSource, SourceError, quote};
@@ -96,24 +96,6 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             bytes,
             files,
         }))
-    }
-
-    async fn server_now(&self) -> Result<SourceInstant, SourceError> {
-        let rows = self
-            .client
-            .query(
-                "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())",
-                &[],
-            )
-            .await?;
-        match rows.as_slice() {
-            [row] => match row.as_slice() {
-                [Some(nanos)] => nanos.parse().map(SourceInstant).ok(),
-                _ => None,
-            },
-            _ => None,
-        }
-        .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
     }
 
     async fn sub_microsecond(

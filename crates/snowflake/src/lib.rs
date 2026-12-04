@@ -2,6 +2,8 @@
 
 mod access_log;
 mod copy;
+#[cfg(test)]
+mod fake;
 mod metadata;
 mod predicates;
 mod source;

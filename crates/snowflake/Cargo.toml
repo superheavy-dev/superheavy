@@ -25,6 +25,8 @@ uuid.workspace = true
 [dev-dependencies]
 arrow-array.workspace = true
 bytes = "1"
+rand = "0.10"
+tokio = { workspace = true, features = ["io-util", "net"] }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap"] }
 superheavy-store.workspace = true
 superheavy-testdata = { path = "../testdata" }

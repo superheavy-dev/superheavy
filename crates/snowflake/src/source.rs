@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use superheavy_core::{
     CopyOutcome, Ident, Ineligible, ObjectPath, ObjectStore, Observed, Poll, SourceAdapter,
@@ -12,6 +11,7 @@ use crate::{Client, Rows, Stage};
 const TOKENS_PER_SELECT: usize = 100;
 const SHOW_LIMIT: usize = 10_000;
 const DOES_NOT_EXIST: [&str; 2] = ["002003", "002043"];
+const SERVER_NOW: &str = "DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -64,13 +64,13 @@ impl<S> SnowflakeSource<S> {
         &self.store
     }
 
-    /// Reads every table in `tables`, in order, with the instant before the first request.
-    /// `None` is a table that SHOW TABLES does not list.
+    /// Reads every table in `tables`, in order, with a server instant taken before the first
+    /// read. `None` is a table that SHOW TABLES does not list.
     pub(crate) async fn observe(
         &self,
         tables: &[TableRef],
     ) -> Result<(SourceInstant, Vec<Option<Observation>>), SourceError> {
-        let requested_at = now();
+        let requested_at = self.server_now().await?;
         let mut schemas: BTreeMap<(&Ident, &Ident), BTreeSet<&Ident>> = BTreeMap::new();
         for table in tables {
             let [database, schema, name] = self.path(table)?;
@@ -88,7 +88,12 @@ impl<S> SnowflakeSource<S> {
         let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
         let mut tokens: HashMap<[&Ident; 3], String> = HashMap::new();
         for batch in present.chunks(TOKENS_PER_SELECT) {
-            tokens.extend(batch.iter().copied().zip(self.read_tokens(batch).await?));
+            tokens.extend(
+                batch
+                    .iter()
+                    .copied()
+                    .zip(self.read_tokens(requested_at, batch).await?),
+            );
         }
         let observed = tables
             .iter()
@@ -215,6 +220,21 @@ impl<S> SnowflakeSource<S> {
         }
     }
 
+    pub(crate) async fn server_now(&self) -> Result<SourceInstant, SourceError> {
+        let rows = self
+            .client
+            .query(&format!("SELECT {SERVER_NOW}"), &[])
+            .await?;
+        match rows.as_slice() {
+            [row] => match row.as_slice() {
+                [Some(nanos)] => nanos.parse().map(SourceInstant).ok(),
+                _ => None,
+            },
+            _ => None,
+        }
+        .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
+    }
+
     async fn show_columns(&self, sql: &str) -> Result<Rows, SourceError> {
         let result = self.client.query_rows(sql, &[]).await?;
         if result.rows.len() >= SHOW_LIMIT {
@@ -226,19 +246,29 @@ impl<S> SnowflakeSource<S> {
         Ok(result)
     }
 
-    async fn read_tokens(&self, tables: &[[&Ident; 3]]) -> Result<Vec<String>, SourceError> {
+    async fn read_tokens(
+        &self,
+        requested_at: SourceInstant,
+        tables: &[[&Ident; 3]],
+    ) -> Result<Vec<String>, SourceError> {
         let names: Vec<String> = tables
             .iter()
             .map(|path| path.map(quote).join("."))
             .collect();
-        let calls = vec!["SYSTEM$LAST_CHANGE_COMMIT_TIME(?)"; names.len()].join(", ");
+        let calls = std::iter::once(SERVER_NOW)
+            .chain(std::iter::repeat_n(
+                "SYSTEM$LAST_CHANGE_COMMIT_TIME(?)",
+                names.len(),
+            ))
+            .collect::<Vec<_>>()
+            .join(", ");
         let bindings: Vec<&str> = names.iter().map(String::as_str).collect();
         let rows = self
             .client
             .query(&format!("SELECT {calls}"), &bindings)
             .await?;
-        let tokens = match rows.as_slice() {
-            [row] if row.len() == names.len() => row,
+        let (read_at, tokens) = match rows.as_slice() {
+            [row] if row.len() == names.len() + 1 => (&row[0], &row[1..]),
             _ => {
                 return Err(SourceError::Unexpected(format!(
                     "change token SELECT for {} tables returned {rows:?}",
@@ -246,6 +276,15 @@ impl<S> SnowflakeSource<S> {
                 )));
             }
         };
+        let read_at = read_at
+            .as_deref()
+            .and_then(|t| t.parse().ok())
+            .map(SourceInstant);
+        if read_at.is_none_or(|read_at| read_at < requested_at) {
+            return Err(SourceError::Unexpected(format!(
+                "change tokens read at {read_at:?}, before the instant {requested_at:?} read ahead of them"
+            )));
+        }
         tokens
             .iter()
             .zip(&names)
@@ -308,13 +347,6 @@ fn ineligible_verdict(
     })
 }
 
-pub(crate) fn now() -> SourceInstant {
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the system clock is after 1970");
-    SourceInstant(i64::try_from(since_epoch.as_nanos()).expect("before the year 2262"))
-}
-
 pub(crate) fn quote(ident: &Ident) -> String {
     format!("\"{}\"", ident.0.replace('"', "\"\""))
 }
@@ -352,5 +384,129 @@ mod tests {
                 Err(SourceError::ChangedDuringCopy(t)) if t == table
             ));
         }
+    }
+
+    fn recorded(json: &str) -> Rows {
+        let json: serde_json::Value = serde_json::from_str(json).unwrap();
+        Rows {
+            columns: serde_json::from_value(json["columns"].clone()).unwrap(),
+            rows: serde_json::from_value(json["rows"].clone()).unwrap(),
+        }
+    }
+
+    fn rows(columns: &[&str], rows: &[&[&str]]) -> Rows {
+        Rows {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            rows: rows
+                .iter()
+                .map(|r| r.iter().map(|v| Some(v.to_string())).collect())
+                .collect(),
+        }
+    }
+
+    struct Account {
+        schema_tables: Result<Rows, String>,
+        token_read_at: i64,
+    }
+
+    impl Default for Account {
+        fn default() -> Self {
+            Self {
+                schema_tables: Ok(recorded(include_str!(
+                    "../tests/recorded/show_tables_kinds.json"
+                ))),
+                token_read_at: 1_001,
+            }
+        }
+    }
+
+    const CLOCK: &str = "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
+
+    async fn source(
+        account: Account,
+    ) -> (
+        SnowflakeSource<superheavy_store::MemoryStore>,
+        crate::fake::Requests,
+    ) {
+        let clock = std::sync::atomic::AtomicI64::new(1_000);
+        let (client, requests) = crate::fake::fake_account(move |sql| {
+            Ok(if sql == CLOCK {
+                let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                rows(&["NOW"], &[&[&now.to_string()]])
+            } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
+                account.schema_tables.clone()?
+            } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
+                recorded(include_str!("../tests/recorded/show_columns_kinds.json"))
+            } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
+                let mut row = vec![account.token_read_at.to_string()];
+                row.extend(calls.split(", ").map(|_| "7".to_string()));
+                let row: Vec<&str> = row.iter().map(String::as_str).collect();
+                rows(&["NOW"], &[&row])
+            } else {
+                panic!("unexpected statement {sql}")
+            })
+        })
+        .await;
+        let source = SnowflakeSource::new(
+            client,
+            SourceId("s".into()),
+            superheavy_store::MemoryStore::default(),
+            Stage {
+                database: Ident("D".into()),
+                schema: Ident("S".into()),
+                name: Ident("STAGE".into()),
+                kind: crate::StageKind::Internal,
+            },
+        );
+        (source, requests)
+    }
+
+    fn table(schema: &str, name: &str) -> TableRef {
+        TableRef {
+            source: SourceId("s".into()),
+            path: ["SUPERHEAVY_TEST", schema, name]
+                .map(|p| Ident(p.into()))
+                .to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_reports_the_server_instant_read_before_its_first_read() {
+        let (source, requests) = source(Account::default()).await;
+        let polls = source
+            .poll(&[table("M2_ADAPTER", "P_KINDS")])
+            .await
+            .unwrap();
+        assert_eq!(polls[0].requested_at, SourceInstant(1_000));
+        assert!(matches!(polls[0].observed, Observed::Present { .. }));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0], CLOCK);
+        assert!(requests[1].starts_with("SHOW TABLES"), "{requests:?}");
+        assert!(requests[3].starts_with(&format!("{CLOCK}, SYSTEM$LAST_CHANGE_COMMIT_TIME(")));
+    }
+
+    #[tokio::test]
+    async fn a_missing_schema_is_reported_at_the_server_instant() {
+        let (source, _) = source(Account {
+            schema_tables: Err("002043".into()),
+            ..Account::default()
+        })
+        .await;
+        let polls = source.poll(&[table("GONE", "T")]).await.unwrap();
+        assert_eq!(polls[0].observed, Observed::Missing);
+        assert_eq!(polls[0].requested_at, SourceInstant(1_000));
+    }
+
+    #[tokio::test]
+    async fn a_poll_fails_when_its_tokens_were_read_before_its_instant() {
+        let (source, _) = source(Account {
+            token_read_at: 999,
+            ..Account::default()
+        })
+        .await;
+        assert!(matches!(
+            source.poll(&[table("M2_ADAPTER", "P_KINDS")]).await,
+            Err(SourceError::Unexpected(m)) if m.contains("change tokens read at")
+        ));
     }
 }
