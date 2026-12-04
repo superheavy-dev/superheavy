@@ -117,10 +117,16 @@ pub struct PlanLayout {
     pub index_on: Vec<String>,
 }
 
+/// What the owner approved: the table as it was in the plan revision they reviewed. A re-plan
+/// keeps the approval only while the table is still selected for the same reason, with the same
+/// identity and layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub at: String,
+    pub revision: String,
     pub created_on: String,
+    pub selected_for: Option<String>,
+    pub layout: PlanLayout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,8 +370,8 @@ impl Plan {
         })
     }
 
-    /// Keeps each approval from PREVIOUS whose table is still selected with the same identity,
-    /// and returns the tables whose approval was dropped.
+    /// Keeps each approval from PREVIOUS whose table is still selected for the same reason with
+    /// the same identity and layout, and returns the tables whose approval was dropped.
     pub fn carry_approvals(&mut self, previous: &Plan) -> Vec<String> {
         let mut dropped = Vec::new();
         for old in &previous.tables {
@@ -375,7 +381,9 @@ impl Plan {
             match self.tables.iter_mut().find(|t| t.table == old.table) {
                 Some(table)
                     if table.decision == TableDecision::Selected
-                        && table.created_on.as_ref() == Some(&approval.created_on) =>
+                        && table.created_on.as_ref() == Some(&approval.created_on)
+                        && table.selected_for == approval.selected_for
+                        && table.layout == approval.layout =>
                 {
                     table.approved = Some(approval.clone());
                 }
@@ -385,9 +393,9 @@ impl Plan {
         dropped
     }
 
-    /// Approves every table in NAMES, or none if any cannot be approved. Only selected tables
-    /// can be approved.
-    pub fn approve(&mut self, names: &[String], at: &str) -> Result<(), String> {
+    /// Approves every table in NAMES as it is in plan REVISION, or none if any cannot be
+    /// approved. Only selected tables can be approved.
+    pub fn approve(&mut self, names: &[String], at: &str, revision: &str) -> Result<(), String> {
         let mut approvals = Vec::new();
         for name in names {
             let Some(index) = self.tables.iter().position(|t| &t.table == name) else {
@@ -405,9 +413,13 @@ impl Plan {
             approvals.push((index, created_on));
         }
         for (index, created_on) in approvals {
-            self.tables[index].approved = Some(Approval {
+            let table = &mut self.tables[index];
+            table.approved = Some(Approval {
                 at: at.to_string(),
+                revision: revision.to_string(),
                 created_on,
+                selected_for: table.selected_for.clone(),
+                layout: table.layout.clone(),
             });
         }
         Ok(())
@@ -535,7 +547,7 @@ impl Plan {
         if !dropped_approvals.is_empty() {
             let _ = writeln!(
                 out,
-                "\nApprovals dropped because the table was recreated, is gone or is no longer selected: {}",
+                "\nApprovals dropped because the table was recreated, changed or is no longer selected: {}",
                 dropped_approvals.join(", ")
             );
         }
@@ -706,21 +718,25 @@ mod tests {
     #[test]
     fn approval_needs_a_selected_table_and_survives_a_replan_only_with_the_same_identity() {
         let mut first = plan("a0");
-        assert!(first.approve(&["DB.S.P".into()], "t1").is_err());
+        assert!(first.approve(&["DB.S.P".into()], "t1", "r1").is_err());
         assert!(
             first
-                .approve(&["DB.S.A".into(), "DB.S.NOPE".into()], "t1")
+                .approve(&["DB.S.A".into(), "DB.S.NOPE".into()], "t1", "r1")
                 .is_err()
         );
         assert_eq!(table(&first, "DB.S.A").approved, None);
         first
-            .approve(&["DB.S.A".into(), "DB.S.B".into()], "t1")
+            .approve(&["DB.S.A".into(), "DB.S.B".into()], "t1", "r1")
             .unwrap();
+        let a = table(&first, "DB.S.A");
         assert_eq!(
-            table(&first, "DB.S.A").approved,
+            a.approved,
             Some(Approval {
                 at: "t1".into(),
-                created_on: "a0".into()
+                revision: "r1".into(),
+                created_on: "a0".into(),
+                selected_for: a.selected_for.clone(),
+                layout: a.layout.clone(),
             })
         );
 

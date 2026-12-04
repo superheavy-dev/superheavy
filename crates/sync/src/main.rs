@@ -393,7 +393,7 @@ async fn approve(
         .iter()
         .map(|name| parse_table_name(&source, name).map(|table| table_name(&table)))
         .collect::<Result<Vec<_>, _>>()?;
-    plan.approve(&tables, &at)?;
+    plan.approve(&tables, &at, revision)?;
     for name in &tables {
         match live(&parse_table_name(&source, name)?).await {
             Policy::None => {}

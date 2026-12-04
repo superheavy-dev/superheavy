@@ -80,7 +80,7 @@ fn a(plan: &Plan) -> &crate::plan::PlanTable {
 fn a_policy_attached_after_approval_drops_the_approval_on_replan() {
     let mut first = plan_with(Policy::None, &Lists::default());
     assert_eq!(a(&first).decision, TableDecision::Selected);
-    first.approve(&["DB.S.A".into()], "t1").unwrap();
+    first.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
 
     let mut replan = plan_with(
         Policy::Protected(vec!["masking policy DB.S.MP".into()]),
@@ -104,7 +104,7 @@ fn approve_refuses_a_table_whose_decision_was_edited_in_the_file() {
     value["tables"][0]["decision"] = "selected".into();
     plan = serde_json::from_value(value).unwrap();
     assert!(
-        plan.approve(&["DB.S.A".into()], "t1").is_err(),
+        plan.approve(&["DB.S.A".into()], "t1", "r1").is_err(),
         "approve trusts a hand-edited decision for a protected table"
     );
 }
@@ -112,7 +112,7 @@ fn approve_refuses_a_table_whose_decision_was_edited_in_the_file() {
 #[test]
 fn a_replan_drops_the_approval_of_a_row_that_is_no_longer_selected() {
     let mut first = plan_with(Policy::None, &Lists::default());
-    first.approve(&["DB.S.A".into()], "t1").unwrap();
+    first.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
     let mut replan = plan_with(Policy::None, &Lists::default());
     replan.tables[0].decision = TableDecision::NotSelected;
     assert_eq!(replan.carry_approvals(&first), ["DB.S.A"]);
@@ -131,4 +131,36 @@ fn an_excluded_table_written_the_way_snowflake_users_type_it_is_excluded() {
         "--exclude db.s.a names DB.S.A in Snowflake, but the plan still selects it; exclude list = {:?}",
         plan.exclude
     );
+}
+
+#[test]
+fn a_changed_layout_is_a_different_plan_and_needs_approval() {
+    let mut first = plan_with(Policy::None, &Lists::default());
+    first.tables[0].layout.sort_by = vec!["ID".into()];
+    first.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+    let mut second = plan_with(Policy::None, &Lists::default());
+    second.tables[0].layout.sort_by = vec!["AMOUNT".into()];
+    assert_ne!(
+        super::revision_of(&serde_json::to_vec(&first).unwrap()),
+        super::revision_of(&serde_json::to_vec(&second).unwrap())
+    );
+    second.carry_approvals(&first);
+    assert!(
+        a(&second).approved.is_none(),
+        "changed plan retained approval {:?}",
+        a(&second).approved
+    );
+}
+
+#[test]
+fn a_table_selected_for_another_reason_needs_approval_again() {
+    let mut first = plan_with(Policy::None, &Lists::default());
+    first.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+    assert_eq!(first.tables[0].approved.as_ref().unwrap().revision, "r1");
+    let mut same = plan_with(Policy::None, &Lists::default());
+    assert!(same.carry_approvals(&first).is_empty());
+    let mut second = plan_with(Policy::None, &Lists::default());
+    second.tables[0].selected_for = Some("included".into());
+    assert_eq!(second.carry_approvals(&first), ["DB.S.A"]);
+    assert!(a(&second).approved.is_none());
 }
