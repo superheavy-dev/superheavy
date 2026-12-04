@@ -121,3 +121,34 @@ rows = [
     ["-1.50"],
     ["100.00"],
 ]
+
+[[case]]
+name = "integer-multiply"
+sql = "SELECT id, n * n AS c, n * id AS d FROM factors"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:36:30Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["C", "NUMBER(38,0)"], ["D", "NUMBER(38,0)"]]
+rows = [
+    ["1", "9", "3"],
+    ["2", "4", "-4"],
+    ["3", "9999999999999999800000000000000001", "299999999999999997"],
+]
+[[case]]
+name = "integer-subtract"
+sql = "SELECT id, n - id AS d, id - n AS e FROM factors"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-04T17:36:30Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["D", "NUMBER(38,0)"], ["E", "NUMBER(38,0)"]]
+rows = [
+    ["1", "2", "-2"],
+    ["2", "-4", "4"],
+    ["3", "99999999999999996", "-99999999999999996"],
+]

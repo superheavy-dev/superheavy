@@ -118,7 +118,7 @@ struct Outcome {
     candidate: Option<Candidate>,
     documented: Option<String>,
     involves: Vec<String>,
-    returns_rows: bool,
+    bears_value: bool,
 }
 
 fn golden_dir() -> PathBuf {
@@ -524,7 +524,7 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
             ));
         }
         (Expect::Recorded, Some(r))
-            if r.roles.len() < 3
+            if r.roles.iter().collect::<BTreeSet<_>>().len() < 3
                 && area
                     .table
                     .iter()
@@ -559,7 +559,7 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
             candidate: None,
             documented: case.documented.clone(),
             involves: Vec::new(),
-            returns_rows: false,
+            bears_value: false,
         });
     }
     let candidate = match translation.outcome {
@@ -572,7 +572,7 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
                 candidate: None,
                 documented: case.documented.clone(),
                 involves: Vec::new(),
-                returns_rows: false,
+                bears_value: false,
             });
         }
     };
@@ -649,22 +649,25 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
         candidate: Some(candidate),
         documented: case.documented.clone(),
         involves,
-        returns_rows: case.snowflake.as_ref().is_some_and(|r| r.error.is_none()),
+        bears_value: case
+            .snowflake
+            .as_ref()
+            .is_some_and(|r| r.error.is_none() && r.rows.iter().flatten().any(|v| v != NULL)),
     })
 }
 
 /// The parts of the allowlist rule that recorded results can check: every entry cites
-/// recorded cases that equal Snowflake and use the construct, at least one of them returns
-/// rows rather than an error, and no open mismatch involves it.
+/// recorded cases that equal Snowflake and use the construct, at least one of them returns a
+/// non-NULL value rather than an error or only NULLs, and no open mismatch involves it.
 fn allowlist_violations(allowlist: &Allowlist, outcomes: &[Outcome]) -> Vec<String> {
     let by_id: BTreeMap<&str, &Outcome> = outcomes.iter().map(|o| (o.id.as_str(), o)).collect();
     let mut violations = Vec::new();
     for (construct, cases) in allowlist.entries() {
         if !cases
             .iter()
-            .any(|c| by_id.get(c.as_str()).is_some_and(|o| o.returns_rows))
+            .any(|c| by_id.get(c.as_str()).is_some_and(|o| o.bears_value))
         {
-            violations.push(format!("{construct}: cites no case that returns rows"));
+            violations.push(format!("{construct}: cites no case that returns a value"));
         }
         for case in cases {
             match by_id.get(case.as_str()) {
@@ -911,19 +914,30 @@ rows = [['\N']]
 }
 
 #[test]
-fn a_construct_proven_only_by_an_error_is_not_served() {
-    let (_, area) = load()
-        .into_iter()
-        .find(|(name, _)| name == "arithmetic-scale")
+fn an_entry_proven_only_by_errors_or_nulls_is_rejected() {
+    let (outcomes, errors) = evaluate_all();
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    for cases in [
+        "[\"arithmetic-scale/integer-overflow\"]",
+        "[\"division/division-by-zero\", \"division/null-by-zero\"]",
+    ] {
+        let construct = if cases.contains("overflow") {
+            "op:*(NUMBER(*,0),NUMBER(*,0))"
+        } else {
+            "op:-(NUMBER(*,0),NUMBER(*,0))"
+        };
+        let allowlist = Allowlist::parse(&format!(
+            "[[entry]]\nconstruct = {construct:?}\ncases = {cases}\n"
+        ))
         .unwrap();
-    let case = area
-        .case
-        .iter()
-        .find(|c| c.name == "integer-overflow")
-        .unwrap();
-    assert!(case.snowflake.as_ref().unwrap().error.is_some());
-    let translation = translate(&case.sql, &session(case), &catalog(&area));
-    assert!(Allowlist::shipped().admit(&translation).is_err());
+        let violations = allowlist_violations(&allowlist, &outcomes);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("cites no case that returns a value")),
+            "{violations:?}"
+        );
+    }
 }
 
 #[test]
@@ -940,4 +954,83 @@ fn a_declared_mismatch_does_not_waive_a_different_difference() {
     assert!(evaluate("strings", &area, &area.case[i]).is_ok());
     area.case[i].sql = area.case[i].sql.replace("id = 5", "id = 9999");
     assert!(evaluate("strings", &area, &area.case[i]).is_err());
+}
+
+#[test]
+fn a_masked_table_needs_three_distinct_roles() {
+    let area: Area = toml::from_str(
+        r#"
+area = "Masked"
+sources = ["test fixture"]
+[[table]]
+name = "T"
+columns = [{ name = "ID", type = "NUMBER(38,0)" }, { name = "E", type = "VARCHAR", protected = true }]
+rows = [["1", "secret"]]
+[[case]]
+name = "one-role-three-times"
+sql = "SELECT id FROM t"
+expect = "recorded"
+[case.snowflake]
+version = "test fixture"
+recorded_at = "test fixture"
+bundles = { test = "test fixture" }
+roles = ["ANALYST", "ANALYST", "ANALYST"]
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [["1"]]
+"#,
+    )
+    .unwrap();
+    assert!(evaluate("masked", &area, &area.case[0]).is_err());
+}
+
+#[test]
+fn no_statement_that_reads_a_masked_column_is_translated() {
+    let (_, area) = load()
+        .into_iter()
+        .find(|(name, _)| name == "policy-columns")
+        .unwrap();
+    let statements = [
+        "SELECT * FROM customers",
+        "SELECT c.* FROM customers c",
+        "SELECT * EXCLUDE (name) FROM customers",
+        "SELECT COUNT(email) AS n FROM customers",
+        "SELECT COUNT(*) AS n FROM customers WHERE email IS NULL",
+        "SELECT id FROM customers WHERE email = 'ava@example.com'",
+        "SELECT id FROM customers QUALIFY ROW_NUMBER() OVER (ORDER BY email) = 1",
+        "SELECT id FROM customers WHERE id IN (SELECT id FROM customers WHERE email LIKE 'a%')",
+        "SELECT id FROM orders o WHERE EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer_id AND c.email IS NULL)",
+        "SELECT o.id FROM orders o WHERE (SELECT MAX(email) FROM customers) IS NOT NULL",
+        "SELECT LENGTH(email) AS l FROM customers",
+        "SELECT \"EMAIL\" FROM customers",
+        "SELECT customers.email FROM customers",
+        "SELECT golden.public.customers.email FROM golden.public.customers",
+        "SELECT x FROM (SELECT email AS x FROM customers)",
+        "SELECT id FROM (SELECT * FROM customers) WHERE email IS NULL",
+        "SELECT id FROM customers UNION ALL SELECT id FROM customers WHERE email IS NULL",
+        "SELECT id, email FROM customers ORDER BY 2",
+        "SELECT id FROM customers GROUP BY ALL HAVING MAX(email) > ''",
+        "SELECT COUNT(DISTINCT email) AS n FROM customers",
+        "SELECT id FROM customers WHERE email ILIKE '%EXAMPLE.ORG'",
+        "SELECT id, CASE WHEN email IS NULL THEN 0 ELSE 1 END AS f FROM customers",
+        "SELECT id FROM customers WHERE \"email\" IS NULL",
+        "SELECT id FROM customers c WHERE c.\"EMAIL\" IS NULL",
+        "SELECT * FROM customers LIMIT 0",
+        "SELECT region FROM customers WHERE id = 1 AND email IS NULL OR id = 4",
+        "SELECT COUNT(*) AS n FROM customers c1 JOIN customers c2 ON c1.email = c2.email",
+        "SELECT id FROM customers WHERE SPLIT_PART(email, '@', 2) = 'example.com'",
+        "SELECT IFF(email IS NULL, 1, 0) AS f FROM customers",
+    ];
+    let mut leaks = Vec::new();
+    for ignore_case in [false, true] {
+        let mut session = Session::new(Some(Ident(DATABASE.into())), Some(Ident(SCHEMA.into())));
+        session.quoted_identifiers_ignore_case = ignore_case;
+        for sql in statements {
+            if translate(sql, &session, &catalog(&area)).outcome.is_ok() {
+                leaks.push(format!(
+                    "{sql} (QUOTED_IDENTIFIERS_IGNORE_CASE={ignore_case})"
+                ));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
 }
