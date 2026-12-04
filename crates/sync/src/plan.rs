@@ -77,7 +77,7 @@ pub struct PlanTable {
     pub bytes: Option<u64>,
     pub layout: PlanLayout,
     pub approved: Option<Approval>,
-    /// Seconds the table may lag Snowflake and still be served; 0 serves it from Snowflake only.
+    /// Seconds the table may lag Snowflake and still be served.
     #[serde(default = "default_tolerance")]
     pub tolerance_seconds: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -441,18 +441,15 @@ impl Plan {
     }
 
     /// The interval to poll the approved tables at: `configured`, or a third of the tightest
-    /// nonzero approved tolerance when that is shorter, so a table stays servable through one
-    /// failed poll.
+    /// approved tolerance when that is shorter, so a table stays servable through one failed
+    /// poll.
     pub fn poll_every(&self, configured: Duration) -> Result<Duration, String> {
         let mut every = configured;
         for table in self.tables.iter().filter(|t| t.approved.is_some()) {
-            if table.tolerance_seconds == 0 {
-                continue;
-            }
             if table.tolerance_seconds < TIGHTEST_TOLERANCE_SECONDS {
                 return Err(format!(
-                    "{}: tolerance_seconds is {}; set it to 0 to serve the table from Snowflake, or to at least {TIGHTEST_TOLERANCE_SECONDS}",
-                    table.table, table.tolerance_seconds
+                    "{}: tolerance_seconds is {}; set it to at least {TIGHTEST_TOLERANCE_SECONDS}, or plan again with --exclude {} to serve it from Snowflake only",
+                    table.table, table.tolerance_seconds, table.table
                 ));
             }
             every = every.min(Duration::from_secs(table.tolerance_seconds) / 3);
@@ -637,7 +634,7 @@ impl Plan {
         );
         let _ = writeln!(
             out,
-            "A table's tolerance_seconds in the plan file sets how stale it may be and still be served, {DEFAULT_TOLERANCE_SECONDS} by default, at least {TIGHTEST_TOLERANCE_SECONDS}, or 0 to serve it from Snowflake only; run shortens the poll interval to a third of the tightest nonzero approved tolerance."
+            "A table's tolerance_seconds in the plan file sets how stale it may be and still be served, {DEFAULT_TOLERANCE_SECONDS} by default and at least {TIGHTEST_TOLERANCE_SECONDS}; run shortens the poll interval to a third of the tightest approved tolerance, and the next plan prices copies at that interval."
         );
         out
     }
@@ -966,7 +963,7 @@ mod tests {
         assert_eq!(
             plan.poll_every(minute),
             Err(
-                "DB.S.B: tolerance_seconds is 59; set it to 0 to serve the table from Snowflake, or to at least 60"
+                "DB.S.B: tolerance_seconds is 59; set it to at least 60, or plan again with --exclude DB.S.B to serve it from Snowflake only"
                     .into()
             )
         );
@@ -993,21 +990,20 @@ mod tests {
     }
 
     #[test]
-    fn a_table_served_from_snowflake_only_leaves_the_others_polling() {
+    fn an_approved_tolerance_under_a_minute_is_refused_and_points_to_the_exclude_list() {
         let mut plan = plan("a0");
         plan.approve(&["DB.S.A".into(), "DB.S.B".into()], "t1", "r1")
             .unwrap();
-        set_tolerance(&mut plan, "DB.S.A", 0);
         set_tolerance(&mut plan, "DB.S.B", 90);
-        assert_eq!(
-            plan.poll_every(Duration::from_secs(60)),
-            Ok(Duration::from_secs(30))
-        );
-        set_tolerance(&mut plan, "DB.S.B", 0);
-        assert_eq!(
-            plan.poll_every(Duration::from_secs(60)),
-            Ok(Duration::from_secs(60))
-        );
+        for bad in [0, 1, 59] {
+            set_tolerance(&mut plan, "DB.S.A", bad);
+            assert_eq!(
+                plan.poll_every(Duration::from_secs(60)),
+                Err(format!(
+                    "DB.S.A: tolerance_seconds is {bad}; set it to at least 60, or plan again with --exclude DB.S.A to serve it from Snowflake only"
+                ))
+            );
+        }
     }
 
     #[test]
@@ -1047,6 +1043,151 @@ mod tests {
         assert_eq!(recreated.carry_approvals(&round_trip), ["DB.S.A"]);
         assert_eq!(table(&recreated, "DB.S.A").tolerance_seconds, 61);
         assert_eq!(recreated.poll_every(minute), Ok(minute));
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn plan_of(names: &[&str], writes_per_day: u64, poll: f64) -> Plan {
+        let model = CostModel {
+            credit_price_usd: 4.0,
+            credits_per_hour: 1.0,
+            unload_bytes_per_second: 22e9 / 60.0,
+            resume_minimum_seconds: 60.0,
+            poll_interval_seconds: poll,
+        };
+        let families: Vec<Family> = names
+            .iter()
+            .map(|n| Family {
+                id: format!("reads_{n}"),
+                tables: [t(n)].into(),
+                queries: 1_000,
+                credits: 100_000.0,
+                predicates: vec![],
+                unsupported: vec![],
+            })
+            .collect();
+        let listed: BTreeMap<TableRef, ListedTable> =
+            names.iter().map(|n| listed(n, "c0", 1_000)).collect();
+        let facts: Vec<TableFacts> = names
+            .iter()
+            .map(|n| TableFacts {
+                table: t(n),
+                bytes: 1_000,
+                writes: writes_per_day,
+                policy: Policy::None,
+                ineligible: vec![],
+            })
+            .collect();
+        let lists = Lists::default();
+        let selection = select(&families, &facts, &lists, &model, 1.0);
+        build(
+            &selection,
+            &Inputs {
+                generated_at: "now".into(),
+                source: &source(),
+                window: &Window {
+                    from: "f".into(),
+                    to: "t".into(),
+                    days: 1,
+                },
+                model: &model,
+                sync_warehouse: "WH",
+                lists: &lists,
+                listed: &listed,
+                siblings: &Ok(Default::default()),
+                unattributed_queries: 0,
+            },
+        )
+    }
+
+    fn with_raw_tolerance(raw: &str) -> Result<Plan, String> {
+        let plan = plan_of(&["DB.S.A"], 1, 60.0);
+        let mut json = serde_json::to_value(&plan).unwrap();
+        json["tables"][0]["tolerance_seconds"] = serde_json::from_str(raw).unwrap();
+        serde_json::from_value(json).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn malformed_tolerances_fail_to_parse_instead_of_defaulting() {
+        for raw in ["null", "-1", "59.5", "\"60\"", "18446744073709551616"] {
+            assert!(with_raw_tolerance(raw).is_err(), "{raw} parsed");
+        }
+        let max = with_raw_tolerance("18446744073709551615").unwrap();
+        assert_eq!(max.tables[0].tolerance_seconds, u64::MAX);
+    }
+
+    #[test]
+    fn huge_and_unapproved_tolerances_leave_the_configured_poll() {
+        let mut plan = plan_of(&["DB.S.A", "DB.S.B"], 1, 60.0);
+        set_tolerance(&mut plan, "DB.S.A", 0);
+        set_tolerance(&mut plan, "DB.S.B", 1);
+        assert_eq!(plan.poll_every(MINUTE), Ok(MINUTE));
+        plan.approve(&["DB.S.B".into()], "t", "r").unwrap();
+        set_tolerance(&mut plan, "DB.S.B", u64::MAX);
+        assert_eq!(plan.poll_every(MINUTE), Ok(MINUTE));
+        assert_eq!(
+            plan.poll_every(Duration::from_secs(86_400)),
+            Ok(Duration::from_secs(86_400))
+        );
+    }
+
+    #[test]
+    fn a_third_of_the_tolerance_keeps_nanoseconds_and_never_rounds_up() {
+        let mut plan = plan_of(&["DB.S.A"], 1, 60.0);
+        plan.approve(&["DB.S.A".into()], "t", "r").unwrap();
+        for (tolerance, secs, nanos) in [
+            (60, 20, 0),
+            (61, 20, 333_333_333),
+            (62, 20, 666_666_666),
+            (179, 59, 666_666_666),
+            (180, 60, 0),
+            (181, 60, 0),
+        ] {
+            set_tolerance(&mut plan, "DB.S.A", tolerance);
+            let every = plan.poll_every(MINUTE).unwrap();
+            assert_eq!(every, Duration::new(secs, nanos), "tolerance {tolerance}");
+            assert!(
+                every * 3 <= Duration::from_secs(tolerance),
+                "tolerance {tolerance}"
+            );
+        }
+        set_tolerance(&mut plan, "DB.S.A", 60);
+        assert_eq!(
+            plan.poll_every(Duration::from_secs(19)),
+            Ok(Duration::from_secs(19))
+        );
+    }
+
+    #[test]
+    fn a_table_missing_from_one_replan_comes_back_at_the_default_tolerance() {
+        let mut first = plan_of(&["DB.S.A", "DB.S.B"], 1, 60.0);
+        set_tolerance(&mut first, "DB.S.A", 60);
+        let mut gap = plan_of(&["DB.S.B"], 1, 60.0);
+        gap.carry_approvals(&first);
+        let mut back = plan_of(&["DB.S.A", "DB.S.B"], 1, 60.0);
+        back.carry_approvals(&gap);
+        assert_eq!(table(&back, "DB.S.A").tolerance_seconds, 300);
+    }
+
+    #[test]
+    fn copies_priced_at_the_interval_a_tightened_table_polls_at_reach_one_per_poll() {
+        let mut first = plan_of(&["DB.S.A", "DB.S.B"], 10_000, 60.0);
+        first
+            .approve(&["DB.S.A".into(), "DB.S.B".into()], "t", "r")
+            .unwrap();
+        set_tolerance(&mut first, "DB.S.A", 60);
+        let in_force = first.poll_every(MINUTE).unwrap();
+        assert_eq!(in_force, Duration::from_secs(20));
+        let replanned = plan_of(&["DB.S.A", "DB.S.B"], 10_000, in_force.as_secs_f64());
+        assert_eq!(replanned.cost_model.poll_interval_seconds, 20.0);
+        assert_eq!(
+            table(&replanned, "DB.S.B")
+                .sync
+                .as_ref()
+                .unwrap()
+                .copies_per_day,
+            86_400.0 / 20.0
+        );
     }
 
     #[test]
