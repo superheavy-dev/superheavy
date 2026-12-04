@@ -297,3 +297,60 @@ fn fixed_scaled_column_widening_to_decimal_keeps_unscaled_units() {
     let stream = read_stream(&arrow_rowset(&columns, &batches).unwrap());
     assert_eq!(ints(&stream), vec![Some(1_000_000_000_000), Some(large)]);
 }
+
+#[test]
+fn a_null_in_a_not_null_column_keeps_the_field_nullable() {
+    let columns = [
+        col("F", "fixed", Some(38), Some(2)),
+        col("R", "real", None, None),
+        col("D", "date", None, None),
+        col("N9", "timestamp_ntz", Some(0), Some(9)),
+        col("N3", "timestamp_ntz", Some(0), Some(3)),
+        col("V", "variant", None, None),
+    ]
+    .map(|mut c| {
+        c.nullable = false;
+        c
+    });
+    let batch = |nulls: bool| {
+        let arrays: Vec<ArrayRef> = vec![
+            decimals(&[pick(nulls, 125)], 38, 2),
+            Arc::new(arrow_array::Float64Array::from(vec![pick(nulls, 1.5)])),
+            Arc::new(arrow_array::Date32Array::from(vec![pick(nulls, 19_000)])),
+            Arc::new(TimestampNanosecondArray::from(vec![pick(
+                nulls,
+                1_500_000_001,
+            )])),
+            Arc::new(TimestampNanosecondArray::from(vec![pick(
+                nulls,
+                1_500_000_000,
+            )])),
+            Arc::new(arrow_array::StringArray::from(vec![pick(nulls, "2")])),
+        ];
+        RecordBatch::try_new(
+            Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .zip(&arrays)
+                    .map(|(c, a)| Field::new(&c.name, a.data_type().clone(), true))
+                    .collect::<Vec<_>>(),
+            )),
+            arrays,
+        )
+        .unwrap()
+    };
+    let stream = read_stream(&arrow_rowset(&columns, &[batch(false), batch(true)]).unwrap());
+    let schema = stream[0].schema();
+    for (i, field) in schema.fields().iter().enumerate() {
+        assert!(field.is_nullable(), "{}", field.name());
+        if let DataType::Struct(children) = field.data_type() {
+            assert!(children.iter().all(|c| c.is_nullable()), "{}", field.name());
+        }
+        assert!(stream[1].column(i).is_null(0), "{}", field.name());
+        assert!(!stream[0].column(i).is_null(0), "{}", field.name());
+    }
+}
+
+fn pick<T>(nulls: bool, value: T) -> Option<T> {
+    (!nulls).then_some(value)
+}
