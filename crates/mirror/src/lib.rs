@@ -5,7 +5,7 @@ mod stats;
 
 use std::path::Path;
 
-pub use local::{LocalCopy, build_local_copy, local_copy};
+pub use local::{LocalCopy, build_local_copy, local_copy, lock_local_copies};
 
 use sha2::{Digest, Sha256};
 use superheavy_core::{
@@ -109,6 +109,8 @@ pub enum Error {
     ByteCount { reported: u64, found: u64 },
     #[error("the local copy already holds snapshot {0:?}, which is not earlier")]
     Superseded(SnapshotId),
+    #[error("snapshot {0:?} is no longer the table's committed copy")]
+    Withdrawn(SnapshotId),
     #[error(
         "local copy pointer {path:?} holds {contents:?}, not a sequence number and snapshot id"
     )]

@@ -64,6 +64,7 @@ async fn the_local_copy_holds_the_snapshot_sorted_with_index_scans_for_lookups()
         &root.join("local"),
         &root,
         resources(),
+        || true,
     )
     .await
     .unwrap()
@@ -194,6 +195,7 @@ async fn a_large_local_copy_uses_its_index_for_point_lookups() {
         &root.join("local"),
         &root,
         resources(),
+        || true,
     )
     .await
     .unwrap()
@@ -242,6 +244,7 @@ async fn an_empty_snapshot_builds_an_empty_table() {
         &root.join("local"),
         &root,
         resources(),
+        || true,
     )
     .await
     .unwrap()
@@ -297,8 +300,24 @@ async fn racing_builders_install_one_whole_snapshot_and_report_it() {
     for i in 0..4 {
         let local = root.join(format!("race-{i}"));
         let (a, b) = tokio::join!(
-            build_local_copy(&store, &snapshots[0], &layout, &local, &root, resources()),
-            build_local_copy(&store, &snapshots[1], &layout, &local, &root, resources()),
+            build_local_copy(
+                &store,
+                &snapshots[0],
+                &layout,
+                &local,
+                &root,
+                resources(),
+                || true
+            ),
+            build_local_copy(
+                &store,
+                &snapshots[1],
+                &layout,
+                &local,
+                &root,
+                resources(),
+                || true
+            ),
         );
         match a {
             Ok(copy) => assert_eq!(copy.snapshot, snapshots[0].mirror.snapshot),
@@ -364,9 +383,17 @@ async fn an_abandoned_build_beside_the_copy_does_not_disturb_the_next_one() {
             .unwrap();
         std::mem::forget(abandoned);
     }
-    let installed = build_local_copy(&store, &snapshot, &layout, &local, &root, resources())
-        .await
-        .unwrap();
+    let installed = build_local_copy(
+        &store,
+        &snapshot,
+        &layout,
+        &local,
+        &root,
+        resources(),
+        || true,
+    )
+    .await
+    .unwrap();
     assert_eq!(installed.snapshot, snapshot.mirror.snapshot);
     assert_eq!(installed.path, stale);
     let db = open(&installed.path);
@@ -467,14 +494,14 @@ async fn a_cancelled_build_of_an_older_snapshot_never_replaces_a_newer_copy() {
     let local = root.join("local");
     let cancelled = tokio::time::timeout(
         std::time::Duration::from_millis(300),
-        build_local_copy(&store, &older, &layout, &local, &root, resources()),
+        build_local_copy(&store, &older, &layout, &local, &root, resources(), || true),
     )
     .await;
     assert!(
         cancelled.is_err(),
         "the older build finished before it was cancelled"
     );
-    let installed = build_local_copy(&store, &newer, &layout, &local, &root, resources())
+    let installed = build_local_copy(&store, &newer, &layout, &local, &root, resources(), || true)
         .await
         .unwrap();
     assert_eq!(installed.snapshot, newer.mirror.snapshot);
@@ -566,6 +593,7 @@ async fn a_table_named_like_the_metadata_schema_installs_and_an_older_install_is
         &local,
         &root,
         resources(),
+        || true,
     )
     .await
     .unwrap();
@@ -576,6 +604,7 @@ async fn a_table_named_like_the_metadata_schema_installs_and_an_older_install_is
         &local,
         &root,
         resources(),
+        || true,
     )
     .await;
     assert!(
@@ -605,6 +634,7 @@ async fn a_process_holding_the_installed_copy_does_not_let_an_older_install_thro
         &local,
         &root,
         resources(),
+        || true,
     )
     .await
     .unwrap();
@@ -629,6 +659,7 @@ async fn a_process_holding_the_installed_copy_does_not_let_an_older_install_thro
         &local,
         &root,
         resources(),
+        || true,
     )
     .await;
     drop(holder.stdin.take());
@@ -668,6 +699,7 @@ async fn table_lineages_keep_their_own_copies_and_old_copies_are_removed() {
             &local,
             &root,
             resources(),
+            || true,
         )
         .await
         .unwrap();
@@ -679,6 +711,7 @@ async fn table_lineages_keep_their_own_copies_and_old_copies_are_removed() {
         &local,
         &root,
         resources(),
+        || true,
     )
     .await
     .unwrap();
@@ -708,6 +741,7 @@ async fn table_lineages_keep_their_own_copies_and_old_copies_are_removed() {
         &local,
         &root,
         resources(),
+        || true,
     )
     .await
     .unwrap();

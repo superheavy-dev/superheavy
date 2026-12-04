@@ -2,8 +2,8 @@ mod access_log;
 pub mod account_usage;
 mod constructs;
 mod copy;
-#[cfg(test)]
-mod fake;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
 mod metadata;
 mod oauth;
 mod predicates;

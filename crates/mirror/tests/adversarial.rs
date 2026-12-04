@@ -213,6 +213,7 @@ async fn mirror(
         &root.join("local"),
         &root,
         RESOURCES,
+        || true,
     )
     .await?
     .path;
@@ -798,14 +799,31 @@ async fn a_cancelled_local_build_leaves_the_retry_whole() {
     let target = m.root.join("retry");
     let first = tokio::time::timeout(
         Duration::from_millis(20),
-        build_local_copy(&store, &m.snapshot, &layout, &target, &m.root, RESOURCES),
+        build_local_copy(
+            &store,
+            &m.snapshot,
+            &layout,
+            &target,
+            &m.root,
+            RESOURCES,
+            || true,
+        ),
     )
     .await;
     assert!(
         first.is_err(),
         "the first build finished before it was cancelled"
     );
-    let second = build_local_copy(&store, &m.snapshot, &layout, &target, &m.root, RESOURCES).await;
+    let second = build_local_copy(
+        &store,
+        &m.snapshot,
+        &layout,
+        &target,
+        &m.root,
+        RESOURCES,
+        || true,
+    )
+    .await;
     assert!(
         matches!(&second, Ok(copy) if copy.snapshot == m.snapshot.mirror.snapshot)
             || matches!(second, Err(Error::Superseded(id)) if id == m.snapshot.mirror.snapshot),

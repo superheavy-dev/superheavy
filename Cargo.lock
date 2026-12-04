@@ -3228,13 +3228,24 @@ dependencies = [
 name = "superheavy-sync"
 version = "0.0.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "duckdb",
  "humantime",
+ "parquet",
  "serde",
  "serde_json",
  "sha2",
+ "superheavy-controller",
  "superheavy-core",
+ "superheavy-mirror",
  "superheavy-snowflake",
+ "superheavy-store",
+ "superheavy-testdata",
+ "tempfile",
+ "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

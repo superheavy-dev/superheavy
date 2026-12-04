@@ -1,0 +1,2145 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::error::Error;
+use std::fs::{File, OpenOptions};
+use std::future::Future;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Value as Json, json};
+use superheavy_controller::{
+    Config, Controller, ControllerError, Event, Layout, SnapshotWriter, Written,
+};
+use superheavy_core::{
+    Catalog, CatalogError, FileCatalog, IcebergLocation, ObjectPath, SnapshotId, StagedCopy,
+    TableRef,
+};
+use superheavy_mirror::{
+    Destination, Resources, Snapshot, build_local_copy, local_copy, lock_local_copies,
+    write_snapshot,
+};
+use superheavy_snowflake::SnowflakeSource;
+use superheavy_store::DirectoryStore;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+
+const ELIGIBILITY_RULES: &str = "snowflake-1";
+
+pub(crate) struct Timing {
+    pub poll_every: Duration,
+    pub poll_timeout: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            poll_every: Duration::from_secs(20),
+            poll_timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+/// What the daemon keeps under its data root.
+struct Dirs {
+    lock: PathBuf,
+    store: PathBuf,
+    local: PathBuf,
+    work: PathBuf,
+    log: PathBuf,
+}
+
+impl Dirs {
+    fn new(root: &Path) -> Self {
+        Self {
+            store: root.join("store"),
+            local: root.join("local"),
+            work: root.join("work"),
+            log: root.join("events.jsonl"),
+            lock: root.join("lock"),
+        }
+    }
+}
+
+/// Resolves on SIGTERM or SIGINT. The handlers are installed before this returns, so a signal
+/// sent after it returns is never lost.
+pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+/// Mirrors the approved tables into ROOT until STOP resolves, another poller takes over the
+/// source, or an event cannot be written. The catalog, the controller's records and the mirror
+/// live in a directory store under ROOT/store, local copies under ROOT/local/<table key>, and
+/// every event is appended to ROOT/events.jsonl. A daemon started on a root another one left
+/// resumes from its state, however the root is spelled. On STOP the poll and the copy round in
+/// flight finish and nothing new starts.
+///
+/// A table's local copies hold only its committed snapshot: a withdrawn snapshot is removed from
+/// local disk, and never installed again, before its withdrawal is stored, and a copy replaced
+/// by a newer snapshot is removed by the end of the copy round that follows the change.
+pub(crate) async fn run(
+    root: &Path,
+    approved: BTreeMap<TableRef, Layout>,
+    source: impl FnOnce(DirectoryStore) -> SnowflakeSource<DirectoryStore>,
+    timing: Timing,
+    stop: impl Future<Output = ()>,
+) -> Result<(), Box<dyn Error>> {
+    let source_id = approved
+        .keys()
+        .next()
+        .ok_or("the plan approves no tables; approve some with superheavy-sync approve")?
+        .source
+        .clone();
+    std::fs::create_dir_all(root)?;
+    let dirs = Dirs::new(&root.canonicalize()?);
+    std::fs::create_dir_all(&dirs.local)?;
+    std::fs::create_dir_all(&dirs.work)?;
+    let open = || DirectoryStore::open(&dirs.store);
+    let (log, truncated) = Log::open(&dirs.lock, &dirs.log)?;
+    let reported = Mutex::new(reported_copies(&dirs.log)?);
+    let log = Arc::new(log);
+    if let Some(bytes) = truncated {
+        log.write(json!({ "event": "log_truncated", "bytes": bytes }));
+    }
+
+    let catalog = FileCatalog::new(open()?);
+    for table in approved.keys() {
+        let Some(copy) = catalog.load(table).await?.and_then(|(state, _)| state.copy) else {
+            continue;
+        };
+        if copy.mirror.iceberg != location(&dirs.store, &history(&copy.metadata)) {
+            return Err(format!(
+                "{} is mirrored at {}, not under {}; run on the root it was mirrored to",
+                names(table).join("."),
+                copy.mirror.iceberg.0,
+                dirs.store.display()
+            )
+            .into());
+        }
+    }
+    let source = source(open()?);
+    let tables: Vec<TableRef> = approved.keys().cloned().collect();
+    let resumed_from = catalog
+        .latest_poll(&source_id)
+        .await?
+        .map(|(record, _)| record.requested_at.0);
+    log.write(json!({
+        "event": "started",
+        "source": source_id.0,
+        "tables": tables.iter().map(names).collect::<Vec<_>>(),
+        "resumed_from": resumed_from,
+    }));
+
+    let written: Arc<Mutex<BTreeMap<i64, (Snapshot, superheavy_mirror::Layout)>>> = Arc::default();
+    let withdrawn: Arc<Mutex<BTreeSet<i64>>> = Arc::default();
+    let committed: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let writer = MirrorWriter {
+        store: open()?,
+        catalog: FileCatalog::new(open()?),
+        root: dirs.store.clone(),
+        work: dirs.work.clone(),
+        written: written.clone(),
+    };
+    let mut config = Config::new(ELIGIBILITY_RULES.into());
+    config.poll_timeout = timing.poll_timeout;
+    let controller = Controller::start(
+        source_id,
+        config,
+        approved,
+        &source,
+        catalog,
+        open()?,
+        writer,
+    )
+    .await?
+    .with_events({
+        let (log, written, committed) = (log.clone(), written.clone(), committed.clone());
+        move |event| {
+            let mut line = serde_json::to_value(event).expect("events always serialize");
+            if let Event::Copy { record, recovered } = event {
+                let new = reported
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert(record.attempt.clone());
+                if new || !recovered {
+                    log.write_synced(line);
+                }
+                return;
+            }
+            if let Event::Commit { snapshot, .. } = event {
+                line["sequence"] = json!(
+                    written
+                        .lock()
+                        .expect("lock poisoned")
+                        .get(snapshot)
+                        .map(|(s, _)| s.sequence_number)
+                );
+                committed.lock().expect("lock poisoned").push(*snapshot);
+            }
+            log.write(line);
+        }
+    })
+    .with_withdrawals({
+        let (log, withdrawn) = (log.clone(), withdrawn.clone());
+        let local = dirs.local.clone();
+        move |table, snapshot| {
+            withdrawn.lock().expect("lock poisoned").insert(snapshot.0);
+            log.write_some(remove_local_copies(&local, table, None));
+        }
+    });
+
+    let local_store = open()?;
+    let local_catalog = Arc::new(FileCatalog::new(open()?));
+    let (stopping, stopped) = watch::channel(false);
+    let polling = async {
+        let mut stopped = stopped.clone();
+        let outcome = loop {
+            let next = Instant::now() + timing.poll_every;
+            match controller.poll().await {
+                Err(ControllerError::AnotherPoller) => break Err(ControllerError::AnotherPoller),
+                Err(e) => {
+                    log.write(json!({ "event": "error", "during": "poll", "error": e.to_string() }))
+                }
+                Ok(()) => {}
+            }
+            if rest(&mut stopped, next).await {
+                break Ok(());
+            }
+        };
+        stopping.send_replace(true);
+        outcome
+    };
+    let copying = async {
+        let mut stopped = stopped.clone();
+        loop {
+            let next = Instant::now() + timing.poll_every;
+            if let Err(e) = controller.copy().await {
+                log.write(json!({ "event": "error", "during": "copy", "error": e.to_string() }));
+            }
+            let built: Vec<(Snapshot, superheavy_mirror::Layout)> = {
+                let ids = std::mem::take(&mut *committed.lock().expect("lock poisoned"));
+                let mut written = written.lock().expect("lock poisoned");
+                let built = ids.iter().filter_map(|id| written.remove(id)).collect();
+                written.clear();
+                built
+            };
+            for (snapshot, layout) in built {
+                let still_committed = {
+                    let (catalog, withdrawn) = (local_catalog.clone(), withdrawn.clone());
+                    let (table, id) = (snapshot.mirror.table.clone(), snapshot.mirror.snapshot);
+                    let runtime = tokio::runtime::Handle::current();
+                    move || {
+                        !withdrawn.lock().expect("lock poisoned").contains(&id.0)
+                            && runtime
+                                .block_on(catalog.load(&table))
+                                .ok()
+                                .flatten()
+                                .and_then(|(state, _)| state.copy)
+                                .is_some_and(|copy| copy.mirror.snapshot == id)
+                    }
+                };
+                let built = build_local_copy(
+                    &local_store,
+                    &snapshot,
+                    &layout,
+                    &dirs.local.join(snapshot.mirror.table.key()),
+                    &dirs.work,
+                    Resources::default(),
+                    still_committed,
+                )
+                .await;
+                log.write(match built {
+                    Ok(copy) => json!({
+                        "event": "local_copy",
+                        "table": names(&snapshot.mirror.table),
+                        "snapshot": copy.snapshot.0,
+                        "sequence": copy.sequence_number,
+                        "path": copy.path,
+                    }),
+                    Err(e) => json!({
+                        "event": "local_copy",
+                        "table": names(&snapshot.mirror.table),
+                        "snapshot": snapshot.mirror.snapshot.0,
+                        "error": e.to_string(),
+                    }),
+                });
+            }
+            for table in &tables {
+                match local_catalog.load(table).await {
+                    Ok(state) => {
+                        let committed = state
+                            .and_then(|(state, _)| state.copy)
+                            .map(|copy| copy.mirror.snapshot);
+                        log.write_some(remove_local_copies(&dirs.local, table, committed));
+                    }
+                    Err(e) => log.write(json!({
+                        "event": "error",
+                        "during": "local_copy",
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+            if rest(&mut stopped, next).await {
+                return;
+            }
+        }
+    };
+    let census = async {
+        loop {
+            let next = Instant::now() + source.sibling_check_interval();
+            log.write(match source.check_siblings(&tables).await {
+                Ok(()) => json!({ "event": "census" }),
+                Err(e) => json!({ "event": "census", "error": e.to_string() }),
+            });
+            tokio::time::sleep_until(next).await;
+        }
+    };
+
+    let work = async { tokio::join!(polling, copying).0 };
+    tokio::pin!(work);
+    tokio::pin!(census);
+    let stop = async {
+        tokio::select! {
+            () = stop => {}
+            () = log.broken.notified() => {}
+        }
+    };
+    let outcome = tokio::select! {
+        outcome = &mut work => outcome,
+        () = stop => {
+            log.write(json!({ "event": "stopping" }));
+            stopping.send_replace(true);
+            tokio::select! {
+                outcome = &mut work => outcome,
+                _ = &mut census => unreachable!("the census never ends"),
+            }
+        }
+        _ = &mut census => unreachable!("the census never ends"),
+    };
+    log.write(json!({
+        "event": "stopped",
+        "error": outcome.as_ref().err().map(ToString::to_string),
+    }));
+    if let Some(e) = log.failure() {
+        return Err(
+            format!("the event log could not be written, so the trace is incomplete: {e}").into(),
+        );
+    }
+    Ok(outcome?)
+}
+
+/// Removes, while no copy can be installed, every local copy of TABLE that does not hold KEEP,
+/// and returns the event that reports it, if any was removed.
+fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>) -> Option<Json> {
+    let dir = local.join(table.key());
+    let removed = (|| -> Result<Vec<PathBuf>, superheavy_mirror::Error> {
+        let _lock = lock_local_copies(&dir)?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut removed = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let Some(uuid) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| uuid::Uuid::parse_str(name).ok())
+            else {
+                continue;
+            };
+            let holds = local_copy(&dir, uuid)
+                .ok()
+                .flatten()
+                .map(|copy| copy.snapshot);
+            if keep.is_none() || holds != keep {
+                std::fs::remove_dir_all(&path)?;
+                removed.push(path);
+            }
+        }
+        Ok(removed)
+    })();
+    match removed {
+        Ok(removed) if removed.is_empty() => None,
+        Ok(removed) => Some(json!({
+            "event": "local_copy_removed",
+            "table": names(table),
+            "paths": removed,
+        })),
+        Err(e) => Some(json!({
+            "event": "error",
+            "during": "local_copy",
+            "table": names(table),
+            "error": e.to_string(),
+        })),
+    }
+}
+
+/// The key, below the store, of the mirror history METADATA belongs to.
+fn history(metadata: &ObjectPath) -> ObjectPath {
+    ObjectPath(
+        metadata
+            .0
+            .rsplit_once("/metadata/")
+            .map_or(metadata.0.as_str(), |(root, _)| root)
+            .to_owned(),
+    )
+}
+
+fn location(store: &Path, history: &ObjectPath) -> IcebergLocation {
+    IcebergLocation(format!("{}/objects/{}", store.display(), history.0))
+}
+
+/// Sleeps until UNTIL, and returns whether the daemon is stopping, at once if it is.
+async fn rest(stopped: &mut watch::Receiver<bool>, until: Instant) -> bool {
+    tokio::select! {
+        _ = stopped.wait_for(|s| *s) => true,
+        () = tokio::time::sleep_until(until) => false,
+    }
+}
+
+fn names(table: &TableRef) -> Vec<String> {
+    table.path.iter().map(|i| i.0.clone()).collect()
+}
+
+/// Appends one JSON object per line, stamped with the host time it was written, each line with
+/// one write to the append-mode file. The first write that fails is kept and wakes `broken`.
+struct Log {
+    _lock: File,
+    file: Mutex<File>,
+    failed: Mutex<Option<String>>,
+    broken: Notify,
+}
+
+impl Log {
+    /// Opens the log at PATH for appending, holding the lock file LOCK for as long as the log
+    /// is open, and fails if another holds it. A regular file whose last line is incomplete,
+    /// left by a write cut short, is first cut back to its last complete line; the number of
+    /// bytes cut is returned.
+    fn open(lock: &Path, path: &Path) -> std::io::Result<(Self, Option<u64>)> {
+        let lock_file = File::create(lock)?;
+        if let Err(e) = lock_file.try_lock() {
+            return Err(match e {
+                std::fs::TryLockError::WouldBlock => std::io::Error::other(format!(
+                    "another superheavy-sync run holds {}; run one daemon per root",
+                    lock.display()
+                )),
+                std::fs::TryLockError::Error(e) => e,
+            });
+        }
+        let truncated = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {
+                let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+                let complete = complete_lines(&mut file, metadata.len())?;
+                (complete < metadata.len())
+                    .then(|| -> std::io::Result<u64> {
+                        file.set_len(complete)?;
+                        Ok(metadata.len() - complete)
+                    })
+                    .transpose()?
+            }
+            _ => None,
+        };
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok((
+            Self {
+                _lock: lock_file,
+                file: Mutex::new(file),
+                failed: Mutex::default(),
+                broken: Notify::new(),
+            },
+            truncated,
+        ))
+    }
+
+    fn write(&self, line: Json) {
+        self.append(line, false);
+    }
+
+    /// Writes LINE and returns once it is on disk.
+    fn write_synced(&self, line: Json) {
+        self.append(line, true);
+    }
+
+    fn append(&self, mut line: Json, sync: bool) {
+        line["logged_at"] = json!(humantime::format_rfc3339_millis(SystemTime::now()).to_string());
+        let mut bytes = line.to_string().into_bytes();
+        bytes.push(b'\n');
+        let mut file = self.file.lock().expect("lock poisoned");
+        let written = file
+            .write_all(&bytes)
+            .and_then(|()| if sync { file.sync_data() } else { Ok(()) });
+        if let Err(e) = written {
+            let mut failed = self.failed.lock().expect("lock poisoned");
+            if failed.is_none() {
+                *failed = Some(e.to_string());
+                self.broken.notify_one();
+            }
+        }
+    }
+
+    fn write_some(&self, line: Option<Json>) {
+        if let Some(line) = line {
+            self.write(line);
+        }
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.failed.lock().expect("lock poisoned").clone()
+    }
+}
+
+/// The attempts of the copies the log at PATH reports, if it is a regular file.
+fn reported_copies(path: &Path) -> std::io::Result<HashSet<String>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(HashSet::new());
+    }
+    let text = std::fs::read(path)?;
+    Ok(text
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Json>(line).ok())
+        .filter(|line| line["event"] == "copy")
+        .filter_map(|line| line["attempt"].as_str().map(String::from))
+        .collect())
+}
+
+/// The length of FILE, LEN bytes long, up to the end of its last complete line.
+fn complete_lines(file: &mut File, len: u64) -> std::io::Result<u64> {
+    let mut end = len;
+    let mut chunk = vec![0; 64 * 1024];
+    while end > 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let part = &mut chunk[..usize::try_from(end - start).expect("at most a chunk")];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(part)?;
+        if let Some(newline) = part.iter().rposition(|b| *b == b'\n') {
+            return Ok(start + newline as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum WriteError {
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error(transparent)]
+    Mirror(#[from] superheavy_mirror::Error),
+}
+
+/// Writes each table's mirror under mirror/<table key>/<history>/ in the store, continuing the
+/// Iceberg table of its committed copy. A table with no committed copy, never copied or with its
+/// copy withdrawn, starts a new history with an Iceberg table of its own, so no reader of the
+/// old one, the local copy included, can take the new snapshots for a continuation of it.
+struct MirrorWriter {
+    store: DirectoryStore,
+    catalog: FileCatalog<DirectoryStore>,
+    root: PathBuf,
+    work: PathBuf,
+    written: Arc<Mutex<BTreeMap<i64, (Snapshot, superheavy_mirror::Layout)>>>,
+}
+
+impl SnapshotWriter for MirrorWriter {
+    type Error = WriteError;
+
+    async fn write(
+        &self,
+        staged: &StagedCopy,
+        layout: &Layout,
+        table: &TableRef,
+    ) -> Result<Written, WriteError> {
+        let previous = self
+            .catalog
+            .load(table)
+            .await?
+            .and_then(|(state, _)| state.copy)
+            .map(|copy| copy.metadata);
+        let root = previous.as_ref().map_or_else(
+            || ObjectPath(format!("mirror/{}/{}", table.key(), uuid::Uuid::new_v4())),
+            history,
+        );
+        let destination = Destination {
+            table: table.clone(),
+            location: location(&self.root, &root),
+            root,
+        };
+        let layout = superheavy_mirror::Layout {
+            sort_by: layout.sort.clone(),
+            index_on: layout.index.clone(),
+        };
+        let snapshot = write_snapshot(
+            &self.store,
+            staged,
+            &layout,
+            &destination,
+            &self.work,
+            previous.as_ref(),
+            Resources::default(),
+        )
+        .await?;
+        let written = Written {
+            mirror: snapshot.mirror.clone(),
+            metadata: snapshot.metadata.clone(),
+            rows: snapshot.files.iter().map(|f| f.rows).sum(),
+        };
+        self.written
+            .lock()
+            .expect("lock poisoned")
+            .insert(snapshot.mirror.snapshot.0, (snapshot, layout));
+        Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use arrow_array::{ArrayRef, Decimal128Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use superheavy_core::{Ident, ObjectStore, PutMode, SourceId};
+    use superheavy_snowflake::{Rows, Stage, StageKind};
+
+    use super::*;
+
+    const CLOCK: &str = "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
+    const CASE: &str = "SHOW PARAMETERS LIKE 'QUOTED_IDENTIFIERS_IGNORE_CASE' IN SESSION";
+    const TARGET: &str = "COPY INTO @\"D\".\"S\".\"STAGE\"/";
+    const ROWS: [(i128, &str); 3] = [(1, "Austin"), (2, "Boston"), (3, "Chicago")];
+    const CHANGED_ROWS: [(i128, &str); 3] = [(1, "Denver"), (2, "Boston"), (3, "Chicago")];
+
+    fn rows(columns: &[&str], rows: &[&[Option<&str>]]) -> Rows {
+        Rows {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            rows: rows
+                .iter()
+                .map(|r| r.iter().map(|v| v.map(String::from)).collect())
+                .collect(),
+        }
+    }
+
+    fn show_tables(history: bool) -> Rows {
+        let mut columns = vec![
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "kind",
+            "comment",
+            "cluster_by",
+            "rows",
+            "bytes",
+            "owner",
+            "retention_time",
+            "automatic_clustering",
+            "change_tracking",
+            "search_optimization",
+            "search_optimization_progress",
+            "search_optimization_bytes",
+            "is_external",
+            "enable_schema_evolution",
+            "owner_role_type",
+            "is_event",
+            "is_hybrid",
+            "is_iceberg",
+            "is_dynamic",
+            "is_immutable",
+            "is_interactive",
+            "row_timestamp",
+            "error_logging",
+        ];
+        let mut row = vec![
+            Some("1796344995.933"),
+            Some("T"),
+            Some("D"),
+            Some("S"),
+            Some("TABLE"),
+            Some(""),
+            Some(""),
+            Some("3"),
+            Some("1024"),
+            Some("OWNER"),
+            Some("1"),
+            Some("OFF"),
+            Some("OFF"),
+            Some("OFF"),
+            None,
+            None,
+            Some("N"),
+            Some("N"),
+            Some("ROLE"),
+            Some("N"),
+            Some("N"),
+            Some("N"),
+            Some("N"),
+            Some("N"),
+            Some("N"),
+            Some("OFF"),
+            Some("OFF"),
+        ];
+        if history {
+            columns.push("dropped_on");
+            row.push(None);
+        }
+        rows(&columns, &[&row])
+    }
+
+    /// LISTED, a SHOW TABLES answer holding T, with a table like T for each of OTHERS.
+    fn with_others(mut listed: Rows, others: &[&str]) -> Rows {
+        for (n, name) in others.iter().enumerate() {
+            let mut row = listed.rows[0].clone();
+            row[0] = Some(format!("17963450{:02}.933", n + 10));
+            row[1] = Some(name.to_string());
+            row[7] = Some("3".into());
+            listed.rows.push(row);
+        }
+        listed
+    }
+
+    fn show_columns() -> Rows {
+        let column = |name, ty| {
+            [
+                Some("T"),
+                Some("S"),
+                Some(name),
+                Some(ty),
+                Some("true"),
+                Some(""),
+                Some("COLUMN"),
+                Some(""),
+                Some(""),
+                Some("D"),
+                Some(""),
+                None,
+                None,
+            ]
+        };
+        rows(
+            &[
+                "table_name",
+                "schema_name",
+                "column_name",
+                "data_type",
+                "null?",
+                "default",
+                "kind",
+                "expression",
+                "comment",
+                "database_name",
+                "autoincrement",
+                "schema_evolution_record",
+                "write_default",
+            ],
+            &[
+                &column(
+                    "ID",
+                    r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#,
+                ),
+                &column(
+                    "NAME",
+                    r#"{"type":"TEXT","length":16777216,"byteLength":16777216,"nullable":true,"fixed":false}"#,
+                ),
+            ],
+        )
+    }
+
+    fn staged_file(data: &[(i128, &str)]) -> Vec<u8> {
+        let ids: ArrayRef = std::sync::Arc::new(
+            data.iter()
+                .map(|(id, _)| Some(*id))
+                .collect::<Decimal128Array>()
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let names: ArrayRef =
+            std::sync::Arc::new(data.iter().map(|(_, n)| Some(*n)).collect::<StringArray>());
+        let schema = Schema::new(vec![
+            Field::new("ID", DataType::Decimal128(38, 0), true),
+            Field::new("NAME", DataType::Utf8, true),
+        ]);
+        let batch = RecordBatch::try_new(std::sync::Arc::new(schema), vec![ids, names]).unwrap();
+        let mut out = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        out
+    }
+
+    fn now() -> i64 {
+        i64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap()
+    }
+
+    /// A Snowflake account holding one table, D.S.T, whose external stage unloads into the
+    /// directory store at STORE.
+    async fn account(
+        store: PathBuf,
+        unexpected: Arc<Mutex<Vec<String>>>,
+    ) -> superheavy_snowflake::Client {
+        account_with(store, unexpected, Knobs::new()).await
+    }
+
+    /// What the account of [`account_with`] reports, changeable while it runs.
+    #[derive(Clone)]
+    struct Knobs {
+        /// The table's change token.
+        token: Arc<AtomicU64>,
+        /// The row count SHOW TABLES reports.
+        rows: Arc<AtomicU64>,
+        /// Whether an unload writes CHANGED_ROWS rather than ROWS.
+        renamed: Arc<AtomicBool>,
+        /// Whether an unload fails.
+        fail_copy: Arc<AtomicBool>,
+        /// Tables in D.S besides T, each like T.
+        others: &'static [&'static str],
+    }
+
+    impl Knobs {
+        fn new() -> Self {
+            Self {
+                token: Arc::new(AtomicU64::new(7)),
+                rows: Arc::new(AtomicU64::new(3)),
+                renamed: Arc::default(),
+                fail_copy: Arc::default(),
+                others: &[],
+            }
+        }
+    }
+
+    /// The account of [`account`], reporting what KNOBS hold.
+    async fn account_with(
+        store: PathBuf,
+        unexpected: Arc<Mutex<Vec<String>>>,
+        knobs: Knobs,
+    ) -> superheavy_snowflake::Client {
+        let loaded = staged_file(&ROWS);
+        let changed = staged_file(&CHANGED_ROWS);
+        let (client, _) = superheavy_snowflake::fake::fake_account(move |sql| {
+            let file = if knobs.renamed.load(Ordering::SeqCst) {
+                &changed
+            } else {
+                &loaded
+            };
+            let token = knobs.token.load(Ordering::SeqCst);
+            Ok(if sql == CLOCK {
+                rows(&["NOW"], &[&[Some(&now().to_string())]])
+            } else if sql == CASE {
+                rows(
+                    &["key", "value"],
+                    &[&[Some("QUOTED_IDENTIFIERS_IGNORE_CASE"), Some("false")]],
+                )
+            } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
+                let mut listed = with_others(show_tables(false), knobs.others);
+                listed.rows[0][7] = Some(knobs.rows.load(Ordering::SeqCst).to_string());
+                listed
+            } else if sql.starts_with("SHOW TABLES HISTORY IN SCHEMA")
+                || sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000"
+            {
+                with_others(show_tables(true), knobs.others)
+            } else if sql == "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" {
+                rows(&["database_name", "name"], &[&[Some("D"), Some("S")]])
+            } else if sql.starts_with("SHOW DATABASES HISTORY") {
+                rows(
+                    &["created_on", "name", "dropped_on", "retention_time"],
+                    &[&[Some("1796344000.000"), Some("D"), None, Some("1")]],
+                )
+            } else if sql == "SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT 10000" {
+                rows(
+                    &[
+                        "created_on",
+                        "name",
+                        "database_name",
+                        "dropped_on",
+                        "retention_time",
+                    ],
+                    &[&[
+                        Some("1796344001.000"),
+                        Some("S"),
+                        Some("D"),
+                        None,
+                        Some("1"),
+                    ]],
+                )
+            } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
+                let mut listed = show_columns();
+                if let Some(name) = sql.split('"').rev().nth(1) {
+                    for row in &mut listed.rows {
+                        row[0] = Some(name.into());
+                    }
+                }
+                listed
+            } else if sql.starts_with("SHOW COLUMNS IN SCHEMA") {
+                let mut listed = show_columns();
+                let sample = listed.rows.clone();
+                for name in knobs.others {
+                    listed.rows.extend(sample.iter().cloned().map(|mut row| {
+                        row[0] = Some(name.to_string());
+                        row
+                    }));
+                }
+                listed
+            } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
+                let mut row = vec![now().to_string()];
+                row.extend(calls.split(", ").map(|_| token.to_string()));
+                let row: Vec<Option<&str>> = row.iter().map(|v| Some(v.as_str())).collect();
+                rows(&["NOW"], &[&row])
+            } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
+                rows(&["status"], &[])
+            } else if let Some(target) = sql
+                .strip_prefix(TARGET)
+                .and_then(|rest| rest.split_once("/ FROM "))
+                .map(|(target, _)| target)
+            {
+                if knobs.fail_copy.load(Ordering::SeqCst) {
+                    return Err("000604".into());
+                }
+                let dir = store.join("objects").join(target);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(".unloading"), file).unwrap();
+                std::fs::rename(
+                    dir.join(".unloading"),
+                    dir.join("data_0_0_0.snappy.parquet"),
+                )
+                .unwrap();
+                let size = file.len().to_string();
+                rows(
+                    &["FILE_NAME", "FILE_SIZE", "ROW_COUNT"],
+                    &[&[Some("data_0_0_0.snappy.parquet"), Some(&size), Some("3")]],
+                )
+            } else {
+                unexpected.lock().unwrap().push(sql.to_string());
+                return Err("000904".into());
+            })
+        })
+        .await;
+        client
+    }
+
+    fn table() -> TableRef {
+        TableRef {
+            source: SourceId("acct".into()),
+            path: ["D", "S", "T"].map(|p| Ident(p.into())).to_vec(),
+        }
+    }
+
+    fn events(root: &Path) -> Vec<Json> {
+        std::fs::read_to_string(root.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn kind<'a>(events: &'a [Json], kind: &str) -> Vec<&'a Json> {
+        events.iter().filter(|e| e["event"] == kind).collect()
+    }
+
+    /// Whether, after the COMMITS-th commit, a poll moved the catalog's claim that the mirror
+    /// equals the source past that copy's read.
+    fn confirmed_after_commit(events: &[Json], commits: usize) -> bool {
+        let Some((commit, read_at)) = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["event"] == "commit")
+            .nth(commits - 1)
+            .map(|(i, e)| (i, e["read_at"].as_i64().unwrap()))
+        else {
+            return false;
+        };
+        events[commit..].iter().any(|e| {
+            e["event"] == "poll"
+                && e["tables"][0]["confirmed_now"] == true
+                && e["tables"][0]["confirmed_at"].as_i64() > Some(read_at)
+        })
+    }
+
+    /// The instants at which the catalog under ROOT claims the mirror of TABLE equals the
+    /// source, asserting that the catalog holds the copy with SNAPSHOT.
+    async fn equal_at(root: &Path, table: &TableRef, snapshot: i64) -> Vec<i64> {
+        use superheavy_core::Watermark;
+        let reading = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+            .reading(table)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reading.state().copy.as_ref().map(|c| c.mirror.snapshot.0),
+            Some(snapshot)
+        );
+        match reading.watermark() {
+            Watermark::Copied { equal_at, .. } => equal_at.iter().map(|at| at.0).collect(),
+            Watermark::Unknown { .. } => Vec::new(),
+        }
+    }
+
+    /// Runs the daemon on ROOT until DONE holds for its log, then sends this process SIGTERM.
+    /// Every daemon in the process that listens for signals stops, so only one test uses it.
+    async fn run_until(
+        root: &Path,
+        unexpected: &Arc<Mutex<Vec<String>>>,
+        done: fn(&[Json]) -> bool,
+    ) {
+        let client = account(root.join("store"), unexpected.clone()).await;
+        let stage = Stage {
+            database: Ident("D".into()),
+            schema: Ident("S".into()),
+            name: Ident("STAGE".into()),
+            kind: StageKind::External {
+                url: "s3://unused/".into(),
+                integration: Ident("I".into()),
+            },
+        };
+        let approved = BTreeMap::from([(
+            table(),
+            Layout {
+                sort: vec![Ident("ID".into())],
+                index: vec![Ident("ID".into())],
+            },
+        )]);
+        let timing = Timing {
+            poll_every: Duration::from_millis(200),
+            poll_timeout: Duration::from_secs(2),
+        };
+        let stop = shutdown().unwrap();
+        let signal = async {
+            while !done(&events(root)) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let sent = std::process::Command::new("kill")
+                .args(["-TERM", &std::process::id().to_string()])
+                .status()
+                .unwrap();
+            assert!(sent.success());
+        };
+        let daemon = run(
+            root,
+            approved,
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, stage)
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            timing,
+            stop,
+        );
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+            tokio::join!(daemon, signal)
+        })
+        .await
+        .expect("the daemon stops in time");
+        ran.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_daemon_commits_and_confirms_stops_on_sigterm_and_resumes_after_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        run_until(root.path(), &unexpected, |events| {
+            confirmed_after_commit(events, 1) && !kind(events, "local_copy").is_empty()
+        })
+        .await;
+        let first = events(root.path());
+        assert_eq!(kind(&first, "stopped").len(), 1, "{first:#?}");
+        assert_eq!(first.last().unwrap()["event"], "stopped");
+        assert_eq!(first.last().unwrap()["error"], Json::Null);
+
+        run_until(root.path(), &unexpected, |events| {
+            confirmed_after_commit(events, 2) && kind(events, "local_copy").len() == 2
+        })
+        .await;
+        let all = events(root.path());
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+
+        let started = kind(&all, "started");
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0]["resumed_from"], Json::Null);
+        assert!(started[1]["resumed_from"].is_i64());
+        assert!(!kind(&all, "census").is_empty());
+        assert!(kind(&all, "census").iter().all(|e| e["error"].is_null()));
+
+        let commits = kind(&all, "commit");
+        assert_eq!(commits.len(), 2, "{all:#?}");
+        assert_eq!(
+            commits
+                .iter()
+                .map(|c| c["sequence"].as_i64())
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2)]
+        );
+        assert_eq!(commits[0]["table"], json!(["D", "S", "T"]));
+        assert!(
+            commits
+                .iter()
+                .all(|c| c["read_at"].is_i64() && c["snapshot"].is_i64())
+        );
+
+        let lost = kind(&all, "lost");
+        assert_eq!(
+            lost.iter()
+                .map(|l| l["reason"].as_str())
+                .collect::<Vec<_>>(),
+            [Some("takeover")],
+            "only the restart gives up on polls"
+        );
+        let restart = all.iter().position(|e| e == started[1]).unwrap();
+        let takeover = all.iter().position(|e| e == lost[0]).unwrap();
+        let recopy = all.iter().position(|e| e == commits[1]).unwrap();
+        assert!(restart < takeover && takeover < recopy);
+
+        let copies = kind(&all, "copy");
+        assert_eq!(copies.len(), 2, "{all:#?}");
+        for copy in &copies {
+            assert_eq!(copy["result"], "committed");
+            assert_eq!(copy["staged_rows"], 3);
+            assert!(copy["staged_bytes"].as_u64().unwrap() > 0);
+            assert!(copy["read_at"].is_i64());
+        }
+
+        let guards = kind(&all, "guard");
+        for check in ["staged", "commit", "poll"] {
+            assert!(
+                guards.iter().any(|g| g["check"] == check),
+                "no {check} check in {guards:#?}"
+            );
+        }
+        assert!(guards.iter().all(|g| g["fired"] == false));
+        let polls = kind(&all, "poll");
+        assert!(polls.iter().all(|p| p["tables"][0]["observed_at"].is_i64()));
+        assert!(
+            polls
+                .iter()
+                .all(|p| p["tables"][0]["rows"] == 3 || p["tables"][0]["rows"].is_null())
+        );
+        assert!(polls.iter().any(|p| p["tables"][0]["rows"] == 3));
+
+        let local = kind(&all, "local_copy");
+        assert_eq!(local[1]["sequence"], 2);
+        assert_eq!(local[1]["snapshot"], commits[1]["snapshot"]);
+        let path = local[1]["path"].as_str().unwrap();
+        let db = duckdb::Connection::open(path).unwrap();
+        let mut mirrored: Vec<(String, String)> = db
+            .prepare("SELECT CAST(\"ID\" AS VARCHAR), \"NAME\" FROM \"T\"")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        mirrored.sort();
+        assert_eq!(
+            mirrored,
+            ROWS.map(|(id, name)| (id.to_string(), name.to_string()))
+        );
+
+        let state = FileCatalog::new(DirectoryStore::open(&root.path().join("store")).unwrap())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(
+            state.copy.map(|c| c.mirror.snapshot.0),
+            commits[1]["snapshot"].as_i64()
+        );
+        let read_at = commits[1]["read_at"].as_i64().unwrap();
+        let claimed = equal_at(
+            root.path(),
+            &table(),
+            commits[1]["snapshot"].as_i64().unwrap(),
+        )
+        .await;
+        assert!(claimed.iter().any(|at| *at > read_at), "{claimed:?}");
+    }
+
+    fn approved_table() -> BTreeMap<TableRef, Layout> {
+        BTreeMap::from([(
+            table(),
+            Layout {
+                sort: vec![Ident("ID".into())],
+                index: vec![Ident("ID".into())],
+            },
+        )])
+    }
+
+    fn external_stage() -> Stage {
+        Stage {
+            database: Ident("D".into()),
+            schema: Ident("S".into()),
+            name: Ident("STAGE".into()),
+            kind: StageKind::External {
+                url: "s3://unused/".into(),
+                integration: Ident("I".into()),
+            },
+        }
+    }
+
+    async fn drive(
+        root: &Path,
+        client: superheavy_snowflake::Client,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), Box<dyn Error>> {
+        run(
+            root,
+            approved_table(),
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(2),
+            },
+            stop,
+        )
+        .await
+    }
+
+    async fn wait_for(root: &Path, condition: impl Fn(&[Json]) -> bool) {
+        while !condition(&events(root)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Mirrors the table into ROOT until a poll confirms its first copy, then stops.
+    async fn first(root: &Path) {
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account(root.join("store"), unexpected.clone()).await;
+        let stop = wait_for(root, |log| {
+            confirmed_after_commit(log, 1) && !kind(log, "local_copy").is_empty()
+        });
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty());
+        assert!(kind(&events(root), "local_copy")[0]["error"].is_null());
+    }
+
+    fn local_copies(dir: &Path) -> Vec<superheavy_mirror::LocalCopy> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| uuid::Uuid::parse_str(entry.unwrap().file_name().to_str()?).ok())
+            .filter_map(|uuid| local_copy(dir, uuid).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_guard_withdrawal_takes_the_rows_off_local_disk_until_the_replacement_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let local = root.join("local").join(table().key());
+        let knobs = Knobs::new();
+        knobs.rows.store(4, Ordering::SeqCst);
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs.clone()).await;
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let stop = async {
+            wait_for(root, |log| {
+                kind(log, "guard")
+                    .iter()
+                    .any(|g| g["check"] == "poll" && g["fired"] == true && g["actual_rows"] == 4)
+            })
+            .await;
+            assert!(
+                catalog
+                    .load(&table())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .copy
+                    .is_none()
+            );
+            assert!(
+                local_copies(&local).is_empty(),
+                "the withdrawn rows are still on local disk"
+            );
+            knobs.rows.store(3, Ordering::SeqCst);
+            knobs.renamed.store(true, Ordering::SeqCst);
+            knobs.token.store(8, Ordering::SeqCst);
+            wait_for(root, |log| kind(log, "local_copy").len() == 2).await;
+        };
+        let daemon = run(
+            root,
+            approved_table(),
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(60),
+            },
+            stop,
+        );
+        tokio::time::timeout(Duration::from_secs(30), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty());
+        let all = events(root);
+        let commits = kind(&all, "commit");
+        let locals = kind(&all, "local_copy");
+        assert_eq!(commits.len(), 2, "{all:#?}");
+        assert_ne!(commits[0]["snapshot"], commits[1]["snapshot"]);
+        let committed = catalog
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .copy
+            .unwrap()
+            .mirror
+            .snapshot;
+        assert_eq!(commits[1]["snapshot"], committed.0);
+        assert!(locals[1]["error"].is_null(), "{all:#?}");
+        assert!(!Path::new(locals[0]["path"].as_str().unwrap()).exists());
+        let copies = local_copies(&local);
+        assert_eq!(
+            copies.iter().map(|c| c.snapshot).collect::<Vec<_>>(),
+            [committed]
+        );
+        let name: String = duckdb::Connection::open(&copies[0].path)
+            .unwrap()
+            .query_row("SELECT NAME FROM T WHERE ID = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Denver");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_withdrawn_while_its_local_copy_waits_to_be_built_is_never_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            others: &["U", "V", "W", "X", "Y", "Z"],
+            ..Knobs::new()
+        };
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs.clone()).await;
+        let mut approved = approved_table();
+        for name in knobs.others {
+            let mut other = table();
+            other.path[2] = Ident(name.to_string());
+            approved.insert(other, approved[&table()].clone());
+        }
+        let target = json!(["D", "S", "T"]);
+        let committed = |log: &[Json]| {
+            kind(log, "commit")
+                .iter()
+                .find(|line| line["table"] == target)
+                .map(|line| line["snapshot"].as_i64().unwrap())
+        };
+        let fired = |log: &[Json]| {
+            kind(log, "guard").iter().any(|line| {
+                line["table"] == target && line["check"] == "poll" && line["fired"] == true
+            })
+        };
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let copies = root.join("local").join(table().key());
+        let stop = async {
+            wait_for(root, |log| committed(log).is_some()).await;
+            assert!(local_copies(&copies).is_empty());
+            knobs.rows.store(4, Ordering::SeqCst);
+            wait_for(root, |log| {
+                fired(log) && kind(log, "local_copy").len() > knobs.others.len()
+            })
+            .await;
+        };
+        let daemon = run(
+            root,
+            approved,
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Timing {
+                poll_every: Duration::from_millis(40),
+                poll_timeout: Duration::from_secs(2),
+            },
+            stop,
+        );
+        let reader = async {
+            let mut checked = 0;
+            loop {
+                let log = events(root);
+                if let Some(withdrawn) = committed(&log)
+                    && fired(&log)
+                    && catalog
+                        .load(&table())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .copy
+                        .is_none()
+                {
+                    checked += 1;
+                    let visible: Vec<_> = local_copies(&copies)
+                        .into_iter()
+                        .filter(|copy| copy.snapshot.0 == withdrawn)
+                        .collect();
+                    assert!(
+                        visible.is_empty(),
+                        "the catalog withdrew {withdrawn}, but a reader can open {visible:?}"
+                    );
+                }
+                if !kind(&log, "stopped").is_empty() {
+                    return checked;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (result, checked) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(daemon, reader)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        assert!(checked > 0);
+        let log = events(root);
+        let withdrew = log
+            .iter()
+            .position(|line| {
+                line["event"] == "guard"
+                    && line["table"] == target
+                    && line["check"] == "poll"
+                    && line["fired"] == true
+            })
+            .unwrap();
+        let installed: Vec<_> = log[withdrew..]
+            .iter()
+            .filter(|line| {
+                line["event"] == "local_copy" && line["table"] == target && line["error"].is_null()
+            })
+            .collect();
+        assert!(installed.is_empty(), "{installed:?}");
+        assert!(local_copies(&copies).is_empty());
+        assert!(
+            catalog
+                .load(&table())
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .copy
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_spelling_of_the_same_root_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let alias = root.join(".");
+        assert_ne!(root.as_os_str(), alias.as_os_str());
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let stop = wait_for(root, |log| kind(log, "copy").len() == 2);
+        tokio::time::timeout(Duration::from_secs(20), drive(&alias, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        let copies = kind(&all, "copy");
+        assert_eq!(copies[1]["result"], "committed", "{all:#?}");
+        assert_eq!(kind(&all, "commit")[1]["sequence"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_root_moved_after_mirroring_fails_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mirrored = dir.path().join("mirrored");
+        first(&mirrored).await;
+        let moved = dir.path().join("moved");
+        std::fs::rename(&mirrored, &moved).unwrap();
+        let client = account(moved.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            drive(&moved, client, std::future::pending()),
+        )
+        .await
+        .expect("the daemon fails at start")
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("run on the root it was mirrored to"),
+            "{error}"
+        );
+        assert_eq!(kind(&events(&moved), "started").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovering_a_copy_already_in_the_log_reports_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        let files = store
+            .list(&ObjectPath("_superheavy/copies/".into()))
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let mut pending: Json =
+            serde_json::from_slice(&store.get(&files[0]).await.unwrap().bytes).unwrap();
+        assert_eq!(pending["result"], "committed");
+        let attempt = pending["attempt"].clone();
+        pending["result"] = json!("pending");
+        let pending_path = ObjectPath(files[0].0.replacen("/copies/", "/pending-copies/", 1));
+        store
+            .put(
+                &pending_path,
+                serde_json::to_vec(&pending).unwrap(),
+                PutMode::Create,
+            )
+            .await
+            .unwrap();
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let stop = async {
+            while store.get(&pending_path).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        let same: Vec<_> = kind(&all, "copy")
+            .into_iter()
+            .filter(|line| line["attempt"] == attempt)
+            .collect();
+        assert_eq!(same.len(), 1, "{same:#?}");
+        assert_eq!(same[0]["recovered"], false);
+    }
+
+    #[tokio::test]
+    async fn a_recovered_copy_whose_event_was_cut_from_the_log_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        let files = store
+            .list(&ObjectPath("_superheavy/copies/".into()))
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let mut pending: Json =
+            serde_json::from_slice(&store.get(&files[0]).await.unwrap().bytes).unwrap();
+        let attempt = pending["attempt"].clone();
+        let snapshot = pending["snapshot"].clone();
+        assert_eq!(pending["result"], "committed");
+        pending["result"] = json!("pending");
+        let pending_path = ObjectPath(files[0].0.replacen("/copies/", "/pending-copies/", 1));
+        store
+            .put(
+                &pending_path,
+                serde_json::to_vec(&pending).unwrap(),
+                PutMode::Create,
+            )
+            .await
+            .unwrap();
+        let mut prior: String = events(root)
+            .into_iter()
+            .filter(|line| {
+                line["event"] != "stopped"
+                    && line["event"] != "stopping"
+                    && !(line["event"] == "copy" && line["attempt"] == attempt)
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        prior.push_str(r#"{"event":"copy","recovered":"#);
+        std::fs::write(root.join("events.jsonl"), prior).unwrap();
+        let client = account(root.join("store"), Arc::default()).await;
+        let stop = async {
+            while store.get(&pending_path).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        assert_eq!(kind(&all, "log_truncated").len(), 1);
+        assert_eq!(kind(&all, "commit")[0]["snapshot"], snapshot);
+        assert_eq!(kind(&all, "stopped").last().unwrap()["error"], Json::Null);
+        assert!(store.get(&files[0]).await.is_ok());
+        let copies: Vec<_> = kind(&all, "copy")
+            .into_iter()
+            .filter(|line| line["attempt"] == attempt)
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0]["recovered"], true);
+        assert_eq!(copies[0]["result"], "committed");
+        assert_eq!(copies[0]["snapshot"], snapshot);
+    }
+
+    #[tokio::test]
+    async fn an_event_write_error_fails_the_run() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = root.join("events.jsonl");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&log)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let reader = std::thread::spawn(move || {
+            let mut first = String::new();
+            std::io::BufReader::new(File::open(log).unwrap())
+                .read_line(&mut first)
+                .unwrap();
+            first
+        });
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let copied = async {
+            while !catalog
+                .load(&table())
+                .await
+                .unwrap()
+                .is_some_and(|(state, _)| state.copy.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(20), drive(root, client, copied))
+            .await
+            .unwrap();
+        let first: Json = serde_json::from_str(&reader.join().unwrap()).unwrap();
+        assert_eq!(first["event"], "started");
+        let error = result.expect_err("the daemon reported success with events missing");
+        assert!(error.to_string().contains("event log"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_takeover_holds_catalog_coverage_even_when_a_log_sighting_can_confirm() {
+        use superheavy_core::{SourceInstant, Watermark};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let earlier = kind(&events(root), "poll").last().unwrap()["requested_at"]
+            .as_i64()
+            .unwrap();
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let stop = async {
+            wait_for(root, |log| {
+                kind(log, "poll").iter().any(|p| p["held_since"] == earlier)
+            })
+            .await;
+            let all = events(root);
+            let poll = kind(&all, "poll").last().unwrap().to_owned();
+            assert_eq!(poll["tables"][0]["confirmed_now"], false);
+            let seen = poll["tables"][0]["observed_at"].as_i64().unwrap();
+            let read = catalog.reading(&table()).await.unwrap().unwrap();
+            let Watermark::Copied { equal_at, .. } = read.watermark() else {
+                panic!("expected the existing copy");
+            };
+            let latest = read.latest().unwrap();
+            assert_eq!(
+                latest.requested_at.0,
+                poll["requested_at"].as_i64().unwrap()
+            );
+            assert_eq!(latest.in_flight_since, Some(SourceInstant(earlier)));
+            assert!(!equal_at.contains(&SourceInstant(seen)));
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_cuts_an_incomplete_last_event_and_records_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let log = root.join("events.jsonl");
+        let torn = br#"{"event":"#;
+        OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(torn)
+            .unwrap();
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let stop = async {
+            loop {
+                let text = std::fs::read_to_string(&log).unwrap();
+                if text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Json>(l).ok())
+                    .any(|j| j["event"] == "poll" && j["held_since"].is_i64())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let invalid: Vec<_> = text
+            .lines()
+            .filter(|l| serde_json::from_str::<Json>(l).is_err())
+            .collect();
+        assert!(invalid.is_empty(), "{invalid:?}");
+        let all = events(root);
+        let cut = kind(&all, "log_truncated");
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0]["bytes"], torn.len());
+        let cut_at = all.iter().position(|e| e == cut[0]).unwrap();
+        assert_eq!(all[cut_at + 1]["event"], "started");
+        assert_eq!(kind(&all, "started").len(), 2);
+    }
+
+    #[test]
+    fn a_second_daemon_on_the_root_fails_at_start_and_cuts_no_line_another_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lock, path) = (dir.path().join("lock"), dir.path().join("events.jsonl"));
+        let (_log, cut) = Log::open(&lock, &path).unwrap();
+        assert_eq!(cut, None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    file.write_all(format!("{{\"event\":\"poll\",\"n\":{n}}}\n").as_bytes())
+                        .unwrap();
+                    n += 1;
+                    if n.is_multiple_of(64) {
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
+                }
+                n
+            })
+        };
+        for _ in 0..2_000 {
+            let Err(e) = Log::open(&lock, &path) else {
+                panic!("a second log opened on a locked root");
+            };
+            assert!(e.to_string().contains("one daemon per root"), "{e}");
+        }
+        stop.store(true, Ordering::SeqCst);
+        let written = writer.join().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let present: BTreeSet<u64> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Json>(l).unwrap()["n"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(present, (0..written).collect());
+    }
+
+    #[tokio::test]
+    async fn a_poll_reports_only_what_the_catalog_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs::new();
+        let client = account_with(root.join("store"), Arc::default(), knobs.clone()).await;
+        let before = Mutex::new(0);
+        let stop = async {
+            wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+            *before.lock().unwrap() = events(root).len();
+            knobs.fail_copy.store(true, Ordering::SeqCst);
+            knobs.token.store(8, Ordering::SeqCst);
+            let start = *before.lock().unwrap();
+            wait_for(root, |log| kind(&log[start..], "poll").len() >= 6).await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        let commit = kind(&all, "commit")[0];
+        let claimed = equal_at(root, &table(), commit["snapshot"].as_i64().unwrap()).await;
+        let newest = *claimed.iter().max().unwrap();
+        let after = kind(&all[*before.lock().unwrap()..], "poll");
+        assert!(after.len() >= 6);
+        for poll in after {
+            let polled = &poll["tables"][0];
+            assert!(polled.get("confirms").is_none() && polled.get("source_confirms").is_none());
+            assert_eq!(polled["confirmed_now"], false, "{poll}");
+            assert!(polled["confirmed_at"].as_i64() <= Some(newest), "{poll}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_history_after_a_withdrawal_replaces_the_local_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs::new();
+        let client = account_with(root.join("store"), Arc::default(), knobs.clone()).await;
+        let stop = async {
+            wait_for(root, |log| kind(log, "local_copy").len() == 1).await;
+            knobs.token.store(8, Ordering::SeqCst);
+            wait_for(root, |log| kind(log, "local_copy").len() == 2).await;
+            knobs.rows.store(4, Ordering::SeqCst);
+            wait_for(root, |log| {
+                kind(log, "guard")
+                    .iter()
+                    .any(|g| g["check"] == "poll" && g["fired"] == true)
+            })
+            .await;
+            knobs.rows.store(3, Ordering::SeqCst);
+            knobs.token.store(9, Ordering::SeqCst);
+            wait_for(root, |log| kind(log, "local_copy").len() == 3).await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        let all = events(root);
+        let locals = kind(&all, "local_copy");
+        assert_eq!(
+            locals
+                .iter()
+                .map(|l| l["sequence"].as_i64())
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(1)],
+            "{all:#?}"
+        );
+        let committed = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .copy
+            .unwrap()
+            .mirror
+            .snapshot;
+        let copies = local_copies(&root.join("local").join(table().key()));
+        assert_eq!(
+            copies.iter().map(|c| c.snapshot).collect::<Vec<_>>(),
+            [committed]
+        );
+    }
+
+    /// The daemon of [`drive`], run in a child process by tests that kill it. It runs only when
+    /// SUPERHEAVY_TEST_DAEMON_ROOT names its root, and stops on SIGTERM.
+    #[tokio::test]
+    #[ignore = "runs only as the child process of another test"]
+    async fn child_daemon() {
+        let Ok(root) = std::env::var("SUPERHEAVY_TEST_DAEMON_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let client = account(root.join("store"), Arc::default()).await;
+        drive(&root, client, shutdown().unwrap()).await.unwrap();
+    }
+
+    fn spawn_daemon(root: &Path) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["run::tests::child_daemon", "--exact", "--ignored"])
+            .env("SUPERHEAVY_TEST_DAEMON_ROOT", root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn signal(child: &std::process::Child, signal: &str) {
+        assert!(
+            std::process::Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn a_daemon_killed_mid_line_leaves_valid_jsonl_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = root.join("events.jsonl");
+        let lines = || -> Vec<Json> {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        };
+        let mut first = spawn_daemon(root);
+        let start = std::time::Instant::now();
+        while kind(&lines(), "commit").is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut torn = false;
+        for i in 0..2_000u64 {
+            std::thread::sleep(Duration::from_micros(i % 7 * 300));
+            signal(&first, "-STOP");
+            if std::fs::read(&log).unwrap().last() != Some(&b'\n') {
+                torn = true;
+                break;
+            }
+            signal(&first, "-CONT");
+        }
+        signal(&first, "-KILL");
+        first.wait().unwrap();
+        let mut second = spawn_daemon(root);
+        let start = std::time::Instant::now();
+        while kind(&lines(), "started").len() < 2 || kind(&lines(), "poll").is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let resumed = kind(&lines(), "poll").len();
+        while kind(&lines(), "poll").len() < resumed + 3 {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        signal(&second, "-TERM");
+        assert!(second.wait().unwrap().success());
+        let text = std::fs::read_to_string(&log).unwrap();
+        let invalid: Vec<&str> = text
+            .lines()
+            .filter(|l| serde_json::from_str::<Json>(l).is_err())
+            .collect();
+        assert!(invalid.is_empty(), "{invalid:?}");
+        assert_eq!(kind(&lines(), "log_truncated").len(), usize::from(torn));
+    }
+
+    async fn local_copy_for(root: &Path, commit: usize) -> (i64, String) {
+        loop {
+            let all = events(root);
+            assert!(
+                kind(&all, "local_copy")
+                    .iter()
+                    .all(|l| l["error"].is_null()),
+                "{all:#?}"
+            );
+            let commits = kind(&all, "commit");
+            if let Some(commit) = commits.get(commit - 1)
+                && let Some(local) = kind(&all, "local_copy")
+                    .into_iter()
+                    .find(|l| l["snapshot"] == commit["snapshot"])
+            {
+                return (
+                    commit["read_at"].as_i64().unwrap(),
+                    local["path"].as_str().unwrap().to_string(),
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    fn run_t() -> superheavy_testdata::Table {
+        use superheavy_testdata::{Column, ColumnType};
+        superheavy_testdata::Table {
+            name: "RUN_T".into(),
+            columns: vec![
+                Column {
+                    name: "ID".into(),
+                    ty: ColumnType::Number {
+                        precision: 38,
+                        scale: 0,
+                    },
+                },
+                Column {
+                    name: "NAME".into(),
+                    ty: ColumnType::Varchar,
+                },
+            ],
+            rows: Vec::new(),
+        }
+    }
+
+    fn mirrored_digest(path: &str) -> superheavy_testdata::Digest {
+        use superheavy_testdata::Value;
+        let db = duckdb::Connection::open_with_flags(
+            path,
+            duckdb::Config::default()
+                .access_mode(duckdb::AccessMode::ReadOnly)
+                .unwrap(),
+        )
+        .unwrap();
+        let rows = db
+            .prepare("SELECT CAST(\"ID\" AS VARCHAR), \"NAME\" FROM \"RUN_T\"")
+            .unwrap()
+            .query_map([], |r| {
+                let id: Option<String> = r.get(0)?;
+                let name: Option<String> = r.get(1)?;
+                Ok(vec![
+                    id.map_or(Value::Null, |id| Value::Number {
+                        unscaled: id.parse().unwrap(),
+                        scale: 0,
+                    }),
+                    name.map_or(Value::Null, Value::Varchar),
+                ])
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        superheavy_testdata::digest(&superheavy_testdata::Table { rows, ..run_t() })
+    }
+
+    /// Mirrors one small table from the live account, changes it, and checks that each copy's
+    /// local copy holds exactly what Snowflake holds at the copy's read instant.
+    ///
+    /// Runs only when SNOWFLAKE_ACCOUNT is set, with SNOWFLAKE_USER, SNOWFLAKE_PRIVATE_KEY_PATH,
+    /// SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA (a scratch schema
+    /// the test fills) and SNOWFLAKE_QUERY_TAG.
+    #[tokio::test]
+    async fn live_a_change_is_copied_as_snowflake_holds_it_at_the_read_instant() {
+        use superheavy_snowflake::{Client, Connection, KeyPair, connected_account};
+        let Ok(account) = std::env::var("SNOWFLAKE_ACCOUNT") else {
+            return;
+        };
+        let env = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} is not set"));
+        let (database, schema) = (env("SNOWFLAKE_DATABASE"), env("SNOWFLAKE_SCHEMA"));
+        let client = || {
+            Client::new(
+                Connection {
+                    account: account.clone(),
+                    user: env("SNOWFLAKE_USER"),
+                    role: env("SNOWFLAKE_ROLE"),
+                    warehouse: env("SNOWFLAKE_WAREHOUSE"),
+                    database: database.clone(),
+                    schema: None,
+                },
+                KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH").as_ref()).unwrap(),
+            )
+            .unwrap()
+            .with_query_tag(env("SNOWFLAKE_QUERY_TAG"))
+        };
+        let admin = client();
+        let qualified = format!("{database}.{schema}");
+        let stage = Stage {
+            database: Ident(database.clone()),
+            schema: Ident(schema.clone()),
+            name: Ident("SYNC_STAGE".into()),
+            kind: StageKind::Internal,
+        };
+        let sql = |sql: String| {
+            let admin = &admin;
+            async move {
+                admin
+                    .query(&sql, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            }
+        };
+        sql(format!("CREATE SCHEMA IF NOT EXISTS {qualified}")).await;
+        sql(stage.create_statement()).await;
+        sql(format!(
+            "CREATE OR REPLACE TABLE {qualified}.RUN_T (ID NUMBER(38,0), NAME VARCHAR)"
+        ))
+        .await;
+        sql(format!(
+            "INSERT INTO {qualified}.RUN_T VALUES (1, 'Austin'), (2, 'Boston'), (3, 'Chicago')"
+        ))
+        .await;
+        let oracle = |at: i64| {
+            let from = format!("FROM {qualified}.RUN_T");
+            let digest = superheavy_testdata::snowflake::digest_sql(&qualified, &run_t());
+            assert!(digest.contains(&from));
+            let digest = digest.replace(
+                &from,
+                &format!("{from} AT(TIMESTAMP => TO_TIMESTAMP_LTZ({at}, 9))"),
+            );
+            let sql = &sql;
+            async move { superheavy_testdata::snowflake::parse_digest(&sql(digest).await[0]).unwrap() }
+        };
+
+        let source = connected_account(&admin).await.unwrap();
+        let table = TableRef {
+            source: source.clone(),
+            path: [database.as_str(), schema.as_str(), "RUN_T"]
+                .map(|p| Ident(p.into()))
+                .to_vec(),
+        };
+        let approved = BTreeMap::from([(
+            table.clone(),
+            Layout {
+                sort: vec![Ident("ID".into())],
+                index: vec![Ident("ID".into())],
+            },
+        )]);
+        let root = tempfile::tempdir().unwrap().keep();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let daemon = run(
+            &root,
+            approved,
+            |store| SnowflakeSource::new(client(), source, store, stage),
+            Timing {
+                poll_every: Duration::from_secs(5),
+                ..Timing::default()
+            },
+            async {
+                let _ = stopped.await;
+            },
+        );
+        let check = async {
+            let (read_at, path) = local_copy_for(&root, 1).await;
+            let first = mirrored_digest(&path);
+            assert_eq!(first.rows, 3);
+            assert_eq!(first, oracle(read_at).await);
+
+            sql(format!(
+                "UPDATE {qualified}.RUN_T SET NAME = 'Denver' WHERE ID = 2"
+            ))
+            .await;
+            sql(format!(
+                "INSERT INTO {qualified}.RUN_T VALUES (4, 'El Paso')"
+            ))
+            .await;
+            let (read_at, path) = local_copy_for(&root, 2).await;
+            let second = mirrored_digest(&path);
+            assert_eq!(second.rows, 4);
+            assert_ne!(second, first);
+            assert_eq!(second, oracle(read_at).await);
+            stop.send(()).unwrap();
+        };
+        let (ran, ()) = tokio::time::timeout(Duration::from_secs(900), async {
+            tokio::join!(daemon, check)
+        })
+        .await
+        .expect("both copies land in time");
+        ran.unwrap();
+        let all = events(&root);
+        assert!(kind(&all, "guard").iter().all(|g| g["fired"] == false));
+        assert!(confirmed_after_commit(&all, 2), "{all:#?}");
+        let commit = kind(&all, "commit")[1];
+        let read_at = commit["read_at"].as_i64().unwrap();
+        let claimed = equal_at(&root, &table, commit["snapshot"].as_i64().unwrap()).await;
+        assert!(claimed.iter().any(|at| *at > read_at), "{claimed:?}");
+        eprintln!("events: {}", root.join("events.jsonl").display());
+        sql(format!("DROP TABLE {qualified}.RUN_T")).await;
+    }
+}

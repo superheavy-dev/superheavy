@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use superheavy_controller::Layout;
 use superheavy_core::selection::{
     Block, CostModel, Decision, FamilyDecision, Lists, Policy, Ratio, STOP_RATIO, Selected,
     Selection,
 };
-use superheavy_core::{Ineligible, SourceId, TableRef};
+use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{CreatedOnSibling, ListedTable, Window, parse_table_name, table_name};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -368,6 +369,23 @@ fn describe_ineligible(reason: &Ineligible) -> String {
 }
 
 impl Plan {
+    pub fn approved(&self) -> Result<BTreeMap<TableRef, Layout>, String> {
+        let source = SourceId(self.source.clone());
+        let idents = |names: &[String]| names.iter().map(|n| Ident(n.clone())).collect();
+        self.tables
+            .iter()
+            .filter_map(|t| t.approved.as_ref().map(|a| (&t.table, &a.layout)))
+            .map(|(name, layout)| {
+                let table = parse_table_name(&source, name).map_err(|e| format!("{name}: {e}"))?;
+                let layout = Layout {
+                    sort: idents(&layout.sort_by),
+                    index: idents(&layout.index_on),
+                };
+                Ok((table, layout))
+            })
+            .collect()
+    }
+
     pub fn lists(&self, source: &SourceId) -> Result<Lists, String> {
         let parse = |names: &[String]| {
             names
@@ -863,6 +881,30 @@ mod tests {
             recreated
                 .summary(&["DB.S.A".into()])
                 .contains("Approvals dropped")
+        );
+    }
+
+    #[test]
+    fn only_approved_tables_are_mirrored_with_the_layout_approved() {
+        let mut approved = plan("a0");
+        assert!(approved.approved().unwrap().is_empty());
+        approved.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+        let a = approved
+            .tables
+            .iter_mut()
+            .find(|t| t.table == "DB.S.A")
+            .unwrap();
+        let at_approval = a.layout.clone();
+        a.layout = PlanLayout::default();
+        assert_ne!(at_approval, a.layout);
+        let tables = approved.approved().unwrap();
+        assert_eq!(tables.keys().collect::<Vec<_>>(), [&t("DB.S.A")]);
+        assert_eq!(
+            tables[&t("DB.S.A")],
+            Layout {
+                sort: vec![Ident("ID".into())],
+                index: vec![Ident("ID".into())],
+            }
         );
     }
 }

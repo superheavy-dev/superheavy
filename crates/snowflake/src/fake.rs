@@ -1,3 +1,5 @@
+//! A local stand-in for the Snowflake SQL API, for tests.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +12,8 @@ use crate::{Client, Connection, KeyPair, Rows};
 
 type Answer = dyn Fn(&str) -> Result<Rows, String> + Send + Sync;
 
-pub(crate) type Requests = Arc<Mutex<Vec<String>>>;
+/// Every statement a fake account received, in order, with its bindings inlined.
+pub type Requests = Arc<Mutex<Vec<String>>>;
 
 struct State {
     answer: Box<Answer>,
@@ -18,7 +21,9 @@ struct State {
     results: Mutex<HashMap<String, Json>>,
 }
 
-pub(crate) async fn fake_account(
+/// A client for a local stand-in for the SQL API that answers each statement with `answer`.
+/// An `Err` fails the statement with that Snowflake error code.
+pub async fn fake_account(
     answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
 ) -> (Client, Requests) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

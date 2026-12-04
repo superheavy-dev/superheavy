@@ -111,3 +111,26 @@ pub trait SourceAdapter {
     /// and whether its copy committed. A copy is running until then.
     fn copy_ended(&self, _table: &TableRef, _committed: bool) {}
 }
+
+impl<T: SourceAdapter + Sync> SourceAdapter for &T {
+    type Error = T::Error;
+
+    fn poll(
+        &self,
+        tables: &[TableRef],
+    ) -> impl Future<Output = Result<Vec<Poll>, Self::Error>> + Send {
+        (**self).poll(tables)
+    }
+
+    fn full_copy(
+        &self,
+        table: &TableRef,
+        staging: &ObjectPath,
+    ) -> impl Future<Output = Result<CopyOutcome, Self::Error>> + Send {
+        (**self).full_copy(table, staging)
+    }
+
+    fn copy_ended(&self, table: &TableRef, committed: bool) {
+        (**self).copy_ended(table, committed);
+    }
+}
