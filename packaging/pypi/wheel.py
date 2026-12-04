@@ -2,6 +2,10 @@
 and "uvx superheavy" runs it.
 
 usage: wheel.py <version> <superheavy-<target>.tar.gz> <output directory>
+       wheel.py <version>    prints the PyPI version of a Cargo version, or fails
+
+A Cargo prerelease X.Y.Z-alpha.N, -beta.N or -rc.N becomes X.Y.ZaN, X.Y.ZbN or X.Y.ZrcN on PyPI;
+any other prerelease or build metadata has no PyPI version and is refused.
 
 The wheel holds the same binary as the archive. The Linux binaries are static, so one wheel
 serves both glibc (manylinux) and musl (musllinux) systems.
@@ -61,7 +65,19 @@ def entry(arcname, mode):
     return info
 
 
+def pypi_version(version):
+    match = re.fullmatch(
+        r"((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-(alpha|beta|rc)\.(0|[1-9]\d*))?",
+        version,
+    )
+    if not match:
+        sys.exit(f"{version} has no PyPI version; use X.Y.Z or X.Y.Z-alpha.N, -beta.N or -rc.N")
+    release, stage, number = match.groups()
+    return release + ({"alpha": "a", "beta": "b", "rc": "rc"}[stage] + number if stage else "")
+
+
 def main(version, archive, out):
+    version = pypi_version(version)
     archive = Path(archive)
     target = re.fullmatch(r"superheavy-(.+)\.tar\.gz", archive.name)
     if not target or target[1] not in PLATFORMS:
@@ -119,6 +135,9 @@ def main(version, archive, out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
+    if len(sys.argv) == 2:
+        print(pypi_version(sys.argv[1]))
+    elif len(sys.argv) == 4:
+        main(*sys.argv[1:])
+    else:
         sys.exit(__doc__)
-    main(*sys.argv[1:])

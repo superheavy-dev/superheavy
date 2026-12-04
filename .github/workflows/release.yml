@@ -48,6 +48,8 @@ jobs:
             echo "::error::Tag $REF_NAME does not match the workspace version $version; set version = \"${REF_NAME#v}\" in Cargo.toml first."
             exit 1
           fi
+          python3 -I packaging/pypi/test_wheel.py
+          python3 -I packaging/pypi/wheel.py "$version" > /dev/null
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
@@ -144,6 +146,27 @@ jobs:
           "$home/venv/bin/pip" install --quiet --no-index wheels/*manylinux_2_17_x86_64*.whl
           "$home/venv/bin/superheavy" --version | grep -qx "superheavy $VERSION"
           pipx run twine check --strict wheels/*.whl
+      - name: Check a payload that does not run leaves the install alone
+        run: |
+          shim="$(mktemp -d)"
+          cp packaging/test/curl "$shim/curl"
+          home="$(mktemp -d)"
+          env -i HOME="$home" PATH="$shim:/usr/bin:/bin" DIST="$PWD/dist" dash install.sh
+          bad="$(mktemp -d)"
+          mkdir "$bad/stage"
+          printf '#!/bin/sh\nexit 77\n' > "$bad/stage/superheavy"
+          chmod 755 "$bad/stage/superheavy"
+          archive=superheavy-x86_64-unknown-linux-musl.tar.gz
+          (cd "$bad" && tar -czf "$archive" -C stage superheavy && sha256sum "$archive" > "$archive.sha256")
+          if env -i HOME="$home" PATH="$shim:/usr/bin:/bin" DIST="$bad" dash install.sh; then
+            echo "::error::install.sh replaced a working install with a binary that does not run."
+            exit 1
+          fi
+          "$home/.local/bin/superheavy" --version | grep -qx "superheavy $VERSION"
+      - name: Check the install script runs with BusyBox wget
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" alpine:3 sh -c \
+            'HOME=/tmp PATH=/usr/bin:/bin sh /src/install.sh 2>&1 | tee /dev/stderr | grep -q "could not download https://"'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release

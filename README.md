@@ -8,7 +8,7 @@ It is in early development and not usable yet.
 
 ## Install
 
-Superheavy is one command, `superheavy`, for macOS and Linux on arm64 and x86_64:
+Superheavy is one command, `superheavy`, for macOS 11 or later and Linux, on arm64 and x86_64:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/superheavy-dev/superheavy/main/install.sh | sh
