@@ -67,7 +67,7 @@ SNOWFLAKE_QUERY_TAG replaces the default query tag.
 run also needs SNOWFLAKE_SCHEMA, the schema of the internal stage SYNC_STAGE that copies unload
 to; run creates the stage when it is missing.
 
-superheavy-sync sends anonymous usage telemetry to telemetry.superheavy.dev: the command and the
+superheavy-sync sends anonymous usage telemetry to tel.superheavy.dev: the command and the
 names of its flags, durations, error kinds, and counts of tables, query shapes, copies and their
 results. It never sends names, SQL, data or credentials; every field is listed in TELEMETRY.md.
 superheavy-sync telemetry disable, SUPERHEAVY_TELEMETRY=off or DO_NOT_TRACK=1 turns it off, and
