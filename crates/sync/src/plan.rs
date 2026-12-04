@@ -1,0 +1,763 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use superheavy_core::selection::{
+    Block, CostModel, Decision, FamilyDecision, Lists, Policy, Ratio, STOP_RATIO, Selected,
+    Selection,
+};
+use superheavy_core::{Ineligible, SourceId, TableRef};
+use superheavy_snowflake::{ListedTable, Window, parse_table_name, table_name};
+
+/// A reviewable selection: which tables are worth mirroring, why, and which of them the
+/// table's owner approved. Only approved tables are mirrored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub generated_at: String,
+    pub source: String,
+    pub window: PlanWindow,
+    pub cost_model: PlanCostModel,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    /// What the estimates leave out, so each number can be read as the bound it is.
+    pub not_priced: Vec<String>,
+    pub tables: Vec<PlanTable>,
+    pub families: Vec<PlanFamily>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanWindow {
+    pub from: String,
+    pub to: String,
+    pub days: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanCostModel {
+    pub credit_price_usd: f64,
+    pub sync_warehouse: String,
+    pub credits_per_hour: f64,
+    pub unload_bytes_per_second: f64,
+    pub resume_minimum_seconds: f64,
+    pub poll_interval_seconds: f64,
+    pub stop_ratio: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableDecision {
+    Selected,
+    NotSelected,
+    Blocked,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanTable {
+    pub table: String,
+    /// The table's identity: an approval holds only while it is unchanged.
+    pub created_on: Option<String>,
+    pub decision: TableDecision,
+    /// "included", or the family the table was selected for.
+    pub selected_for: Option<String>,
+    pub not_eligible_because: Vec<String>,
+    pub families: Vec<String>,
+    pub removed_credits_per_day: f64,
+    pub sync: Option<PlanSync>,
+    pub ratio: Option<PlanRatio>,
+    pub retention_days: Option<u32>,
+    pub rows: Option<u64>,
+    pub bytes: Option<u64>,
+    pub layout: PlanLayout,
+    pub approved: Option<Approval>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanSync {
+    pub copies_per_day: f64,
+    pub billed_seconds_per_copy: f64,
+    pub credits_per_copy: f64,
+    pub credits_per_day: f64,
+    pub usd_per_day: f64,
+}
+
+/// Savings over sync cost, or "no added cost" when there are savings and nothing to sync.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PlanRatio {
+    Finite(f64),
+    Unbounded(Unbounded),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Unbounded {
+    #[serde(rename = "no added cost")]
+    NoAddedCost,
+}
+
+impl From<Ratio> for PlanRatio {
+    fn from(ratio: Ratio) -> Self {
+        match ratio {
+            Ratio::Finite(r) => PlanRatio::Finite(r),
+            Ratio::NoAddedCost => PlanRatio::Unbounded(Unbounded::NoAddedCost),
+        }
+    }
+}
+
+impl std::fmt::Display for PlanRatio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanRatio::Finite(r) => write!(f, "{r:.2}"),
+            PlanRatio::Unbounded(_) => f.write_str("no added cost"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanLayout {
+    pub sort_by: Vec<String>,
+    pub index_on: Vec<String>,
+}
+
+/// What the owner approved: the table as it was in the plan revision they reviewed. A re-plan
+/// keeps the approval only while the table is still selected for the same reason, with the same
+/// identity and layout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Approval {
+    pub at: String,
+    pub revision: String,
+    pub created_on: String,
+    pub selected_for: Option<String>,
+    pub layout: PlanLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FamilyOutcome {
+    Picked,
+    BelowRatio,
+    Blocked,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanFamily {
+    pub id: String,
+    pub tables: Vec<String>,
+    pub queries: u64,
+    pub removed_credits_per_day: f64,
+    pub outcome: FamilyOutcome,
+    pub order: Option<usize>,
+    pub ratio: Option<PlanRatio>,
+    /// Sync cost the family added when picked, or would still add if it is below the ratio.
+    pub sync_credits_per_day: Option<f64>,
+    pub blocked_by: Vec<String>,
+    /// Why the family cannot move off the source whatever is mirrored; it is never scored.
+    pub unsupported_because: Vec<String>,
+}
+
+/// Everything the plan records besides the selection itself.
+pub struct Inputs<'a> {
+    pub generated_at: String,
+    pub source: &'a SourceId,
+    pub window: &'a Window,
+    pub model: &'a CostModel,
+    pub sync_warehouse: &'a str,
+    pub lists: &'a Lists,
+    pub listed: &'a BTreeMap<TableRef, ListedTable>,
+    pub unattributed_queries: u64,
+}
+
+fn names<'a>(tables: impl IntoIterator<Item = &'a TableRef>) -> Vec<String> {
+    tables.into_iter().map(table_name).collect()
+}
+
+pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
+    let model = inputs.model;
+    let tables = selection
+        .tables
+        .iter()
+        .map(|(table, choice)| {
+            let listed = inputs.listed.get(table);
+            let (decision, selected_for, not_eligible_because) = match &choice.decision {
+                Decision::Selected(Selected::Included) => (
+                    TableDecision::Selected,
+                    Some("included".to_string()),
+                    vec![],
+                ),
+                Decision::Selected(Selected::ForFamily(id)) => {
+                    (TableDecision::Selected, Some(id.clone()), vec![])
+                }
+                Decision::NotSelected => (TableDecision::NotSelected, None, vec![]),
+                Decision::Blocked(blocks) => (
+                    TableDecision::Blocked,
+                    None,
+                    blocks.iter().flat_map(describe_block).collect(),
+                ),
+            };
+            PlanTable {
+                table: table_name(table),
+                created_on: listed.map(|l| l.created_on.clone()),
+                decision,
+                selected_for,
+                not_eligible_because,
+                families: choice.families.clone(),
+                removed_credits_per_day: choice.removed_credits_per_day,
+                sync: choice.sync.map(|s| PlanSync {
+                    copies_per_day: s.copies_per_day,
+                    billed_seconds_per_copy: s.billed_seconds_per_copy,
+                    credits_per_copy: s.credits_per_copy,
+                    credits_per_day: s.credits_per_day,
+                    usd_per_day: s.credits_per_day * model.credit_price_usd,
+                }),
+                ratio: choice.ratio.map(PlanRatio::from),
+                retention_days: listed.map(|l| l.retention_days),
+                rows: listed.map(|l| l.rows),
+                bytes: listed.map(|l| l.bytes),
+                layout: PlanLayout {
+                    sort_by: choice.layout.sort_by.iter().map(|i| i.0.clone()).collect(),
+                    index_on: choice.layout.index_on.iter().map(|i| i.0.clone()).collect(),
+                },
+                approved: None,
+            }
+        })
+        .collect();
+    let families = selection
+        .families
+        .iter()
+        .map(|family| {
+            let mut unsupported_because = Vec::new();
+            let (outcome, order, ratio, sync, blocked_by) = match &family.decision {
+                FamilyDecision::Picked {
+                    order,
+                    ratio,
+                    added_sync_credits_per_day,
+                } => (
+                    FamilyOutcome::Picked,
+                    Some(*order),
+                    Some((*ratio).into()),
+                    Some(*added_sync_credits_per_day),
+                    vec![],
+                ),
+                FamilyDecision::BelowRatio {
+                    ratio,
+                    remaining_sync_credits_per_day,
+                } => (
+                    FamilyOutcome::BelowRatio,
+                    None,
+                    Some((*ratio).into()),
+                    Some(*remaining_sync_credits_per_day),
+                    vec![],
+                ),
+                FamilyDecision::Blocked { tables } => {
+                    (FamilyOutcome::Blocked, None, None, None, names(tables))
+                }
+                FamilyDecision::Unsupported { reasons } => {
+                    unsupported_because.clone_from(reasons);
+                    (FamilyOutcome::Unsupported, None, None, None, vec![])
+                }
+            };
+            PlanFamily {
+                id: family.id.clone(),
+                tables: names(&family.tables),
+                queries: family.queries,
+                removed_credits_per_day: family.credits_per_day,
+                outcome,
+                order,
+                ratio,
+                sync_credits_per_day: sync,
+                blocked_by,
+                unsupported_because,
+            }
+        })
+        .collect();
+    Plan {
+        generated_at: inputs.generated_at.clone(),
+        source: inputs.source.0.clone(),
+        window: PlanWindow {
+            from: inputs.window.from.clone(),
+            to: inputs.window.to.clone(),
+            days: inputs.window.days,
+        },
+        cost_model: PlanCostModel {
+            credit_price_usd: model.credit_price_usd,
+            sync_warehouse: inputs.sync_warehouse.to_string(),
+            credits_per_hour: model.credits_per_hour,
+            unload_bytes_per_second: model.unload_bytes_per_second,
+            resume_minimum_seconds: model.resume_minimum_seconds,
+            poll_interval_seconds: model.poll_interval_seconds,
+            stop_ratio: STOP_RATIO,
+        },
+        include: names(&inputs.lists.include),
+        exclude: names(&inputs.lists.exclude),
+        not_priced: not_priced(model, inputs.unattributed_queries),
+        tables,
+        families,
+    }
+}
+
+fn not_priced(model: &CostModel, unattributed_queries: u64) -> Vec<String> {
+    vec![
+        "Removed credits are each family's attributed compute and cloud-services credits. They \
+         are an upper bound: no warehouse replay yet models idle time, auto-suspend or resume \
+         minimums, so removing reads from a warehouse that stays up for other work can save \
+         less, down to nothing."
+            .into(),
+        "Every read of a family is assumed to be served from the mirror; the share that would \
+         find the mirror too stale for its tolerance is not modelled yet."
+            .into(),
+        "Cloud-services credits are billed only above 10% of the day's warehouse credits; they \
+         are counted in full."
+            .into(),
+        format!(
+            "{unattributed_queries} reads had no attributed compute credits (reads of about \
+             100 ms or less, or newer than the attribution history) and count as zero."
+        ),
+        format!(
+            "Each copy is priced as its own warehouse resume, unloading {:.0} GB a minute (one \
+             X-Small measurement, used for every size). Copies batched into one resume cost \
+             less; the warehouse's idle time before it suspends and the first full copy are not \
+             priced.",
+            model.unload_bytes_per_second * 60.0 / 1e9
+        ),
+        "AWS storage, requests and the worker time that rewrites each copy are not priced.".into(),
+        "Policies of the selected tables are read live; the account usage views that narrow the candidates lag the account by up to two hours, so a policy set since can leave a table out.".into(),
+        "Eligibility here covers the kind of object; column types and values are checked when \
+         a table is first copied."
+            .into(),
+    ]
+}
+
+fn describe_block(block: &Block) -> Vec<String> {
+    match block {
+        Block::Excluded => vec!["on the exclude list".into()],
+        Block::Unlisted => vec!["not listed by SHOW TABLES for this role".into()],
+        Block::Policy(Policy::Protected(names)) => {
+            names.iter().map(|n| format!("protected by {n}")).collect()
+        }
+        Block::Policy(Policy::Unreadable(reason)) => {
+            vec![format!("policies could not be read: {reason}")]
+        }
+        Block::Policy(Policy::None) => vec![],
+        Block::Ineligible(reasons) => reasons.iter().map(describe_ineligible).collect(),
+    }
+}
+
+fn describe_ineligible(reason: &Ineligible) -> String {
+    match reason {
+        Ineligible::Precision { column, detail } => format!("column {}: {detail}", column.0),
+        Ineligible::Collation { column, collation } => {
+            format!("column {} compares with collation {collation}", column.0)
+        }
+        Ineligible::UnsupportedType {
+            column,
+            source_type,
+        } => format!("column {} has type {source_type}", column.0),
+        Ineligible::UnsupportedObject { kind } => format!("{kind} is not copied"),
+    }
+}
+
+impl Plan {
+    /// The include and exclude lists as table references.
+    pub fn lists(&self, source: &SourceId) -> Result<Lists, String> {
+        let parse = |names: &[String]| {
+            names
+                .iter()
+                .map(|n| parse_table_name(source, n).map_err(|e| format!("{n}: {e}")))
+                .collect::<Result<BTreeSet<_>, _>>()
+        };
+        Ok(Lists {
+            include: parse(&self.include)?,
+            exclude: parse(&self.exclude)?,
+        })
+    }
+
+    /// Keeps each approval from PREVIOUS whose table is still selected for the same reason with
+    /// the same identity and layout, and returns the tables whose approval was dropped.
+    pub fn carry_approvals(&mut self, previous: &Plan) -> Vec<String> {
+        let mut dropped = Vec::new();
+        for old in &previous.tables {
+            let Some(approval) = &old.approved else {
+                continue;
+            };
+            match self.tables.iter_mut().find(|t| t.table == old.table) {
+                Some(table)
+                    if table.decision == TableDecision::Selected
+                        && table.created_on.as_ref() == Some(&approval.created_on)
+                        && table.selected_for == approval.selected_for
+                        && table.layout == approval.layout =>
+                {
+                    table.approved = Some(approval.clone());
+                }
+                _ => dropped.push(old.table.clone()),
+            }
+        }
+        dropped
+    }
+
+    /// Approves every table in NAMES as it is in plan REVISION, or none if any cannot be
+    /// approved. Only selected tables can be approved.
+    pub fn approve(&mut self, names: &[String], at: &str, revision: &str) -> Result<(), String> {
+        let mut approvals = Vec::new();
+        for name in names {
+            let Some(index) = self.tables.iter().position(|t| &t.table == name) else {
+                return Err(format!("{name} is not in the plan"));
+            };
+            let table = &self.tables[index];
+            if table.decision != TableDecision::Selected || !table.not_eligible_because.is_empty() {
+                return Err(format!(
+                    "{name} is not selected; add it with --include and plan again"
+                ));
+            }
+            let Some(created_on) = table.created_on.clone() else {
+                return Err(format!("{name} has no recorded identity"));
+            };
+            approvals.push((index, created_on));
+        }
+        for (index, created_on) in approvals {
+            let table = &mut self.tables[index];
+            table.approved = Some(Approval {
+                at: at.to_string(),
+                revision: revision.to_string(),
+                created_on,
+                selected_for: table.selected_for.clone(),
+                layout: table.layout.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn summary(&self, dropped_approvals: &[String]) -> String {
+        use std::fmt::Write as _;
+        let price = self.cost_model.credit_price_usd;
+        let selected: Vec<&PlanTable> = self
+            .tables
+            .iter()
+            .filter(|t| t.decision == TableDecision::Selected)
+            .collect();
+        let sync: f64 = selected
+            .iter()
+            .filter_map(|t| t.sync.as_ref())
+            .map(|s| s.credits_per_day)
+            .fold(0.0, |total, x| total + x);
+        let count = |outcome: FamilyOutcome| {
+            self.families
+                .iter()
+                .filter(|f| f.outcome == outcome)
+                .count()
+        };
+        let removed: f64 = self
+            .families
+            .iter()
+            .filter(|f| f.outcome == FamilyOutcome::Picked)
+            .map(|f| f.removed_credits_per_day)
+            .fold(0.0, |total, x| total + x);
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Plan for {}: reads from {} to {} ({} days)",
+            self.source, self.window.from, self.window.to, self.window.days
+        );
+        let _ = writeln!(
+            out,
+            "{} tables selected, {} approved. Sync about {:.4} credits/day (USD {:.2}); removes up to {:.4} credits/day (USD {:.2}).",
+            selected.len(),
+            selected.iter().filter(|t| t.approved.is_some()).count(),
+            sync,
+            sync * price,
+            removed,
+            removed * price,
+        );
+        let _ = writeln!(
+            out,
+            "Families: {} picked, {} below the ratio of {}, {} blocked, {} unsupported ({} with incomplete lineage).",
+            count(FamilyOutcome::Picked),
+            count(FamilyOutcome::BelowRatio),
+            self.cost_model.stop_ratio,
+            count(FamilyOutcome::Blocked),
+            count(FamilyOutcome::Unsupported),
+            self.families
+                .iter()
+                .filter(|f| f
+                    .unsupported_because
+                    .iter()
+                    .any(|r| r.contains("no access-history lineage")))
+                .count(),
+        );
+        let _ = writeln!(out, "\nSelected:");
+        for table in &selected {
+            let _ = writeln!(
+                out,
+                "  {}  ratio {}  removes {:.6}/day  sync {:.6}/day  retention {} d  {}",
+                table.table,
+                table.ratio.map_or("-".into(), |r| r.to_string()),
+                table.removed_credits_per_day,
+                table.sync.as_ref().map_or(0.0, |s| s.credits_per_day),
+                table.retention_days.map_or("?".into(), |d| d.to_string()),
+                table
+                    .approved
+                    .as_ref()
+                    .map_or("not approved".into(), |a| format!("approved {}", a.at)),
+            );
+            let _ = writeln!(
+                out,
+                "      sort by [{}], index on [{}]",
+                table.layout.sort_by.join(", "),
+                table.layout.index_on.join(", ")
+            );
+        }
+        let mut short: Vec<&PlanFamily> = self
+            .families
+            .iter()
+            .filter(|f| f.outcome == FamilyOutcome::BelowRatio && f.removed_credits_per_day > 0.0)
+            .collect();
+        short.sort_by(|a, b| {
+            b.removed_credits_per_day
+                .total_cmp(&a.removed_credits_per_day)
+        });
+        let _ = writeln!(
+            out,
+            "\nFamilies with savings that do not pay ({}, largest first):",
+            short.len()
+        );
+        for family in short.iter().take(10) {
+            let _ = writeln!(
+                out,
+                "  {}  removes {:.6}/day  needs {:.6} sync credits/day  ratio {}  [{}]",
+                family.id,
+                family.removed_credits_per_day,
+                family.sync_credits_per_day.unwrap_or(0.0),
+                family.ratio.map_or("-".into(), |r| r.to_string()),
+                family.tables.join(", "),
+            );
+        }
+        let mut blocked: BTreeMap<&str, usize> = BTreeMap::new();
+        for table in self
+            .tables
+            .iter()
+            .filter(|t| t.decision == TableDecision::Blocked)
+        {
+            for reason in &table.not_eligible_because {
+                *blocked.entry(reason).or_default() += 1;
+            }
+        }
+        let _ = writeln!(out, "\nBlocked tables by reason:");
+        for (reason, n) in &blocked {
+            let _ = writeln!(out, "  {n:>5}  {reason}");
+        }
+        if !dropped_approvals.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nApprovals dropped because the table was recreated, changed or is no longer selected: {}",
+                dropped_approvals.join(", ")
+            );
+        }
+        let _ = writeln!(out, "\nNot priced:");
+        for note in &self.not_priced {
+            let _ = writeln!(out, "  - {note}");
+        }
+        let _ = writeln!(
+            out,
+            "\nNothing is mirrored until approved: superheavy-sync approve --revision <revision> <table>..."
+        );
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use superheavy_core::Ident;
+    use superheavy_core::selection::{Family, PredicateColumn, TableFacts, select};
+
+    fn source() -> SourceId {
+        SourceId("acct".into())
+    }
+
+    fn t(name: &str) -> TableRef {
+        parse_table_name(&source(), name).unwrap()
+    }
+
+    fn listed(name: &str, created_on: &str, bytes: u64) -> (TableRef, ListedTable) {
+        (
+            t(name),
+            ListedTable {
+                table: t(name),
+                created_on: created_on.into(),
+                rows: 10,
+                bytes,
+                retention_days: 1,
+                ineligible: Vec::new(),
+            },
+        )
+    }
+
+    fn plan(created_on_a: &str) -> Plan {
+        let model = CostModel {
+            credit_price_usd: 4.0,
+            credits_per_hour: 1.0,
+            unload_bytes_per_second: 22e9 / 60.0,
+            resume_minimum_seconds: 60.0,
+            poll_interval_seconds: 20.0,
+        };
+        let families = vec![
+            Family {
+                id: "join".into(),
+                tables: [t("DB.S.A"), t("DB.S.B")].into(),
+                queries: 3,
+                credits: 2.0,
+                predicates: vec![PredicateColumn {
+                    table: t("DB.S.A"),
+                    column: Ident("ID".into()),
+                    point_lookup: true,
+                }],
+                unsupported: vec![],
+            },
+            Family {
+                id: "masked".into(),
+                tables: [t("DB.S.P")].into(),
+                queries: 1,
+                credits: 5.0,
+                predicates: vec![],
+                unsupported: vec![],
+            },
+            Family {
+                id: "view".into(),
+                tables: [t("DB.S.A")].into(),
+                queries: 4,
+                credits: 9.0,
+                predicates: vec![],
+                unsupported: vec!["reads View DB.S.V directly".into()],
+            },
+        ];
+        let listed: BTreeMap<_, _> = [
+            listed("DB.S.A", created_on_a, 1_000_000_000),
+            listed("DB.S.B", "b0", 1_000_000_000),
+            listed("DB.S.P", "p0", 0),
+        ]
+        .into();
+        let facts: Vec<TableFacts> = listed
+            .values()
+            .map(|l| TableFacts {
+                table: l.table.clone(),
+                bytes: l.bytes,
+                writes: 24,
+                policy: if l.table == t("DB.S.P") {
+                    Policy::Protected(vec!["masking policy DB.S.MP".into()])
+                } else {
+                    Policy::None
+                },
+                ineligible: vec![],
+            })
+            .collect();
+        let selection = select(&families, &facts, &Lists::default(), &model, 1.0);
+        build(
+            &selection,
+            &Inputs {
+                generated_at: "2026-12-04T00:00:00Z".into(),
+                source: &source(),
+                window: &Window {
+                    from: "2026-12-03T00:00:00.000Z".into(),
+                    to: "2026-12-04T00:00:00.000Z".into(),
+                    days: 1,
+                },
+                model: &model,
+                sync_warehouse: "SYNC_WH",
+                lists: &Lists::default(),
+                listed: &listed,
+                unattributed_queries: 7,
+            },
+        )
+    }
+
+    fn table<'a>(plan: &'a Plan, name: &str) -> &'a PlanTable {
+        plan.tables.iter().find(|t| t.table == name).expect(name)
+    }
+
+    #[test]
+    fn the_plan_lists_each_table_with_its_cost_reasons_and_layout() {
+        let plan = plan("a0");
+        let a = table(&plan, "DB.S.A");
+        assert_eq!(a.decision, TableDecision::Selected);
+        assert_eq!(a.selected_for.as_deref(), Some("join"));
+        assert_eq!(a.families, ["join", "view"]);
+        assert_eq!(a.removed_credits_per_day, 1.0);
+        let sync = a.sync.as_ref().unwrap();
+        assert!((sync.credits_per_day - 0.4).abs() < 1e-12);
+        assert!((sync.usd_per_day - 1.6).abs() < 1e-12);
+        assert!(matches!(a.ratio, Some(PlanRatio::Finite(r)) if (r - 2.5).abs() < 1e-12));
+        assert_eq!(a.layout.index_on, ["ID"]);
+        assert_eq!(a.retention_days, Some(1));
+        assert_eq!(a.approved, None);
+
+        let p = table(&plan, "DB.S.P");
+        assert_eq!(p.decision, TableDecision::Blocked);
+        assert_eq!(
+            p.not_eligible_because,
+            ["protected by masking policy DB.S.MP"]
+        );
+        let view = plan.families.iter().find(|f| f.id == "view").unwrap();
+        assert_eq!(view.outcome, FamilyOutcome::Unsupported);
+        assert_eq!(view.unsupported_because, ["reads View DB.S.V directly"]);
+        assert_eq!(view.ratio, None);
+        let masked = plan.families.iter().find(|f| f.id == "masked").unwrap();
+        assert_eq!(masked.outcome, FamilyOutcome::Blocked);
+        assert_eq!(masked.blocked_by, ["DB.S.P"]);
+        assert!(plan.not_priced.iter().any(|n| n.starts_with("7 reads")));
+        assert!(plan.not_priced.iter().any(|n| n.contains("22 GB a minute")));
+    }
+
+    #[test]
+    fn the_plan_round_trips_through_json_with_unbounded_ratios() {
+        let mut plan = plan("a0");
+        plan.tables[0].ratio = Some(Ratio::NoAddedCost.into());
+        let text = serde_json::to_string_pretty(&plan).unwrap();
+        assert!(text.contains("\"no added cost\""), "{text}");
+        assert_eq!(serde_json::from_str::<Plan>(&text).unwrap(), plan);
+    }
+
+    #[test]
+    fn approval_needs_a_selected_table_and_survives_a_replan_only_with_the_same_identity() {
+        let mut first = plan("a0");
+        assert!(first.approve(&["DB.S.P".into()], "t1", "r1").is_err());
+        assert!(
+            first
+                .approve(&["DB.S.A".into(), "DB.S.NOPE".into()], "t1", "r1")
+                .is_err()
+        );
+        assert_eq!(table(&first, "DB.S.A").approved, None);
+        first
+            .approve(&["DB.S.A".into(), "DB.S.B".into()], "t1", "r1")
+            .unwrap();
+        let a = table(&first, "DB.S.A");
+        assert_eq!(
+            a.approved,
+            Some(Approval {
+                at: "t1".into(),
+                revision: "r1".into(),
+                created_on: "a0".into(),
+                selected_for: a.selected_for.clone(),
+                layout: a.layout.clone(),
+            })
+        );
+
+        let mut same = plan("a0");
+        assert!(same.carry_approvals(&first).is_empty());
+        assert!(table(&same, "DB.S.A").approved.is_some());
+
+        let mut recreated = plan("a1");
+        assert_eq!(recreated.carry_approvals(&first), ["DB.S.A"]);
+        assert_eq!(table(&recreated, "DB.S.A").approved, None);
+        assert_eq!(
+            table(&recreated, "DB.S.B")
+                .approved
+                .as_ref()
+                .map(|a| a.at.as_str()),
+            Some("t1")
+        );
+        assert!(
+            recreated
+                .summary(&["DB.S.A".into()])
+                .contains("Approvals dropped")
+        );
+    }
+}

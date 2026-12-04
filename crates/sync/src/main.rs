@@ -1,0 +1,783 @@
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
+use superheavy_core::selection::{
+    CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
+};
+use superheavy_core::{Ineligible, SourceId, TableRef};
+use superheavy_snowflake::{
+    Client, Connection, KeyPair, connected_account, list_tables, live_policies,
+    missing_policy_privileges, parse_table_name, read_policies, read_usage, table_name,
+    warehouse_credits_per_hour,
+};
+
+#[cfg(test)]
+mod adversarial;
+mod plan;
+
+use plan::{Inputs, Plan};
+
+const USAGE: &str = "usage:
+  superheavy-sync plan --credit-price <usd> [--days <n>] [--include <table>]... [--exclude <table>]... [--plan <file>]
+  superheavy-sync approve --revision <revision> [--plan <file>] <table>...
+
+plan reads the Snowflake account's access logs for the last <n> days (default 7), picks the
+tables worth mirroring and writes them to the plan file (superheavy-plan.json by default). A
+re-plan keeps the include and exclude lists, and the approvals of tables that were not
+recreated and are still selected. plan and approve re-read the policies of each table they
+select or approve, so a policy set since the access logs were last refreshed blocks it. approve
+records the owner's approval of selected tables; nothing is mirrored until it is approved.
+
+Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
+warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
+logs needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database roles.
+
+Policies are read as the same user in SNOWFLAKE_POLICY_ROLE, or in SNOWFLAKE_ROLE when it is not
+set. That role needs APPLY MASKING POLICY, APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY,
+APPLY PROJECTION POLICY and APPLY JOIN POLICY on the account, held directly or through a granted
+role: Snowflake hides policies from a role without them, so without them every table is blocked.
+It also needs USAGE on each database and schema and a privilege such as REFERENCES on each
+table it checks, or the read fails and the table is blocked. These privileges can also change policies, so keep them on a role used only for reading them.
+SNOWFLAKE_QUERY_TAG replaces the default query tag.";
+
+const DEFAULT_PLAN: &str = "superheavy-plan.json";
+const DEFAULT_DAYS: u32 = 7;
+const DEFAULT_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"plan"}"#;
+const POLL_INTERVAL_SECONDS: f64 = 20.0;
+const RESUME_MINIMUM_SECONDS: f64 = 60.0;
+const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
+
+enum Command {
+    Plan {
+        credit_price_usd: f64,
+        days: u32,
+        include: Vec<String>,
+        exclude: Vec<String>,
+        plan: PathBuf,
+    },
+    Approve {
+        tables: Vec<String>,
+        plan: PathBuf,
+        revision: String,
+    },
+}
+
+fn parse(args: &[String]) -> Option<Command> {
+    let (command, rest) = args.split_first()?;
+    let mut plan = PathBuf::from(DEFAULT_PLAN);
+    let mut credit_price_usd = None;
+    let mut days = DEFAULT_DAYS;
+    let mut revision = None;
+    let (mut include, mut exclude, mut tables) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--plan" => plan = rest.next()?.into(),
+            "--revision" if command == "approve" => revision = Some(rest.next()?.clone()),
+            "--credit-price" if command == "plan" => {
+                credit_price_usd = Some(rest.next()?.parse().ok().filter(|p: &f64| *p > 0.0)?)
+            }
+            "--days" if command == "plan" => {
+                days = rest.next()?.parse().ok().filter(|d: &u32| *d > 0)?
+            }
+            "--include" if command == "plan" => include.push(rest.next()?.clone()),
+            "--exclude" if command == "plan" => exclude.push(rest.next()?.clone()),
+            table if command == "approve" && !table.starts_with("--") => {
+                tables.push(table.to_string())
+            }
+            _ => return None,
+        }
+    }
+    match command.as_str() {
+        "plan" => Some(Command::Plan {
+            credit_price_usd: credit_price_usd?,
+            days,
+            include,
+            exclude,
+            plan,
+        }),
+        "approve" if !tables.is_empty() => Some(Command::Approve {
+            tables,
+            plan,
+            revision: revision?,
+        }),
+        _ => None,
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = parse(&args) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let result = match command {
+        Command::Plan {
+            credit_price_usd,
+            days,
+            include,
+            exclude,
+            plan,
+        } => runtime().block_on(plan_tables(
+            credit_price_usd,
+            days,
+            &include,
+            &exclude,
+            &plan,
+        )),
+        Command::Approve {
+            tables,
+            plan,
+            revision,
+        } => runtime().block_on(approve_tables(&tables, &plan, &revision)),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the Tokio runtime starts")
+}
+
+fn env(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} is not set"))
+}
+
+/// The connection everything runs on, and the one policies are read on: the same user in
+/// SNOWFLAKE_POLICY_ROLE when it is set, else in the main role.
+fn connections(var: impl Fn(&str) -> Option<String>) -> Result<(Connection, Connection), String> {
+    let get = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
+    let connection = |role: String| -> Result<Connection, String> {
+        Ok(Connection {
+            account: get("SNOWFLAKE_ACCOUNT")?,
+            user: get("SNOWFLAKE_USER")?,
+            role,
+            warehouse: get("SNOWFLAKE_WAREHOUSE")?,
+            database: get("SNOWFLAKE_DATABASE")?,
+            schema: None,
+        })
+    };
+    let role = get("SNOWFLAKE_ROLE")?;
+    let policy_role = var("SNOWFLAKE_POLICY_ROLE").unwrap_or_else(|| role.clone());
+    Ok((connection(role)?, connection(policy_role)?))
+}
+
+/// Clients for the main connection and the policy connection.
+fn connect() -> Result<(Client, Client), Box<dyn Error>> {
+    let (main, policy) = connections(|name| std::env::var(name).ok())?;
+    let client = |connection| -> Result<Client, Box<dyn Error>> {
+        Ok(Client::new(
+            connection,
+            KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH")?.as_ref())?,
+        )?
+        .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(DEFAULT_QUERY_TAG.into())))
+    };
+    Ok((client(main)?, client(policy)?))
+}
+
+/// Why the session's role cannot see every policy on a table, or None when it can.
+async fn policy_blind_spot(client: &Client) -> Option<String> {
+    match missing_policy_privileges(client).await {
+        Ok(missing) if missing.is_empty() => None,
+        Ok(missing) => Some(format!(
+            "the role lacks {} on the account, so Snowflake would hide policies from it",
+            missing.join(", ")
+        )),
+        Err(e) => Some(format!(
+            "the role's account privileges could not be read: {e}"
+        )),
+    }
+}
+
+async fn policy_now(
+    client: &Client,
+    account: &SourceId,
+    blind_spot: Option<&str>,
+    table: &TableRef,
+) -> Policy {
+    let read = match blind_spot {
+        Some(_) => Ok(Vec::new()),
+        None => live_policies(client, account, table).await,
+    };
+    policy_seen(blind_spot, read)
+}
+
+/// The policy a live read shows. An empty read proves no policy only when the role has no
+/// BLIND_SPOT.
+fn policy_seen(
+    blind_spot: Option<&str>,
+    read: Result<Vec<String>, superheavy_snowflake::Error>,
+) -> Policy {
+    match (read, blind_spot) {
+        (Ok(policies), _) if !policies.is_empty() => Policy::Protected(policies),
+        (Ok(_), Some(why)) => Policy::Unreadable(why.to_string()),
+        (Ok(_), None) => Policy::None,
+        (Err(e), _) => Policy::Unreadable(e.to_string()),
+    }
+}
+
+async fn plan_tables(
+    credit_price_usd: f64,
+    days: u32,
+    include: &[String],
+    exclude: &[String],
+    path: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let _lock = Lock::take(path)?;
+    let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
+    let (client, policy_client) = connect()?;
+    let source = connected_account(&client).await?;
+
+    let previous = if path.exists() {
+        Some(read_plan(path)?)
+    } else {
+        None
+    };
+    let mut lists = match &previous {
+        Some(previous) => previous.lists(&source)?,
+        None => Default::default(),
+    };
+    for (names, list) in [(include, &mut lists.include), (exclude, &mut lists.exclude)] {
+        for name in names {
+            list.insert(parse_table_name(&source, name)?);
+        }
+    }
+
+    let usage = read_usage(&client, &source, days).await?;
+    let wanted: BTreeSet<TableRef> = usage
+        .families
+        .iter()
+        .flat_map(|f| f.tables.iter().cloned())
+        .chain(lists.include.iter().cloned())
+        .filter(|t| !usage.other_objects.contains_key(t))
+        .collect();
+    let listed = list_tables(&client, &wanted).await?;
+    let policies = read_policies(&client).await;
+    let credits_per_hour = warehouse_credits_per_hour(&client, &warehouse).await?;
+
+    let facts: Vec<TableFacts> = listed
+        .values()
+        .map(|l| TableFacts {
+            table: l.table.clone(),
+            bytes: l.bytes,
+            writes: usage.writes.get(&l.table).copied().unwrap_or(0),
+            policy: match &policies {
+                Ok(policies) => policies.of(&l.table),
+                Err(e) => Policy::Unreadable(e.to_string()),
+            },
+            ineligible: l.ineligible.clone(),
+        })
+        .chain(usage.other_objects.iter().map(|(table, kind)| TableFacts {
+            table: table.clone(),
+            bytes: 0,
+            writes: 0,
+            policy: Policy::None,
+            ineligible: vec![Ineligible::UnsupportedObject {
+                kind: kind.to_lowercase(),
+            }],
+        }))
+        .collect();
+    let model = CostModel {
+        credit_price_usd,
+        credits_per_hour,
+        unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
+        resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
+        poll_interval_seconds: POLL_INTERVAL_SECONDS,
+    };
+    let blind_spot = policy_blind_spot(&policy_client).await;
+    let selection = select_checked(
+        &usage.families,
+        facts,
+        &lists,
+        &model,
+        f64::from(days),
+        async |table| policy_now(&policy_client, &source, blind_spot.as_deref(), table).await,
+    )
+    .await;
+    let mut plan = plan::build(
+        &selection,
+        &Inputs {
+            generated_at: now(),
+            source: &source,
+            window: &usage.window,
+            model: &model,
+            sync_warehouse: &warehouse,
+            lists: &lists,
+            listed: &listed,
+            unattributed_queries: usage.unattributed_queries,
+        },
+    );
+    let dropped = previous
+        .map(|previous| plan.carry_approvals(&previous))
+        .unwrap_or_default();
+    let revision = write_plan(path, &plan)?;
+    print!("{}", plan.summary(&dropped));
+    println!("Wrote {} at revision {revision}", path.display());
+    Ok(())
+}
+
+/// Selects as `select` does, then re-reads the policies of every selected table with LIVE and
+/// selects again without the tables that carry one, until every selected table is checked.
+async fn select_checked(
+    families: &[Family],
+    mut facts: Vec<TableFacts>,
+    lists: &Lists,
+    model: &CostModel,
+    days: f64,
+    mut live: impl AsyncFnMut(&TableRef) -> Policy,
+) -> Selection {
+    let mut checked = BTreeSet::new();
+    loop {
+        let selection = select(families, &facts, lists, model, days);
+        let unchecked: Vec<&TableRef> = selection
+            .tables
+            .iter()
+            .filter(|(table, choice)| {
+                matches!(choice.decision, Decision::Selected(_)) && !checked.contains(*table)
+            })
+            .map(|(table, _)| table)
+            .collect();
+        if unchecked.is_empty() {
+            return selection;
+        }
+        for table in unchecked {
+            let policy = live(table).await;
+            if policy != Policy::None {
+                for fact in facts.iter_mut().filter(|f| &f.table == table) {
+                    fact.policy = policy.clone();
+                }
+            }
+            checked.insert(table.clone());
+        }
+    }
+}
+
+async fn approve_tables(
+    tables: &[String],
+    path: &Path,
+    revision: &str,
+) -> Result<(), Box<dyn Error>> {
+    let (client, policy_client) = connect()?;
+    let account = connected_account(&client).await?;
+    let blind_spot = policy_blind_spot(&policy_client).await;
+    approve(tables, path, revision, &account, async |table| {
+        policy_now(&policy_client, &account, blind_spot.as_deref(), table).await
+    })
+    .await
+}
+
+/// Records the approval of TABLES in the plan at PATH, refusing all of them if the file is no
+/// longer at REVISION, the plan is for another account than ACCOUNT, or LIVE finds a policy on
+/// any.
+async fn approve(
+    tables: &[String],
+    path: &Path,
+    revision: &str,
+    account: &SourceId,
+    mut live: impl AsyncFnMut(&TableRef) -> Policy,
+) -> Result<(), Box<dyn Error>> {
+    let _lock = Lock::take(path)?;
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if revision_of(&bytes) != revision {
+        return Err(format!(
+            "{} is no longer at revision {revision}; review the plan again and approve its current revision",
+            path.display()
+        )
+        .into());
+    }
+    let mut plan: Plan =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let at = now();
+    if plan.source != account.0 {
+        return Err(format!(
+            "{} plans account {}, but the connection is to account {}",
+            path.display(),
+            plan.source,
+            account.0
+        )
+        .into());
+    }
+    let source = SourceId(plan.source.clone());
+    let tables = tables
+        .iter()
+        .map(|name| parse_table_name(&source, name).map(|table| table_name(&table)))
+        .collect::<Result<Vec<_>, _>>()?;
+    plan.approve(&tables, &at, revision)?;
+    for name in &tables {
+        match live(&parse_table_name(&source, name)?).await {
+            Policy::None => {}
+            Policy::Protected(policies) => {
+                return Err(format!("{name} is protected by {}", policies.join(", ")).into());
+            }
+            Policy::Unreadable(e) => {
+                return Err(format!("the policies on {name} could not be read: {e}").into());
+            }
+        }
+    }
+    let revision = write_plan(path, &plan)?;
+    for table in &tables {
+        println!("approved {table} at {at}");
+    }
+    println!("{} is now at revision {revision}", path.display());
+    Ok(())
+}
+
+fn now() -> String {
+    humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
+}
+
+fn read_plan(path: &Path) -> Result<Plan, Box<dyn Error>> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
+}
+
+/// Writes PLAN to PATH and returns its revision.
+fn write_plan(path: &Path, plan: &Plan) -> Result<String, Box<dyn Error>> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(plan).expect("plans always serialize") + "\n";
+    std::fs::write(&temporary, &text)?;
+    std::fs::rename(&temporary, path)?;
+    Ok(revision_of(text.as_bytes()))
+}
+
+/// The revision of a plan file: the SHA-256 of its bytes.
+fn revision_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Holds PLAN.lock while a command updates the plan file, so updates never interleave.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(plan: &Path) -> Result<Lock, String> {
+        let mut path = plan.as_os_str().to_owned();
+        path.push(".lock");
+        let path = PathBuf::from(path);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => Ok(Lock(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "{} exists: another plan or approve is updating {}; remove it if none is running",
+                path.display(),
+                plan.display()
+            )),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(String::from).collect()
+    }
+
+    fn t(name: &str) -> TableRef {
+        parse_table_name(&SourceId("acct".into()), name).unwrap()
+    }
+
+    fn protected_a(table: &TableRef) -> Policy {
+        if *table == t("DB.S.A") {
+            Policy::Protected(vec!["masking policy DB.S.MP".into()])
+        } else {
+            Policy::None
+        }
+    }
+
+    #[test]
+    fn a_policy_the_logs_do_not_show_yet_blocks_selected_and_included_tables() {
+        let families = [Family {
+            id: "reads_a_and_b".into(),
+            tables: [t("DB.S.A"), t("DB.S.B")].into(),
+            queries: 10,
+            credits: 50.0,
+            predicates: Vec::new(),
+            unsupported: Vec::new(),
+        }];
+        let facts: Vec<TableFacts> = ["DB.S.A", "DB.S.B", "DB.S.C"]
+            .map(|name| TableFacts {
+                table: t(name),
+                bytes: 1_000,
+                writes: 1,
+                policy: Policy::None,
+                ineligible: Vec::new(),
+            })
+            .to_vec();
+        let lists = Lists {
+            include: [t("DB.S.A"), t("DB.S.C")].into(),
+            exclude: Default::default(),
+        };
+        let model = CostModel {
+            credit_price_usd: 4.0,
+            credits_per_hour: 1.0,
+            unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
+            resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
+            poll_interval_seconds: POLL_INTERVAL_SECONDS,
+        };
+        let mut asked = Vec::new();
+        let selection = runtime().block_on(select_checked(
+            &families,
+            facts,
+            &lists,
+            &model,
+            1.0,
+            async |table: &TableRef| {
+                asked.push(table.clone());
+                protected_a(table)
+            },
+        ));
+        let decision = |name: &str| selection.tables[&t(name)].decision.clone();
+        assert!(matches!(decision("DB.S.A"), Decision::Blocked(_)));
+        assert!(matches!(decision("DB.S.C"), Decision::Selected(_)));
+        assert!(!matches!(decision("DB.S.B"), Decision::Selected(_)));
+        asked.sort();
+        asked.dedup();
+        assert_eq!(asked, [t("DB.S.A"), t("DB.S.B"), t("DB.S.C")]);
+    }
+
+    fn plan_file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "superheavy-sync-{}-{name}.json",
+            std::process::id()
+        ));
+        let tables = ["DB.S.A", "DB.S.B"].map(|table| {
+            serde_json::json!({
+                "table": table, "created_on": "c0", "decision": "selected",
+                "not_eligible_because": [], "families": [], "removed_credits_per_day": 0,
+                "layout": {"sort_by": [], "index_on": []}
+            })
+        });
+        let plan = serde_json::json!({
+            "generated_at": "2026-12-03T01:00:00Z", "source": "acct",
+            "window": {"from": "f", "to": "t", "days": 1},
+            "cost_model": {"credit_price_usd": 1, "sync_warehouse": "WH", "credits_per_hour": 1,
+                           "unload_bytes_per_second": 1, "resume_minimum_seconds": 60,
+                           "poll_interval_seconds": 20, "stop_ratio": 2},
+            "include": [], "exclude": [], "not_priced": [], "families": [],
+            "tables": tables
+        });
+        std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn policies_are_read_in_the_policy_role_when_one_is_set() {
+        let env = |policy_role: Option<&'static str>| {
+            let mut vars = std::collections::BTreeMap::from([
+                ("SNOWFLAKE_ACCOUNT", "org-acct"),
+                ("SNOWFLAKE_USER", "SVC"),
+                ("SNOWFLAKE_ROLE", "PLANNER"),
+                ("SNOWFLAKE_WAREHOUSE", "WH"),
+                ("SNOWFLAKE_DATABASE", "DB"),
+            ]);
+            if let Some(role) = policy_role {
+                vars.insert("SNOWFLAKE_POLICY_ROLE", role);
+            }
+            move |name: &str| vars.get(name).map(|v| v.to_string())
+        };
+        let (main, policy) = connections(env(Some("POLICY_READER"))).unwrap();
+        assert_eq!(
+            (main.role.as_str(), policy.role.as_str()),
+            ("PLANNER", "POLICY_READER")
+        );
+        assert_eq!(
+            (policy.user.as_str(), policy.warehouse.as_str()),
+            ("SVC", "WH")
+        );
+        let (main, policy) = connections(env(None)).unwrap();
+        assert_eq!(
+            (main.role.as_str(), policy.role.as_str()),
+            ("PLANNER", "PLANNER")
+        );
+    }
+
+    #[test]
+    fn an_empty_policy_read_proves_nothing_to_a_role_that_cannot_see_every_policy() {
+        let blind = "the role lacks APPLY JOIN POLICY on the account";
+        assert_eq!(
+            policy_seen(Some(blind), Ok(Vec::new())),
+            Policy::Unreadable(blind.into())
+        );
+        assert_eq!(policy_seen(None, Ok(Vec::new())), Policy::None);
+        assert_eq!(
+            policy_seen(Some(blind), Ok(vec!["masking policy DB.S.MP".into()])),
+            Policy::Protected(vec!["masking policy DB.S.MP".into()])
+        );
+    }
+
+    #[test]
+    fn approve_refuses_every_table_when_one_has_a_policy_now() {
+        let path = plan_file("refuse");
+        let before = std::fs::read(&path).unwrap();
+        let refused = runtime().block_on(approve(
+            &["DB.S.B".into(), "DB.S.A".into()],
+            &path,
+            &revision_of(&before),
+            &SourceId("acct".into()),
+            async |table: &TableRef| protected_a(table),
+        ));
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("DB.S.MP"));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn approve_records_tables_without_a_policy() {
+        let path = plan_file("record");
+        let revision = revision_of(&std::fs::read(&path).unwrap());
+        runtime()
+            .block_on(approve(
+                &["DB.S.B".into()],
+                &path,
+                &revision,
+                &SourceId("acct".into()),
+                async |table: &TableRef| protected_a(table),
+            ))
+            .unwrap();
+        let plan = read_plan(&path).unwrap();
+        let mut lock = path.clone().into_os_string();
+        lock.push(".lock");
+        let lock_left = PathBuf::from(lock).exists();
+        std::fs::remove_file(&path).unwrap();
+        assert!(plan.tables[1].approved.is_some());
+        assert!(plan.tables[0].approved.is_none());
+        assert!(!lock_left);
+    }
+
+    #[test]
+    fn approve_refuses_a_plan_replaced_since_its_revision_was_reviewed() {
+        let path = plan_file("replaced");
+        let reviewed = std::fs::read(&path).unwrap();
+        let reviewed_revision: String = Sha256::digest(&reviewed)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut replacement: serde_json::Value = serde_json::from_slice(&reviewed).unwrap();
+        replacement["tables"][0]["created_on"] = "replacement".into();
+        std::fs::write(&path, serde_json::to_vec(&replacement).unwrap()).unwrap();
+        let replaced = std::fs::read(&path).unwrap();
+        let refused = runtime().block_on(approve(
+            &["DB.S.A".into()],
+            &path,
+            &reviewed_revision,
+            &SourceId("acct".into()),
+            async |_: &TableRef| Policy::None,
+        ));
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.is_err());
+        assert_eq!(after, replaced);
+    }
+
+    #[test]
+    fn approve_names_tables_the_way_snowflake_resolves_them() {
+        let path = plan_file("typed");
+        let revision = revision_of(&std::fs::read(&path).unwrap());
+        runtime()
+            .block_on(approve(
+                &["db.s.b".into()],
+                &path,
+                &revision,
+                &SourceId("acct".into()),
+                async |_: &TableRef| Policy::None,
+            ))
+            .unwrap();
+        let plan = read_plan(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(plan.tables[1].approved.is_some());
+    }
+
+    #[test]
+    fn approve_refuses_a_plan_for_another_account() {
+        let path = plan_file("account");
+        let bytes = std::fs::read(&path).unwrap();
+        let refused = runtime().block_on(approve(
+            &["DB.S.A".into()],
+            &path,
+            &revision_of(&bytes),
+            &SourceId("OTHER".into()),
+            async |_: &TableRef| Policy::None,
+        ));
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("account OTHER"));
+        assert_eq!(after, bytes);
+    }
+
+    #[test]
+    fn approve_refuses_while_another_update_holds_the_lock() {
+        let path = plan_file("locked");
+        let bytes = std::fs::read(&path).unwrap();
+        let mut lock = path.clone().into_os_string();
+        lock.push(".lock");
+        std::fs::write(&lock, "").unwrap();
+        let refused = runtime().block_on(approve(
+            &["DB.S.A".into()],
+            &path,
+            &revision_of(&bytes),
+            &SourceId("acct".into()),
+            async |_: &TableRef| Policy::None,
+        ));
+        let after = std::fs::read(&path).unwrap();
+        let lock_kept = PathBuf::from(&lock).exists();
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.unwrap_err().to_string().contains(".lock exists"));
+        assert_eq!(after, bytes);
+        assert!(lock_kept);
+    }
+
+    #[test]
+    fn plan_needs_a_positive_credit_price_and_approve_needs_tables() {
+        assert!(matches!(
+            parse(&args("plan --credit-price 4.05 --days 3 --include DB.S.T --plan p.json")),
+            Some(Command::Plan { days: 3, ref include, .. }) if include == &["DB.S.T"]
+        ));
+        for bad in [
+            "plan",
+            "plan --credit-price 0",
+            "plan --credit-price 2 --days 0",
+            "plan --credit-price 2 DB.S.T",
+            "approve",
+            "approve --days 3 DB.S.T",
+            "approve DB.S.T",
+            "approve --revision DB.S.T",
+            "mirror DB.S.T",
+        ] {
+            assert!(parse(&args(bad)).is_none(), "{bad}");
+        }
+        assert!(matches!(
+            parse(&args("approve --revision 0f DB.S.A DB.S.B")),
+            Some(Command::Approve { ref tables, ref revision, .. })
+                if tables.len() == 2 && revision == "0f"
+        ));
+    }
+}

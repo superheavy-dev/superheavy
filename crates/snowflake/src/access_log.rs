@@ -1,0 +1,1275 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use superheavy_core::selection::{Family, Policy};
+use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
+
+use crate::predicates::{BaseColumns, predicate_columns};
+use crate::{Client, Error};
+
+const SHOW_PAGE: usize = 10_000;
+const SCHEMA_DROPPED: &str = "002043";
+const TIMESTAMP: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS.FF3TZH:TZM'"#;
+
+/// The period the access logs were read over. It ends at the newest entry both the access
+/// history and the query history hold, because both lag the queries they record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub from: String,
+    pub to: String,
+    pub days: u32,
+}
+
+/// What reads and writes the account's logs hold for one window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageLog {
+    pub window: Window,
+    /// Successful SELECTs grouped by parameterised hash and the base objects they read.
+    pub families: Vec<Family>,
+    /// Reads in the families with no attributed compute credits: queries of about 100 ms or
+    /// less, and queries newer than the attribution history.
+    pub unattributed_queries: u64,
+    /// Queries that modified each table.
+    pub writes: BTreeMap<TableRef, u64>,
+    /// Base objects that are not tables, such as table functions, with the kind the log gives.
+    pub other_objects: BTreeMap<TableRef, String>,
+}
+
+/// One table as SHOW TABLES lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedTable {
+    pub table: TableRef,
+    /// Changes when the table is recreated under the same name.
+    pub created_on: String,
+    pub rows: u64,
+    pub bytes: u64,
+    pub retention_days: u32,
+    /// Why the table's kind of object is not copied.
+    pub ineligible: Vec<Ineligible>,
+}
+
+/// The row and column policies of the account, read from POLICY_REFERENCES and, for policies
+/// attached to tags, TAG_REFERENCES.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Policies {
+    by_prefix: BTreeMap<Vec<String>, BTreeSet<String>>,
+}
+
+impl Policies {
+    /// The policies that apply to TABLE directly, through its columns, or through a tag on the
+    /// table, its columns, its schema or its database.
+    pub fn of(&self, table: &TableRef) -> Policy {
+        let names: BTreeSet<&String> = self
+            .by_prefix
+            .iter()
+            .filter(|(prefix, _)| {
+                prefix.len() <= table.path.len()
+                    && prefix
+                        .iter()
+                        .zip(&table.path)
+                        .all(|(p, ident)| *p == ident.0)
+            })
+            .flat_map(|(_, names)| names)
+            .collect();
+        if names.is_empty() {
+            Policy::None
+        } else {
+            Policy::Protected(names.into_iter().cloned().collect())
+        }
+    }
+}
+
+/// Reads the reads and writes of the DAYS before the logs' newest entries.
+pub async fn read_usage(client: &Client, source: &SourceId, days: u32) -> Result<UsageLog, Error> {
+    let window_sql = format!(
+        "select to_varchar(dateadd(day, -(?::int), w.t), {TIMESTAMP}), to_varchar(w.t, {TIMESTAMP}) \
+         from (select coalesce(least( \
+             (select max(query_start_time) from snowflake.account_usage.access_history \
+              where query_start_time > dateadd(day, -2, current_timestamp())), \
+             (select max(start_time) from snowflake.account_usage.query_history \
+              where start_time > dateadd(day, -2, current_timestamp()))), \
+             current_timestamp()) as t) w"
+    );
+    let rows = client.query(&window_sql, &[&days.to_string()]).await?;
+    let [from, to] = first_row(&rows, &window_sql)?;
+    let window = Window {
+        from: text(from, "window start")?,
+        to: text(to, "window end")?,
+        days,
+    };
+    let bounds = [window.from.as_str(), window.to.as_str()];
+
+    let family_rows = client
+        .query(FAMILIES, &[bounds, bounds, bounds, bounds].concat())
+        .await?;
+    let Families {
+        families,
+        other_objects,
+        unattributed_queries,
+    } = families(&family_rows, source)?;
+
+    let mut writes = BTreeMap::new();
+    for row in &client.query(WRITES, &bounds).await? {
+        let [name, count] = fixed::<2>(row, "writes")?;
+        writes.insert(
+            parse_table_name(source, &text(name, "objectName")?)?,
+            number(count, "writes")?,
+        );
+    }
+
+    Ok(UsageLog {
+        window,
+        families,
+        unattributed_queries,
+        writes,
+        other_objects,
+    })
+}
+
+struct Families {
+    families: Vec<Family>,
+    other_objects: BTreeMap<TableRef, String>,
+    unattributed_queries: u64,
+}
+
+/// Builds families from rows of FAMILIES. A family is unsupported when its reads go through
+/// anything but base tables, touch a row or column policy, or, for some reads of its
+/// parameterised hash, have no access-history lineage at all.
+fn families(rows: &[Vec<Option<String>>], source: &SourceId) -> Result<Families, Error> {
+    let mut keyed = Vec::new();
+    let mut other_objects = BTreeMap::new();
+    let mut unattributed_queries = 0;
+    let mut missing_lineage: BTreeMap<String, u64> = BTreeMap::new();
+    for row in rows {
+        let [
+            hash,
+            objects,
+            columns,
+            queries,
+            unattributed,
+            compute,
+            cloud,
+            sample,
+            indirect,
+            policies,
+            missing,
+        ] = fixed::<11>(row, "families")?;
+        let hash = text(hash, "query_parameterized_hash")?;
+        let mut base = BaseColumns::new();
+        for object in optional_json::<Vec<String>>(objects, "objects")? {
+            let Some((domain, name)) = object.split_once('|') else {
+                return Err(malformed("objects", &object));
+            };
+            let table = parse_table_name(source, name)?;
+            if domain != "Table" {
+                other_objects.insert(table.clone(), domain.to_string());
+            }
+            base.entry(table).or_default();
+        }
+        for [name, column] in optional_json::<Vec<[String; 2]>>(columns, "columns")? {
+            let table = parse_table_name(source, &name)?;
+            base.entry(table).or_default().insert(column);
+        }
+        unattributed_queries += number::<u64>(unattributed, "unattributed")?;
+        *missing_lineage.entry(hash.clone()).or_default() += number::<u64>(missing, "missing")?;
+        let mut unsupported: Vec<String> =
+            optional_json::<Vec<String>>(indirect, "direct objects")?
+                .into_iter()
+                .map(|object| format!("reads {object} directly"))
+                .collect();
+        if number::<u64>(policies, "policies")? > 0 {
+            unsupported.push("reads data under a row or column policy".into());
+        }
+        let predicates = sample
+            .as_deref()
+            .map(|sql| predicate_columns(sql, &base))
+            .unwrap_or_default();
+        keyed.push(Family {
+            id: hash,
+            tables: base.into_keys().collect(),
+            queries: number(queries, "queries")?,
+            credits: number::<f64>(compute, "compute credits")?
+                + number::<f64>(cloud, "cloud services credits")?,
+            predicates,
+            unsupported,
+        });
+    }
+    for family in &mut keyed {
+        if let Some(&missing) = missing_lineage.get(&family.id).filter(|m| **m > 0) {
+            family.unsupported.push(format!(
+                "{missing} reads of this shape have no access-history lineage"
+            ));
+        }
+    }
+    Ok(Families {
+        families: unique_ids(keyed),
+        other_objects,
+        unattributed_queries,
+    })
+}
+
+/// Lists TABLES with SHOW TABLES, one database at a time. A table the role cannot list, or
+/// that no longer exists, is left out.
+pub async fn list_tables(
+    client: &Client,
+    tables: &BTreeSet<TableRef>,
+) -> Result<BTreeMap<TableRef, ListedTable>, Error> {
+    let mut database_kinds = BTreeMap::new();
+    for row in &client
+        .query(r#"show databases ->> select "name", "kind" from $1"#, &[])
+        .await?
+    {
+        let [name, kind] = fixed::<2>(row, "databases")?;
+        database_kinds.insert(text(name, "name")?, text(kind, "kind")?);
+    }
+
+    let mut databases: BTreeMap<(&SourceId, &str), BTreeSet<(&str, &str)>> = BTreeMap::new();
+    for table in tables {
+        if let [database, schema, name] = table.path.as_slice() {
+            databases
+                .entry((&table.source, &database.0))
+                .or_default()
+                .insert((&schema.0, &name.0));
+        }
+    }
+
+    let mut listed = BTreeMap::new();
+    for ((source, database), wanted) in databases {
+        let rows = match show_tables(client, database, SHOW_PAGE).await {
+            Ok(rows) => rows,
+            Err(Error::Statement { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        for row in rows {
+            let [
+                schema,
+                name,
+                created_on,
+                kind,
+                rows,
+                bytes,
+                retention,
+                hybrid,
+                iceberg,
+                dynamic,
+                external,
+                event,
+            ] = fixed::<12>(&row, "tables")?;
+            let schema = text(schema, "schema_name")?;
+            let name = text(name, "name")?;
+            if !wanted.contains(&(schema.as_str(), name.as_str())) {
+                continue;
+            }
+            let flag = |value: &Option<String>| value.as_deref() == Some("Y");
+            let mut kinds = Vec::new();
+            for (set, what) in [
+                (flag(hybrid), "hybrid table"),
+                (flag(iceberg), "Iceberg table"),
+                (flag(dynamic), "dynamic table"),
+                (flag(external), "external table"),
+                (flag(event), "event table"),
+                (kind.as_deref() == Some("TEMPORARY"), "temporary table"),
+            ] {
+                if set {
+                    kinds.push(what.to_string());
+                }
+            }
+            match database_kinds.get(database).map(String::as_str) {
+                Some("STANDARD") => {}
+                Some(other) => kinds.push(format!("table in a database of kind {other}")),
+                None => kinds.push("table in a database SHOW DATABASES does not list".into()),
+            }
+            let table = TableRef {
+                source: source.clone(),
+                path: vec![Ident(database.to_string()), Ident(schema), Ident(name)],
+            };
+            listed.insert(
+                table.clone(),
+                ListedTable {
+                    table,
+                    created_on: text(created_on, "created_on")?,
+                    rows: number(rows, "rows")?,
+                    bytes: number(bytes, "bytes")?,
+                    retention_days: number(retention, "retention_time")?,
+                    ineligible: kinds
+                        .into_iter()
+                        .map(|kind| Ineligible::UnsupportedObject { kind })
+                        .collect(),
+                },
+            );
+        }
+    }
+    Ok(listed)
+}
+
+type Rows = Vec<Vec<Option<String>>>;
+
+/// The SHOW commands that list a database's tables.
+trait Show {
+    /// SHOW TABLES IN DATABASE, or IN SCHEMA when SCHEMA is set, of at most LIMIT tables whose
+    /// names follow FROM.
+    async fn tables(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Rows, Error>;
+
+    /// SHOW SCHEMAS IN DATABASE of at most LIMIT schemas whose names follow FROM.
+    async fn schemas(
+        &self,
+        database: &str,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Rows, Error>;
+}
+
+impl Show for Client {
+    async fn tables(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Rows, Error> {
+        let scope = match schema {
+            Some(schema) => format!("schema {}.{}", quote(database), quote(schema)),
+            None => format!("database {}", quote(database)),
+        };
+        let from = from
+            .map(|f| format!(" from {}", string_literal(f)))
+            .unwrap_or_default();
+        let sql = format!(
+            r#"show tables in {scope} limit {limit}{from} ->> select "schema_name", "name", to_varchar(convert_timezone('UTC', "created_on"), 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'), "kind", "rows", "bytes", "retention_time", "is_hybrid", "is_iceberg", "is_dynamic", "is_external", "is_event" from $1"#
+        );
+        self.query(&sql, &[]).await
+    }
+
+    async fn schemas(
+        &self,
+        database: &str,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Rows, Error> {
+        let from = from
+            .map(|f| format!(" from {}", string_literal(f)))
+            .unwrap_or_default();
+        let sql = format!(
+            r#"show schemas in database {} limit {limit}{from} ->> select "name" from $1"#,
+            quote(database)
+        );
+        self.query(&sql, &[]).await
+    }
+}
+
+/// Every table in DATABASE. Snowflake errors on SHOW TABLES of more than 10,000 rows without
+/// LIMIT, and LIMIT ... FROM resumes after a name, exclusively, across every schema of the
+/// database, so a database with more tables than one page is read schema by schema.
+async fn show_tables(show: &impl Show, database: &str, limit: usize) -> Result<Rows, Error> {
+    let all = show.tables(database, None, None, limit).await?;
+    if all.len() < limit {
+        return Ok(all);
+    }
+    let mut all = Vec::new();
+    for schema in pages(
+        async |from| show.schemas(database, from, limit).await,
+        0,
+        limit,
+    )
+    .await?
+    {
+        let schema = text(&schema.into_iter().next().flatten(), "schema name")?;
+        all.extend(
+            pages(
+                async |from| match show.tables(database, Some(&schema), from, limit).await {
+                    Err(Error::Statement { code, .. }) if code == SCHEMA_DROPPED => Ok(Vec::new()),
+                    listed => listed,
+                },
+                1,
+                limit,
+            )
+            .await?,
+        );
+    }
+    Ok(all)
+}
+
+/// Reads LIST in pages of LIMIT rows, each resuming after the name in column NAME of the
+/// previous page's last row.
+async fn pages(
+    mut list: impl AsyncFnMut(Option<&str>) -> Result<Rows, Error>,
+    name: usize,
+    limit: usize,
+) -> Result<Rows, Error> {
+    let mut all = Vec::new();
+    let mut from: Option<String> = None;
+    loop {
+        let page = list(from.as_deref()).await?;
+        let full = page.len() == limit;
+        let last = page
+            .last()
+            .map(|row| text(&row.get(name).cloned().flatten(), "name"));
+        all.extend(page);
+        match last {
+            Some(last) if full => from = Some(last?),
+            _ => return Ok(all),
+        }
+    }
+}
+
+/// Reads every row and column policy, and the tags that carry policies.
+pub async fn read_policies(client: &Client) -> Result<Policies, Error> {
+    let policy_rows = client.query(POLICY_REFERENCES, &[]).await?;
+    let tag_rows = if policy_rows
+        .iter()
+        .any(|row| row.get(3).is_some_and(|d| d.as_deref() == Some("TAG")))
+    {
+        client.query(TAG_REFERENCES, &[]).await?
+    } else {
+        Vec::new()
+    };
+    policies(&policy_rows, &tag_rows)
+}
+
+/// The row and column policies on TABLE now, read from the information schema of its
+/// database, which unlike the account usage views does not lag: policies set on the table or
+/// its columns, and policies on the tags the table, its columns, its schema or its database
+/// carry.
+pub async fn live_policies(
+    client: &Client,
+    account: &SourceId,
+    table: &TableRef,
+) -> Result<Vec<String>, Error> {
+    if table.source != *account {
+        return Err(malformed(
+            &format!("table of another account than {}", account.0),
+            &format!("{} in {}", table_name(table), table.source.0),
+        ));
+    }
+    let [database, _, _] = table.path.as_slice() else {
+        return Err(malformed("table name", &table_name(table)));
+    };
+    let name = table_name(table);
+    let mut found = BTreeSet::new();
+    let on_table = format!(
+        "select policy_kind, policy_db || '.' || policy_schema || '.' || policy_name \
+         from table({}.information_schema.policy_references(ref_entity_name => ?, ref_entity_domain => 'table'))",
+        quote(&database.0)
+    );
+    for row in &client.query(&on_table, &[&name]).await? {
+        let [kind, policy] = fixed::<2>(row, "policies")?;
+        found.insert(policy_label(kind, policy)?);
+    }
+    let tags = format!(
+        "select tag_database, tag_schema, tag_name from table({db}.information_schema.tag_references(?, 'table')) \
+         union select tag_database, tag_schema, tag_name from table({db}.information_schema.tag_references_all_columns(?, 'table'))",
+        db = quote(&database.0)
+    );
+    for row in &client.query(&tags, &[&name, &name]).await? {
+        let [tag_database, tag_schema, tag_name] = fixed::<3>(row, "tags")?;
+        let tag_database = text(tag_database, "tag_database")?;
+        let tag = [
+            tag_database.clone(),
+            text(tag_schema, "tag_schema")?,
+            text(tag_name, "tag_name")?,
+        ]
+        .map(|part| quote(&part))
+        .join(".");
+        let on_tag = format!(
+            "select policy_kind, policy_db || '.' || policy_schema || '.' || policy_name \
+             from table({}.information_schema.policy_references(ref_entity_name => ?, ref_entity_domain => 'tag'))",
+            quote(&tag_database)
+        );
+        for row in &client.query(&on_tag, &[&tag]).await? {
+            let [kind, policy] = fixed::<2>(row, "tag policies")?;
+            found.insert(policy_label(kind, policy)?);
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// The account the session is connected to, as its upper-case organization-account
+/// identifier.
+pub async fn connected_account(client: &Client) -> Result<SourceId, Error> {
+    let rows = client
+        .query(
+            "select current_organization_name() || '-' || current_account_name()",
+            &[],
+        )
+        .await?;
+    let account = rows
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next());
+    Ok(SourceId(
+        text(&account.flatten(), "account")?.to_uppercase(),
+    ))
+}
+
+/// The account privileges a role needs before an empty POLICY_REFERENCES result shows that a
+/// table carries no policy of each kind that can restrict a table or its columns. Without them
+/// Snowflake returns no rows instead of an error. APPLY MASKING POLICY also reveals masking
+/// policies set through tags.
+pub const POLICY_PRIVILEGES: [&str; 5] = [
+    "APPLY MASKING POLICY",
+    "APPLY ROW ACCESS POLICY",
+    "APPLY AGGREGATION POLICY",
+    "APPLY PROJECTION POLICY",
+    "APPLY JOIN POLICY",
+];
+
+/// The privileges of POLICY_PRIVILEGES that the session's role does not hold on the account,
+/// directly or through the roles granted to it.
+pub async fn missing_policy_privileges(client: &Client) -> Result<Vec<String>, Error> {
+    let role = client.query("select current_role()", &[]).await?;
+    let role = text(
+        &role
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
+            .flatten(),
+        "current_role",
+    )?;
+    missing_privileges(&role, async |role| {
+        let sql = format!(
+            r#"show grants to role {} ->> select "privilege", "granted_on", "name" from $1"#,
+            quote(role)
+        );
+        client.query(&sql, &[]).await
+    })
+    .await
+}
+
+async fn missing_privileges(
+    role: &str,
+    mut grants: impl AsyncFnMut(&str) -> Result<Rows, Error>,
+) -> Result<Vec<String>, Error> {
+    let mut held = BTreeSet::new();
+    let mut seen = BTreeSet::from([role.to_string()]);
+    let mut pending = vec![role.to_string()];
+    while let Some(role) = pending.pop() {
+        for row in grants(&role).await? {
+            let [privilege, granted_on, name] = fixed::<3>(&row, "grants")?;
+            match (privilege.as_deref(), granted_on.as_deref()) {
+                (Some("USAGE"), Some("ROLE")) => {
+                    let name = text(name, "name")?;
+                    if seen.insert(name.clone()) {
+                        pending.push(name);
+                    }
+                }
+                (Some(privilege), Some("ACCOUNT")) => {
+                    held.insert(privilege.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(POLICY_PRIVILEGES
+        .iter()
+        .filter(|privilege| !held.contains(**privilege))
+        .map(|privilege| privilege.to_string())
+        .collect())
+}
+
+fn policy_label(kind: &Option<String>, name: &Option<String>) -> Result<String, Error> {
+    Ok(format!(
+        "{} {}",
+        text(kind, "policy_kind")?.to_lowercase().replace('_', " "),
+        text(name, "policy_name")?
+    ))
+}
+
+/// Builds the policies from rows of POLICY_REFERENCES and TAG_REFERENCES. Policies set on
+/// anything but tables, views, columns and tags, such as network or authentication policies on
+/// the account or a user, restrict no table's data and are left out.
+fn policies(
+    policy_rows: &[Vec<Option<String>>],
+    tag_rows: &[Vec<Option<String>>],
+) -> Result<Policies, Error> {
+    let mut policies = Policies::default();
+    let mut by_tag: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
+    for row in policy_rows {
+        let [database, schema, entity, domain, kind, name] = fixed::<6>(row, "policies")?;
+        let domain = text(domain, "ref_entity_domain")?;
+        if !(domain == "TAG"
+            || domain == "COLUMN"
+            || domain.ends_with("TABLE")
+            || domain.ends_with("VIEW"))
+        {
+            continue;
+        }
+        let path = vec![
+            text(database, "ref_database_name")?,
+            text(schema, "ref_schema_name")?,
+            text(entity, "ref_entity_name")?,
+        ];
+        let label = policy_label(kind, name)?;
+        let target = if domain == "TAG" {
+            &mut by_tag
+        } else {
+            &mut policies.by_prefix
+        };
+        target.entry(path).or_default().insert(label);
+    }
+    for row in tag_rows {
+        let [
+            tag_database,
+            tag_schema,
+            tag_name,
+            domain,
+            database,
+            schema,
+            name,
+        ] = fixed::<7>(row, "tags")?;
+        let tag = vec![
+            text(tag_database, "tag_database")?,
+            text(tag_schema, "tag_schema")?,
+            text(tag_name, "tag_name")?,
+        ];
+        let Some(labels) = by_tag.get(&tag) else {
+            continue;
+        };
+        let prefix = match domain.as_deref() {
+            Some("DATABASE") => vec![text(name, "object_name")?],
+            Some("SCHEMA") => vec![
+                text(database, "object_database")?,
+                text(name, "object_name")?,
+            ],
+            Some("TABLE" | "COLUMN") => vec![
+                text(database, "object_database")?,
+                text(schema, "object_schema")?,
+                text(name, "object_name")?,
+            ],
+            _ => continue,
+        };
+        policies
+            .by_prefix
+            .entry(prefix)
+            .or_default()
+            .extend(labels.iter().cloned());
+    }
+    Ok(policies)
+}
+
+/// Credits per hour of the warehouse named WAREHOUSE, from its size.
+pub async fn warehouse_credits_per_hour(client: &Client, warehouse: &str) -> Result<f64, Error> {
+    let sql = format!(
+        r#"show warehouses like {} ->> select "size" from $1"#,
+        string_literal(warehouse)
+    );
+    let rows = client.query(&sql, &[]).await?;
+    let [size] = first_row(&rows, &sql)?;
+    let size = text(size, "size")?;
+    credits_per_hour(&size).ok_or_else(|| malformed("warehouse size", &size))
+}
+
+/// Standard warehouse credits per hour: one at X-Small, doubling with each size
+/// (https://docs.snowflake.com/en/user-guide/warehouses-overview).
+fn credits_per_hour(size: &str) -> Option<f64> {
+    const SIZES: [&str; 10] = [
+        "X-Small", "Small", "Medium", "Large", "X-Large", "2X-Large", "3X-Large", "4X-Large",
+        "5X-Large", "6X-Large",
+    ];
+    SIZES
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(size))
+        .map(|steps| f64::from(1u32 << steps))
+}
+
+fn unique_ids(mut families: Vec<Family>) -> Vec<Family> {
+    families.sort_by(|a, b| a.id.cmp(&b.id).then(a.tables.cmp(&b.tables)));
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for family in &mut families {
+        let count = seen.entry(family.id.clone()).or_default();
+        *count += 1;
+        if *count > 1 {
+            family.id = format!("{}-{count}", family.id);
+        }
+    }
+    families
+}
+
+/// Splits a qualified name, such as `DB."My Schema".T`, into identifiers the way Snowflake
+/// resolves it: unquoted identifiers are upper-cased and quoted ones are kept exactly. Names
+/// Snowflake prints quote every identifier that is not upper case, so they parse unchanged.
+pub fn parse_table_name(source: &SourceId, name: &str) -> Result<TableRef, Error> {
+    let mut path = Vec::new();
+    let mut chars = name.chars().peekable();
+    loop {
+        let mut part = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            loop {
+                match chars.next() {
+                    Some('"') if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        part.push('"');
+                    }
+                    Some('"') => break,
+                    Some(c) => part.push(c),
+                    None => return Err(malformed("object name", name)),
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == '.' {
+                    break;
+                }
+                part.push(c);
+                chars.next();
+            }
+            part = part.to_uppercase();
+        }
+        if part.is_empty() {
+            return Err(malformed("object name", name));
+        }
+        path.push(Ident(part));
+        match chars.next() {
+            None => break,
+            Some('.') => {}
+            Some(_) => return Err(malformed("object name", name)),
+        }
+    }
+    Ok(TableRef {
+        source: source.clone(),
+        path,
+    })
+}
+
+/// Writes TABLE's path the way Snowflake prints it, quoting only the identifiers an unquoted
+/// name would not resolve to; [`parse_table_name`] reads it back.
+pub fn table_name(table: &TableRef) -> String {
+    table
+        .path
+        .iter()
+        .map(|ident| {
+            let mut chars = ident.0.chars();
+            let plain = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+                && chars
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$');
+            if plain {
+                ident.0.clone()
+            } else {
+                quote(&ident.0)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn quote(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn malformed(what: &str, value: &str) -> Error {
+    Error::Response {
+        status: 200,
+        body: format!("unexpected {what}: {value:?}"),
+    }
+}
+
+fn first_row<'a, const N: usize>(
+    rows: &'a [Vec<Option<String>>],
+    sql: &str,
+) -> Result<&'a [Option<String>; N], Error> {
+    match rows {
+        [row] => fixed::<N>(row, sql),
+        _ => Err(malformed(
+            "row count",
+            &format!("{} rows for {sql}", rows.len()),
+        )),
+    }
+}
+
+fn fixed<'a, const N: usize>(
+    row: &'a [Option<String>],
+    what: &str,
+) -> Result<&'a [Option<String>; N], Error> {
+    row.try_into()
+        .map_err(|_| malformed(what, &format!("{} columns", row.len())))
+}
+
+fn text(value: &Option<String>, what: &str) -> Result<String, Error> {
+    value.clone().ok_or_else(|| malformed(what, "NULL"))
+}
+
+fn number<T: std::str::FromStr>(value: &Option<String>, what: &str) -> Result<T, Error> {
+    let value = text(value, what)?;
+    value.parse().map_err(|_| malformed(what, &value))
+}
+
+fn optional_json<T: serde::de::DeserializeOwned + Default>(
+    value: &Option<String>,
+    what: &str,
+) -> Result<T, Error> {
+    match value {
+        None => Ok(T::default()),
+        Some(value) => serde_json::from_str(value).map_err(|_| malformed(what, value)),
+    }
+}
+
+const FAMILIES: &str = r#"
+with ah as (
+    select ah.query_id,
+           array_sort(array_agg(distinct obj.value:"objectDomain"::string || '|' || obj.value:"objectName"::string)) as objects,
+           array_agg(distinct iff(col.value:"columnName" is null, null,
+               array_construct(obj.value:"objectName"::string, col.value:"columnName"::string))) as columns
+    from snowflake.account_usage.access_history ah,
+         lateral flatten(ah.base_objects_accessed) obj,
+         lateral flatten(obj.value:"columns", outer => true) col
+    where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timestamp_tz
+      and array_size(ah.objects_modified) = 0
+    group by ah.query_id
+), da as (
+    select ah.query_id,
+           array_agg(distinct iff(lower(d.value:"objectDomain"::string) = 'table', null,
+               coalesce(d.value:"objectDomain"::string, 'object of unknown kind') || ' '
+               || coalesce(d.value:"objectName"::string, 'without a name'))) as indirect,
+           max(iff(array_size(ah.policies_referenced) > 0, 1, 0)) as policies
+    from snowflake.account_usage.access_history ah,
+         lateral flatten(ah.direct_objects_accessed, outer => true) d
+    where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timestamp_tz
+      and array_size(ah.objects_modified) = 0
+    group by ah.query_id
+), qh as (
+    select query_id, query_parameterized_hash, query_text, credits_used_cloud_services
+    from snowflake.account_usage.query_history
+    where start_time >= ?::timestamp_tz and start_time < ?::timestamp_tz
+      and execution_status = 'SUCCESS' and query_type = 'SELECT'
+), qa as (
+    select query_id, sum(credits_attributed_compute) as credits
+    from snowflake.account_usage.query_attribution_history
+    where start_time >= ?::timestamp_tz and start_time < ?::timestamp_tz
+    group by query_id
+)
+select qh.query_parameterized_hash, to_json(ah.objects), to_json(array_union_agg(ah.columns)),
+       count(*), count_if(qa.query_id is null), sum(coalesce(qa.credits, 0)),
+       sum(qh.credits_used_cloud_services), any_value(qh.query_text),
+       to_json(array_union_agg(da.indirect)), max(coalesce(da.policies, 0)),
+       count_if(ah.query_id is null)
+from qh
+left join ah on ah.query_id = qh.query_id
+left join da on da.query_id = qh.query_id
+left join qa on qa.query_id = qh.query_id
+group by 1, 2
+"#;
+
+const WRITES: &str = r#"
+select obj.value:"objectName"::string, count(distinct ah.query_id)
+from snowflake.account_usage.access_history ah, lateral flatten(ah.objects_modified) obj
+where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timestamp_tz
+  and obj.value:"objectDomain"::string = 'Table'
+group by 1
+"#;
+
+const POLICY_REFERENCES: &str = r#"
+select ref_database_name, ref_schema_name, ref_entity_name, ref_entity_domain, policy_kind,
+       policy_db || '.' || policy_schema || '.' || policy_name
+from snowflake.account_usage.policy_references
+"#;
+
+const TAG_REFERENCES: &str = r#"
+select tag_database, tag_schema, tag_name, domain, object_database, object_schema, object_name
+from snowflake.account_usage.tag_references
+where object_deleted is null
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> SourceId {
+        SourceId("acct".into())
+    }
+
+    fn path(table: &TableRef) -> Vec<&str> {
+        table.path.iter().map(|i| i.0.as_str()).collect()
+    }
+
+    #[test]
+    fn object_names_split_on_dots_outside_quotes() {
+        let t = parse_table_name(
+            &source(),
+            r#"SUPERHEAVY_TEST."My Schema.1 ""x""".TYPE_MATRIX"#,
+        )
+        .unwrap();
+        assert_eq!(
+            path(&t),
+            ["SUPERHEAVY_TEST", r#"My Schema.1 "x""#, "TYPE_MATRIX"]
+        );
+        assert_eq!(
+            path(&parse_table_name(&source(), "GENERATOR").unwrap()),
+            ["GENERATOR"]
+        );
+        assert_eq!(
+            path(&parse_table_name(&source(), r#"db."Mixed".t_1"#).unwrap()),
+            ["DB", "Mixed", "T_1"]
+        );
+        for name in [
+            "DB.S.T_1$",
+            r#"DB."Mixed Case"."a""b""#,
+            r#""1ST".S."lower""#,
+        ] {
+            assert_eq!(
+                table_name(&parse_table_name(&source(), name).unwrap()),
+                name
+            );
+        }
+        for bad in ["", "A..B", "A.", r#"A."B"#, r#"A."B"C"#] {
+            assert!(parse_table_name(&source(), bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn standard_warehouse_sizes_double_from_one_credit() {
+        assert_eq!(credits_per_hour("X-Small"), Some(1.0));
+        assert_eq!(credits_per_hour("Medium"), Some(4.0));
+        assert_eq!(credits_per_hour("6X-Large"), Some(512.0));
+        assert_eq!(credits_per_hour("Huge"), None);
+    }
+
+    struct Recorded(Vec<(String, String)>, Vec<String>);
+
+    impl Show for Recorded {
+        async fn tables(
+            &self,
+            _: &str,
+            schema: Option<&str>,
+            from: Option<&str>,
+            limit: usize,
+        ) -> Result<Rows, Error> {
+            if schema.is_some_and(|schema| self.1.iter().any(|dropped| dropped == schema)) {
+                return Err(Error::Statement {
+                    code: "002043".into(),
+                    sql_state: "02000".into(),
+                    message: "Object does not exist, or operation cannot be performed.".into(),
+                });
+            }
+            let mut rows: Vec<&(String, String)> = self
+                .0
+                .iter()
+                .filter(|(s, n)| {
+                    schema.is_none_or(|schema| s == schema)
+                        && from.is_none_or(|from| n.as_str() > from)
+                })
+                .collect();
+            rows.sort();
+            Ok(rows
+                .into_iter()
+                .take(limit)
+                .map(|(s, n)| vec![Some(s.clone()), Some(n.clone())])
+                .collect())
+        }
+
+        async fn schemas(&self, _: &str, from: Option<&str>, limit: usize) -> Result<Rows, Error> {
+            let schemas: BTreeSet<&String> = self
+                .0
+                .iter()
+                .map(|(s, _)| s)
+                .chain(&self.1)
+                .filter(|s| from.is_none_or(|from| s.as_str() > from))
+                .collect();
+            Ok(schemas
+                .into_iter()
+                .take(limit)
+                .map(|s| vec![Some(s.clone())])
+                .collect())
+        }
+    }
+
+    #[test]
+    fn every_recorded_table_is_listed_at_any_page_size_even_when_a_schema_is_dropped_meanwhile() {
+        let recorded: Vec<(String, String)> = include_str!("testdata/show_tables.tsv")
+            .lines()
+            .map(|line| {
+                let (schema, name) = line.split_once('\t').unwrap();
+                (schema.to_string(), name.to_string())
+            })
+            .collect();
+        assert_eq!(recorded.len(), 148);
+        let show = Recorded(
+            recorded.clone(),
+            vec!["AAA_DROPPED".into(), "ZZZ_DROPPED".into()],
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for limit in [1, 2, 6, 50, 100, 147, 148, 149, 10_000] {
+            let mut listed: Vec<(String, String)> = runtime
+                .block_on(show_tables(&show, "DB", limit))
+                .unwrap()
+                .into_iter()
+                .map(|row| (row[0].clone().unwrap(), row[1].clone().unwrap()))
+                .collect();
+            listed.sort();
+            let mut expected = recorded.clone();
+            expected.sort();
+            assert_eq!(listed, expected, "page size {limit}");
+        }
+    }
+
+    #[test]
+    fn policy_privileges_count_only_on_the_account_through_any_granted_role() {
+        let grant = |privilege: &str, on: &str, name: &str| {
+            vec![Some(privilege.into()), Some(on.into()), Some(name.into())]
+        };
+        let grants = BTreeMap::from([
+            (
+                "SYNC",
+                vec![
+                    grant("USAGE", "ROLE", "POLICY_READER"),
+                    grant("APPLY MASKING POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY", "ROW_ACCESS_POLICY", "DB.S.RAP"),
+                    grant("USAGE", "DATABASE_ROLE", "SNOWFLAKE.GOVERNANCE_VIEWER"),
+                ],
+            ),
+            (
+                "POLICY_READER",
+                vec![
+                    grant("USAGE", "ROLE", "SYNC"),
+                    grant("APPLY AGGREGATION POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY JOIN POLICY", "ACCOUNT", "ACCT"),
+                ],
+            ),
+            (
+                "FULL",
+                vec![
+                    grant("APPLY MASKING POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY ROW ACCESS POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY AGGREGATION POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY PROJECTION POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY JOIN POLICY", "ACCOUNT", "ACCT"),
+                ],
+            ),
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let missing = |role: &str| {
+            runtime
+                .block_on(missing_privileges(role, async |role| {
+                    Ok(grants.get(role).cloned().unwrap_or_default())
+                }))
+                .unwrap()
+        };
+        assert_eq!(
+            missing("SYNC"),
+            ["APPLY ROW ACCESS POLICY", "APPLY PROJECTION POLICY"]
+        );
+        assert_eq!(missing("FULL"), Vec::<String>::new());
+        assert_eq!(missing("SELECT_ONLY"), POLICY_PRIVILEGES);
+    }
+
+    #[test]
+    fn account_and_user_policies_restrict_no_table() {
+        let t = |p: &str| parse_table_name(&source(), p).unwrap();
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(String::from)).collect();
+        let policy_rows = vec![
+            row(&[
+                None,
+                None,
+                Some("ACCT"),
+                Some("ACCOUNT"),
+                Some("NETWORK_POLICY"),
+                Some("NP"),
+            ]),
+            row(&[
+                None,
+                None,
+                Some("SVC"),
+                Some("USER"),
+                Some("AUTHENTICATION_POLICY"),
+                Some("AP"),
+            ]),
+            row(&[
+                Some("DB"),
+                Some("S"),
+                Some("T"),
+                Some("TABLE"),
+                Some("MASKING_POLICY"),
+                Some("DB.S.MP"),
+            ]),
+            row(&[
+                Some("DB"),
+                Some("GOV"),
+                Some("PII"),
+                Some("TAG"),
+                Some("MASKING_POLICY"),
+                Some("DB.GOV.MP_TAG"),
+            ]),
+        ];
+        let tag_rows = vec![row(&[
+            Some("DB"),
+            Some("GOV"),
+            Some("PII"),
+            Some("SCHEMA"),
+            Some("DB"),
+            None,
+            Some("TAGGED"),
+        ])];
+        let policies = policies(&policy_rows, &tag_rows).unwrap();
+        assert_eq!(
+            policies.of(&t("DB.S.T")),
+            Policy::Protected(vec!["masking policy DB.S.MP".into()])
+        );
+        assert_eq!(
+            policies.of(&t("DB.TAGGED.X")),
+            Policy::Protected(vec!["masking policy DB.GOV.MP_TAG".into()])
+        );
+        assert_eq!(policies.of(&t("DB.S.OTHER")), Policy::None);
+    }
+
+    #[test]
+    fn policies_reach_tables_through_their_database_schema_or_table() {
+        let t = |p: &str| parse_table_name(&source(), p).unwrap();
+        let mut policies = Policies::default();
+        for (prefix, name) in [
+            (vec!["DB", "S", "T"], "row access policy RAP"),
+            (vec!["DB", "TAGGED"], "masking policy MP_TAG"),
+            (vec!["DB", "S", "T"], "masking policy MP"),
+        ] {
+            policies
+                .by_prefix
+                .entry(prefix.into_iter().map(String::from).collect())
+                .or_default()
+                .insert(name.into());
+        }
+        assert_eq!(
+            policies.of(&t("DB.S.T")),
+            Policy::Protected(vec![
+                "masking policy MP".into(),
+                "row access policy RAP".into()
+            ])
+        );
+        assert_eq!(
+            policies.of(&t("DB.TAGGED.ANY")),
+            Policy::Protected(vec!["masking policy MP_TAG".into()])
+        );
+        assert_eq!(policies.of(&t("DB.S.T2")), Policy::None);
+        assert_eq!(policies.of(&t("DB.TAGGEDX.ANY")), Policy::None);
+    }
+
+    #[test]
+    fn views_policies_and_missing_lineage_make_a_family_unsupported() {
+        let row = |cells: [Option<&str>; 11]| cells.map(|c| c.map(String::from)).to_vec();
+        let one_table = Some(r#"["Table|DB.S.T"]"#);
+        let id_column = Some(r#"[["DB.S.T","ID"]]"#);
+        let rows = vec![
+            row([
+                Some("plain"),
+                one_table,
+                id_column,
+                Some("5"),
+                Some("0"),
+                Some("0.5"),
+                Some("0.01"),
+                Some("select id from db.s.t where id = 1"),
+                Some("[]"),
+                Some("0"),
+                Some("0"),
+            ]),
+            row([
+                Some("view"),
+                one_table,
+                id_column,
+                Some("2"),
+                Some("0"),
+                Some("1"),
+                Some("0"),
+                None,
+                Some(r#"["View DB.S.V"]"#),
+                Some("0"),
+                Some("0"),
+            ]),
+            row([
+                Some("policy"),
+                one_table,
+                id_column,
+                Some("1"),
+                Some("1"),
+                Some("0"),
+                Some("0"),
+                None,
+                Some("[]"),
+                Some("1"),
+                Some("0"),
+            ]),
+            row([
+                Some("partly"),
+                one_table,
+                id_column,
+                Some("3"),
+                Some("0"),
+                Some("0"),
+                Some("0"),
+                None,
+                Some("[]"),
+                Some("0"),
+                Some("0"),
+            ]),
+            row([
+                Some("partly"),
+                None,
+                None,
+                Some("2"),
+                Some("2"),
+                Some("0"),
+                Some("0"),
+                None,
+                None,
+                Some("0"),
+                Some("2"),
+            ]),
+        ];
+        let parsed = families(&rows, &source()).unwrap();
+        assert_eq!(parsed.unattributed_queries, 3);
+        let by_id: BTreeMap<&str, &Family> =
+            parsed.families.iter().map(|f| (f.id.as_str(), f)).collect();
+        assert!(by_id["plain"].unsupported.is_empty());
+        assert!((by_id["plain"].credits - 0.51).abs() < 1e-12);
+        assert_eq!(by_id["plain"].predicates.len(), 2);
+        assert_eq!(by_id["view"].unsupported, ["reads View DB.S.V directly"]);
+        assert_eq!(
+            by_id["policy"].unsupported,
+            ["reads data under a row or column policy"]
+        );
+        let lineage = ["2 reads of this shape have no access-history lineage"];
+        assert_eq!(by_id["partly"].unsupported, lineage);
+        assert_eq!(by_id["partly-2"].unsupported, lineage);
+        assert!(by_id["partly"].tables.is_empty());
+        assert_eq!(by_id["partly-2"].tables.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_hashes_over_different_tables_get_distinct_ids() {
+        let family = |id: &str, table: &str| Family {
+            id: id.into(),
+            tables: [parse_table_name(&source(), table).unwrap()].into(),
+            queries: 1,
+            credits: 0.0,
+            predicates: Vec::new(),
+            unsupported: Vec::new(),
+        };
+        let ids: Vec<String> = unique_ids(vec![
+            family("h", "DB.S.B"),
+            family("g", "DB.S.A"),
+            family("h", "DB.S.A"),
+        ])
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+        assert_eq!(ids, ["g", "h", "h-2"]);
+    }
+
+    #[test]
+    fn literals_and_identifiers_are_escaped() {
+        assert_eq!(quote(r#"a"b"#), r#""a""b""#);
+        assert_eq!(string_literal(r"it's\x"), r"'it''s\\x'");
+    }
+}

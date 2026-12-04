@@ -7,6 +7,7 @@
 
 mod catalog;
 mod engine;
+pub mod selection;
 mod source;
 mod state;
 mod store;

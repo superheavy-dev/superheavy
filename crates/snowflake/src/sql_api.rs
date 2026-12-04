@@ -99,6 +99,7 @@ pub struct Client {
     base_url: String,
     connection: Connection,
     key: KeyPair,
+    query_tag: String,
 }
 
 #[derive(Serialize)]
@@ -147,7 +148,15 @@ impl Client {
             base_url: account_url(&connection.account)?,
             connection,
             key,
+            query_tag: "superheavy".to_string(),
         })
+    }
+
+    /// Sets the QUERY_TAG of every statement this client runs, so the source's query history
+    /// can attribute them.
+    pub fn with_query_tag(mut self, tag: impl Into<String>) -> Self {
+        self.query_tag = tag.into();
+        self
     }
 
     /// Runs one statement with `?` placeholders bound to `bindings` as text, in a session with
@@ -174,7 +183,7 @@ impl Client {
                     )
                 })
                 .collect(),
-            parameters: json!({ "timezone": "UTC", "query_tag": "superheavy" }),
+            parameters: json!({ "timezone": "UTC", "query_tag": self.query_tag }),
         };
         let url = format!(
             "{}/api/v2/statements?requestId={}",
