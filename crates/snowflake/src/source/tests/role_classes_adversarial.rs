@@ -162,3 +162,63 @@ fn class_versions_differ_for_every_key_and_version() {
     }
     assert_eq!(seen.len(), count);
 }
+
+static MAPPING_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn changes_mapping_during_unload(current: &str, tested: &str, after_copy: bool) -> bool {
+    if after_copy {
+        MAPPING_CHANGED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    live_hierarchy(current, tested, after_copy)
+}
+
+fn token_after_unload(_: &str) -> &'static str {
+    match MAPPING_CHANGED.load(std::sync::atomic::Ordering::SeqCst) {
+        false => "7",
+        true => "8",
+    }
+}
+
+#[tokio::test]
+async fn a_mapping_change_during_the_unload_stages_no_class() {
+    let t = table("M2_ADAPTER", "A");
+    let mut account = created_at(one_table_account("A", false), "0.000000100");
+    let tables = account.schema_tables.as_mut().unwrap();
+    let column = |name: &str| tables.columns.iter().position(|c| c == name).unwrap();
+    let (name, created_on) = (column("name"), column("created_on"));
+    let mut mapping = tables.rows[0].clone();
+    mapping[name] = Some("REGION_ROLES".into());
+    mapping[created_on] = Some("0.000000001".into());
+    tables.rows.push(mapping);
+    account.account_tables = with_dropped_on(tables.clone());
+    let (source, requests) = source(Account {
+        in_session: changes_mapping_during_unload,
+        token: token_after_unload,
+        ..account
+    })
+    .await;
+    let source = source.with_policy_states(Duration::from_secs(60));
+    superheavy_core::policy::PolicyStates::new(&source.store)
+        .write(&class_state(&t, false, "7", "h1"))
+        .await
+        .unwrap();
+    let copies = source
+        .class_copies(&t, &roles(&["BI_EAST"]), staging)
+        .await
+        .unwrap();
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sql| sql.starts_with("COPY INTO"))
+    );
+    assert!(
+        matches!(
+            &copies[0].copy,
+            Err(SourceError::Policies { reason, .. }) if reason.contains("changed since")
+        ),
+        "{:?}",
+        copies[0].copy
+    );
+}
