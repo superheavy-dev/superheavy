@@ -2036,11 +2036,21 @@ mod tests {
     struct HeldAfterUnload {
         store: S3Store,
         unloaded: Arc<Notify>,
+        holding: Arc<AtomicBool>,
         released: watch::Receiver<bool>,
+    }
+
+    impl HeldAfterUnload {
+        async fn hold_polls(&self, path: &ObjectPath) {
+            if path.0.starts_with("_superheavy/polls/") && self.holding.load(Ordering::SeqCst) {
+                let _ = self.released.clone().wait_for(|r| *r).await;
+            }
+        }
     }
 
     impl ObjectStore for HeldAfterUnload {
         async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+            self.hold_polls(path).await;
             self.store.get(path).await
         }
 
@@ -2050,11 +2060,13 @@ mod tests {
             bytes: Vec<u8>,
             mode: PutMode,
         ) -> Result<superheavy_core::ETag, StoreError> {
+            self.hold_polls(path).await;
             self.store.put(path, bytes, mode).await
         }
 
         async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
             if prefix.0.starts_with("_superheavy/staging/") && prefix.0 != "_superheavy/staging/" {
+                self.holding.store(true, Ordering::SeqCst);
                 self.unloaded.notify_one();
                 let _ = self.released.clone().wait_for(|r| *r).await;
             }
@@ -2106,9 +2118,10 @@ mod tests {
         takeover_mid_copy(true).await;
     }
 
-    /// Runs a second daemon on the S3 prefix of a first one whose copy has unloaded its files,
-    /// until the second commits and confirms a copy. The first then finishes its copy, or
-    /// dies mid-copy when FIRST_DIES holds.
+    /// Runs a second daemon on the S3 prefix of a first one whose copy has unloaded its files
+    /// and whose polls wait from then on, until the second commits and confirms a copy. The
+    /// first then finishes its copy and its waiting poll, or dies mid-copy when FIRST_DIES
+    /// holds.
     async fn takeover_mid_copy(first_dies: bool) {
         use futures_util::FutureExt as _;
         use object_store::ObjectStoreExt as _;
@@ -2121,6 +2134,7 @@ mod tests {
         let held = HeldAfterUnload {
             store: store.clone(),
             unloaded: unloaded.clone(),
+            holding: Arc::default(),
             released,
         };
         let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
