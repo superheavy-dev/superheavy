@@ -65,6 +65,7 @@ impl SourceAdapter for LostFromThirdPoll {
             )
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
+            lost_since: None,
             read_at: SourceInstant(11),
             before: SourceVersion::new(vec![1]),
             before_at: SourceInstant(11),
@@ -129,4 +130,128 @@ async fn a_failed_state_write_does_not_drop_a_loss_the_source_reported() {
     run(&failing).await;
     assert!(failing.failed());
     assert_eq!(equal_at(&failing).await, [SourceInstant(11)]);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    Committed,
+    StagedGuard,
+    WriterFailed,
+    CommitGuard,
+}
+
+/// Copies A at 11 and confirms it at 20. A poll at 30 sees another version, and the copy after
+/// it stages with a loss since 15 that no poll carried, then ends as `ending` says.
+struct LossInCopy {
+    store: TestStore,
+    ending: Ending,
+    polls: AtomicUsize,
+    copies: AtomicUsize,
+}
+
+impl SourceAdapter for LossInCopy {
+    type Error = StoreError;
+
+    async fn poll(&self, tables: &[TableRef]) -> Result<Vec<Poll>, StoreError> {
+        let tick = self.polls.fetch_add(1, Ordering::SeqCst);
+        let at = SourceInstant(10 + tick as i64 * 10);
+        Ok(tables
+            .iter()
+            .map(|t| Poll {
+                lost_since: None,
+                table: t.clone(),
+                requested_at: at,
+                observed_at: at,
+                confirms: true,
+                observed: Observed::Present {
+                    version: SourceVersion::new(vec![u8::from(tick >= 2) + 1]),
+                    rows: 3,
+                },
+            })
+            .collect())
+    }
+
+    async fn full_copy(
+        &self,
+        _: &TableRef,
+        staging: &ObjectPath,
+    ) -> Result<CopyOutcome, StoreError> {
+        let second = self.copies.fetch_add(1, Ordering::SeqCst) > 0;
+        let file = ObjectPath(format!("{}source.json", staging.0));
+        self.store
+            .put(
+                &file,
+                serde_json::to_vec(&vec![1_i64, 2, 3]).unwrap(),
+                PutMode::Create,
+            )
+            .await?;
+        let version = SourceVersion::new(vec![u8::from(second) + 1]);
+        let at = if second { 31 } else { 11 };
+        Ok(CopyOutcome::Staged(StagedCopy {
+            lost_since: second.then_some(SourceInstant(15)),
+            read_at: SourceInstant(at),
+            before: version.clone(),
+            before_at: SourceInstant(at),
+            after: version,
+            after_at: SourceInstant(at + 1),
+            columns: Vec::new(),
+            rows: if second && matches!(self.ending, Ending::StagedGuard) {
+                4
+            } else {
+                3
+            },
+            bytes: 24,
+            files: if second && matches!(self.ending, Ending::WriterFailed) {
+                vec![ObjectPath(format!("{}missing.json", staging.0))]
+            } else {
+                vec![file]
+            },
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_loss_a_staged_copy_carries_withdraws_confirmations_however_the_copy_ends() {
+    for ending in [
+        Ending::Committed,
+        Ending::StagedGuard,
+        Ending::WriterFailed,
+        Ending::CommitGuard,
+    ] {
+        let store = TestStore::new();
+        let drop_row = Arc::new(AtomicBool::new(false));
+        let controller = Controller::start(
+            table("A").source,
+            Config::new("1".into()),
+            BTreeMap::from([(table("A"), Layout::default())]),
+            LossInCopy {
+                store: store.clone(),
+                ending,
+                polls: AtomicUsize::new(0),
+                copies: AtomicUsize::new(0),
+            },
+            FileCatalog::new(store.clone()),
+            store.clone(),
+            FakeWriter {
+                store: store.clone(),
+                drop_row: drop_row.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        controller.cycle().await.unwrap();
+        controller.poll().await.unwrap();
+        drop_row.store(matches!(ending, Ending::CommitGuard), Ordering::SeqCst);
+        let _ = controller.cycle().await;
+        controller.poll().await.unwrap();
+        let catalog = FileCatalog::new(store.healthy());
+        let reading = catalog.reading(&table("A")).await.unwrap().unwrap();
+        match reading.watermark() {
+            Watermark::Copied { equal_at, .. } => assert!(
+                !equal_at.contains(&SourceInstant(20)),
+                "{ending:?}: the read at 20, after the loss at 15, still confirms: {equal_at:?}"
+            ),
+            other => panic!("{ending:?}: {other:?}"),
+        }
+    }
 }

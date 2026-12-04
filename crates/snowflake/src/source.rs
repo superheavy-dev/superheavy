@@ -2061,9 +2061,10 @@ mod tests {
         assert_eq!(lost_between(before, after).await, None);
     }
 
-    /// DB2 holds a dropped schema X. Dropping DB2 hides X from SHOW SCHEMAS HISTORY.
+    /// DB2 holds a dropped schema X. X can be undropped, swapped from and hidden again by
+    /// dropping DB2, which hides X from SHOW SCHEMAS HISTORY.
     #[tokio::test]
-    async fn a_dropped_schema_hidden_by_dropping_its_database_is_no_undrop() {
+    async fn a_dropped_schema_gone_with_its_database_is_an_undrop() {
         let with_db2 = |db2_dropped: Option<&str>, x: bool| {
             let mut listed = vec![
                 ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
@@ -2089,7 +2090,7 @@ mod tests {
         };
         assert_eq!(
             lost_between(with_db2(None, true), with_db2(Some("0.000002000"), false)).await,
-            None
+            Some(SourceInstant(1_000))
         );
         assert_eq!(
             lost_between(with_db2(None, true), with_db2(None, false)).await,
@@ -2118,6 +2119,34 @@ mod tests {
         let poll = source.poll(a_only).await.unwrap().remove(0);
         assert_eq!(poll.lost_since, None, "{poll:?}");
         assert!(poll.confirms, "{poll:?}");
+    }
+
+    /// The undrop of a schema raises a loss since the first check, at 1000. The copy after it
+    /// stages, so the loss leaves the polls and travels with the staged copy to whoever stores
+    /// it, which keeps it whether or not the copy commits.
+    #[tokio::test]
+    async fn a_staged_copy_carries_the_loss_it_takes_from_the_polls() {
+        let account = one_table_account("A", false);
+        *account.containers.lock().unwrap() = baseline();
+        let containers = account.containers.clone();
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        *containers.lock().unwrap() = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            ("SUPERHEAVY_TEST", "OTHER", "0.000000080", None),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ]);
+        source.check_siblings(a_only).await.unwrap();
+        let Ok(CopyOutcome::Staged(staged)) =
+            source.full_copy(&a, &ObjectPath("staging".into())).await
+        else {
+            panic!("A has no sibling, so its copy stages");
+        };
+        assert_eq!(staged.lost_since, Some(SourceInstant(1_000)));
+        let after = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(after.lost_since, None, "{after:?}");
     }
 
     #[tokio::test]

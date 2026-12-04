@@ -46,6 +46,7 @@ impl SourceAdapter for Changing {
             .put(&file, b"[1,2,3]".to_vec(), PutMode::Create)
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
+            lost_since: None,
             read_at: SourceInstant(13),
             before: SourceVersion::new(vec![2]),
             before_at: SourceInstant(11),

@@ -51,6 +51,11 @@ pub struct StagedCopy {
     /// The number of bytes the source reports writing across all files.
     pub bytes: u64,
     pub files: Vec<ObjectPath>,
+    /// An instant since which the table may have been other data without its version changing,
+    /// found before the copy's opening read. The copy holds the data after that read, but a
+    /// committed copy before it may not; whoever stores the opened copy gives up on that one
+    /// from here with [`crate::TableState::lose_committed`].
+    pub lost_since: Option<SourceInstant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -72,6 +72,7 @@ impl SourceAdapter for Script {
             .put(&file, serde_json::to_vec(&data).unwrap(), PutMode::Create)
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
+            lost_since: None,
             read_at: SourceInstant(if self.stagger { 2 } else { 11 }),
             before: SourceVersion::new(vec![1]),
             before_at: SourceInstant(if self.stagger { 2 } else { 11 }),
@@ -394,6 +395,7 @@ impl SourceAdapter for TimedScript {
             )
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
+            lost_since: None,
             read_at: SourceInstant(self.tick + 1),
             before: SourceVersion::new(vec![self.tick as u8]),
             before_at: SourceInstant(self.tick + 1),

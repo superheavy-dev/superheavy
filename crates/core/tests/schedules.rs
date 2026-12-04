@@ -67,6 +67,7 @@ fn ver(n: u64) -> SourceVersion {
 
 fn staged(before_at: i64, read_at: i64, before: u64, after: u64, after_at: i64) -> StagedCopy {
     StagedCopy {
+        lost_since: None,
         read_at: SourceInstant(read_at),
         before: ver(before),
         before_at: SourceInstant(before_at),

@@ -28,6 +28,7 @@ fn committed(name: &str) -> TableState {
     state
         .commit(
             &StagedCopy {
+                lost_since: None,
                 read_at: SourceInstant(10),
                 before: SourceVersion::new(vec![0, 255, 7]),
                 before_at: SourceInstant(9),

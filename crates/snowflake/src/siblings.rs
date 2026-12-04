@@ -225,8 +225,8 @@ fn gained_sibling(before: &Checked, after: &Checked) -> bool {
 /// `since`: a dropped container with a given drop time is gone, or a live container created by
 /// `since` was not live in `before`, as after an UNDROP and a RENAME. A container is told apart
 /// by its created_on, and a schema also by its database's; a rename keeps both. A dropped
-/// container whose retention ended by `since` can no longer be undropped, and a dropped schema of
-/// a database `after` lists as dropped is hidden with it, so neither counts when it is gone.
+/// container whose retention ended by `since` can no longer be undropped, so it does not count
+/// when it is gone.
 pub(crate) fn undropped(before: &[Container], after: &[Container], since: SourceInstant) -> bool {
     type Key = (Within, i64, Option<i64>);
     let key = |c: &Container| (c.within, c.created_on, c.dropped_on);
@@ -240,19 +240,11 @@ pub(crate) fn undropped(before: &[Container], after: &[Container], since: Source
     let (was, now) = (counts(before), counts(after));
     let count = |counts: &BTreeMap<Key, usize>, k: &Key| counts.get(k).copied().unwrap_or_default();
     let purged = |c: &Container| {
-        let expired = c
-            .dropped_on
+        c.dropped_on
             .zip(c.retention_days)
             .is_some_and(|(dropped, days)| {
                 dropped.saturating_add(days.saturating_mul(NANOS_PER_DAY)) <= since.0
-            });
-        let hidden = match c.within {
-            Within::Database(database) => after.iter().any(|d| {
-                d.within == Within::Account && d.created_on == database && d.dropped_on.is_some()
-            }),
-            Within::Account | Within::UnlistedDatabase => false,
-        };
-        expired || hidden
+            })
     };
     before.iter().any(|c| {
         c.dropped_on.is_some() && count(&now, &key(c)) < count(&was, &key(c)) && !purged(c)
@@ -262,18 +254,17 @@ pub(crate) fn undropped(before: &[Container], after: &[Container], since: Source
     })
 }
 
-/// Holds `path`'s loss back from polls while a copy that starts now runs, and returns the
-/// generation of the check that last raised it.
-pub(crate) fn claim(census: &mut Census, path: &[Ident; 3]) -> Option<u64> {
+/// Holds `path`'s loss back from polls while a copy that starts now runs, and returns it.
+pub(crate) fn claim(census: &mut Census, path: &[Ident; 3]) -> Option<Lost> {
     census.lost.get_mut(path).map(|lost| {
         lost.copying = true;
-        lost.raised
+        *lost
     })
 }
 
-/// Settles a copy that claimed `path`'s loss raised by check `raised`: a copy that staged opened
-/// after every undrop that check found, so the loss is dropped; otherwise polls report it again.
-/// A loss a later check raised again stays.
+/// Settles a copy that claimed `path`'s loss raised by check `raised`. A copy that staged
+/// carries the loss to whoever stores it, so the loss is dropped here; otherwise polls report it
+/// again. A loss a later check raised again stays.
 pub(crate) fn settle(census: &mut Census, path: &[Ident; 3], raised: u64, staged: bool) {
     match census.lost.get_mut(path) {
         Some(lost) if lost.raised == raised && staged => {
@@ -481,7 +472,7 @@ mod tests {
             next
         };
         let mut second = check(20, Some(check(10, None)));
-        let raised = claim(&mut second, &a).unwrap();
+        let raised = claim(&mut second, &a).unwrap().raised;
         assert_eq!(
             lost_since(&second, &a),
             None,
@@ -494,7 +485,7 @@ mod tests {
             "a failed copy"
         );
 
-        let raised = claim(&mut second, &a).unwrap();
+        let raised = claim(&mut second, &a).unwrap().raised;
         let mut third = check(30, Some(second));
         settle(&mut third, &a, raised, true);
         assert_eq!(
@@ -502,7 +493,7 @@ mod tests {
             Some(SourceInstant(10)),
             "raised again during the copy"
         );
-        let raised = claim(&mut third, &a).unwrap();
+        let raised = claim(&mut third, &a).unwrap().raised;
         settle(&mut third, &a, raised, true);
         assert_eq!(lost_since(&third, &a), None);
     }

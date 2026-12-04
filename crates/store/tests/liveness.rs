@@ -115,6 +115,7 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
         {
             let (start, mut s, mut token) = copy.take().unwrap();
             let staged = StagedCopy {
+                lost_since: None,
                 read_at: SourceInstant(start + 2),
                 before: version_at(start + 1, write_every),
                 before_at: SourceInstant(start + 1),

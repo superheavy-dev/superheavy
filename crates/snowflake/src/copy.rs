@@ -31,15 +31,15 @@ impl Drop for HeldLoss<'_> {
 }
 
 impl<S: ObjectStore + Sync> SnowflakeSource<S> {
-    /// Copies `table`. A copy that stages opened after every check before it, so it settles the
-    /// table's loss those checks found.
+    /// Copies `table`. A copy that stages opened after every check before it and carries the
+    /// table's loss those checks found in [`StagedCopy::lost_since`].
     pub(crate) async fn copy(
         &self,
         table: &TableRef,
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
         let path = self.path(table)?.map(Clone::clone);
-        let raised = self
+        let claimed = self
             .census
             .lock()
             .expect("census lock")
@@ -48,11 +48,14 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let mut held = HeldLoss {
             census: &self.census,
             path,
-            raised,
+            raised: claimed.map(|lost| lost.raised),
             staged: false,
         };
-        let outcome = self.copy_once(table, staging).await;
-        held.staged = matches!(outcome, Ok(CopyOutcome::Staged(_)));
+        let mut outcome = self.copy_once(table, staging).await;
+        if let Ok(CopyOutcome::Staged(staged)) = &mut outcome {
+            staged.lost_since = claimed.map(|lost| lost.since);
+            held.staged = true;
+        }
         outcome
     }
 
@@ -150,6 +153,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             )));
         }
         Ok(CopyOutcome::Staged(StagedCopy {
+            lost_since: None,
             read_at,
             before: before_version,
             before_at: before.at,

@@ -301,7 +301,24 @@ impl TableState {
             copying.lost_since = Some(copying.lost_since.map_or(sent, |l| l.min(sent)));
             changed = true;
         }
-        changed |= self.keep(latest);
+        changed |= self.lose_copy(sent, latest);
+        self.changed(changed)
+    }
+
+    /// Gives up on the committed copy from `since`, as [`TableState::lose`] does, but not on
+    /// the copy in progress: for a loss the source found before that copy opened, which the copy
+    /// carries in [`StagedCopy::lost_since`].
+    pub fn lose_committed(
+        &mut self,
+        since: SourceInstant,
+        latest: Option<&PollRecord>,
+    ) -> Observation {
+        let changed = self.lose_copy(since, latest);
+        self.changed(changed)
+    }
+
+    fn lose_copy(&mut self, sent: SourceInstant, latest: Option<&PollRecord>) -> bool {
+        let mut changed = self.keep(latest);
         if let Some(copy) = &self.copy {
             let unknown = Sighting {
                 at: sent.max(SourceInstant(copy.opened_at.0 + 1)),
@@ -310,7 +327,7 @@ impl TableState {
             };
             changed |= self.apply(&unknown, latest);
         }
-        self.changed(changed)
+        changed
     }
 
     fn changed(&mut self, changed: bool) -> Observation {
@@ -463,6 +480,7 @@ mod tests {
 
     fn staged(before: (i64, u8), read_at: i64, after: (i64, u8)) -> StagedCopy {
         StagedCopy {
+            lost_since: None,
             read_at: SourceInstant(read_at),
             before: v(before.1),
             before_at: SourceInstant(before.0),
