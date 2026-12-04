@@ -22,11 +22,6 @@ NULL = "\\N"
 GATE = "SUPERHEAVY_SNOWFLAKE_SWEEP"
 SESSIONS = 8
 QUERY_TAG = "superheavy-composition-sweep"
-CREDITS_PER_HOUR_XS = 1.0
-DOLLARS_PER_CREDIT = 4.05
-SECONDS_PER_STATEMENT = 1.17
-MINIMUM_BILLED_SECONDS = 60
-CLOUD_SERVICES_SHARE = 0.10
 VARIABLES = ("SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER", "SNOWFLAKE_PRIVATE_KEY_PATH", "SNOWFLAKE_ROLE", "SNOWFLAKE_WAREHOUSE", "SNOWFLAKE_DATABASE")
 
 
@@ -38,24 +33,6 @@ def cargo_test(test: str, env: dict) -> None:
 def export(start: int, count: int, path: pathlib.Path) -> dict:
     cargo_test("export_batch", {"SUPERHEAVY_COMPOSE_EXPORT": str(path), "SUPERHEAVY_COMPOSE_START": str(start), "SUPERHEAVY_COMPOSE_COUNT": str(count)})
     return json.loads(path.read_text())
-
-
-def estimate(statements: int) -> dict:
-    """An upper bound on the credits and dollars one sweep costs on an X-Small warehouse.
-
-    SECONDS_PER_STATEMENT is the warehouse time the golden-file recording metered per statement:
-    0.154 compute credits for 472 statements run one at a time, including table setup and idle
-    time before auto-suspend. The sweep runs SESSIONS sessions at once, which an X-Small
-    warehouse serves concurrently, and Snowflake bills cloud services above 10% of daily compute.
-    """
-
-    def priced(seconds: float) -> dict:
-        compute = max(seconds, MINIMUM_BILLED_SECONDS) / 3600 * CREDITS_PER_HOUR_XS
-        credits = compute * (1 + CLOUD_SERVICES_SHARE)
-        return {"credits": round(credits, 3), "dollars": round(credits * DOLLARS_PER_CREDIT, 2), "hours": round(seconds / 3600, 2)}
-
-    serial = statements * SECONDS_PER_STATEMENT
-    return {"statements": statements, "concurrent": priced(serial / SESSIONS), "serial": priced(serial)}
 
 
 def rowtype(type_name: str, precision, scale) -> str:
@@ -154,13 +131,6 @@ def groups(queries: list) -> list:
     return units
 
 
-def print_estimate(statements: int) -> None:
-    e = estimate(statements)
-    print(f"{statements} statements on an X-Small warehouse at {DOLLARS_PER_CREDIT} USD per credit, at most:")
-    print(f"  {SESSIONS} sessions at once: {e['concurrent']['credits']} credits, {e['concurrent']['dollars']} USD, {e['concurrent']['hours']} h")
-    print(f"  one session: {e['serial']['credits']} credits, {e['serial']['dollars']} USD, {e['serial']['hours']} h")
-
-
 def plan(args) -> int:
     with tempfile.TemporaryDirectory() as d:
         corpus = export(args.start, args.count, pathlib.Path(d) / "batch.json")
@@ -169,7 +139,7 @@ def plan(args) -> int:
         variants[q["variant"]] = variants.get(q["variant"], 0) + 1
     for name, n in sorted(variants.items()):
         print(f"  {n:6} {name}")
-    print_estimate(len(corpus["queries"]))
+    print(f"{len(corpus['queries'])} statements")
     return 0
 
 
@@ -184,7 +154,6 @@ def sweep(args) -> int:
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     corpus = export(args.start, args.count, out / "batch.json")
-    print_estimate(len(corpus["queries"]))
     schema = "COMPOSITION_" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
     started = datetime.datetime.now(datetime.timezone.utc)
     admin = connect({})
@@ -221,7 +190,7 @@ def main(argv) -> int:
     parser = argparse.ArgumentParser(prog="crates/translate/sweep/run", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, handler, summary in (
-        ("plan", plan, "count a batch and estimate its cost, offline"),
+        ("plan", plan, "count a batch per session variant, offline"),
         ("sweep", sweep, f"run a batch on Snowflake and compare it with DuckDB (needs {GATE}=1)"),
     ):
         p = commands.add_parser(name, help=summary)

@@ -38,12 +38,6 @@ class ValueTest(unittest.TestCase):
 
 
 class PlanTest(unittest.TestCase):
-    def test_estimate_scales_with_statements_and_sessions(self):
-        e = sweep.estimate(10_200)
-        self.assertEqual(e["serial"]["credits"], round(10_200 * 1.17 / 3600 * 1.1, 3))
-        self.assertAlmostEqual(e["concurrent"]["credits"] * sweep.SESSIONS, e["serial"]["credits"], places=2)
-        self.assertEqual(sweep.estimate(1)["concurrent"]["credits"], round(60 / 3600 * 1.1, 3))
-
     def test_groups_never_mix_session_variants(self):
         queries = [{"variant": v, "session": {"K": v}, "id": i} for i, v in enumerate(["a", "b", "c"] * 50)]
         units = sweep.groups(queries)
