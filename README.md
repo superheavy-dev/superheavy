@@ -18,7 +18,7 @@ cargo test --workspace
 
 `superheavy-estimate` reads your account's usage logs with a read-only role and prints what
 Superheavy would save a month, as a conservative range, with every figure's formula in a CSV file.
-See [docs/estimate.md](docs/estimate.md) for the setup SQL, how the numbers are built and a worked
+See [docs/estimate.mdx](docs/estimate.mdx) for the setup SQL, how the numbers are built and a worked
 example.
 
 ## Telemetry

@@ -1,0 +1,135 @@
+@import url("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap");
+
+:root {
+  --sh-ink: #111111;
+  --sh-ink-muted: #5c5a55;
+  --sh-rule: #d6d3cb;
+  --sh-accent: #ff4d00;
+  --sh-accent-text: #FF4D00;
+  --sh-code: #111111;
+}
+
+html.dark {
+  --sh-ink: #f2f0eb;
+  --sh-ink-muted: #a19e97;
+  --sh-rule: #2e2d2a;
+  --sh-accent-text: #ff4d00;
+  --sh-code: #1a1917;
+}
+
+code, pre, kbd, .font-mono {
+  font-family: "JetBrains Mono", ui-monospace, monospace !important;
+}
+
+#navbar > div:first-child {
+  border-color: var(--sh-rule);
+}
+
+#page-title,
+#content-area h2,
+#content-area h3 {
+  color: var(--sh-ink);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+}
+
+#header .eyebrow {
+  color: var(--sh-accent-text);
+}
+
+#content-area p,
+#content-area li,
+#content-area td {
+  color: var(--sh-ink);
+}
+
+#content-area a.link {
+  color: var(--sh-ink);
+  border-bottom: 1px solid var(--sh-accent);
+  text-decoration: none;
+}
+
+#content-area :not(pre) > code {
+  border-radius: 4px;
+  background: rgb(17 17 17 / 0.06);
+  color: var(--sh-ink);
+}
+
+html.dark #content-area :not(pre) > code {
+  background: rgb(242 240 235 / 0.08);
+}
+
+#sidebar-content a[aria-current="page"] {
+  color: var(--sh-accent-text);
+  font-weight: 600;
+  text-shadow: none;
+}
+
+.code-block {
+  border-radius: 6px;
+  background: var(--sh-code) !important;
+}
+
+.code-block pre {
+  background: transparent !important;
+}
+
+.callout {
+  border-radius: 6px;
+  border-color: var(--sh-rule);
+  background: transparent;
+}
+
+.callout,
+.callout .prose,
+.callout p {
+  color: var(--sh-ink) !important;
+}
+
+.callout [data-component-part="callout-icon"] svg {
+  color: var(--sh-ink-muted);
+}
+
+
+.callout[data-callout-type="warning"] [data-component-part="callout-icon"] svg {
+  color: var(--sh-accent);
+}
+
+#pagination a,
+.card {
+  border-radius: 6px;
+  border-color: var(--sh-rule);
+}
+
+table th,
+table td {
+  border-color: var(--sh-rule) !important;
+}
+
+#header p {
+  color: var(--sh-ink-muted) !important;
+}
+
+.card {
+  background: transparent !important;
+}
+
+#table-of-contents a[data-active="true"] {
+  color: var(--sh-accent-text) !important;
+}
+
+.callout[data-callout-type="note"] {
+  background: rgb(17 17 17 / 0.035);
+}
+
+.callout[data-callout-type="warning"] {
+  background: rgb(255 77 0 / 0.06);
+}
+
+html.dark .callout[data-callout-type="note"] {
+  background: rgb(242 240 235 / 0.05);
+}
+
+html.dark .callout[data-callout-type="warning"] {
+  background: rgb(255 77 0 / 0.1);
+}

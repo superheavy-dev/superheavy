@@ -1,0 +1,78 @@
+---
+title: "Run a front door"
+---
+
+The front door speaks the Snowflake driver protocol on its own address and forwards every request
+to your Snowflake account unchanged. Write a configuration file:
+
+```toml
+listen = "127.0.0.1:8085"
+snowflake = "https://myorg-myaccount.snowflakecomputing.com"
+audit_log = "audit.jsonl"
+
+[clients]
+allow = ["127.0.0.1/32", "::1/128"]
+```
+
+Start it, then point a driver's host, port and protocol at it, keeping your account name:
+
+```sh
+cargo run --release -p superheavy-frontdoor -- front-door front-door.toml
+```
+
+```python
+snowflake.connector.connect(account="myorg-myaccount", host="127.0.0.1", port=8085, protocol="http", ...)
+```
+
+Plain HTTP is accepted only on a loopback address. On any other address, add a `[tls]` table with
+the certificate and key for the front door's host name, or list the load balancer that terminates
+TLS under `clients.trusted_proxies`. Several front doors on one host share session state when they
+name the same `session_store` directory. The configuration options are documented on
+`superheavy_frontdoor::config::Config`.
+
+The audit log has one JSON line per login, per refused request, per statement (from drivers and
+from the SQL API), per REST API request with the session it ran in, and per result, and records
+any other request with a body by the SHA-256 of that body. Statements are recorded by SHA-256,
+never by text. Nothing is forwarded when its record cannot be written.
+
+Request bodies of up to 256 MiB are accepted, enough for a statement that binds a value of
+Snowflake's 128 MB maximum. A body larger than 8 MiB, one sent without a declared length, or one
+whose JSON decodes to more than 8 MiB takes one of three large-body slots, and a client holds at
+most one. A slot holds the body, its decoded JSON and any unescaped copy of its text within
+256 MiB together. Smaller bodies share 512 MiB, charged as their bytes arrive and while they are
+decoded, of which one client holds at most a quarter. A client is an IPv4 address or an IPv6
+/64. A request that finds no slot free is refused with HTTP 503 before its body is read, and one
+that finds no share free is refused with 503 as soon as its body would pass it; the drivers
+retry. A body is refused with HTTP 408 when it stops arriving for 30 seconds, sends less than
+7.5 MiB in a 30-second period, or is not both received and passed to Snowflake within 2 minutes.
+A large body's connection to Snowflake is closed at that point unless Snowflake has started
+answering. A request Snowflake does not start answering within 10 minutes is answered with HTTP
+504 and recorded as unknown.
+
+The minimum rate is checked over consecutive 30-second periods, so a body that sends a burst at
+the end of each period can stay open until its 2-minute deadline. Clients from many addresses
+that keep sending at the minimum rate can still fill the slots and the small-body memory, and
+other clients get 503 while they do.
+
+## Live checks against Snowflake
+
+These checks need a Snowflake account, so they run by hand, not in CI. Set `SNOWFLAKE_ACCOUNT`,
+`SNOWFLAKE_USER`, `SNOWFLAKE_PRIVATE_KEY_PATH`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE` and
+`SNOWFLAKE_DATABASE`, load the generated tables with `superheavy-testdata snowflake`, then run:
+
+```sh
+cargo build -p superheavy-frontdoor
+uv run crates/frontdoor/tests/live/session_map.py target/debug/superheavy
+uv run crates/frontdoor/tests/live/results.py 127.0.0.1 8085 http
+uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy /tmp/front-door-adversarial
+```
+
+`crates/frontdoor/tests/budget.py` needs no account: it runs a front door against a local
+stand-in and checks that a client holding its bodies back delays no other client and that memory
+stays within the budgets above.
+
+`session_map.py` starts two front doors itself. `results.py` compares the Python connector's
+results directly and through a front door you have started on the given host and port.
+`adversarial.py` starts its own front door and checks that unusual paths, header variants, the
+SQL API and failing statements cannot run a statement without an audit record or leave the
+session map wrong.
