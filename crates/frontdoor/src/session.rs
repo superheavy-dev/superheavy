@@ -377,6 +377,10 @@ fn token_path(token: &TokenHash) -> ObjectPath {
     ObjectPath(format!("{PREFIX}/tokens/{}", token.0))
 }
 
+fn closed_path(token: &TokenHash) -> ObjectPath {
+    ObjectPath(format!("{PREFIX}/closed/{}", token.0))
+}
+
 fn sql_api_path(handle: &str) -> ObjectPath {
     ObjectPath(format!("{PREFIX}/sql-api/{handle}"))
 }
@@ -445,9 +449,37 @@ impl<S: ObjectStore> Sessions<S> {
         Ok(())
     }
 
+    /// Applies `change` to the session `token` reaches, once Snowflake has accepted a request
+    /// carrying it. A session no front door saw log in is recorded with lost state here, so a
+    /// token Snowflake refuses adds nothing to the store; one Snowflake has already closed is not
+    /// kept.
+    pub async fn accepted(
+        &self,
+        token: &TokenHash,
+        change: impl FnMut(&mut Session),
+    ) -> Result<(), Error> {
+        let id = self.resolve(token).await?;
+        self.update(&id, change).await?;
+        match self.store.get(&closed_path(token)).await {
+            Ok(_) => self.remove(&id).await,
+            Err(StoreError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Records that Snowflake closed the session `token` reaches while no front door held a
+    /// record of it, and forgets any record an answer accepted meanwhile has written.
+    pub async fn closed_unseen(&self, token: &TokenHash) -> Result<(), Error> {
+        self.store
+            .put(&closed_path(token), Vec::new(), PutMode::Overwrite)
+            .await?;
+        match self.find(token).await? {
+            Some(id) => self.remove(&id).await,
+            None => Ok(()),
+        }
+    }
+
     /// Finds the session for `token`, recording one with lost state if no front door saw its login.
-    /// Call it only once Snowflake has accepted the token, so that a token Snowflake refuses
-    /// adds nothing to the store.
     pub async fn resolve(&self, token: &TokenHash) -> Result<SessionId, Error> {
         match self.find(token).await? {
             Some(id) => Ok(id),

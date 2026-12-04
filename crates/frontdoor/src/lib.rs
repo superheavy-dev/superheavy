@@ -223,7 +223,8 @@ enum Sent {
         unseen: Option<TokenHash>,
     },
     Close {
-        session: SessionId,
+        token: TokenHash,
+        session: Option<SessionId>,
     },
 }
 
@@ -740,12 +741,10 @@ impl Shared {
                     None => Sent::Plain,
                 }
             }
-            (Endpoint::Close, Some(token)) => {
-                match self.sessions.find(&token).await.map_err(store_error)? {
-                    Some(session) => Sent::Close { session },
-                    None => Sent::Plain,
-                }
-            }
+            (Endpoint::Close, Some(token)) => Sent::Close {
+                session: self.sessions.find(&token).await.map_err(store_error)?,
+                token,
+            },
             _ => {
                 if !body.is_empty() {
                     self.audit
@@ -834,23 +833,21 @@ impl Shared {
                 let refused = response
                     .as_ref()
                     .is_some_and(|r| r.outcome == session::Outcome::Rejected);
-                let recorded = match &unseen {
-                    None => Some(session),
-                    Some(_) if refused => None,
-                    Some(unseen) => Some(self.sessions.resolve(&unseen.token).await?),
+                let change = |s: &mut Session| {
+                    if let Some(unseen) = &unseen {
+                        s.sent(&unseen.statement, unseen.async_exec);
+                    }
+                    match &response {
+                        Some(response) => s.answered(&kind, response, generation),
+                        None => s.unanswered(),
+                    }
                 };
-                if let Some(recorded) = recorded {
-                    self.sessions
-                        .update(&recorded, |s| {
-                            if let Some(unseen) = &unseen {
-                                s.sent(&unseen.statement, unseen.async_exec);
-                            }
-                            match &response {
-                                Some(response) => s.answered(&kind, response, generation),
-                                None => s.unanswered(),
-                            }
-                        })
-                        .await?;
+                match &unseen {
+                    None => {
+                        self.sessions.update(&session, change).await?;
+                    }
+                    Some(_) if refused => {}
+                    Some(unseen) => self.sessions.accepted(&unseen.token, change).await?,
                 }
                 audited?;
                 if response.is_none() {
@@ -943,9 +940,8 @@ impl Shared {
                     }
                     (Some(_), Some(_)) if refused => {}
                     (Some(_), Some(token)) => {
-                        let id = self.sessions.resolve(token).await?;
                         self.sessions
-                            .update(&id, |s| {
+                            .accepted(token, |s| {
                                 s.rest_api_sent(read_only);
                                 s.rest_api_answered(read_only);
                             })
@@ -954,9 +950,12 @@ impl Shared {
                 }
                 audited?;
             }
-            Sent::Close { session } => {
+            Sent::Close { token, session } => {
                 if json.is_some_and(|j| j.get("success") == Some(&Json::Bool(true))) {
-                    self.sessions.remove(&session).await?;
+                    match session {
+                        Some(session) => self.sessions.remove(&session).await?,
+                        None => self.sessions.closed_unseen(&token).await?,
+                    }
                 }
             }
         }

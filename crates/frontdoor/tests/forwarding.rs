@@ -2368,3 +2368,41 @@ async fn headers_snowflake_reads_no_token_from_are_refused_without_a_statement_r
         assert_eq!(refused[0]["path"], "/queries/v1/query-request");
     }
 }
+
+#[tokio::test]
+async fn a_close_answered_before_the_first_statement_of_an_unseen_session_leaves_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    upstream.reply_raw(
+        vec![SLOW, JSON_TYPE],
+        serde_json::to_vec(&query_reply("q1", "PUBLIC"))
+            .unwrap()
+            .into(),
+    );
+    upstream.reply(json!({"code": null, "data": null, "message": null, "success": true}));
+    let statement = {
+        let addr = door.addr;
+        tokio::spawn(async move {
+            client()
+                .post(format!(
+                    "http://{addr}/queries/v1/query-request?requestId=r1"
+                ))
+                .header("authorization", "Snowflake Token=\"t9\"")
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&query("select 1")).unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    while upstream.received().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let closed = post(&door, "/session?delete=true", Some("t9"), json!({})).await;
+    assert_eq!(closed["success"], true);
+    assert_eq!(statement.await.unwrap(), 200);
+    assert_eq!(stored(dir.path(), "sessions"), Vec::<PathBuf>::new());
+    assert_eq!(stored(dir.path(), "tokens"), Vec::<PathBuf>::new());
+}
