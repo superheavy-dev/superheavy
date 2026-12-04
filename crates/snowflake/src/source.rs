@@ -96,9 +96,11 @@ pub struct SnowflakeSource<S> {
 /// Row counts polls read after their token reads, each waiting for the next poll of its table.
 /// A count read between two token reads that give the same version, of the same table by its
 /// created_on and shape, is the table's count at that version: a write in between moves the
-/// token, and a swap with another table changes the created_on the later read sees. Only a poll
-/// that started after the earlier one finished can close the pair, as its token read must follow
-/// the count.
+/// token, and a swap with a table of another created_on changes the created_on the later read
+/// sees. A swap away and back between the two polls with a table sharing the created_on, a clone
+/// sibling, can pair that table's count; the row-count guard then fires against a correct copy
+/// and the table is copied again. Only a poll that started after the earlier one finished can
+/// close the pair, as its token read must follow the count.
 #[derive(Default)]
 struct Counts {
     /// Polls finished so far.
