@@ -636,17 +636,30 @@ async fn a_write_during_the_copy_changes_the_closing_version_but_not_the_copy() 
          AS SELECT SEQ4(), RANDSTR(64, RANDOM(11)) FROM TABLE(GENERATOR(ROWCOUNT => 200000))",
     )
     .await;
-    let copy = live.staged("COPY_RACE", "staging/COPY_RACE");
-    let write = async {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        live.run("INSERT INTO {s}.COPY_RACE VALUES (-1, 'during the copy')")
-            .await;
-    };
-    let (staged, ()) = tokio::join!(copy, write);
-    assert_ne!(
-        staged.before, staged.after,
-        "the write committed after the closing read"
+    let token_sql = format!(
+        "SELECT SYSTEM$LAST_CHANGE_COMMIT_TIME('{}.{}.COPY_RACE')",
+        live.database, live.schema
     );
+    let mut raced = None;
+    for delay in [2_000, 3_000, 4_000, 5_000, 6_000, 7_500] {
+        let copy = live.staged("COPY_RACE", "staging/COPY_RACE");
+        let write = async {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            live.run("INSERT INTO {s}.COPY_RACE VALUES (-1, 'during the copy')")
+                .await;
+        };
+        let (staged, ()) = tokio::join!(copy, write);
+        let token: i64 = live.client.query(&token_sql, &[]).await.unwrap()[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if staged.before != staged.after && token > staged.read_at.0 {
+            raced = Some(staged);
+            break;
+        }
+    }
+    let staged = raced.expect("no write committed between the copy's read and its closing read");
     let table = Table {
         name: "COPY_RACE".into(),
         columns: vec![
