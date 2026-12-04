@@ -2926,6 +2926,7 @@ dependencies = [
  "duckdb",
  "parquet",
  "serde_json",
+ "sha2",
  "superheavy-core",
  "superheavy-store",
  "superheavy-testdata",

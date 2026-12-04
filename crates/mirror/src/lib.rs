@@ -1,16 +1,19 @@
 //! Writes a table's mirror from a staged copy.
 //!
 //! [`write_snapshot`] rewrites the staged files of a [`StagedCopy`] into sorted Parquet data
-//! files with the declared types, uploads them under the table's root and returns what the
-//! caller needs to commit them.
+//! files with the declared types, writes Iceberg v2 metadata for them as one new snapshot, and
+//! returns what the caller needs to commit it.
 
+mod iceberg;
 mod rewrite;
 mod stats;
 
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
 use superheavy_core::{
-    IcebergLocation, Ident, ObjectPath, ObjectStore, PutMode, StagedCopy, StoreError, TableRef,
+    IcebergLocation, Ident, MirrorTable, ObjectPath, ObjectStore, PutMode, SnapshotId, StagedCopy,
+    StoreError, TableRef,
 };
 
 /// How a table's data is laid out for the reads it serves.
@@ -47,6 +50,15 @@ impl Default for Resources {
             memory_limit_bytes: 4 << 30,
         }
     }
+}
+
+/// A snapshot written to the store and ready to commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub mirror: MirrorTable,
+    /// The snapshot's Iceberg metadata file, the one a catalog points at.
+    pub metadata: ObjectPath,
+    pub files: Vec<DataFile>,
 }
 
 /// One data file of a snapshot.
@@ -86,16 +98,63 @@ pub enum Error {
     #[error(transparent)]
     Parquet(#[from] parquet::errors::ParquetError),
     #[error(transparent)]
+    Avro(#[from] apache_avro::Error),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
-/// Rewrites `copy` into sorted data files under `destination`'s root.
+/// Rewrites `copy` into sorted data files under `<root>/data/` and writes Iceberg v2
+/// metadata under `<root>/metadata/` with one new snapshot holding exactly those files.
 ///
+/// Each call writes a new metadata file and leaves earlier ones in place. The table's Iceberg
+/// UUID is derived from its location, so every snapshot of one table names the same table.
 /// Staged files are downloaded into a fresh directory below `work_dir`, which is removed
 /// afterwards. A staged temporal value that is not a whole microsecond, a decimal the declared
 /// type cannot hold exactly, or a row count other than the one the source reports fails the
-/// rewrite and uploads nothing.
-pub async fn rewrite<S: ObjectStore + Sync>(
+/// call before anything is uploaded.
+pub async fn write_snapshot<S: ObjectStore + Sync>(
+    store: &S,
+    copy: &StagedCopy,
+    layout: &Layout,
+    destination: &Destination,
+    work_dir: &Path,
+    resources: Resources,
+) -> Result<Snapshot, Error> {
+    let files = rewrite(store, copy, layout, destination, work_dir, resources).await?;
+    let digest = Sha256::digest(destination.location.0.as_bytes());
+    let snapshot_id = i64::try_from(uuid::Uuid::new_v4().as_u64_pair().0 >> 1).expect("63 bits");
+    let written = iceberg::Table {
+        columns: &copy.columns,
+        sort_by: &layout.sort_by,
+        root: &destination.root,
+        location: &destination.location.0,
+        table_uuid: uuid::Uuid::new_v8(*digest.first_chunk().expect("32 bytes")),
+        snapshot_id,
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+        files: &files,
+    }
+    .write()?;
+    for (path, bytes) in [
+        written.manifest,
+        written.manifest_list,
+        written.metadata.clone(),
+    ] {
+        store.put(&path, bytes, PutMode::Create).await?;
+    }
+    Ok(Snapshot {
+        mirror: MirrorTable {
+            table: destination.table.clone(),
+            iceberg: destination.location.clone(),
+            snapshot: SnapshotId(snapshot_id),
+        },
+        metadata: written.metadata.0,
+        files,
+    })
+}
+
+async fn rewrite<S: ObjectStore + Sync>(
     store: &S,
     copy: &StagedCopy,
     layout: &Layout,

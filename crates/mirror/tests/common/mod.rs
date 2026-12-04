@@ -336,7 +336,7 @@ pub fn destination(store_root: &std::path::Path, name: &str) -> Destination {
             source: SourceId("test".into()),
             path: vec![Ident(name.into())],
         },
-        location: IcebergLocation(format!("{}/{}", store_root.display(), root.0)),
+        location: IcebergLocation(format!("{}/objects/{}", store_root.display(), root.0)),
         root,
     }
 }

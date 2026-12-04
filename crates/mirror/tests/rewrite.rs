@@ -12,8 +12,8 @@ use parquet::basic::{
     ConvertedType, IntType, LogicalType, TimeType, TimeUnit, TimestampType, Type as PhysicalType,
 };
 use parquet::file::metadata::ParquetMetaDataReader;
-use superheavy_core::{Ident, MirrorColumn, MirrorType, ObjectStore};
-use superheavy_mirror::{Error, Layout, Resources, rewrite};
+use superheavy_core::{Ident, MirrorColumn, MirrorType, ObjectPath, ObjectStore};
+use superheavy_mirror::{Error, Layout, Resources, write_snapshot};
 use superheavy_store::DirectoryStore;
 
 fn layout(sort_by: &[&str]) -> Layout {
@@ -38,7 +38,7 @@ async fn type_matrix_rewrites_to_the_generator_rows_sorted_with_declared_types()
     let table = eligible(&table("TYPE_MATRIX"));
     let copy = stage(&store, &table, 3).await;
     let dest = destination(&root.join("store"), "TYPE_MATRIX");
-    let files = rewrite(
+    let files = write_snapshot(
         &store,
         &copy,
         &layout(&["D", "ID"]),
@@ -47,7 +47,8 @@ async fn type_matrix_rewrites_to_the_generator_rows_sorted_with_declared_types()
         resources(),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .files;
 
     assert!(!files.is_empty());
     assert_eq!(files.iter().map(|f| f.rows).sum::<u64>(), copy.rows);
@@ -211,9 +212,10 @@ async fn semi_structured_json_stays_text() {
     let table = table("SEMI_STRUCTURED");
     let copy = stage(&store, &table, 1).await;
     let dest = destination(&root.join("store"), "SEMI_STRUCTURED");
-    let files = rewrite(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
+    let files = write_snapshot(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
         .await
-        .unwrap();
+        .unwrap()
+        .files;
     let mut batches = Vec::new();
     for file in &files {
         batches.extend(read_parquet(&store, &file.path).await);
@@ -232,7 +234,7 @@ async fn sub_microsecond_values_fail_and_upload_nothing() {
         let table = project(&full, &[0, i]);
         let copy = stage(&store, &table, 1).await;
         let dest = destination(&root.join("store"), name);
-        let err = rewrite(&store, &copy, &layout(&[]), &dest, &root, resources())
+        let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
             .await
             .unwrap_err();
         let text = err.to_string();
@@ -276,7 +278,7 @@ async fn a_decimal_the_declared_type_cannot_hold_fails() {
     )
     .await;
     let dest = destination(&root.join("store"), "N");
-    let err = rewrite(&store, &copy, &layout(&[]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
         .await
         .unwrap_err()
         .to_string();
@@ -297,20 +299,23 @@ async fn empty_copies_write_no_files() {
     let mut copy = stage(&store, &table, 1).await;
     assert_eq!(copy.files.len(), 0);
     assert!(
-        rewrite(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
+        write_snapshot(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
             .await
             .unwrap()
+            .files
             .is_empty()
     );
 
     copy.files = vec![put_staged(&store, &staged_batch(&table, &[])).await];
     assert!(
-        rewrite(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
+        write_snapshot(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
             .await
             .unwrap()
+            .files
             .is_empty()
     );
-    assert!(store.list(&dest.root).await.unwrap().is_empty());
+    let data = ObjectPath(format!("{}/data/", dest.root.0));
+    assert!(store.list(&data).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -322,7 +327,7 @@ async fn a_row_count_other_than_the_source_reports_fails() {
     let mut copy = stage(&store, &table, 2).await;
     copy.files.pop();
     let dest = destination(&root.join("store"), "SHORT");
-    let err = rewrite(&store, &copy, &layout(&[]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, resources())
         .await
         .unwrap_err();
     assert!(
@@ -339,7 +344,7 @@ async fn unknown_layout_columns_are_rejected() {
     let store = DirectoryStore::open(&root.join("store")).unwrap();
     let copy = stage(&store, &table("SEMI_STRUCTURED"), 1).await;
     let dest = destination(&root.join("store"), "X");
-    let err = rewrite(&store, &copy, &layout(&["NOPE"]), &dest, &root, resources())
+    let err = write_snapshot(&store, &copy, &layout(&["NOPE"]), &dest, &root, resources())
         .await
         .unwrap_err();
     assert!(matches!(err, Error::UnknownColumn(Ident(ref c)) if c == "NOPE"));
@@ -394,9 +399,10 @@ async fn large_inputs_sort_across_row_groups_with_bounded_row_groups() {
     )
     .await;
     let dest = destination(&root.join("store"), "BIG");
-    let files = rewrite(&store, &copy, &layout(&["K"]), &dest, &root, resources())
+    let files = write_snapshot(&store, &copy, &layout(&["K"]), &dest, &root, resources())
         .await
-        .unwrap();
+        .unwrap()
+        .files;
     let mut previous = i128::MIN;
     let mut groups = 0;
     for file in &files {
