@@ -3,6 +3,7 @@ use superheavy_core::{
     TableRef,
 };
 
+use crate::siblings::{self, Standing};
 use crate::source::{SnowflakeSource, SourceError, quote};
 use crate::stage::{Unloaded, parse_unloaded};
 
@@ -15,6 +16,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
         let path = self.path(table)?;
+        let owned = path.map(Clone::clone);
+        let checked = self.sibling_census(std::slice::from_ref(&owned)).await?;
         let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
         let Some(Some(before)) = observed.into_iter().next() else {
             return match self.view_kind(path).await? {
@@ -25,7 +28,16 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 None => Err(SourceError::Unexpected(format!("{table:?} does not exist"))),
             };
         };
-        let before_version = before.version.clone();
+        let standing = siblings::standing(
+            &checked,
+            &owned,
+            before.facts.table.created_on,
+            &before.token,
+        );
+        if standing != Standing::Clean {
+            return Err(SourceError::SharedVersion(table.clone()));
+        }
+        let before_version = before.data_version();
         let columns = match before.facts.mirror_columns() {
             Ok(columns) => columns,
             Err(reasons) => return self.verdict(table, &before, reasons).await,
@@ -75,11 +87,12 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let reshaped = after.facts.table.created_on != before.facts.table.created_on
             || after.facts.table.change_tracking != before.facts.table.change_tracking
             || after.facts.columns != before.facts.columns;
-        let after_version = after.version.clone();
+        let after_version = after.data_version();
         let unchanged = before_version == after_version;
         if reshaped || (!time_travel && !unchanged) {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         }
+        self.require_unshared(table, &after).await?;
         if unchanged && rows != after.facts.table.rows {
             return Err(SourceError::Unexpected(format!(
                 "unloaded {rows} rows of {table:?}, SHOW TABLES reports {}",

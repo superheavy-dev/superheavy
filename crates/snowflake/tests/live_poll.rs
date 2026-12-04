@@ -7,14 +7,11 @@
 
 use std::time::Instant;
 
-use std::collections::BTreeMap;
-
 use superheavy_core::{
-    CopyOutcome, IcebergLocation, Ident, Ineligible, MirrorTable, ObjectPath, Observed, Poll,
-    PollRecord, SnapshotId, SourceAdapter, SourceId, TableRef, TableState, Watermark,
+    CopyOutcome, Ident, Ineligible, ObjectPath, Observed, SourceAdapter, SourceId, TableRef,
 };
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind,
+    CheckedPoll, Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind,
 };
 use superheavy_store::MemoryStore;
 
@@ -397,7 +394,7 @@ async fn poll_cost_and_latency() {
 }
 
 #[tokio::test]
-async fn tables_cloned_together_never_confirm_a_copy_until_their_data_moves_apart() {
+async fn tables_cloned_together_confirm_nothing_until_their_data_moves_apart() {
     let Some(live) = live().await else { return };
     let source_schema = format!("{}.{}_SIBLINGS_SRC", live.database, live.schema);
     let clones = format!("{}_SIBLINGS", live.schema);
@@ -419,81 +416,44 @@ async fn tables_cloned_together_never_confirm_a_copy_until_their_data_moves_apar
             .map(|p| Ident(p.to_string()))
             .to_vec(),
     };
-    let (a, b) = (path("A"), path("B"));
-    let version = |poll: &Poll| match &poll.observed {
+    let tables = [path("A"), path("B")];
+    let version = |checked: &CheckedPoll| match &checked.poll.observed {
         Observed::Present { version, .. } => version.clone(),
         other => panic!("{other:?}"),
     };
-    let first = live.source.poll(&[a.clone(), b.clone()]).await.unwrap();
-    let second = live.source.poll(&[a.clone(), b.clone()]).await.unwrap();
-    assert_ne!(
-        version(&first[0]),
-        version(&second[0]),
-        "A is never the same reading"
-    );
-    assert_ne!(
-        version(&first[1]),
-        version(&second[1]),
-        "B is never the same reading"
-    );
-
-    let staged = match live
-        .source
-        .full_copy(&a, &ObjectPath("siblings/a".into()))
-        .await
-        .unwrap()
-    {
-        CopyOutcome::Staged(staged) => staged,
-        other => panic!("{other:?}"),
-    };
-    assert_ne!(staged.before, staged.after);
-    let mut state = TableState::new(a.clone(), staged.read_at);
-    state.begin_copy(Some(staged.before.clone()));
-    state
-        .commit(
-            &staged,
-            MirrorTable {
-                table: a.clone(),
-                iceberg: IcebergLocation("s3://mirror/a".into()),
-                snapshot: SnapshotId(1),
-            },
-            ObjectPath("manifest".into()),
-        )
-        .unwrap();
-
-    live.client
-        .query(&s("ALTER TABLE {s}.A SWAP WITH {s}.B"), &[])
-        .await
-        .unwrap();
-    let after = live.source.poll(std::slice::from_ref(&a)).await.unwrap();
-    state.observe(&after[0], None);
-    let record = PollRecord {
-        source: SourceId("live".into()),
-        requested_at: after[0].requested_at,
-        tables: BTreeMap::from([(a.clone(), Some(version(&after[0])))]),
-    };
-    match state.watermark(Some(&record)) {
-        Watermark::Copied { equal_at, .. } => assert!(
-            !equal_at.contains(&after[0].requested_at),
-            "a mirror of A's old data is confirmed after A was swapped with B"
-        ),
-        other => panic!("{other:?}"),
+    live.source.check_siblings(&tables).await.unwrap();
+    let first = live.source.poll_checked(&tables).await.unwrap();
+    let second = live.source.poll_checked(&tables).await.unwrap();
+    for (first, second) in first.iter().zip(&second) {
+        assert!(!first.confirms && !second.confirms, "{first:?}");
+        assert_ne!(version(first), version(second), "never the same reading");
     }
+    let copy = live
+        .source
+        .full_copy(&tables[0], &ObjectPath("siblings/a".into()))
+        .await;
+    assert!(
+        matches!(copy, Err(SourceError::SharedVersion(_))),
+        "{copy:?}"
+    );
 
     live.client
         .query(&s("INSERT INTO {s}.A VALUES (3, 'moved apart')"), &[])
         .await
         .unwrap();
-    let first = live.source.poll(&[a.clone(), b.clone()]).await.unwrap();
-    let second = live.source.poll(&[a.clone(), b.clone()]).await.unwrap();
-    assert_eq!(
-        version(&first[0]),
-        version(&second[0]),
-        "A after its own write"
-    );
-    assert_eq!(
-        version(&first[1]),
-        version(&second[1]),
-        "B once A moved apart"
-    );
+    live.source.check_siblings(&tables).await.unwrap();
+    let first = live.source.poll_checked(&tables).await.unwrap();
+    let second = live.source.poll_checked(&tables).await.unwrap();
+    for (first, second) in first.iter().zip(&second) {
+        assert!(first.confirms && second.confirms, "{first:?}");
+        assert_eq!(version(first), version(second));
+    }
+    match live
+        .source
+        .full_copy(&tables[0], &ObjectPath("siblings/a".into()))
+        .await
+    {
+        Ok(CopyOutcome::Staged(staged)) => assert_eq!(staged.before, staged.after),
+        other => panic!("{other:?}"),
+    }
 }

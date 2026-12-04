@@ -6,6 +6,7 @@ mod copy;
 mod fake;
 mod metadata;
 mod predicates;
+mod siblings;
 mod source;
 mod sql_api;
 mod stage;
@@ -16,6 +17,6 @@ pub use access_log::{
     warehouse_credits_per_hour,
 };
 pub use predicates::{BaseColumns, predicate_columns};
-pub use source::{SnowflakeSource, SourceError};
+pub use source::{CheckedPoll, SnowflakeSource, SourceError};
 pub use sql_api::{Client, Connection, Error, KeyPair, Rows};
 pub use stage::{Stage, StageKind};

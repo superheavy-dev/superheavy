@@ -7,6 +7,7 @@ use superheavy_core::{
 };
 
 use crate::Rows;
+use crate::siblings::ListedTable;
 
 /// One row of SHOW TABLES.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,47 +171,27 @@ pub(crate) fn parse_show_columns(result: &Rows) -> Parse<Vec<ShowColumn>> {
         .collect()
 }
 
-/// Every table SHOW TABLES lists, by database, schema and name, with its created_on.
-pub(crate) fn parse_show_account_tables(result: &Rows) -> Parse<Vec<([Ident; 3], i64)>> {
+/// Every table SHOW TABLES HISTORY lists, live or dropped.
+pub(crate) fn parse_show_tables_history(result: &Rows) -> Parse<Vec<ListedTable>> {
     let database = column_index(result, "database_name")?;
     let schema = column_index(result, "schema_name")?;
     let name = column_index(result, "name")?;
     let created_on = column_index(result, "created_on")?;
+    let dropped_on = column_index(result, "dropped_on")?;
     result
         .rows
         .iter()
         .map(|row| {
-            let path = [
-                (database, "database_name"),
-                (schema, "schema_name"),
-                (name, "name"),
-            ]
-            .map(|(index, column)| cell(row, index, column).map(|c| Ident(c.to_string())));
-            let [database, schema, name] = path;
-            Ok((
-                [database?, schema?, name?],
-                parse_epoch_nanos(cell(row, created_on, "created_on")?)?,
-            ))
-        })
-        .collect()
-}
-
-/// For each table in `polled`, created at the matching instant of `created_on`, the other tables
-/// of `account` created at that same instant.
-pub(crate) fn created_on_siblings(
-    polled: &[[&Ident; 3]],
-    created_on: &[i64],
-    account: &[([Ident; 3], i64)],
-) -> Vec<Vec<[Ident; 3]>> {
-    polled
-        .iter()
-        .zip(created_on)
-        .map(|(path, created_on)| {
-            account
-                .iter()
-                .filter(|(other, at)| at == created_on && other.each_ref() != *path)
-                .map(|(other, _)| other.clone())
-                .collect()
+            let ident = |index, column| cell(row, index, column).map(|c| Ident(c.to_string()));
+            Ok(ListedTable {
+                path: [
+                    ident(database, "database_name")?,
+                    ident(schema, "schema_name")?,
+                    ident(name, "name")?,
+                ],
+                created_on: parse_epoch_nanos(cell(row, created_on, "created_on")?)?,
+                dropped: row.get(dropped_on).is_some_and(|d| d.is_some()),
+            })
         })
         .collect()
 }
@@ -831,31 +812,5 @@ mod tests {
         };
         assert_ne!(v(&split("AB", "C"), "5"), v(&split("A", "BC"), "5"));
         assert_ne!(v(&split("A", "B"), "5"), v(&split("B", "A"), "5"));
-    }
-
-    #[test]
-    fn finds_the_tables_created_at_the_same_instant_as_each_polled_table() {
-        let json: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/recorded/show_tables_account.json"))
-                .unwrap();
-        let account = parse_show_account_tables(&Rows {
-            columns: serde_json::from_value(json["columns"].clone()).unwrap(),
-            rows: serde_json::from_value(json["rows"].clone()).unwrap(),
-        })
-        .unwrap();
-        let path =
-            |schema: &str, name: &str| ["SUPERHEAVY_TEST", schema, name].map(|p| Ident(p.into()));
-        let created_on = |p: &[Ident; 3]| account.iter().find(|(a, _)| a == p).unwrap().1;
-        let polled = [
-            path("M2_ADAPTER_SIBLINGS", "A"),
-            path("M2_ADAPTER_SIBLINGS_SRC", "A"),
-            path("TPCH_SF10", "ORDERS"),
-        ];
-        let refs: Vec<[&Ident; 3]> = polled.iter().map(|p| p.each_ref()).collect();
-        let times: Vec<i64> = polled.iter().map(created_on).collect();
-        assert_eq!(
-            created_on_siblings(&refs, &times, &account),
-            vec![vec![path("M2_ADAPTER_SIBLINGS", "B")], vec![], vec![]]
-        );
     }
 }

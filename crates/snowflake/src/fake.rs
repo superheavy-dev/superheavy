@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
@@ -15,6 +16,7 @@ pub(crate) type Requests = Arc<Mutex<Vec<String>>>;
 struct State {
     answer: Box<Answer>,
     requests: Requests,
+    results: Mutex<HashMap<String, Json>>,
 }
 
 /// A client for a local stand-in for the SQL API that answers each statement with `answer`.
@@ -28,6 +30,7 @@ pub(crate) async fn fake_account(
     let state = Arc::new(State {
         answer: Box::new(answer),
         requests: requests.clone(),
+        results: Mutex::default(),
     });
     tokio::spawn(async move {
         loop {
@@ -87,6 +90,10 @@ async fn serve(stream: TcpStream, state: Arc<State>) {
 }
 
 fn respond(state: &State, request_line: &str, body: &[u8]) -> (&'static str, Json) {
+    if let Some(path) = request_line.strip_prefix("GET /api/v2/statements/") {
+        let handle = path.split(' ').next().unwrap();
+        return ("200 OK", state.results.lock().unwrap()[handle].clone());
+    }
     assert!(request_line.starts_with("POST "), "{request_line}");
     let body: Json = serde_json::from_slice(body).unwrap();
     let mut statement = body["statement"].as_str().unwrap().to_string();
@@ -95,18 +102,38 @@ fn respond(state: &State, request_line: &str, body: &[u8]) -> (&'static str, Jso
         let value = bindings[&i.to_string()]["value"].as_str().unwrap();
         statement = statement.replacen('?', &format!("'{value}'"), 1);
     }
-    state.requests.lock().unwrap().push(statement.clone());
-    match (state.answer)(&statement) {
-        Ok(rows) => {
+    let answer = |statement: &str| {
+        state.requests.lock().unwrap().push(statement.to_string());
+        (state.answer)(statement).map(|rows| {
             let row_type: Vec<Json> = rows.columns.iter().map(|c| json!({ "name": c })).collect();
-            (
-                "200 OK",
-                json!({ "resultSetMetaData": { "rowType": row_type }, "data": rows.rows }),
-            )
-        }
-        Err(code) => (
+            json!({ "resultSetMetaData": { "rowType": row_type }, "data": rows.rows })
+        })
+    };
+    let failed = |code: String| {
+        (
             "422 Unprocessable Entity",
             json!({ "code": code, "message": "failed", "sqlState": "02000" }),
-        ),
+        )
+    };
+    if body["parameters"].get("MULTI_STATEMENT_COUNT").is_none() {
+        return match answer(&statement) {
+            Ok(result) => ("200 OK", result),
+            Err(code) => failed(code),
+        };
     }
+    let mut handles = Vec::new();
+    for statement in statement.split(";\n") {
+        match answer(statement) {
+            Ok(result) => {
+                let handle = uuid::Uuid::new_v4().to_string();
+                state.results.lock().unwrap().insert(handle.clone(), result);
+                handles.push(handle);
+            }
+            Err(code) => return failed(code),
+        }
+    }
+    (
+        "200 OK",
+        json!({ "resultSetMetaData": { "rowType": [] }, "data": [], "statementHandles": handles }),
+    )
 }

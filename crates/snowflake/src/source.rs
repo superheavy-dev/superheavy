@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use superheavy_core::{
     CopyOutcome, Ident, Ineligible, ObjectPath, ObjectStore, Observed, Poll, SourceAdapter,
@@ -6,6 +8,7 @@ use superheavy_core::{
 };
 
 use crate::metadata::{self, ShowColumn, TableFacts};
+use crate::siblings::{self, Census, ListedTable, Standing};
 use crate::{Client, Rows, Stage};
 
 const TOKENS_PER_SELECT: usize = 100;
@@ -32,29 +35,62 @@ pub enum SourceError {
          case read as one table; run ALTER USER {user} SET QUOTED_IDENTIFIERS_IGNORE_CASE = FALSE"
     )]
     IdentifiersIgnoreCase { user: String },
+    #[error(
+        "the sibling check every {every:?} must be shorter than the smallest freshness tolerance, \
+         {tolerance:?}"
+    )]
+    SiblingCheckInterval {
+        every: Duration,
+        tolerance: Duration,
+    },
+    #[error(
+        "{0:?} shares its created_on and change token with another table, live or dropped, so no \
+         read tells their data apart; copy it again after either is written or dropped for good"
+    )]
+    SharedVersion(TableRef),
 }
 
 /// Mirrors tables of one Snowflake account.
 ///
 /// Polls run only metadata statements, which Snowflake answers without a warehouse. A full
 /// copy unloads the table as Parquet to `stage` and moves the files into `store`.
+///
+/// Tables cloned together share created_on and change token, so their versions match and a
+/// one-way SWAP between them is unseen. [`SnowflakeSource::check_siblings`] lists the account
+/// on its own clock, and a poll confirms a table only within one interval after a check that
+/// found no other table with the table's created_on and token. A table swapped with such a
+/// sibling and the sibling dropped, both between the poll and the check of its cycle, is not
+/// seen. A copy or an eligibility verdict checks the account before its opening read and after
+/// its closing read, so a sibling cloned, dropped and purged from retention between those two
+/// checks is not seen either.
 pub struct SnowflakeSource<S> {
     pub(crate) client: Client,
     source: SourceId,
     pub(crate) store: S,
     pub(crate) stage: Stage,
     pub(crate) http: reqwest::Client,
+    pub(crate) sibling_check_every: Duration,
+    pub(crate) census: Mutex<Option<Census>>,
+}
+
+/// One table as a poll saw it, and whether that reading may confirm the table's mirror.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedPoll {
+    pub poll: Poll,
+    /// True only when the poll ran within one sibling-check interval after a check that saw
+    /// this table's created_on and change token and found no other table sharing them.
+    pub confirms: bool,
 }
 
 /// A table as one read saw it: its facts, its change token and the version reported for it.
 pub(crate) struct Observation {
     pub facts: TableFacts,
     pub token: String,
-    /// The facts' version when no other table shares this table's created_on and change token.
-    /// Tables cloned together share both, so the pair no longer tells their data apart and a
-    /// one-way SWAP between them would go unseen; such a version folds in a nonce instead, so it
-    /// equals no other reading.
+    /// The facts' version, unless the latest sibling check saw another table with this
+    /// table's created_on and change token: the pair then does not tell their data apart, so
+    /// the version folds in a nonce and equals no other reading.
     pub version: SourceVersion,
+    pub confirms: bool,
 }
 
 impl Observation {
@@ -73,7 +109,55 @@ impl<S> SnowflakeSource<S> {
             store,
             stage,
             http: reqwest::Client::new(),
+            sibling_check_every: Duration::from_secs(60),
+            census: Mutex::new(None),
         }
+    }
+
+    /// Sets how often [`SnowflakeSource::check_siblings`] runs, 60 s unless set. Polls confirm
+    /// only within one interval after a check, so it must be shorter than `smallest_tolerance`,
+    /// the tightest freshness tolerance served from this source.
+    pub fn check_siblings_every(
+        mut self,
+        every: Duration,
+        smallest_tolerance: Duration,
+    ) -> Result<Self, SourceError> {
+        if every.is_zero() || every >= smallest_tolerance {
+            return Err(SourceError::SiblingCheckInterval {
+                every,
+                tolerance: smallest_tolerance,
+            });
+        }
+        self.sibling_check_every = every;
+        Ok(self)
+    }
+
+    /// The interval at which [`SnowflakeSource::check_siblings`] must run.
+    pub fn sibling_check_interval(&self) -> Duration {
+        self.sibling_check_every
+    }
+
+    /// Polls `tables` like [`SourceAdapter::poll`], with whether each reading may confirm.
+    pub async fn poll_checked(&self, tables: &[TableRef]) -> Result<Vec<CheckedPoll>, SourceError> {
+        let (requested_at, observed) = self.observe(tables).await?;
+        Ok(tables
+            .iter()
+            .zip(observed)
+            .map(|(table, observation)| CheckedPoll {
+                confirms: observation.as_ref().is_some_and(|o| o.confirms),
+                poll: Poll {
+                    table: table.clone(),
+                    requested_at,
+                    observed: match observation {
+                        Some(o) => Observed::Present {
+                            version: o.version,
+                            rows: o.facts.table.rows,
+                        },
+                        None => Observed::Missing,
+                    },
+                },
+            })
+            .collect())
     }
 
     /// The store full copies land their files in.
@@ -94,31 +178,18 @@ impl<S> SnowflakeSource<S> {
             let [database, schema, name] = self.path(table)?;
             schemas.entry((database, schema)).or_default().insert(name);
         }
-        let read_schemas = async {
-            let mut facts: HashMap<[&Ident; 3], TableFacts> = HashMap::new();
-            for ((database, schema), names) in schemas {
-                for table in self.read_schema(database, schema, &names).await? {
-                    let name = names
-                        .get(&table.table.name)
-                        .expect("read_schema returns only requested tables");
-                    facts.insert([database, schema, name], table);
-                }
-            }
-            Ok::<_, SourceError>(facts)
-        };
-        let (facts, account) = tokio::join!(read_schemas, self.account_tables());
-        let (facts, account) = (facts?, account?);
-        let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
-        let created_on: Vec<i64> = present.iter().map(|p| facts[p].table.created_on).collect();
-        let siblings = metadata::created_on_siblings(&present, &created_on, &account);
-        let mut wanted: Vec<[&Ident; 3]> = present.clone();
-        for sibling in siblings.iter().flatten() {
-            if !wanted.contains(&sibling.each_ref()) {
-                wanted.push(sibling.each_ref());
+        let mut facts: HashMap<[&Ident; 3], TableFacts> = HashMap::new();
+        for ((database, schema), names) in schemas {
+            for table in self.read_schema(database, schema, &names).await? {
+                let name = names
+                    .get(&table.table.name)
+                    .expect("read_schema returns only requested tables");
+                facts.insert([database, schema, name], table);
             }
         }
+        let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
         let mut tokens: HashMap<[&Ident; 3], String> = HashMap::new();
-        for batch in wanted.chunks(TOKENS_PER_SELECT) {
+        for batch in present.chunks(TOKENS_PER_SELECT) {
             tokens.extend(
                 batch
                     .iter()
@@ -126,39 +197,49 @@ impl<S> SnowflakeSource<S> {
                     .zip(self.read_tokens(requested_at, batch).await?),
             );
         }
-        let identifying: HashMap<[&Ident; 3], bool> = present
-            .iter()
-            .zip(&siblings)
-            .map(|(path, siblings)| {
-                let shared = siblings
-                    .iter()
-                    .any(|sibling| tokens[&sibling.each_ref()] == tokens[path]);
-                (*path, !shared)
-            })
-            .collect();
-        let observed = tables
-            .iter()
-            .map(|table| {
-                let path = self.path(table).expect("checked above");
-                facts.get(&path).map(|facts| {
-                    let token = tokens[&path].clone();
-                    let version = match identifying[&path] {
-                        true => facts.version(&token),
-                        false => facts.version(&format!("{token}/{}", uuid::Uuid::new_v4())),
-                    };
-                    Observation {
-                        facts: facts.clone(),
-                        token,
-                        version,
-                    }
+        let observed = {
+            let census = self.census.lock().expect("census lock");
+            tables
+                .iter()
+                .map(|table| {
+                    let path = self.path(table).expect("checked above");
+                    facts.get(&path).map(|facts| {
+                        let token = tokens[&path].clone();
+                        let standing = census.as_ref().map_or(Standing::Unchecked, |census| {
+                            siblings::standing(
+                                census,
+                                &path.map(Clone::clone),
+                                facts.table.created_on,
+                                &token,
+                            )
+                        });
+                        let version = match standing {
+                            Standing::Collides => {
+                                facts.version(&format!("{token}/{}", uuid::Uuid::new_v4()))
+                            }
+                            Standing::Clean | Standing::Unchecked => facts.version(&token),
+                        };
+                        let confirms = standing == Standing::Clean
+                            && census.as_ref().is_some_and(|census| {
+                                siblings::in_cycle(census, self.sibling_check_every, requested_at)
+                            });
+                        Observation {
+                            facts: facts.clone(),
+                            token,
+                            version,
+                            confirms,
+                        }
+                    })
                 })
-            })
-            .collect();
+                .collect::<Vec<_>>()
+        };
         self.require_case_sensitive_identifiers().await?;
         Ok((requested_at, observed))
     }
 
-    /// Binds `reasons`, judged at `before`, to its version after reading the table again.
+    /// Binds `reasons`, judged at `before`, to the version a read after judging still sees, when
+    /// a sibling check after that read finds no other table sharing the table's created_on and
+    /// change token.
     pub(crate) async fn verdict(
         &self,
         table: &TableRef,
@@ -166,18 +247,63 @@ impl<S> SnowflakeSource<S> {
         reasons: Vec<Ineligible>,
     ) -> Result<CopyOutcome, SourceError> {
         let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
-        let after = observed
-            .into_iter()
-            .next()
-            .flatten()
-            .map(|o| o.data_version());
-        ineligible_verdict(
+        let after = observed.into_iter().next().flatten();
+        let verdict = ineligible_verdict(
             table,
-            &before.data_version(),
-            after.as_ref(),
-            before.version.clone(),
+            before.data_version(),
+            after.as_ref().map(Observation::data_version).as_ref(),
             reasons,
-        )
+        )?;
+        let after = after.expect("an Ineligible verdict saw the table again");
+        self.require_unshared(table, &after).await?;
+        Ok(verdict)
+    }
+
+    /// Checks the account for tables cloned together with `table` after `seen` was read, and
+    /// fails unless that check saw `seen`'s created_on and change token and no other table
+    /// sharing them.
+    pub(crate) async fn require_unshared(
+        &self,
+        table: &TableRef,
+        seen: &Observation,
+    ) -> Result<(), SourceError> {
+        let path = self.path(table)?.map(Clone::clone);
+        let census = self.sibling_census(std::slice::from_ref(&path)).await?;
+        match siblings::standing(&census, &path, seen.facts.table.created_on, &seen.token) {
+            Standing::Clean => Ok(()),
+            Standing::Collides | Standing::Unchecked => {
+                Err(SourceError::SharedVersion(table.clone()))
+            }
+        }
+    }
+
+    /// Checks the account for tables cloned together with any of `tables`. Polls confirm a
+    /// table only within one interval after this check, so it must run on that clock.
+    pub async fn check_siblings(&self, tables: &[TableRef]) -> Result<(), SourceError> {
+        let paths: Vec<[Ident; 3]> = tables
+            .iter()
+            .map(|t| self.path(t).map(|p| p.map(Clone::clone)))
+            .collect::<Result<_, _>>()?;
+        let census = self.sibling_census(&paths).await?;
+        *self.census.lock().expect("census lock") = Some(census);
+        Ok(())
+    }
+
+    /// Lists every table in the account, dropped ones still inside retention included, and
+    /// reads the change tokens of the tables that share a created_on with one of `paths`.
+    pub(crate) async fn sibling_census(&self, paths: &[[Ident; 3]]) -> Result<Census, SourceError> {
+        let (at, ()) =
+            tokio::try_join!(self.server_now(), self.require_case_sensitive_identifiers())?;
+        let listed = self.account_tables().await?;
+        let wanted = siblings::tokens_to_read(paths, &listed);
+        let refs: Vec<[&Ident; 3]> = wanted.iter().map(|p| p.each_ref()).collect();
+        let mut tokens = HashMap::new();
+        for batch in refs.chunks(TOKENS_PER_SELECT) {
+            let read = self.read_tokens(at, batch).await?;
+            tokens.extend(batch.iter().map(|p| p.map(Clone::clone)).zip(read));
+        }
+        self.require_case_sensitive_identifiers().await?;
+        Ok(siblings::census(at, paths, &listed, &tokens))
     }
 
     pub(crate) fn path<'a>(&self, table: &'a TableRef) -> Result<[&'a Ident; 3], SourceError> {
@@ -291,16 +417,20 @@ impl<S> SnowflakeSource<S> {
         .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
     }
 
-    /// Every table the role sees in the account, with its created_on. SHOW TABLES IN ACCOUNT
-    /// pages only by name across schemas, so when one page cannot hold the account it is read
-    /// again schema by schema.
-    async fn account_tables(&self) -> Result<Vec<([Ident; 3], i64)>, SourceError> {
+    /// Every table the role sees in the account, live or dropped inside retention, with its
+    /// created_on. SHOW TABLES HISTORY IN ACCOUNT pages only by name across schemas, so when one
+    /// page cannot hold the account it is read again schema by schema; that pass misses the
+    /// tables of dropped schemas.
+    pub(crate) async fn account_tables(&self) -> Result<Vec<ListedTable>, SourceError> {
         let parse = |rows: &Rows| {
-            metadata::parse_show_account_tables(rows).map_err(SourceError::Unexpected)
+            metadata::parse_show_tables_history(rows).map_err(SourceError::Unexpected)
         };
         let all = self
             .client
-            .query_rows(&format!("SHOW TABLES IN ACCOUNT LIMIT {SHOW_LIMIT}"), &[])
+            .query_rows(
+                &format!("SHOW TABLES HISTORY IN ACCOUNT LIMIT {SHOW_LIMIT}"),
+                &[],
+            )
             .await?;
         if all.rows.len() < SHOW_LIMIT {
             return parse(&all);
@@ -321,7 +451,8 @@ impl<S> SnowflakeSource<S> {
             let qualified = format!("{}.{}", quote(&database), quote(&schema));
             let mut from = String::new();
             loop {
-                let show = format!("SHOW TABLES IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}{from}");
+                let show =
+                    format!("SHOW TABLES HISTORY IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}{from}");
                 let page = match self.client.query_rows(&show, &[]).await {
                     Err(crate::Error::Statement { code, .. })
                         if DOES_NOT_EXIST.contains(&code.as_str()) =>
@@ -331,8 +462,8 @@ impl<S> SnowflakeSource<S> {
                     result => parse(&result?)?,
                 };
                 let full = page.len() >= SHOW_LIMIT;
-                if let Some(([_, _, last], _)) = page.last() {
-                    from = format!(" FROM {}", literal(&last.0));
+                if let Some(last) = page.last() {
+                    from = format!(" FROM {}", literal(&last.path[2].0));
                 }
                 tables.extend(page);
                 if !full {
@@ -347,7 +478,7 @@ impl<S> SnowflakeSource<S> {
     /// quoted name to any table whose name differs only in case. The SQL API refuses the
     /// parameter per request (error 391917), and setting it in a request of several statements
     /// needs a warehouse, so reads are bracketed by this check instead.
-    async fn require_case_sensitive_identifiers(&self) -> Result<(), SourceError> {
+    pub(crate) async fn require_case_sensitive_identifiers(&self) -> Result<(), SourceError> {
         let rows = self
             .client
             .query_rows(
@@ -380,7 +511,7 @@ impl<S> SnowflakeSource<S> {
         Ok(result)
     }
 
-    async fn read_tokens(
+    pub(crate) async fn read_tokens(
         &self,
         requested_at: SourceInstant,
         tables: &[[&Ident; 3]],
@@ -436,21 +567,11 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     type Error = SourceError;
 
     async fn poll(&self, tables: &[TableRef]) -> Result<Vec<Poll>, SourceError> {
-        let (requested_at, observed) = self.observe(tables).await?;
-        Ok(tables
-            .iter()
-            .zip(observed)
-            .map(|(table, observation)| Poll {
-                table: table.clone(),
-                requested_at,
-                observed: match observation {
-                    Some(o) => Observed::Present {
-                        version: o.version,
-                        rows: o.facts.table.rows,
-                    },
-                    None => Observed::Missing,
-                },
-            })
+        Ok(self
+            .poll_checked(tables)
+            .await?
+            .into_iter()
+            .map(|checked| checked.poll)
             .collect())
     }
 
@@ -463,20 +584,22 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     }
 }
 
-/// A verdict judged at `before` holds only when a read after judging still sees `before`, and is
-/// reported under `version`. A change away and back between the two reads, such as a swap and a
-/// swap back, is not seen, as with every use of the change signal.
+/// A verdict judged at `before` holds only when a read after judging still sees `before`. A
+/// change away and back between the two reads, such as a swap and a swap back, is not seen, as
+/// with every use of the change signal.
 fn ineligible_verdict(
     table: &TableRef,
-    before: &SourceVersion,
+    before: SourceVersion,
     after: Option<&SourceVersion>,
-    version: SourceVersion,
     reasons: Vec<Ineligible>,
 ) -> Result<CopyOutcome, SourceError> {
-    if after != Some(before) {
+    if after != Some(&before) {
         return Err(SourceError::ChangedDuringCopy(table.clone()));
     }
-    Ok(CopyOutcome::Ineligible { version, reasons })
+    Ok(CopyOutcome::Ineligible {
+        version: before,
+        reasons,
+    })
 }
 
 pub(crate) fn quote(ident: &Ident) -> String {
@@ -504,7 +627,7 @@ mod tests {
         let a = SourceVersion::new(b"a".to_vec());
         let b = SourceVersion::new(b"b".to_vec());
         assert_eq!(
-            ineligible_verdict(&table, &a, Some(&a), a.clone(), reasons.clone()).unwrap(),
+            ineligible_verdict(&table, a.clone(), Some(&a), reasons.clone()).unwrap(),
             CopyOutcome::Ineligible {
                 version: a.clone(),
                 reasons: reasons.clone(),
@@ -512,7 +635,7 @@ mod tests {
         );
         for after in [Some(&b), None] {
             assert!(matches!(
-                ineligible_verdict(&table, &a, after, a.clone(), reasons.clone()),
+                ineligible_verdict(&table, a.clone(), after, reasons.clone()),
                 Err(SourceError::ChangedDuringCopy(t)) if t == table
             ));
         }
@@ -540,8 +663,17 @@ mod tests {
         schema_tables: Result<Rows, String>,
         account_tables: Rows,
         ignore_case: Vec<&'static str>,
-        token_read_at: i64,
+        tokens_read_early: bool,
         token: fn(&str) -> &'static str,
+        recreated_after_first_read: bool,
+    }
+
+    fn with_dropped_on(mut rows: Rows) -> Rows {
+        rows.columns.push("dropped_on".into());
+        for row in &mut rows.rows {
+            row.push(None);
+        }
+        rows
     }
 
     impl Default for Account {
@@ -550,10 +682,13 @@ mod tests {
                 schema_tables: Ok(recorded(include_str!(
                     "../tests/recorded/show_tables_kinds.json"
                 ))),
-                account_tables: recorded(include_str!("../tests/recorded/show_tables_kinds.json")),
+                account_tables: with_dropped_on(recorded(include_str!(
+                    "../tests/recorded/show_tables_kinds.json"
+                ))),
                 ignore_case: Vec::new(),
-                token_read_at: 1_001,
+                tokens_read_early: false,
                 token: |_| "7",
+                recreated_after_first_read: false,
             }
         }
     }
@@ -569,6 +704,7 @@ mod tests {
     ) {
         let clock = std::sync::atomic::AtomicI64::new(1_000);
         let ignore_case = std::sync::Mutex::new(account.ignore_case);
+        let schema_reads = std::sync::atomic::AtomicUsize::new(0);
         let (client, requests) = crate::fake::fake_account(move |sql| {
             Ok(if sql == CLOCK {
                 let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -585,8 +721,18 @@ mod tests {
                     &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", value]],
                 )
             } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
-                account.schema_tables.clone()?
-            } else if sql == "SHOW TABLES IN ACCOUNT LIMIT 10000" {
+                let mut tables = account.schema_tables.clone()?;
+                let reads = schema_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if account.recreated_after_first_read && reads > 0 {
+                    let created_on = tables.columns.iter().position(|c| c == "created_on");
+                    for row in &mut tables.rows {
+                        row[created_on.unwrap()] = Some("1.000".into());
+                    }
+                }
+                tables
+            } else if sql.starts_with("SHOW TABLES HISTORY IN SCHEMA") {
+                with_dropped_on(account.schema_tables.clone()?)
+            } else if sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000" {
                 account.account_tables.clone()
             } else if sql == "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" {
                 rows(
@@ -596,14 +742,19 @@ mod tests {
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
                 let mut columns =
                     recorded(include_str!("../tests/recorded/show_columns_kinds.json"));
-                for name in ["A", "B"] {
+                for (table, column) in [("A", "X"), ("B", "X"), ("CASE_T", "a"), ("CASE_T", "A")] {
                     let mut row = columns.rows[0].clone();
-                    row[0] = Some(name.into());
+                    row[0] = Some(table.into());
+                    row[2] = Some(column.into());
                     columns.rows.push(row);
                 }
                 columns
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
-                let mut row = vec![account.token_read_at.to_string()];
+                let read_at = match account.tokens_read_early {
+                    true => 999,
+                    false => clock.load(std::sync::atomic::Ordering::SeqCst),
+                };
+                let mut row = vec![read_at.to_string()];
                 row.extend(
                     calls
                         .split(", ")
@@ -611,6 +762,10 @@ mod tests {
                 );
                 let row: Vec<&str> = row.iter().map(String::as_str).collect();
                 rows(&["NOW"], &[&row])
+            } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
+                rows(&["status"], &[])
+            } else if sql.starts_with("COPY INTO") {
+                rows(&["FILE_NAME", "FILE_SIZE", "ROW_COUNT"], &[])
             } else {
                 panic!("unexpected statement {sql}")
             })
@@ -677,7 +832,7 @@ mod tests {
     #[tokio::test]
     async fn a_poll_fails_when_its_tokens_were_read_before_its_instant() {
         let (source, _) = source(Account {
-            token_read_at: 999,
+            tokens_read_early: true,
             ..Account::default()
         })
         .await;
@@ -706,16 +861,21 @@ mod tests {
     }
 
     fn siblings_account(token: fn(&str) -> &'static str) -> Account {
-        let account = recorded(include_str!("../tests/recorded/show_tables_account.json"));
+        let account = recorded(include_str!("../tests/recorded/show_tables_history.json"));
         let schema = account
             .columns
             .iter()
             .position(|c| c == "schema_name")
             .unwrap();
+        let dropped = account
+            .columns
+            .iter()
+            .position(|c| c == "dropped_on")
+            .unwrap();
         let mut clones = account.clone();
-        clones
-            .rows
-            .retain(|row| row[schema].as_deref() == Some("M2_ADAPTER_SIBLINGS"));
+        clones.rows.retain(|row| {
+            row[schema].as_deref() == Some("M2_ADAPTER_SIBLINGS") && row[dropped].is_none()
+        });
         Account {
             schema_tables: Ok(clones),
             account_tables: account,
@@ -724,44 +884,174 @@ mod tests {
         }
     }
 
-    async fn two_polls_of_a(account: Account) -> (SourceVersion, SourceVersion) {
-        let (source, requests) = source(account).await;
-        let a = table("M2_ADAPTER_SIBLINGS", "A");
-        let version = |polls: Vec<Poll>| match polls.into_iter().next().unwrap().observed {
-            Observed::Present { version, .. } => version,
+    fn version(poll: &CheckedPoll) -> SourceVersion {
+        match &poll.poll.observed {
+            Observed::Present { version, .. } => version.clone(),
             other => panic!("{other:?}"),
-        };
-        let first = version(source.poll(std::slice::from_ref(&a)).await.unwrap());
-        let second = version(source.poll(std::slice::from_ref(&a)).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_in_the_cycle_of_a_clean_check_confirms() {
+        let (source, requests) = source(Account::default()).await;
+        let kinds = [table("M2_ADAPTER", "P_KINDS")];
+        assert!(
+            !source.poll_checked(&kinds).await.unwrap()[0].confirms,
+            "no check yet"
+        );
+        source.check_siblings(&kinds).await.unwrap();
+        let checked = source.poll_checked(&kinds).await.unwrap();
+        assert!(checked[0].confirms);
+        let requests = requests.lock().unwrap();
+        let polls_listed = requests
+            .iter()
+            .filter(|r| r.starts_with("SHOW TABLES HISTORY IN ACCOUNT"))
+            .count();
+        assert_eq!(polls_listed, 1, "only the check lists the account");
+    }
+
+    #[tokio::test]
+    async fn a_poll_after_the_cycle_reports_changes_but_does_not_confirm() {
+        static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (source, _) = source(Account {
+            token: |_| match WRITTEN.load(std::sync::atomic::Ordering::SeqCst) {
+                true => "8",
+                false => "7",
+            },
+            ..Account::default()
+        })
+        .await;
+        let source = source
+            .check_siblings_every(Duration::from_nanos(1), Duration::from_secs(1))
+            .unwrap();
+        let kinds = [table("M2_ADAPTER", "P_KINDS")];
+        source.check_siblings(&kinds).await.unwrap();
+        let within = source.poll_checked(&kinds).await.unwrap();
+        assert!(within[0].confirms);
+        WRITTEN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let after = source.poll_checked(&kinds).await.unwrap();
+        assert!(!after[0].confirms);
+        assert_ne!(version(&within[0]), version(&after[0]));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_finds_a_sibling_with_the_same_token_blocks_confirmation() {
+        let (source, requests) = source(siblings_account(|_| "7")).await;
+        let a = [table("M2_ADAPTER_SIBLINGS", "A")];
+        source.check_siblings(&a).await.unwrap();
+        let first = source.poll_checked(&a).await.unwrap();
+        let second = source.poll_checked(&a).await.unwrap();
+        assert!(!first[0].confirms && !second[0].confirms);
+        assert_ne!(version(&first[0]), version(&second[0]));
         assert!(
             requests
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|r| r.contains("'\"SUPERHEAVY_TEST\".\"M2_ADAPTER_SIBLINGS\".\"B\"'")),
-            "the sibling's token is read"
+            "the live sibling's token is read"
         );
-        (first, second)
     }
 
     #[tokio::test]
-    async fn a_table_sharing_created_on_and_token_with_another_is_never_the_same_reading() {
-        let (first, second) = two_polls_of_a(siblings_account(|_| "7")).await;
-        assert_ne!(first, second);
-    }
-
-    #[tokio::test]
-    async fn a_table_whose_sibling_has_another_token_keeps_its_version() {
-        let (first, second) = two_polls_of_a(siblings_account(|call| {
+    async fn a_dropped_sibling_blocks_confirmation_whatever_the_live_tokens() {
+        let (source, requests) = source(siblings_account(|call| {
             if call.contains("\"B\"") { "8" } else { "7" }
         }))
         .await;
-        assert_eq!(first, second);
+        let a = [table("M2_ADAPTER_SIBLINGS", "A")];
+        source.check_siblings(&a).await.unwrap();
+        assert!(!source.poll_checked(&a).await.unwrap()[0].confirms);
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("\"C\"'")),
+            "a dropped sibling's token is never read"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sibling_check_must_run_more_often_than_the_tightest_tolerance() {
+        let (source, _) = source(Account::default()).await;
+        assert!(matches!(
+            source.check_siblings_every(Duration::from_secs(60), Duration::from_secs(60)),
+            Err(SourceError::SiblingCheckInterval { .. })
+        ));
+    }
+
+    fn case_collision_account(recreated_after_first_read: bool) -> Account {
+        one_table_account("CASE_T", recreated_after_first_read)
+    }
+
+    fn one_table_account(table: &str, recreated_after_first_read: bool) -> Account {
+        let mut tables = recorded(include_str!("../tests/recorded/show_tables_kinds.json"));
+        let name = tables.columns.iter().position(|c| c == "name").unwrap();
+        tables
+            .rows
+            .retain(|row| row[name].as_deref() == Some("P_KINDS"));
+        tables.rows[0][name] = Some(table.into());
+        Account {
+            schema_tables: Ok(tables.clone()),
+            account_tables: with_dropped_on(tables),
+            recreated_after_first_read,
+            ..Account::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ineligible_verdict_carries_the_version_both_reads_saw() {
+        let (source, _) = source(case_collision_account(false)).await;
+        let t = table("M2_ADAPTER", "CASE_T");
+        let polled = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        let Observed::Present { version, .. } = &polled[0].observed else {
+            panic!("{polled:?}")
+        };
+        match source.full_copy(&t, &ObjectPath("staging".into())).await {
+            Ok(CopyOutcome::Ineligible {
+                version: judged,
+                reasons,
+            }) => {
+                assert_eq!(judged, *version);
+                assert!(matches!(reasons[..], [Ineligible::CaseCollision { .. }]));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_recreated_while_judged_gets_no_verdict() {
+        let (source, _) = source(case_collision_account(true)).await;
+        let t = table("M2_ADAPTER", "CASE_T");
+        assert!(matches!(
+            source.full_copy(&t, &ObjectPath("staging".into())).await,
+            Err(SourceError::ChangedDuringCopy(changed)) if changed == t
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_table_recreated_while_copied_is_not_staged() {
+        let (source, requests) = source(one_table_account("A", true)).await;
+        let t = table("M2_ADAPTER", "A");
+        assert!(matches!(
+            source.full_copy(&t, &ObjectPath("staging".into())).await,
+            Err(SourceError::ChangedDuringCopy(changed)) if changed == t
+        ));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with("COPY INTO"))
+        );
     }
 
     #[tokio::test]
     async fn an_account_too_large_for_one_page_is_read_schema_by_schema() {
-        let mut account_tables = recorded(include_str!("../tests/recorded/show_tables_kinds.json"));
+        let mut account_tables = with_dropped_on(recorded(include_str!(
+            "../tests/recorded/show_tables_kinds.json"
+        )));
         let row = account_tables.rows[0].clone();
         account_tables.rows = vec![row; 10_000];
         let (source, requests) = source(Account {
@@ -769,19 +1059,17 @@ mod tests {
             ..Account::default()
         })
         .await;
-        let polls = source
-            .poll(&[table("M2_ADAPTER", "P_KINDS")])
+        source
+            .check_siblings(&[table("M2_ADAPTER", "P_KINDS")])
             .await
             .unwrap();
-        assert!(matches!(polls[0].observed, Observed::Present { .. }));
         let requests = requests.lock().unwrap();
         assert!(requests.contains(&"SHOW SCHEMAS IN ACCOUNT LIMIT 10000".to_string()));
-        let schema_reads = requests
-            .iter()
-            .filter(|r| {
-                *r == "SHOW TABLES IN SCHEMA \"SUPERHEAVY_TEST\".\"M2_ADAPTER\" LIMIT 10000"
-            })
-            .count();
-        assert_eq!(schema_reads, 2, "one for the poll, one for the account");
+        assert!(
+            requests.contains(
+                &"SHOW TABLES HISTORY IN SCHEMA \"SUPERHEAVY_TEST\".\"M2_ADAPTER\" LIMIT 10000"
+                    .to_string()
+            )
+        );
     }
 }
