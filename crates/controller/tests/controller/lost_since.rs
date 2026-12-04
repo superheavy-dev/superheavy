@@ -147,6 +147,7 @@ struct LossInCopy {
     ending: Ending,
     polls: AtomicUsize,
     copies: AtomicUsize,
+    ended: Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
 impl SourceAdapter for LossInCopy {
@@ -208,6 +209,10 @@ impl SourceAdapter for LossInCopy {
             },
         }))
     }
+
+    fn copy_ended(&self, _: &TableRef, committed: bool) {
+        self.ended.lock().unwrap().push(committed);
+    }
 }
 
 #[tokio::test]
@@ -220,6 +225,7 @@ async fn a_loss_a_staged_copy_carries_withdraws_confirmations_however_the_copy_e
     ] {
         let store = TestStore::new();
         let drop_row = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
         let controller = Controller::start(
             table("A").source,
             Config::new("1".into()),
@@ -229,6 +235,7 @@ async fn a_loss_a_staged_copy_carries_withdraws_confirmations_however_the_copy_e
                 ending,
                 polls: AtomicUsize::new(0),
                 copies: AtomicUsize::new(0),
+                ended: ended.clone(),
             },
             FileCatalog::new(store.clone()),
             store.clone(),
@@ -244,6 +251,12 @@ async fn a_loss_a_staged_copy_carries_withdraws_confirmations_however_the_copy_e
         drop_row.store(matches!(ending, Ending::CommitGuard), Ordering::SeqCst);
         let _ = controller.cycle().await;
         controller.poll().await.unwrap();
+        let ended = ended.lock().unwrap().clone();
+        assert_eq!(
+            ended,
+            [true, matches!(ending, Ending::Committed)],
+            "{ending:?}"
+        );
         let catalog = FileCatalog::new(store.healthy());
         let reading = catalog.reading(&table("A")).await.unwrap().unwrap();
         match reading.watermark() {

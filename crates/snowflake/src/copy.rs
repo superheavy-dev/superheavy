@@ -11,21 +11,22 @@ use crate::stage::{Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
 
-/// A copy's hold on its table's loss, settled when the copy ends or is dropped.
+/// A copy's hold on its table's loss. A copy that does not stage ends here, when the hold is
+/// dropped; a staged copy ends when its controller reports it with `copy_ended`.
 struct HeldLoss<'a> {
     census: &'a Mutex<Option<Census>>,
     path: [Ident; 3],
-    raised: Option<u64>,
+    claimed: bool,
     staged: bool,
 }
 
 impl Drop for HeldLoss<'_> {
     fn drop(&mut self) {
-        let Some(raised) = self.raised else {
+        if !self.claimed || self.staged {
             return;
-        };
+        }
         if let Some(census) = self.census.lock().expect("census lock").as_mut() {
-            siblings::settle(census, &self.path, raised, self.staged);
+            siblings::settle(census, &self.path, false);
         }
     }
 }
@@ -48,7 +49,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let mut held = HeldLoss {
             census: &self.census,
             path,
-            raised: claimed.map(|lost| lost.raised),
+            claimed: claimed.is_some(),
             staged: false,
         };
         let mut outcome = self.copy_once(table, staging).await;

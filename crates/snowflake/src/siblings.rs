@@ -52,8 +52,8 @@ pub(crate) struct Lost {
     pub since: SourceInstant,
     /// The generation of the check that last found the table lost.
     pub raised: u64,
-    /// Whether a copy that started after that check runs, so polls leave the loss out.
-    pub copying: bool,
+    /// The `raised` a running copy claimed the loss at, which polls leave out meanwhile.
+    pub copying: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,11 +188,11 @@ pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
             let lost = next.lost.entry(path.clone()).or_insert(Lost {
                 since: previous.at,
                 raised: next.generation,
-                copying: false,
+                copying: None,
             });
             lost.since = lost.since.min(previous.at);
             lost.raised = next.generation;
-            lost.copying = false;
+            lost.copying = None;
         }
     }
 }
@@ -257,21 +257,21 @@ pub(crate) fn undropped(before: &[Container], after: &[Container], since: Source
 /// Holds `path`'s loss back from polls while a copy that starts now runs, and returns it.
 pub(crate) fn claim(census: &mut Census, path: &[Ident; 3]) -> Option<Lost> {
     census.lost.get_mut(path).map(|lost| {
-        lost.copying = true;
+        lost.copying = Some(lost.raised);
         *lost
     })
 }
 
-/// Settles a copy that claimed `path`'s loss raised by check `raised`. A copy that staged
-/// carries the loss to whoever stores it, so the loss is dropped here; otherwise polls report it
-/// again. A loss a later check raised again stays.
-pub(crate) fn settle(census: &mut Census, path: &[Ident; 3], raised: u64, staged: bool) {
+/// Ends the copy that claimed `path`'s loss. A copy that committed opened after the check that
+/// raised the loss, so the loss is dropped; otherwise polls report it again. A loss a later check
+/// raised again stays.
+pub(crate) fn settle(census: &mut Census, path: &[Ident; 3], committed: bool) {
     match census.lost.get_mut(path) {
-        Some(lost) if lost.raised == raised && staged => {
+        Some(lost) if committed && lost.copying == Some(lost.raised) => {
             census.lost.remove(path);
         }
-        Some(lost) if lost.raised == raised => lost.copying = false,
-        _ => {}
+        Some(lost) => lost.copying = None,
+        None => {}
     }
 }
 
@@ -280,7 +280,7 @@ pub(crate) fn lost_since(census: &Census, path: &[Ident; 3]) -> Option<SourceIns
     census
         .lost
         .get(path)
-        .filter(|lost| !lost.copying)
+        .filter(|lost| lost.copying.is_none())
         .map(|lost| lost.since)
 }
 
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn a_staged_copy_settles_a_loss_unless_a_later_check_raised_it_again() {
+    fn a_committed_copy_settles_a_loss_unless_a_later_check_raised_it_again() {
         let checked = [path("S", "A")];
         let listed = [listed("S", "A", 1, false)];
         let a = path("S", "A");
@@ -472,29 +472,29 @@ mod tests {
             next
         };
         let mut second = check(20, Some(check(10, None)));
-        let raised = claim(&mut second, &a).unwrap().raised;
+        claim(&mut second, &a).unwrap();
         assert_eq!(
             lost_since(&second, &a),
             None,
             "held back while the copy runs"
         );
-        settle(&mut second, &a, raised, false);
+        settle(&mut second, &a, false);
         assert_eq!(
             lost_since(&second, &a),
             Some(SourceInstant(10)),
             "a failed copy"
         );
 
-        let raised = claim(&mut second, &a).unwrap().raised;
+        claim(&mut second, &a).unwrap();
         let mut third = check(30, Some(second));
-        settle(&mut third, &a, raised, true);
+        settle(&mut third, &a, true);
         assert_eq!(
             lost_since(&third, &a),
             Some(SourceInstant(10)),
             "raised again during the copy"
         );
-        let raised = claim(&mut third, &a).unwrap().raised;
-        settle(&mut third, &a, raised, true);
+        claim(&mut third, &a).unwrap();
+        settle(&mut third, &a, true);
         assert_eq!(lost_since(&third, &a), None);
     }
 

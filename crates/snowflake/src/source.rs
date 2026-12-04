@@ -75,7 +75,7 @@ pub enum SourceError {
 /// shows an undrop since the check before, or cannot be read in full, every checked table is
 /// lost since the check before; so is a table with a sibling the check before did not list with
 /// the same created_on, change token and drop state, or that the check before did not see.
-/// Polls report the loss until a copy of the table that started after the check stages.
+/// Polls report the loss until a copy of the table that started after the check commits.
 ///
 /// SHOW TABLES HISTORY lists only the tables the connection's role can see, so a clone in a
 /// database hidden from that role can be swapped in unseen. The checks need a role that can see
@@ -796,6 +796,17 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
         self.copy(table, staging).await
+    }
+
+    /// A committed copy settles the loss it carried in [`StagedCopy::lost_since`]; after any
+    /// other end polls report the loss again.
+    fn copy_ended(&self, table: &TableRef, committed: bool) {
+        let Ok(path) = self.path(table) else {
+            return;
+        };
+        if let Some(census) = self.census.lock().expect("census lock").as_mut() {
+            siblings::settle(census, &path.map(Clone::clone), committed);
+        }
     }
 }
 
@@ -1892,7 +1903,7 @@ mod tests {
     /// second check dates from 1000. The poll that first carries it is never applied, as when
     /// the controller fails to store the state; the next poll must still carry it.
     #[tokio::test]
-    async fn a_loss_whose_poll_is_never_applied_is_reported_again_until_a_copy_stages() {
+    async fn a_loss_whose_poll_is_never_applied_is_reported_again_until_a_copy_commits() {
         let (account, switched) =
             twin_appears(|call| if call.contains("\"B\"") { "5" } else { "7" });
         let (source, _) = source(account).await;
@@ -1947,8 +1958,55 @@ mod tests {
         else {
             panic!("B has another token, so the copy stages");
         };
+        let during_copy = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(during_copy.lost_since, None, "{during_copy:?}");
+        SourceAdapter::copy_ended(&source, &a, true);
         let after_copy = source.poll(a_only).await.unwrap().remove(0);
         assert_eq!(after_copy.lost_since, None, "{after_copy:?}");
+    }
+
+    /// The loss found by the second check dates from the first, at 1000. A copy stages with it,
+    /// and the store that would record the copy fails, so the copy ends uncommitted.
+    #[tokio::test]
+    async fn a_staged_copy_whose_store_fails_leaves_the_loss_to_the_polls() {
+        let (account, switched) =
+            twin_appears(|call| if call.contains("\"B\"") { "5" } else { "7" });
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        let Ok(CopyOutcome::Staged(staged)) =
+            source.full_copy(&a, &ObjectPath("staging".into())).await
+        else {
+            panic!("A has no sibling, so its copy stages");
+        };
+        let mut state = committed(&a, &staged);
+        let before = source.poll(a_only).await.unwrap().remove(0);
+        state.observe(&before, None);
+        let first = record(&before, None);
+        switched.store(true, std::sync::atomic::Ordering::SeqCst);
+        let unseen = source.poll(a_only).await.unwrap().remove(0);
+        assert!(unseen.confirms, "{unseen:?}");
+        state.observe(&unseen, Some(&first));
+        let second = record(&unseen, Some(&first));
+        source.check_siblings(a_only).await.unwrap();
+
+        let Ok(CopyOutcome::Staged(recopy)) =
+            source.full_copy(&a, &ObjectPath("recopy".into())).await
+        else {
+            panic!("B has another token, so the copy stages");
+        };
+        assert_eq!(recopy.lost_since, Some(SourceInstant(1_000)));
+        SourceAdapter::copy_ended(&source, &a, false);
+        let next = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(next.lost_since, Some(SourceInstant(1_000)), "{next:?}");
+        state.observe(&next, Some(&second));
+        match watermark(&state, &record(&next, Some(&second))).await {
+            Watermark::Copied { equal_at, .. } => {
+                assert_eq!(equal_at, BTreeSet::from([staged.read_at]))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

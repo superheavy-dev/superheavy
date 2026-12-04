@@ -723,6 +723,8 @@ where
         let finished = self
             .copy_staged(table, &attempt, &staging, state, &mut record)
             .await;
+        self.adapter
+            .copy_ended(table, record.result == CopyResult::Committed);
         let cleaned = self.delete_prefix(&staging).await;
         finished?;
         cleaned?;
