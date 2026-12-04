@@ -10,15 +10,16 @@ use superheavy_core::selection::{
 };
 use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind, connected_account,
-    created_on_siblings, list_tables, live_policies, missing_policy_privileges, parse_table_name,
-    read_policies, read_usage, table_name, warehouse_credits_per_hour,
+    Client, Connection, KeyPair, PolicyPoller, SnowflakeSource, SourceError, Stage, StageKind,
+    connected_account, created_on_siblings, list_tables, live_policies, missing_policy_privileges,
+    parse_table_name, read_policies, read_usage, table_name, warehouse_credits_per_hour,
 };
 use superheavy_store::S3Store;
 
 #[cfg(test)]
 mod adversarial;
 mod plan;
+mod policies;
 mod run;
 mod telemetry;
 
@@ -58,6 +59,11 @@ APPLY PROJECTION POLICY and APPLY JOIN POLICY on the account, held directly or t
 role: Snowflake hides policies from a role without them, so without them every table is blocked.
 It also needs USAGE on each database and schema and a privilege such as REFERENCES on each
 table it checks, or the read fails and the table is blocked. These privileges can also change policies, so keep them on a role used only for reading them.
+run reads the policies of every approved table in that role every 60 s, on SNOWFLAKE_WAREHOUSE,
+and stores them beside the mirror: the columns masking and projection policies reach, policies
+that keep a table live, and each row access policy with a hash of its body and the role names
+of the tables the body reads, which the role needs SELECT on. A cycle that cannot prove the role
+sees every policy marks every table's policies unknown.
 
 For each selected table the plan lists the other tables, live or dropped, with the same
 created_on; tables created in the same millisecond count as well as tables cloned together. A
@@ -629,19 +635,20 @@ async fn daemon<S: Future<Output = ()>>(
         kind,
     };
     client.query(&stage.create_statement(), &[]).await?;
+    let poller = PolicyPoller::new(policy_client.clone(), account.clone());
     let census_client = var("SNOWFLAKE_POLICY_ROLE").map(|_| policy_client);
     let stop = stop()?;
     match s3 {
         Some((store, _)) => {
             let source =
                 |store| daemon_source(store, client, census_client, account, stage, census_every);
-            run::run(root, approved, store, source, timing, stop).await
+            run::run(root, approved, store, source, Some(poller), timing, stop).await
         }
         None => {
             let store = run::directory_store(root)?;
             let source =
                 |store| daemon_source(store, client, census_client, account, stage, census_every);
-            run::run(root, approved, store, source, timing, stop).await
+            run::run(root, approved, store, source, Some(poller), timing, stop).await
         }
     }
 }

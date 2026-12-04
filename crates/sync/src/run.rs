@@ -11,6 +11,7 @@ use serde_json::{Value as Json, json};
 use superheavy_controller::{
     Config, Controller, ControllerError, Event, Layout, SnapshotWriter, Written,
 };
+use superheavy_core::policy::PolicyStates;
 use superheavy_core::{
     Catalog, CatalogError, FileCatalog, IcebergLocation, ObjectPath, ObjectStore, SnapshotId,
     StagedCopy, TableRef,
@@ -19,7 +20,7 @@ use superheavy_mirror::{
     Destination, Resources, Snapshot, build_local_copy, local_copy, lock_local_copies,
     write_snapshot,
 };
-use superheavy_snowflake::SnowflakeSource;
+use superheavy_snowflake::{PolicyPoller, SnowflakeSource};
 use superheavy_store::{DirectoryStore, S3Store};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -97,6 +98,7 @@ pub(crate) async fn run<S: MirrorStore>(
     approved: BTreeMap<TableRef, Layout>,
     store: S,
     source: impl FnOnce(S) -> SnowflakeSource<S>,
+    policies: Option<PolicyPoller>,
     timing: Timing,
     stop: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn Error>> {
@@ -308,6 +310,19 @@ pub(crate) async fn run<S: MirrorStore>(
             tokio::time::sleep_until(next).await;
         }
     };
+
+    let policy_states = PolicyStates::new(&store);
+    let policies = async {
+        let Some(poller) = &policies else {
+            return std::future::pending().await;
+        };
+        loop {
+            let next = Instant::now() + crate::policies::POLICY_EVERY;
+            log.write(crate::policies::poll(poller, &policy_states, &tables).await);
+            tokio::time::sleep_until(next).await;
+        }
+    };
+    let census = async { tokio::join!(census, policies).0 };
 
     let work = async { tokio::join!(polling, copying).0 };
     tokio::pin!(work);
@@ -1069,6 +1084,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
+            None,
             timing,
             stop,
         );
@@ -1236,6 +1252,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
+            None,
             Timing {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
@@ -1322,6 +1339,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
+            None,
             Timing {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(60),
@@ -1411,6 +1429,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
+            None,
             Timing {
                 poll_every: Duration::from_millis(40),
                 poll_timeout: Duration::from_secs(2),
@@ -1492,6 +1511,22 @@ mod tests {
         "SHOW SCHEMAS HISTORY IN ACCOUNT",
     ];
 
+    /// Whether the policy poller sends SQL; it runs only on the policy connection.
+    fn policy_poller(sql: &str) -> bool {
+        sql == CLOCK
+            || [
+                "select current_role()",
+                "show grants to role",
+                "SHOW COLUMNS IN ",
+                "SELECT 0 AS T",
+                "DESCRIBE ",
+                "SHOW TABLES LIKE ",
+                "SELECT DISTINCT ",
+            ]
+            .iter()
+            .any(|p| sql.starts_with(p))
+    }
+
     fn sent(requests: &superheavy_snowflake::fake::Requests, prefix: &str) -> usize {
         requests
             .lock()
@@ -1571,10 +1606,33 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .all(|sql| sql.starts_with(r#"COPY INTO @"D"."S"."SYNC_STAGE"/"#)),
+                    .all(|sql| sql.starts_with(r#"COPY INTO @"D"."S"."SYNC_STAGE"/"#)
+                        || policy_poller(sql)),
                 "{unexpected:?}"
             );
+            assert!(sent(&policy_sent, "select current_role()") > 0);
+            let on_main: Vec<String> = main_sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| {
+                    [
+                        "select current_role()",
+                        "show grants to role",
+                        "SELECT 0 AS T",
+                    ]
+                    .iter()
+                    .any(|p| sql.starts_with(p))
+                })
+                .cloned()
+                .collect();
+            assert!(on_main.is_empty(), "{on_main:?}");
             let all = events(root);
+            assert!(!kind(&all, "policies").is_empty(), "{all:#?}");
+            for event in kind(&all, "policies") {
+                assert_eq!(event["unknown"], event["tables"], "{event:#}");
+                assert!(event["error"].is_null(), "{event:#}");
+            }
             assert!(
                 kind(&all, "census").iter().all(|e| e["error"].is_null()),
                 "{all:#?}"
@@ -1589,7 +1647,8 @@ mod tests {
                 assert_eq!(sent(other, prefix), 0, "{prefix} {policy_role:?}");
             }
             let census_only = |sql: &String| {
-                CENSUS.iter().any(|p| sql.starts_with(p))
+                policy_poller(sql)
+                    || CENSUS.iter().any(|p| sql.starts_with(p))
                     || sql == CASE
                     || sql.starts_with(&format!("{CLOCK}, "))
             };
@@ -2099,6 +2158,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
+            None,
             Timing {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
@@ -2556,6 +2616,7 @@ mod tests {
             approved,
             directory_store(&root).unwrap(),
             |store| SnowflakeSource::new(client(), source, store, stage),
+            None,
             Timing {
                 poll_every: Duration::from_secs(5),
                 poll_timeout: Duration::from_secs(120),
