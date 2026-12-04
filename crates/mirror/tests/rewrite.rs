@@ -671,3 +671,79 @@ async fn long_string_and_binary_bounds_stay_bounds_and_strings_stay_utf8() {
         assert!(std::str::from_utf8(upper).is_ok());
     }
 }
+
+#[tokio::test]
+async fn non_strict_json_from_the_source_round_trips_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let values = [
+        "[1,undefined,3]",
+        "[undefined]",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "{\"a\":NaN,\"b\":[Infinity,undefined]}",
+        "{\"a\":1",
+    ];
+    let ids: Vec<String> = (0..values.len()).map(|i| i.to_string()).collect();
+    let rows: Vec<[&str; 2]> = ids
+        .iter()
+        .map(String::as_str)
+        .zip(values)
+        .map(|(i, v)| [i, v])
+        .collect();
+    let rows: Vec<&[&str]> = rows.iter().map(|r| r.as_slice()).collect();
+    let batch = string_batch(&["ID", "V"], &rows);
+    let mut columns = string_columns(&["ID", "V"]);
+    columns[1].mirror_type = MirrorType::Json;
+    let copy = copy_of(
+        &store,
+        columns,
+        values.len() as u64,
+        vec![put_staged(&store, &batch).await],
+    )
+    .await;
+    let dest = destination(&root.join("store"), "NON_STRICT_JSON");
+    let snapshot = write_snapshot(
+        &store,
+        &copy,
+        &layout(&["ID"]),
+        &dest,
+        &root,
+        None,
+        resources(),
+    )
+    .await
+    .unwrap();
+    let mut read = Vec::new();
+    for file in &snapshot.files {
+        for batch in read_parquet(&store, &file.path).await {
+            let ids = batch
+                .column_by_name("ID")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v = batch
+                .column_by_name("V")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                read.push((
+                    ids.value(row).parse::<usize>().unwrap(),
+                    v.value(row).to_owned(),
+                ));
+            }
+        }
+    }
+    read.sort();
+    let expected: Vec<(usize, String)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i, (*v).to_owned()))
+        .collect();
+    assert_eq!(read, expected);
+}
