@@ -345,6 +345,27 @@ async fn a_matching_poll_after_a_change_keeps_an_earlier_visible_confirmation() 
 }
 
 #[tokio::test]
+async fn giving_up_on_a_poll_after_a_change_keeps_an_earlier_visible_confirmation() {
+    let h = &[(0, 1), (85, 2), (95, 1)];
+    let mut s = state();
+    copy(&mut s, h, 5, 10, 15);
+    let mismatch = sighted(&mut s, h, 86, 90, false, Some(70), None);
+    let historical = poll(&mut s, h, 70, 80, Some(&mismatch));
+    let held = sighted(&mut s, h, 99, 100, true, Some(95), Some(&historical));
+    assert_eq!(claims(&s, Some(&held)).await, [10, 80]);
+    s.lose(SourceInstant(95), Some(&held));
+    let lifted = PollRecord::new(
+        held.source.clone(),
+        held.requested_at,
+        None,
+        held.tables.clone(),
+        Some(&held),
+    );
+    assert_eq!(s.changed_at, Some(SourceInstant(90)));
+    assert_eq!(claims(&s, Some(&lifted)).await, [10, 80]);
+}
+
+#[tokio::test]
 async fn a_newer_confirmation_survives_an_older_matching_answer() {
     let h = &[(0, 1)];
     let mut s = state();

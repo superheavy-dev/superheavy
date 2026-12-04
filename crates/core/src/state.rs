@@ -261,8 +261,7 @@ impl TableState {
     }
 
     /// Applies one poll of this table, by the instant it read the table rather than the order
-    /// polls arrive in. Once a change has been seen or a copy is in progress, the replaced
-    /// record's latest confirmation before it is kept in the state. `latest` is the source's last published poll record, which this poll's
+    /// polls arrive in. `latest` is the source's last published poll record, which this poll's
     /// record will replace.
     pub fn observe(&mut self, poll: &Poll, latest: Option<&PollRecord>) -> Observation {
         debug_assert_eq!(poll.table, self.table);
@@ -283,22 +282,30 @@ impl TableState {
             }
             changed = true;
         }
+        changed |= self.keep(latest);
+        changed |= self.apply(&sighting, latest);
+        self.changed(changed)
+    }
+
+    /// Once a change has been seen or a copy is in progress, keeps in the state the latest
+    /// confirmation before it from the record about to be replaced.
+    fn keep(&mut self, replaced: Option<&PollRecord>) -> bool {
         let until = self
             .changed_at
             .into_iter()
             .chain(self.copying.as_ref().map(|c| c.begun_at))
             .min();
-        if let (Some(until), Some(copy)) = (until, &mut self.copy) {
-            let kept = copy
-                .confirmed_at
-                .into_iter()
-                .chain(latest.and_then(|r| r.confirmation(copy, &self.table, Some(until))))
-                .max();
-            changed |= kept != copy.confirmed_at;
-            copy.confirmed_at = kept;
-        }
-        changed |= self.apply(&sighting, latest);
-        self.changed(changed)
+        let (Some(until), Some(copy)) = (until, &mut self.copy) else {
+            return false;
+        };
+        let kept = copy
+            .confirmed_at
+            .into_iter()
+            .chain(replaced.and_then(|r| r.confirmation(copy, &self.table, Some(until))))
+            .max();
+        let changed = kept != copy.confirmed_at;
+        copy.confirmed_at = kept;
+        changed
     }
 
     /// Gives up on a poll sent at `sent` that never answered. Its read may have seen
@@ -310,6 +317,7 @@ impl TableState {
             copying.lost_since = Some(copying.lost_since.map_or(sent, |l| l.min(sent)));
             changed = true;
         }
+        changed |= self.keep(latest);
         if let Some(copy) = &self.copy {
             let unknown = Sighting {
                 at: sent.max(SourceInstant(copy.opened_at.0 + 1)),
