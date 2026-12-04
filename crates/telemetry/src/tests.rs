@@ -1,0 +1,737 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use super::*;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    vars: RefCell<HashMap<String, String>>,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut vars = HashMap::new();
+        vars.insert("HOME".to_string(), dir.path().display().to_string());
+        Fixture {
+            _dir: dir,
+            vars: RefCell::new(vars),
+        }
+    }
+
+    fn set(&self, name: &str, value: &str) {
+        self.vars
+            .borrow_mut()
+            .insert(name.to_string(), value.to_string());
+    }
+
+    fn env(&self) -> impl Fn(&str) -> Option<String> + '_ {
+        |name| self.vars.borrow().get(name).cloned()
+    }
+
+    fn settings(&self) -> PathBuf {
+        settings_directory(&self.env())
+            .expect("a directory")
+            .join(SETTINGS_FILE)
+    }
+
+    fn start(&self) -> (Telemetry, String) {
+        let mut stderr = Vec::new();
+        let telemetry = Telemetry::start_in(Product::Estimate, &self.env(), &mut stderr);
+        (telemetry, String::from_utf8(stderr).expect("utf-8"))
+    }
+
+    fn run(&self, action: &str) -> (ExitCode, String) {
+        let mut out = Vec::new();
+        let code = command_in(
+            Product::Estimate,
+            &[action.to_string()],
+            &self.env(),
+            &mut out,
+        );
+        (code, String::from_utf8(out).expect("utf-8"))
+    }
+}
+
+fn command_event() -> Event {
+    Event::Command(Command {
+        command: "estimate",
+        flags: vec!["days".into(), "json".into()],
+        days: Some(30),
+        duration_ms: 1234,
+        exit: Exit::Ok,
+        error_kind: None,
+    })
+}
+
+#[test]
+fn the_first_run_prints_the_notice_stores_an_id_and_records_nothing() {
+    let fixture = Fixture::new();
+    let (mut first, stderr) = fixture.start();
+    assert!(stderr.contains("Nothing is sent from this run"), "{stderr}");
+    assert!(stderr.contains("superheavy-estimate telemetry disable"));
+    assert!(stderr.contains(DOCS));
+    first.record(command_event());
+    assert!(first.events.is_empty());
+    assert!(matches!(first.mode, Mode::Notice));
+
+    let settings = std::fs::read_to_string(fixture.settings()).expect("settings written");
+    assert!(settings.contains("notice_shown = true"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(fixture.settings())
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let (mut second, stderr) = fixture.start();
+    assert_eq!(stderr, "");
+    second.record(command_event());
+    assert_eq!(second.events.len(), 1);
+    let Mode::On(sender) = &second.mode else {
+        panic!("telemetry is on after the notice");
+    };
+    assert!(settings.contains(&sender.install_id));
+}
+
+#[test]
+fn every_opt_out_in_the_environment_turns_it_off_without_touching_the_settings_file() {
+    for (name, value, reason) in [
+        ("SUPERHEAVY_TELEMETRY", "off", Reason::Variable),
+        ("SUPERHEAVY_TELEMETRY", "0", Reason::Variable),
+        ("SUPERHEAVY_TELEMETRY", "FALSE", Reason::Variable),
+        ("DO_NOT_TRACK", "1", Reason::DoNotTrack),
+        ("DO_NOT_TRACK", "true", Reason::DoNotTrack),
+        ("DO_NOT_TRACK", "off", Reason::DoNotTrack),
+        ("DO_NOT_TRACK", "no", Reason::DoNotTrack),
+        ("CI", "0", Reason::Ci),
+        ("CI", "false", Reason::Ci),
+        ("CI", "true", Reason::Ci),
+        ("GITHUB_ACTIONS", "true", Reason::Ci),
+        ("BUILDKITE", "true", Reason::Ci),
+    ] {
+        let fixture = Fixture::new();
+        fixture.set(name, value);
+        assert_eq!(
+            status(&fixture.env()),
+            Status { on: false, reason },
+            "{name}={value}"
+        );
+        let (mut telemetry, stderr) = fixture.start();
+        telemetry.record(command_event());
+        assert!(matches!(telemetry.mode, Mode::Off), "{name}={value}");
+        assert!(telemetry.events.is_empty());
+        assert_eq!(stderr, "", "{name}={value} printed the notice");
+        assert!(
+            !fixture.settings().exists(),
+            "{name}={value} wrote the settings file"
+        );
+    }
+}
+
+#[test]
+fn values_that_do_not_opt_out_leave_it_on() {
+    for (name, value) in [
+        ("DO_NOT_TRACK", "0"),
+        ("DO_NOT_TRACK", "FALSE"),
+        ("DO_NOT_TRACK", ""),
+        ("CI", ""),
+        ("SUPERHEAVY_TELEMETRY", "on"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.set(name, value);
+        assert!(status(&fixture.env()).on, "{name}={value}");
+    }
+}
+
+#[test]
+fn disable_and_enable_change_the_settings_file() {
+    let fixture = Fixture::new();
+    let (code, out) = fixture.run("disable");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        out.starts_with("Telemetry is off (enabled = false"),
+        "{out}"
+    );
+    let (telemetry, stderr) = fixture.start();
+    assert!(matches!(telemetry.mode, Mode::Off));
+    assert_eq!(stderr, "", "a disabled install still printed the notice");
+
+    let (_, out) = fixture.run("enable");
+    assert!(out.starts_with("Telemetry is on (enabled = true"), "{out}");
+    assert!(out.contains("Install id: "));
+    let (telemetry, stderr) = fixture.start();
+    assert!(matches!(telemetry.mode, Mode::On(_)));
+    assert_eq!(stderr, "", "enable counts as having read the notice");
+
+    fixture.set("DO_NOT_TRACK", "1");
+    let (_, out) = fixture.run("status");
+    assert!(
+        out.starts_with("Telemetry is off (DO_NOT_TRACK is set)"),
+        "{out}"
+    );
+}
+
+/// Stderr that runs `telemetry disable` the moment the notice is written to it.
+struct DisablesWhenWritten<'a>(&'a Fixture);
+
+impl Write for DisablesWhenWritten<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.run("disable");
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_disable_while_the_first_run_prints_the_notice_is_kept() {
+    let fixture = Fixture::new();
+    let _ = Telemetry::start_in(
+        Product::Estimate,
+        &fixture.env(),
+        &mut DisablesWhenWritten(&fixture),
+    );
+    assert!(!status(&fixture.env()).on);
+    let (telemetry, stderr) = fixture.start();
+    assert!(matches!(telemetry.mode, Mode::Off));
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn a_disable_after_start_stops_what_is_still_to_be_sent() {
+    let fixture = Fixture::new();
+    fixture.start();
+    let (telemetry, _) = fixture.start();
+    let (_, body) = telemetry.outgoing(&[command_event()]).expect("a batch");
+    assert_eq!(
+        deliverable(&fixture.env(), body.as_bytes()),
+        Some(fixture.settings().with_file_name(SENT_FILE))
+    );
+    assert_eq!(deliverable(&fixture.env(), b"{\"sql\":\"select 1\"}"), None);
+    fixture.set("DO_NOT_TRACK", "1");
+    assert_eq!(deliverable(&fixture.env(), body.as_bytes()), None);
+    fixture.vars.borrow_mut().remove("DO_NOT_TRACK");
+    fixture.run("disable");
+    assert_eq!(deliverable(&fixture.env(), body.as_bytes()), None);
+}
+
+#[test]
+fn every_error_kind_the_code_can_name_matches_the_schema_and_nothing_else_does() {
+    let spec = &schema()["events"]["command"]["fields"]["error_kind"];
+    let kinds = names::IO_KINDS.iter().map(|k| format!("io_{k}")).chain(
+        [
+            "other",
+            "key",
+            "http_timeout",
+            "http_status:404",
+            "response:503",
+            "statement:002003",
+            "statement:other",
+            "source:not_a_table",
+            "io_other",
+        ]
+        .map(str::to_string),
+    );
+    for kind in kinds {
+        assert_eq!(check(spec, &Value::from(kind.as_str())), Ok(()), "{kind}");
+    }
+    for kind in [
+        "statement:private_account",
+        "source:private",
+        "io_private_table",
+        "response:private",
+        "http_status:4040",
+    ] {
+        assert!(check(spec, &Value::from(kind)).is_err(), "{kind}");
+    }
+    let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert_eq!(error_kind(&error), "io_permission_denied");
+}
+
+#[test]
+fn numbers_are_checked_the_same_way_as_the_collector_reads_them() {
+    let integer = serde_json::json!({ "type": "integer" });
+    for (value, ok) in [
+        ("5", true),
+        ("5.0", true),
+        ("9007199254740991", true),
+        ("9007199254740992", false),
+        ("9007199254740993", false),
+        ("5.5", false),
+        ("-1", false),
+    ] {
+        let value: Value = serde_json::from_str(value).expect("json");
+        assert_eq!(check(&integer, &value).is_ok(), ok, "{value}");
+    }
+    let one = serde_json::json!({ "const": 1, "type": "integer" });
+    assert_eq!(check(&one, &serde_json::json!(1.0)), Ok(()));
+    assert!(check(&one, &serde_json::json!(2)).is_err());
+}
+
+#[test]
+fn an_install_id_that_is_not_a_uuid_v4_is_replaced() {
+    for id in [
+        "00000000-0000-4000-0000-000000000000",
+        "9b2f7c1e-3d4a-1b5c-8d6e-7f8091a2b3c4",
+    ] {
+        assert_eq!(valid_id(&Some(id.into())), None, "{id}");
+    }
+    let id = "9b2f7c1e-3d4a-4b5c-8d6e-7f8091a2b3c4";
+    assert_eq!(valid_id(&Some(id.into())).as_deref(), Some(id));
+}
+
+#[cfg(unix)]
+#[test]
+fn status_with_an_opt_out_in_the_environment_never_opens_the_settings_file() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.settings().parent().expect("parent")).expect("dir");
+    let made = std::process::Command::new("mkfifo")
+        .arg(fixture.settings())
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    fixture.set("DO_NOT_TRACK", "1");
+    let env: HashMap<String, String> = fixture.vars.borrow().clone();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        command_in(
+            Product::Estimate,
+            &["status".to_string()],
+            &|name| env.get(name).cloned(),
+            &mut out,
+        );
+        let _ = done.send(String::from_utf8(out).expect("utf-8"));
+    });
+    let out = finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("status returns without opening the settings file");
+    assert!(
+        out.starts_with("Telemetry is off (DO_NOT_TRACK is set)"),
+        "{out}"
+    );
+    assert!(!out.contains("Install id"), "{out}");
+}
+
+#[test]
+fn a_settings_file_that_cannot_be_read_turns_it_off() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.settings().parent().expect("parent")).expect("dir");
+    std::fs::write(fixture.settings(), "enabled = \"no\"\n").expect("write");
+    assert!(!status(&fixture.env()).on);
+    let (telemetry, _) = fixture.start();
+    assert!(matches!(telemetry.mode, Mode::Off));
+}
+
+#[test]
+fn without_a_home_directory_it_is_off() {
+    let env = |_: &str| None;
+    assert_eq!(
+        status(&env),
+        Status {
+            on: false,
+            reason: Reason::NoSettingsDirectory
+        }
+    );
+}
+
+#[test]
+fn the_debug_variable_prints_instead_of_sending() {
+    let fixture = Fixture::new();
+    fixture.start();
+    fixture.set("SUPERHEAVY_TELEMETRY_DEBUG", "1");
+    let (telemetry, _) = fixture.start();
+    let Mode::On(sender) = &telemetry.mode else {
+        panic!("on");
+    };
+    assert!(sender.debug);
+}
+
+fn samples() -> Vec<Event> {
+    let map = |pairs: &[(&str, u64)]| -> BTreeMap<String, u64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    };
+    vec![
+        command_event(),
+        Event::Command(Command {
+            command: "sync_plan",
+            flags: vec!["include".into()],
+            days: None,
+            duration_ms: 5,
+            exit: Exit::Failed,
+            error_kind: Some("statement:002003".into()),
+        }),
+        Event::Estimate(Estimate {
+            auth: "key_pair",
+            stage_ms: [("connect", 10), ("replay", 20)].into_iter().collect(),
+            queries: 100,
+            read_families: 10,
+            tables: 4,
+            warehouses: 2,
+            share_pct: [("served", 61.5), ("construct", 38.5)]
+                .into_iter()
+                .collect(),
+            constructs: map(&[("function other", 3), ("window function", 2)]),
+            hot_set_bytes: 1 << 30,
+            spend_usd_per_month: 12_000.5,
+            net_low_usd_per_month: 1_500.25,
+            net_high_usd_per_month: 4_000.0,
+            savings_low_pct: 12.5,
+            savings_high_pct: 33.3,
+            credit_price_usd: 3.0,
+            credit_price_assumed: true,
+            commitment: false,
+            snowflake_cloud: "aws".into(),
+            snowflake_region: "aws_us_east_1".into(),
+        }),
+        Event::SyncPlan(SyncPlan {
+            days: 7,
+            tables_listed: 10,
+            tables_selected: 3,
+            tables_not_selected: 5,
+            tables_blocked: 2,
+            block_reasons: map(&[("policy_protected", 1), ("unsupported_type:geography", 1)]),
+            families: 8,
+            family_outcomes: map(&[("picked", 3), ("below_ratio", 5)]),
+            incomplete_sibling_census: false,
+        }),
+        Event::SyncApprove(SyncApprove { tables: 3 }),
+    ]
+}
+
+fn sender() -> Sender {
+    Sender {
+        install_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+        session_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+        endpoint: ENDPOINT.into(),
+        debug: false,
+        tty: false,
+        agent: "none",
+    }
+}
+
+fn telemetry() -> Telemetry {
+    Telemetry {
+        product: Product::Estimate,
+        mode: Mode::Off,
+        started: Instant::now(),
+        events: Vec::new(),
+    }
+}
+
+#[test]
+fn every_event_the_code_builds_matches_the_schema() {
+    let body = telemetry()
+        .batch(&sender(), &samples())
+        .expect("the samples match the schema");
+    let batch: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        batch["events"].as_array().map(Vec::len),
+        Some(samples().len())
+    );
+}
+
+#[test]
+fn every_field_in_the_schema_is_one_the_code_can_send() {
+    let batch: Value =
+        serde_json::from_str(&telemetry().batch(&sender(), &samples()).expect("valid"))
+            .expect("json");
+    for (name, spec) in schema()["events"].as_object().expect("events") {
+        let sent: std::collections::BTreeSet<&str> = batch["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter(|e| e["event"] == name.as_str())
+            .flat_map(|e| e.as_object().expect("object").keys().map(String::as_str))
+            .collect();
+        for field in spec["fields"].as_object().expect("fields").keys() {
+            assert!(
+                sent.contains(field.as_str()),
+                "{name}.{field} is never built"
+            );
+        }
+    }
+    let flags: Vec<&str> = schema()["events"]["command"]["fields"]["flags"]["list"]
+        .as_array()
+        .expect("flags")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(flags, FLAGS);
+}
+
+#[test]
+fn a_batch_with_an_undeclared_field_or_value_is_rejected() {
+    let body = telemetry()
+        .batch(&sender(), &[command_event()])
+        .expect("valid");
+    let good: Value = serde_json::from_str(&body).expect("json");
+    type Mutation = Box<dyn Fn(&mut Value)>;
+    let mutations: Vec<(&str, Mutation)> = vec![
+        (
+            "extra envelope field",
+            Box::new(|b| b["hostname"] = "db1".into()),
+        ),
+        (
+            "extra event field",
+            Box::new(|b| b["events"][0]["sql"] = "select 1".into()),
+        ),
+        (
+            "unknown event",
+            Box::new(|b| b["events"][0]["event"] = "query".into()),
+        ),
+        (
+            "enum value",
+            Box::new(|b| b["events"][0]["command"] = "drop".into()),
+        ),
+        (
+            "flag name",
+            Box::new(|b| b["events"][0]["flags"][0] = "password".into()),
+        ),
+        (
+            "error text",
+            Box::new(|b| {
+                b["events"][0]["error_kind"] =
+                    "Snowflake error 002003: Table 'SECRET' does not exist".into()
+            }),
+        ),
+        (
+            "missing field",
+            Box::new(|b| {
+                b["events"][0]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("exit");
+            }),
+        ),
+        (
+            "string as number",
+            Box::new(|b| b["events"][0]["duration_ms"] = "12".into()),
+        ),
+        (
+            "negative count",
+            Box::new(|b| b["events"][0]["duration_ms"] = (-1).into()),
+        ),
+        (
+            "install id",
+            Box::new(|b| b["install_id"] = "user@example.com".into()),
+        ),
+        (
+            "install id that is not an RFC 4122 UUID v4",
+            Box::new(|b| b["install_id"] = "00000000-0000-4000-0000-000000000000".into()),
+        ),
+        ("schema version", Box::new(|b| b["schema"] = 2.into())),
+        (
+            "no events",
+            Box::new(|b| b["events"] = serde_json::json!([])),
+        ),
+    ];
+    assert_eq!(validate(&good), Ok(()));
+    for (what, mutate) in mutations {
+        let mut bad = good.clone();
+        mutate(&mut bad);
+        assert!(validate(&bad).is_err(), "{what} was accepted");
+    }
+}
+
+#[test]
+fn an_event_that_does_not_match_the_schema_is_never_sent() {
+    let leaky = Event::Estimate(Estimate {
+        auth: "key_pair",
+        snowflake_cloud: "aws".into(),
+        snowflake_region: "aws_us_east_1".into(),
+        constructs: [("function MY_SECRET_UDF(\"ORDERS\")".to_string(), 1)]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(telemetry().batch(&sender(), &[leaky]), None);
+}
+
+#[test]
+fn names_outside_the_fixed_lists_are_sent_as_other() {
+    assert_eq!(construct("function SUM"), "function SUM");
+    assert_eq!(construct("function datediff"), "function DATEDIFF");
+    assert_eq!(construct("function ACME_REVENUE_UDF"), "function other");
+    assert_eq!(construct("window function"), "window function");
+    assert_eq!(construct("x'secret'"), "other");
+    assert_eq!(source_type("GEOGRAPHY"), "geography");
+    assert_eq!(source_type("VECTOR(FLOAT, 3)"), "vector");
+    assert_eq!(source_type("ACME_TYPE"), "other");
+    assert_eq!(object_kind("VIEW"), "view");
+    assert_eq!(object_kind("MATERIALIZED_VIEW"), "materialized_view");
+    assert_eq!(object_kind("acme orders"), "other");
+    assert_eq!(
+        region("AWS_US_EAST_1"),
+        ("aws".into(), "aws_us_east_1".into())
+    );
+    assert_eq!(
+        region("PUBLIC.AZURE_WESTEUROPE"),
+        ("azure".into(), "azure_westeurope".into())
+    );
+    assert_eq!(region("acme-org.secret"), ("other".into(), "other".into()));
+    assert_eq!(
+        region("AWS_PRIVATE_ACCOUNT"),
+        ("aws".into(), "other".into())
+    );
+    assert_eq!(construct("PRIVATE_TABLE_NAME"), "other");
+}
+
+#[test]
+fn the_fixed_lists_are_the_schema_lists() {
+    let schema = schema();
+    let listed = |spec: &Value| -> std::collections::BTreeSet<String> {
+        spec.as_array()
+            .expect("a list")
+            .iter()
+            .map(|v| v.as_str().expect("text").to_string())
+            .collect()
+    };
+    let estimate = &schema["events"]["estimate"]["fields"];
+    let constructs = names::KINDS
+        .iter()
+        .map(|k| k.to_string())
+        .chain(names::FUNCTIONS.iter().map(|f| format!("function {f}")))
+        .chain(["function other".into(), "other".into()])
+        .collect();
+    assert_eq!(listed(&estimate["constructs"]["map"]["enum"]), constructs);
+    let regions = names::REGIONS
+        .iter()
+        .map(|r| r.to_string())
+        .chain(["other".into()])
+        .collect();
+    assert_eq!(listed(&estimate["snowflake_region"]["enum"]), regions);
+    let reasons = [
+        "case_collision",
+        "collation",
+        "excluded",
+        "policy_protected",
+        "policy_unreadable",
+        "precision",
+        "unlisted",
+        "unsupported_type:other",
+        "unsupported_object:other",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .chain(
+        names::TYPES
+            .iter()
+            .map(|t| format!("unsupported_type:{}", names::label(t))),
+    )
+    .chain(
+        names::OBJECT_KINDS
+            .iter()
+            .map(|o| format!("unsupported_object:{}", names::label(o))),
+    )
+    .collect();
+    assert_eq!(
+        listed(&schema["events"]["sync_plan"]["fields"]["block_reasons"]["map"]["enum"]),
+        reasons
+    );
+}
+
+#[test]
+fn every_construct_the_allowlist_check_names_is_in_the_list() {
+    let source = include_str!("../../snowflake/src/constructs.rs");
+    let source = &source[..source.find("#[cfg(test)]").expect("tests")];
+    let literal = regex_lite::Regex::new(r#"(?:flag\(|vec!\[)"([^"]+)""#).expect("regex");
+    let named: Vec<&str> = literal
+        .captures_iter(source)
+        .map(|c| c.get(1).expect("name").as_str())
+        .collect();
+    assert!(named.len() > 30, "{named:?}");
+    for name in named {
+        assert_eq!(construct(name), name, "{name} is sent as other");
+    }
+}
+
+#[test]
+fn error_kinds_carry_no_message() {
+    let statement = superheavy_snowflake::Error::Statement {
+        code: "002003".into(),
+        sql_state: "42S02".into(),
+        message: "Table 'ACME.SECRET.ORDERS' does not exist".into(),
+    };
+    assert_eq!(error_kind(&statement), "statement:002003");
+    let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/home/alice/key.p8");
+    assert_eq!(error_kind(&io), "io_permission_denied");
+    let text: Box<dyn std::error::Error> = "no connection named acme_prod".into();
+    assert_eq!(error_kind(text.as_ref()), "other");
+}
+
+#[test]
+fn a_large_batch_drops_events_until_it_fits() {
+    let events: Vec<Event> = std::iter::repeat_n(samples()[2].clone(), 200).collect();
+    let body = telemetry().batch(&sender(), &events).expect("fits");
+    assert!(body.len() <= 16_384);
+}
+
+#[test]
+fn the_client_and_the_collector_agree_on_the_shared_fixtures() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collector/test/fixtures");
+    let read = |path: &Path| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json")
+    };
+    assert_eq!(validate(&read(&fixtures.join("accepted.json"))), Ok(()));
+    let mut accepted = 0;
+    for entry in std::fs::read_dir(fixtures.join("accepted")).expect("accepted fixtures") {
+        let path = entry.expect("entry").path();
+        assert_eq!(
+            validate(&read(&path)),
+            Ok(()),
+            "{} was rejected",
+            path.display()
+        );
+        accepted += 1;
+    }
+    assert!(accepted >= 3);
+    let mut rejected = 0;
+    for entry in std::fs::read_dir(fixtures.join("rejected")).expect("rejected fixtures") {
+        let path = entry.expect("entry").path();
+        assert!(
+            validate(&read(&path)).is_err(),
+            "{} was accepted",
+            path.display()
+        );
+        rejected += 1;
+    }
+    assert!(rejected > 10);
+}
+
+#[test]
+fn telemetry_md_lists_every_field_under_its_event() {
+    let doc =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../TELEMETRY.md"))
+            .expect("TELEMETRY.md");
+    let section = |heading: &str| -> String {
+        let start = doc
+            .find(heading)
+            .unwrap_or_else(|| panic!("TELEMETRY.md has no {heading}"));
+        let rest = &doc[start + heading.len()..];
+        rest[..rest.find("\n#").unwrap_or(rest.len())].to_string()
+    };
+    let envelope = section("### Every batch");
+    for field in schema()["envelope"].as_object().expect("envelope").keys() {
+        assert!(envelope.contains(&format!("| `{field}` |")), "{field}");
+    }
+    for (name, spec) in schema()["events"].as_object().expect("events") {
+        let text = section(&format!("### `{name}`"));
+        for field in spec["fields"].as_object().expect("fields").keys() {
+            assert!(
+                text.contains(&format!("| `{field}` |")),
+                "TELEMETRY.md does not list {name}.{field}"
+            );
+        }
+    }
+    let never = section("## Never sent");
+    for item in schema()["never_sent"].as_array().expect("never_sent") {
+        assert!(never.contains(item.as_str().expect("text")), "{item}");
+    }
+}

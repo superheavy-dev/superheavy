@@ -1,0 +1,16 @@
+name = "superheavy-telemetry"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+routes = [{ pattern = "telemetry.superheavy.dev", custom_domain = true }]
+
+[observability]
+enabled = false
+
+[[analytics_engine_datasets]]
+binding = "TELEMETRY"
+dataset = "superheavy_telemetry"
+
+[[r2_buckets]]
+binding = "RAW"
+bucket_name = "superheavy-telemetry"

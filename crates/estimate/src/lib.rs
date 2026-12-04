@@ -18,6 +18,7 @@ use superheavy_snowflake::account_usage::{
 pub mod cli;
 pub mod connection;
 pub mod report;
+pub mod telemetry;
 
 pub const DAYS_PER_MONTH: f64 = 365.25 / 12.0;
 pub const HOURS_PER_MONTH: f64 = 730.0;

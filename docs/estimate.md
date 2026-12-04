@@ -2,8 +2,12 @@
 
 `superheavy-estimate` reads your Snowflake account's own usage logs and prints what Superheavy would
 save on your bill, in dollars a month, as a conservative range. It changes nothing in the account,
-sends nothing anywhere but your account's `snowflakecomputing.com` host, and writes no SQL text or
-literal to its output: the text of one query per query shape is checked in memory and dropped.
+and writes no SQL text or literal to its output: the text of one query per query shape is checked
+in memory and dropped. It connects only to your account's `snowflakecomputing.com` host and, unless
+telemetry is off, to `telemetry.superheavy.dev`, which receives anonymous usage data and nothing
+read from the account: the flags given (not their values), how long each stage took, error kinds,
+counts and the savings figures. [TELEMETRY.md](../TELEMETRY.md) lists every field. Turn it off with
+`superheavy-estimate telemetry disable` or `DO_NOT_TRACK=1`.
 
 ## Set up a read-only role
 
@@ -63,12 +67,12 @@ authenticator = "externalbrowser"
 `authenticator = "externalbrowser"` (or `"oauth_authorization_code"`) opens your browser and signs in
 through the account's built-in `SNOWFLAKE$LOCAL_APPLICATION` OAuth integration, which follows your
 single sign-on. The browser returns to a listener on `127.0.0.1`, and every request the estimate
-makes still goes only to your account's host. A key pair (`private_key_file`, an unencrypted PKCS#8
+makes still goes only to your account's host and, unless telemetry is off, the telemetry endpoint. A key pair (`private_key_file`, an unencrypted PKCS#8
 key only you can read) and a programmatic access token (`authenticator =
 "programmatic_access_token"` with `token` or `token_file_path`) work too. Passwords do not: the
 estimate uses Snowflake's SQL API, which does not accept them. A `host` in the connection (for
 example a PrivateLink host under `privatelink.snowflakecomputing.com`) replaces the public host, and
-the estimate then talks only to that host.
+the estimate then talks only to that host and, unless telemetry is off, the telemetry endpoint.
 
 Browser sign-in needs a person at a terminal. With `--yes` or `--json`, or when stdin or stderr is
 not a terminal, a connection that signs in through the browser fails at once and says which

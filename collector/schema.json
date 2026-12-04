@@ -1,0 +1,738 @@
+{
+  "version": 1,
+  "limits": {
+    "max_batch_bytes": 16384,
+    "max_events": 64,
+    "max_map_entries": 64
+  },
+  "envelope": {
+    "schema": {
+      "const": 1,
+      "type": "integer",
+      "doc": "Version of this schema. Always 1."
+    },
+    "install_id": {
+      "type": "uuid",
+      "doc": "A random UUID v4 made on the first run and kept in telemetry.toml. It is not derived from anything about you, your machine or your account."
+    },
+    "session_id": {
+      "type": "uuid",
+      "doc": "A random UUID v4 made for each process, so the events of one run can be grouped."
+    },
+    "product": {
+      "enum": [
+        "estimate",
+        "sync"
+      ],
+      "doc": "Which binary sent the batch."
+    },
+    "version": {
+      "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}\\.[0-9]{1,5}(-(alpha|beta|rc)\\.[0-9]{1,5})?$",
+      "doc": "The Superheavy version of the binary, such as 1.2.3 or 1.2.3-rc.1."
+    },
+    "os": {
+      "enum": [
+        "linux",
+        "macos",
+        "windows",
+        "other"
+      ],
+      "doc": "Operating system."
+    },
+    "arch": {
+      "enum": [
+        "x86_64",
+        "aarch64",
+        "other"
+      ],
+      "doc": "CPU architecture."
+    },
+    "cpu_count": {
+      "type": "integer",
+      "doc": "Number of logical CPUs."
+    },
+    "tty": {
+      "type": "boolean",
+      "doc": "Whether stderr is a terminal (an interactive run) or not (a script)."
+    },
+    "agent": {
+      "enum": [
+        "none",
+        "claude_code",
+        "codex",
+        "cursor",
+        "gemini"
+      ],
+      "doc": "The coding agent that ran the command, detected from that agent's own environment variable, or none."
+    },
+    "events": {
+      "type": "events",
+      "doc": "The events of this batch, at most 64."
+    }
+  },
+  "collector_fields": {
+    "country": {
+      "doc": "Two-letter country code that the collector reads from the request's IP address. The IP address itself is not stored."
+    }
+  },
+  "events": {
+    "command": {
+      "doc": "One per command run, when it ends.",
+      "fields": {
+        "command": {
+          "enum": [
+            "estimate",
+            "sync_plan",
+            "sync_approve",
+            "sync_run"
+          ],
+          "doc": "The command."
+        },
+        "flags": {
+          "list": [
+            "connection",
+            "credit_price",
+            "days",
+            "commitment",
+            "commitment_end",
+            "out",
+            "json",
+            "yes",
+            "show_sql",
+            "include",
+            "exclude",
+            "plan",
+            "revision",
+            "root"
+          ],
+          "doc": "Names of the flags given on the command line. Never their values."
+        },
+        "days": {
+          "type": "integer",
+          "optional": true,
+          "doc": "The --days value, a whole number of days."
+        },
+        "duration_ms": {
+          "type": "integer",
+          "doc": "Wall time of the command in milliseconds."
+        },
+        "exit": {
+          "enum": [
+            "ok",
+            "usage_error",
+            "failed",
+            "interrupted"
+          ],
+          "doc": "How the command ended."
+        },
+        "error_kind": {
+          "pattern": "^(other|key|account|host|token|http_timeout|http_connect|http_other|http_status:[0-9]{3}|response:[0-9]{3}|statement:([0-9]{1,12}|other)|source:(path|unexpected_result|not_a_table|changed_during_copy|store|identifiers_ignore_case|other)|io_(not_found|permission_denied|connection_refused|connection_reset|host_unreachable|network_unreachable|connection_aborted|not_connected|addr_in_use|addr_not_available|network_down|broken_pipe|already_exists|would_block|not_a_directory|is_a_directory|directory_not_empty|read_only_filesystem|stale_network_file_handle|invalid_input|invalid_data|timed_out|write_zero|storage_full|not_seekable|quota_exceeded|file_too_large|resource_busy|executable_file_busy|deadlock|crosses_devices|too_many_links|invalid_filename|argument_list_too_long|interrupted|unsupported|unexpected_eof|out_of_memory|in_progress|other))$",
+          "optional": true,
+          "doc": "The kind of error from a fixed list, such as http_timeout, statement:002003 (a Snowflake error code), response:503 or io_permission_denied. Never the error message."
+        }
+      }
+    },
+    "estimate": {
+      "doc": "One per estimate that finishes, with where its time went and what it found.",
+      "fields": {
+        "auth": {
+          "enum": [
+            "key_pair",
+            "programmatic_access_token",
+            "oauth",
+            "browser"
+          ],
+          "doc": "How the estimate signed in to Snowflake."
+        },
+        "stage_ms": {
+          "map": {
+            "enum": [
+              "sign_in",
+              "connect",
+              "lookback",
+              "metering",
+              "workload",
+              "families",
+              "tables",
+              "replay"
+            ]
+          },
+          "values": "integer",
+          "doc": "Milliseconds spent in each stage."
+        },
+        "queries": {
+          "type": "integer",
+          "doc": "Number of read queries in the lookback window."
+        },
+        "read_families": {
+          "type": "integer",
+          "doc": "Number of distinct read query shapes."
+        },
+        "tables": {
+          "type": "integer",
+          "doc": "Number of tables those reads touch."
+        },
+        "warehouses": {
+          "type": "integer",
+          "doc": "Number of warehouses that metered compute."
+        },
+        "share_pct": {
+          "map": {
+            "enum": [
+              "policy",
+              "not_base_table",
+              "construct",
+              "unlisted",
+              "too_large",
+              "below_ratio",
+              "served"
+            ]
+          },
+          "values": "number",
+          "doc": "Percent of read credits in each eligibility class."
+        },
+        "constructs": {
+          "map": {
+            "enum": [
+              "Anti join",
+              "ArrayJoin join",
+              "AsOf join",
+              "COLLATE",
+              "CrossApply join",
+              "DISTINCT ON",
+              "Derived in FROM",
+              "FETCH",
+              "Function in FROM",
+              "GROUP BY ALL",
+              "GROUP BY modifier",
+              "InnerArrayJoin join",
+              "JsonTable in FROM",
+              "LATERAL",
+              "LIKE ANY or ESCAPE",
+              "LeftAnti join",
+              "LeftArrayJoin join",
+              "LeftSemi join",
+              "MatchRecognize in FROM",
+              "ORDER BY ALL or INTERPOLATE",
+              "OpenJsonTable in FROM",
+              "OuterApply join",
+              "Pivot in FROM",
+              "QUALIFY",
+              "RightAnti join",
+              "RightSemi join",
+              "SELECT INTO",
+              "SemanticView in FROM",
+              "Semi join",
+              "StraightJoin join",
+              "TOP",
+              "Table in FROM",
+              "TableFunction in FROM",
+              "UNNEST in FROM",
+              "Unpivot in FROM",
+              "UnpivotExpr in FROM",
+              "VALUES list",
+              "XmlTable in FROM",
+              "aggregate clause",
+              "cast",
+              "dialect clause",
+              "division",
+              "function argument kind",
+              "function parameters",
+              "literal kind",
+              "locking or FOR clause",
+              "operator",
+              "pipe operator",
+              "query settings",
+              "recursive CTE",
+              "sampling",
+              "select item kind",
+              "select modifier",
+              "semi-structured access",
+              "set operation other than UNION ALL",
+              "statement other than a single query",
+              "statement the parser does not read",
+              "table function",
+              "table modifier",
+              "time travel",
+              "typed literal other than DATE",
+              "unary operator",
+              "value table",
+              "wildcard modifier",
+              "window function",
+              "function ABS",
+              "function ACOS",
+              "function ADD_MONTHS",
+              "function ANY_VALUE",
+              "function APPROX_COUNT_DISTINCT",
+              "function APPROX_PERCENTILE",
+              "function APPROX_TOP_K",
+              "function ARRAYAGG",
+              "function ARRAY_AGG",
+              "function ARRAY_APPEND",
+              "function ARRAY_CAT",
+              "function ARRAY_COMPACT",
+              "function ARRAY_CONSTRUCT",
+              "function ARRAY_CONTAINS",
+              "function ARRAY_DISTINCT",
+              "function ARRAY_INTERSECTION",
+              "function ARRAY_SIZE",
+              "function ARRAY_SLICE",
+              "function ARRAY_TO_STRING",
+              "function ARRAY_UNIQUE_AGG",
+              "function AS_VARCHAR",
+              "function ASCII",
+              "function ASIN",
+              "function ATAN",
+              "function ATAN2",
+              "function AVG",
+              "function BASE64_DECODE_STRING",
+              "function BASE64_ENCODE",
+              "function BITAND",
+              "function BITOR",
+              "function BITXOR",
+              "function BOOLAND_AGG",
+              "function BOOLOR_AGG",
+              "function CAST",
+              "function CBRT",
+              "function CEIL",
+              "function CEILING",
+              "function CHARINDEX",
+              "function CHR",
+              "function COALESCE",
+              "function COLLATE",
+              "function CONCAT",
+              "function CONCAT_WS",
+              "function CONDITIONAL_TRUE_EVENT",
+              "function CONTAINS",
+              "function CONVERT_TIMEZONE",
+              "function CORR",
+              "function COS",
+              "function COUNT",
+              "function COUNT_IF",
+              "function COVAR_POP",
+              "function COVAR_SAMP",
+              "function CUME_DIST",
+              "function CURRENT_DATE",
+              "function CURRENT_ROLE",
+              "function CURRENT_TIMESTAMP",
+              "function CURRENT_USER",
+              "function DATEADD",
+              "function DATEDIFF",
+              "function DATE_FROM_PARTS",
+              "function DATE_PART",
+              "function DATE_TRUNC",
+              "function DAY",
+              "function DAYNAME",
+              "function DAYOFMONTH",
+              "function DAYOFWEEK",
+              "function DAYOFWEEKISO",
+              "function DAYOFYEAR",
+              "function DECODE",
+              "function DEGREES",
+              "function DENSE_RANK",
+              "function DIV0",
+              "function DIV0NULL",
+              "function EDITDISTANCE",
+              "function ENDSWITH",
+              "function EQUAL_NULL",
+              "function EXP",
+              "function EXTRACT",
+              "function FIRST_VALUE",
+              "function FLATTEN",
+              "function FLOOR",
+              "function GENERATOR",
+              "function GET",
+              "function GET_PATH",
+              "function GREATEST",
+              "function HASH",
+              "function HASH_AGG",
+              "function HAVERSINE",
+              "function HLL",
+              "function HOUR",
+              "function IFF",
+              "function IFNULL",
+              "function ILIKE",
+              "function INITCAP",
+              "function INSERT",
+              "function IS_NULL_VALUE",
+              "function LAG",
+              "function LAST_DAY",
+              "function LAST_VALUE",
+              "function LEAD",
+              "function LEAST",
+              "function LEFT",
+              "function LENGTH",
+              "function LEN",
+              "function LISTAGG",
+              "function LN",
+              "function LOG",
+              "function LOWER",
+              "function LPAD",
+              "function LTRIM",
+              "function MAX",
+              "function MAX_BY",
+              "function MD5",
+              "function MEDIAN",
+              "function MIN",
+              "function MIN_BY",
+              "function MINUTE",
+              "function MOD",
+              "function MODE",
+              "function MONTH",
+              "function MONTHNAME",
+              "function MONTHS_BETWEEN",
+              "function NEXT_DAY",
+              "function NTH_VALUE",
+              "function NTILE",
+              "function NULLIF",
+              "function NULLIFZERO",
+              "function NVL",
+              "function NVL2",
+              "function OBJECT_AGG",
+              "function OBJECT_CONSTRUCT",
+              "function OBJECT_KEYS",
+              "function PARSE_JSON",
+              "function PERCENTILE_CONT",
+              "function PERCENTILE_DISC",
+              "function PERCENT_RANK",
+              "function PI",
+              "function POSITION",
+              "function POW",
+              "function POWER",
+              "function PREVIOUS_DAY",
+              "function QUARTER",
+              "function RADIANS",
+              "function RANDOM",
+              "function RANK",
+              "function RATIO_TO_REPORT",
+              "function REGEXP",
+              "function REGEXP_COUNT",
+              "function REGEXP_INSTR",
+              "function REGEXP_LIKE",
+              "function REGEXP_REPLACE",
+              "function REGEXP_SUBSTR",
+              "function REPEAT",
+              "function REPLACE",
+              "function REVERSE",
+              "function RIGHT",
+              "function RLIKE",
+              "function ROUND",
+              "function ROW_NUMBER",
+              "function RPAD",
+              "function RTRIM",
+              "function SECOND",
+              "function SEQ4",
+              "function SEQ8",
+              "function SHA1",
+              "function SHA2",
+              "function SIGN",
+              "function SIN",
+              "function SPLIT",
+              "function SPLIT_PART",
+              "function SQRT",
+              "function SQUARE",
+              "function STARTSWITH",
+              "function STDDEV",
+              "function STDDEV_POP",
+              "function STDDEV_SAMP",
+              "function STRTOK",
+              "function STRTOK_TO_ARRAY",
+              "function ST_AREA",
+              "function ST_ASTEXT",
+              "function ST_CONTAINS",
+              "function ST_DISTANCE",
+              "function ST_GEOGFROMTEXT",
+              "function ST_INTERSECTS",
+              "function ST_MAKEPOINT",
+              "function ST_POINT",
+              "function ST_X",
+              "function ST_Y",
+              "function SUBSTR",
+              "function SUBSTRING",
+              "function SUM",
+              "function SYSDATE",
+              "function TAN",
+              "function TIMEADD",
+              "function TIMEDIFF",
+              "function TIMESTAMPADD",
+              "function TIMESTAMPDIFF",
+              "function TIMESTAMP_FROM_PARTS",
+              "function TIME_SLICE",
+              "function TO_ARRAY",
+              "function TO_BOOLEAN",
+              "function TO_CHAR",
+              "function TO_DATE",
+              "function TO_DECIMAL",
+              "function TO_DOUBLE",
+              "function TO_JSON",
+              "function TO_NUMBER",
+              "function TO_NUMERIC",
+              "function TO_OBJECT",
+              "function TO_TIME",
+              "function TO_TIMESTAMP",
+              "function TO_TIMESTAMP_LTZ",
+              "function TO_TIMESTAMP_NTZ",
+              "function TO_TIMESTAMP_TZ",
+              "function TO_VARCHAR",
+              "function TO_VARIANT",
+              "function TRANSLATE",
+              "function TRIM",
+              "function TRUNC",
+              "function TRUNCATE",
+              "function TRY_CAST",
+              "function TRY_PARSE_JSON",
+              "function TRY_TO_BOOLEAN",
+              "function TRY_TO_DATE",
+              "function TRY_TO_DECIMAL",
+              "function TRY_TO_DOUBLE",
+              "function TRY_TO_NUMBER",
+              "function TRY_TO_NUMERIC",
+              "function TRY_TO_TIMESTAMP",
+              "function TYPEOF",
+              "function UNIFORM",
+              "function UPPER",
+              "function UUID_STRING",
+              "function VARIANCE",
+              "function VARIANCE_POP",
+              "function VAR_POP",
+              "function VAR_SAMP",
+              "function WEEK",
+              "function WEEKISO",
+              "function WEEKOFYEAR",
+              "function WIDTH_BUCKET",
+              "function YEAR",
+              "function YEAROFWEEK",
+              "function ZEROIFNULL",
+              "function other",
+              "other"
+            ]
+          },
+          "values": "integer",
+          "doc": "For the 20 SQL constructs outside the allowlist that cost the most credits, the number of query shapes that use each. A construct is a kind (such as window function or QUALIFY) or a built-in Snowflake function name, both from the fixed list here; any other function name, such as a user-defined function, is sent as function other, and any other construct as other."
+        },
+        "hot_set_bytes": {
+          "type": "integer",
+          "doc": "Bytes of the tables Superheavy would mirror."
+        },
+        "spend_usd_per_month": {
+          "type": "number",
+          "doc": "The account's Snowflake spend in US dollars a month, as the estimate computed it."
+        },
+        "net_low_usd_per_month": {
+          "type": "number",
+          "doc": "Low end of the estimated net saving, in US dollars a month."
+        },
+        "net_high_usd_per_month": {
+          "type": "number",
+          "doc": "High end of the estimated net saving, in US dollars a month."
+        },
+        "savings_low_pct": {
+          "type": "number",
+          "doc": "Low end of the net saving as a percent of spend."
+        },
+        "savings_high_pct": {
+          "type": "number",
+          "doc": "High end of the net saving as a percent of spend."
+        },
+        "credit_price_usd": {
+          "type": "number",
+          "doc": "The price per credit the estimate used."
+        },
+        "credit_price_assumed": {
+          "type": "boolean",
+          "doc": "Whether that price is the list price because --credit-price was not given."
+        },
+        "commitment": {
+          "type": "boolean",
+          "doc": "Whether a capacity commitment was given."
+        },
+        "snowflake_cloud": {
+          "enum": [
+            "aws",
+            "azure",
+            "gcp",
+            "other"
+          ],
+          "doc": "The cloud the Snowflake account runs on."
+        },
+        "snowflake_region": {
+          "enum": [
+            "aws_af_south_1",
+            "aws_ap_northeast_1",
+            "aws_ap_northeast_2",
+            "aws_ap_northeast_3",
+            "aws_ap_south_1",
+            "aws_ap_southeast_1",
+            "aws_ap_southeast_2",
+            "aws_ap_southeast_3",
+            "aws_ap_southeast_5",
+            "aws_ap_southeast_6",
+            "aws_ap_southeast_7",
+            "aws_ca_central_1",
+            "aws_cn_northwest_1",
+            "aws_eu_central_1",
+            "aws_eu_central_2",
+            "aws_eu_north_1",
+            "aws_eu_west_1",
+            "aws_eu_west_2",
+            "aws_eu_west_3",
+            "aws_me_central_1",
+            "aws_sa_east_1",
+            "aws_us_east_1",
+            "aws_us_east_2",
+            "aws_us_gov_east_1",
+            "aws_us_gov_west_1",
+            "aws_us_west_2",
+            "azure_australiaeast",
+            "azure_canadacentral",
+            "azure_centralindia",
+            "azure_centralus",
+            "azure_eastasia",
+            "azure_eastus",
+            "azure_eastus2",
+            "azure_japaneast",
+            "azure_koreacentral",
+            "azure_mexicocentral",
+            "azure_northeurope",
+            "azure_southcentralus",
+            "azure_southeastasia",
+            "azure_swedencentral",
+            "azure_switzerlandnorth",
+            "azure_uaenorth",
+            "azure_uksouth",
+            "azure_usgovvirginia",
+            "azure_westeurope",
+            "azure_westus2",
+            "gcp_australia_southeast2",
+            "gcp_europe_west2",
+            "gcp_europe_west3",
+            "gcp_europe_west4",
+            "gcp_me_central2",
+            "gcp_us_central1",
+            "gcp_us_east4",
+            "other"
+          ],
+          "doc": "The Snowflake region, such as aws_us_east_1, from the fixed list here. Any other region is sent as other."
+        }
+      }
+    },
+    "sync_plan": {
+      "doc": "One per sync plan that finishes.",
+      "fields": {
+        "days": {
+          "type": "integer",
+          "doc": "Days of access logs read."
+        },
+        "tables_listed": {
+          "type": "integer",
+          "doc": "Tables the plan looked at."
+        },
+        "tables_selected": {
+          "type": "integer",
+          "doc": "Tables selected for mirroring."
+        },
+        "tables_not_selected": {
+          "type": "integer",
+          "doc": "Tables not worth mirroring."
+        },
+        "tables_blocked": {
+          "type": "integer",
+          "doc": "Tables that cannot be mirrored."
+        },
+        "block_reasons": {
+          "map": {
+            "enum": [
+              "case_collision",
+              "collation",
+              "excluded",
+              "policy_protected",
+              "policy_unreadable",
+              "precision",
+              "unlisted",
+              "unsupported_type:array",
+              "unsupported_type:binary",
+              "unsupported_type:boolean",
+              "unsupported_type:date",
+              "unsupported_type:decimal",
+              "unsupported_type:double",
+              "unsupported_type:file",
+              "unsupported_type:float",
+              "unsupported_type:geography",
+              "unsupported_type:geometry",
+              "unsupported_type:integer",
+              "unsupported_type:map",
+              "unsupported_type:number",
+              "unsupported_type:object",
+              "unsupported_type:real",
+              "unsupported_type:string",
+              "unsupported_type:text",
+              "unsupported_type:time",
+              "unsupported_type:timestamp",
+              "unsupported_type:timestamp_ltz",
+              "unsupported_type:timestamp_ntz",
+              "unsupported_type:timestamp_tz",
+              "unsupported_type:varbinary",
+              "unsupported_type:varchar",
+              "unsupported_type:variant",
+              "unsupported_type:vector",
+              "unsupported_type:other",
+              "unsupported_object:dynamic_table",
+              "unsupported_object:event_table",
+              "unsupported_object:external_table",
+              "unsupported_object:hybrid_table",
+              "unsupported_object:iceberg_table",
+              "unsupported_object:interactive_table",
+              "unsupported_object:materialized_view",
+              "unsupported_object:secure_view",
+              "unsupported_object:stream",
+              "unsupported_object:temporary_table",
+              "unsupported_object:transient_table",
+              "unsupported_object:view",
+              "unsupported_object:other"
+            ]
+          },
+          "values": "integer",
+          "doc": "Number of blocked tables per reason, such as policy_protected, unsupported_type:geography or unsupported_object:view, from the fixed list here. Type and object names not in it are sent as other."
+        },
+        "families": {
+          "type": "integer",
+          "doc": "Distinct read query shapes."
+        },
+        "family_outcomes": {
+          "map": {
+            "enum": [
+              "picked",
+              "below_ratio",
+              "blocked",
+              "unsupported"
+            ]
+          },
+          "values": "integer",
+          "doc": "Query shapes per outcome."
+        },
+        "incomplete_sibling_census": {
+          "type": "boolean",
+          "doc": "Whether the check for tables sharing a creation time could not finish."
+        }
+      }
+    },
+    "sync_approve": {
+      "doc": "One per approval that is recorded.",
+      "fields": {
+        "tables": {
+          "type": "integer",
+          "doc": "Number of tables approved."
+        }
+      }
+    }
+  },
+  "never_sent": [
+    "Rows or any value read from a table.",
+    "SQL text, query hashes, query ids and Snowflake session ids.",
+    "Account names or locators, organization, user, role, warehouse, database, schema, table, column, policy and user-defined function names.",
+    "Host names, IP addresses and file paths. The collector reads the country from the IP address and drops the address.",
+    "Credentials, keys, tokens and the values of environment variables.",
+    "Error messages.",
+    "The values of command-line flags, other than --days and the estimate's credit price."
+  ]
+}

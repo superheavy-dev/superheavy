@@ -1,11 +1,12 @@
 //! The `estimate` command: its arguments, the interactive path and the plain one.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::future::Future;
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Warehouse};
@@ -28,7 +29,7 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 pub const ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.";
 
 /// The full description for --help.
-pub const LONG_ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.\n\nReads the account's usage logs for the last --days days and prints the savings in dollars a\nmonth as a conservative range, with every figure and its formula in a CSV file. It runs only\nSELECTs on SNOWFLAKE.ACCOUNT_USAGE and SHOW WAREHOUSES, connects to nothing but the account's\nsnowflakecomputing.com host (or the connection's host), follows no redirects, and writes no SQL\ntext or literal anywhere. HTTPS_PROXY is honoured, with TLS end to end.\n\nThe connection comes from the Snowflake CLI's connections.toml (--connection, else its\ndefault), with SNOWFLAKE_ACCOUNT, SNOWFLAKE_HOST, SNOWFLAKE_USER, SNOWFLAKE_ROLE,\nSNOWFLAKE_WAREHOUSE, SNOWFLAKE_AUTHENTICATOR and SNOWFLAKE_PRIVATE_KEY_PATH taking precedence.\nauthenticator = \"externalbrowser\" signs in through the browser, which needs a terminal and\nno --yes or --json; a key pair or a programmatic access token works unattended. The role needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database\nroles and USAGE on the warehouse.";
+pub const LONG_ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.\n\nReads the account's usage logs for the last --days days and prints the savings in dollars a\nmonth as a conservative range, with every figure and its formula in a CSV file. It runs only\nSELECTs on SNOWFLAKE.ACCOUNT_USAGE and SHOW WAREHOUSES, connects only to the account's\nsnowflakecomputing.com host (or the connection's host) and, unless telemetry is off,\ntelemetry.superheavy.dev, follows no redirects, and writes no SQL text or literal anywhere.\nHTTPS_PROXY is honoured, with TLS end to end.\n\nTelemetry sends anonymous usage data and nothing read from the account: the flags given (not\ntheir values), how long each stage took, error kinds, counts and the savings figures. Every\nfield is listed in TELEMETRY.md. Turn it off with `superheavy-estimate telemetry disable` or\nDO_NOT_TRACK=1; `superheavy-estimate telemetry status` says whether it is on.\n\nThe connection comes from the Snowflake CLI's connections.toml (--connection, else its\ndefault), with SNOWFLAKE_ACCOUNT, SNOWFLAKE_HOST, SNOWFLAKE_USER, SNOWFLAKE_ROLE,\nSNOWFLAKE_WAREHOUSE, SNOWFLAKE_AUTHENTICATOR and SNOWFLAKE_PRIVATE_KEY_PATH taking precedence.\nauthenticator = \"externalbrowser\" signs in through the browser, which needs a terminal and\nno --yes or --json; a key pair or a programmatic access token works unattended. The role needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database\nroles and USAGE on the warehouse.";
 
 /// The arguments of `estimate`.
 #[derive(clap::Args, Debug)]
@@ -95,26 +96,33 @@ fn days_from_civil(date: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// Spinners and prompts on a terminal; nothing but the result otherwise.
+/// Spinners and prompts on a terminal; nothing but the result otherwise. Every step is timed.
 struct Ui {
     interactive: bool,
+    stages: RefCell<BTreeMap<&'static str, u64>>,
 }
 
 impl Ui {
     async fn step<T, E>(
         &self,
+        stage: &'static str,
         label: &str,
         work: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
-        if !self.interactive {
-            return work.await;
-        }
-        let spinner = cliclack::spinner();
-        spinner.start(label);
+        let started = Instant::now();
+        let spinner = self.interactive.then(|| {
+            let spinner = cliclack::spinner();
+            spinner.start(label);
+            spinner
+        });
         let result = work.await;
-        match &result {
-            Ok(_) => spinner.stop(label),
-            Err(_) => spinner.error(label),
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.stages.borrow_mut().insert(stage, ms);
+        if let Some(spinner) = spinner {
+            match &result {
+                Ok(_) => spinner.stop(label),
+                Err(_) => spinner.error(label),
+            }
         }
         result
     }
@@ -128,8 +136,12 @@ impl Ui {
     }
 }
 
-/// Runs the estimate. Without a terminal, or with --yes or --json, it asks nothing.
-pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
+/// Runs the estimate. Without a terminal, or with --yes or --json, it asks nothing. A finished
+/// estimate leaves its telemetry event in FINISHED.
+pub async fn run(
+    args: EstimateArgs,
+    finished: &mut Option<superheavy_telemetry::Estimate>,
+) -> Result<(), Box<dyn Error>> {
     if args.show_sql {
         for (what, sql) in account_usage::statements() {
             println!("-- {what}\n{sql};\n");
@@ -145,6 +157,7 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
             && !args.json
             && std::io::stdin().is_terminal()
             && std::io::stderr().is_terminal(),
+        stages: RefCell::default(),
     };
     if ui.interactive {
         cliclack::intro("Superheavy savings estimate")?;
@@ -216,6 +229,12 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    let auth_label = match auth {
+        Auth::KeyPair(_) => "key_pair",
+        Auth::ProgrammaticAccessToken(_) => "programmatic_access_token",
+        Auth::OAuth(_) => "oauth",
+        Auth::Browser => "browser",
+    };
     let credential = match auth {
         Auth::KeyPair(path) => Credential::KeyPair(KeyPair::from_pkcs8_pem_file(&path)?),
         Auth::ProgrammaticAccessToken(token) => Credential::ProgrammaticAccessToken(token),
@@ -228,7 +247,7 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
                 open_browser(url);
             };
             let token = ui
-                .step("Waiting for the browser sign-in", async {
+                .step("sign_in", "Waiting for the browser sign-in", async {
                     tokio::time::timeout(
                         SIGN_IN_TIMEOUT,
                         sign_in_with_browser(&account, host.as_deref(), &role, open),
@@ -257,27 +276,33 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
         client = client.with_host(host)?;
     }
 
-    let source = ui.step("Connecting", connected_account(&client)).await?;
+    let source = ui
+        .step("connect", "Connecting", connected_account(&client))
+        .await?;
     let lookback = ui
         .step(
+            "lookback",
             "Finding the lookback window",
             account_usage::lookback(&client, args.days),
         )
         .await?;
     let metering = ui
         .step(
+            "metering",
             "Reading what each warehouse billed",
             account_usage::metering(&client, &lookback),
         )
         .await?;
     let workload = ui
         .step(
+            "workload",
             "Attributing compute to queries",
             account_usage::workload(&client, &lookback),
         )
         .await?;
     let families = ui
         .step(
+            "families",
             "Checking each query shape against the allowlist",
             account_usage::read_families(&client, &source, &lookback),
         )
@@ -287,16 +312,20 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
         .flat_map(|f| f.family.tables.iter().cloned())
         .collect();
     let (table_bytes, table_writes, account_policies, region, settings, resized) = ui
-        .step("Reading table sizes, writes and policies", async {
-            Ok::<_, superheavy_snowflake::Error>((
-                account_usage::table_bytes(&client, &tables).await?,
-                account_usage::table_writes(&client, &source, &lookback).await?,
-                read_policies(&client).await?,
-                account_usage::region(&client).await?,
-                account_usage::visible_warehouses(&client).await?,
-                account_usage::resized_warehouses(&client, &lookback).await?,
-            ))
-        })
+        .step(
+            "tables",
+            "Reading table sizes, writes and policies",
+            async {
+                Ok::<_, superheavy_snowflake::Error>((
+                    account_usage::table_bytes(&client, &tables).await?,
+                    account_usage::table_writes(&client, &source, &lookback).await?,
+                    read_policies(&client).await?,
+                    account_usage::region(&client).await?,
+                    account_usage::visible_warehouses(&client).await?,
+                    account_usage::resized_warehouses(&client, &lookback).await?,
+                ))
+            },
+        )
         .await?;
     let policies = tables
         .iter()
@@ -335,6 +364,7 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
     let plan = plan(&inputs);
     let busy = ui
         .step(
+            "replay",
             "Replaying warehouse uptime with and without the served reads",
             account_usage::busy(&client, &inputs.lookback, &plan.served_hashes),
         )
@@ -345,6 +375,13 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
         &warehouses(&inputs, &busy, &settings, &resized),
     );
     let rows = report::rows(&inputs, &plan, &estimate);
+    *finished = Some(crate::telemetry::event(
+        &inputs,
+        &plan,
+        &estimate,
+        auth_label,
+        ui.stages.take(),
+    ));
 
     let out = match (&args.out, args.json) {
         (Some(out), _) => Some(out.clone()),

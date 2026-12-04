@@ -1,6 +1,6 @@
 [package]
 name = "superheavy-estimate"
-description = "Estimates what Superheavy would save on a Snowflake bill, from the account's own usage logs, with read-only access and no network calls except to Snowflake."
+description = "Estimates what Superheavy would save on a Snowflake bill, from the account's own usage logs, with read-only access and no network calls except to Snowflake and, unless turned off, anonymous usage telemetry."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,6 +19,7 @@ console = "0.16.6"
 serde_json.workspace = true
 superheavy-core.workspace = true
 superheavy-snowflake.workspace = true
+superheavy-telemetry.workspace = true
 tokio.workspace = true
 toml = "1.2.3"
 
