@@ -2262,7 +2262,11 @@ async fn headers_snowflake_reads_no_token_from_are_refused_without_a_statement_r
 
 #[tokio::test]
 async fn rest_api_requests_whose_snowflake_token_cannot_be_read_are_refused() {
-    for header in ["Snowflake x=\"y\", Token=\"t1\"", "Snowflake\tToken=\"t1\""] {
+    for header in [
+        "Snowflake x=\"y\", Token=\"t1\"",
+        "Snowflake\tToken=\"t1\"",
+        "Snowflake Token=\"t1\", x=\"\u{ff}\"",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::default();
         let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
@@ -2283,5 +2287,30 @@ async fn rest_api_requests_whose_snowflake_token_cannot_be_read_are_refused() {
         assert_eq!(refused.len(), 1, "{header}");
         assert_eq!(refused[0]["reason"], "session token cannot be read");
         assert_eq!(session(dir.path(), "7").unwrap()["pins"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn rest_api_requests_with_another_scheme_pass_through() {
+    for header in ["Snowflake-Example credential", "Bearer credential"] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        upstream.reply_raw(vec![JSON_TYPE], Bytes::from_static(br#"{"status":"ok"}"#));
+        let (status, _) = raw(
+            &door,
+            "POST",
+            "/api/v2/databases",
+            &[("authorization", header), JSON_TYPE],
+            br#"{"name":"DB2"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{header}");
+        assert_eq!(upstream.received().len(), 1, "{header}");
+        assert_eq!(
+            upstream.received()[0].headers["authorization"],
+            header,
+            "{header}"
+        );
     }
 }

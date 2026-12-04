@@ -133,12 +133,17 @@ pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> 
 }
 
 /// Whether an `Authorization` header uses the `Snowflake` scheme, whether or not a session
-/// token can be read from it.
+/// token can be read from it. The scheme is the whole first token, compared case-insensitively
+/// on the raw header bytes, so `Snowflake-Example` is another scheme.
 pub fn snowflake_scheme(authorization: Option<&http::HeaderValue>) -> bool {
-    authorization
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim_start().get(.."snowflake".len()))
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("snowflake"))
+    const SCHEME: &[u8] = b"snowflake";
+    let Some(value) = authorization.map(|v| v.as_bytes().trim_ascii_start()) else {
+        return false;
+    };
+    value
+        .get(..SCHEME.len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(SCHEME))
+        && matches!(value.get(SCHEME.len()), None | Some(b' ' | b'\t'))
 }
 
 /// The largest request body the front door reads, and the most JSON it decodes from one gzip
@@ -649,6 +654,32 @@ mod tests {
             let v = http::HeaderValue::from_str(header).unwrap();
             assert_eq!(session_token(Some(&v)), None, "{header}");
         }
+    }
+
+    #[test]
+    fn snowflake_scheme_ends_where_the_scheme_token_ends() {
+        for header in [
+            &b"Snowflake Token=\"abc\""[..],
+            b"snowflake\tToken=\"abc\"",
+            b"Snowflake",
+            b"  SNOWFLAKE x=\"y\"",
+            b"Snowflake Token=\"abc\", x=\"\xff\"",
+        ] {
+            let v = http::HeaderValue::from_bytes(header).unwrap();
+            assert!(snowflake_scheme(Some(&v)), "{header:?}");
+        }
+        for header in [
+            &b"Snowflake-Example abc"[..],
+            b"SnowflakeX abc",
+            b"Snowflakes Token=\"abc\"",
+            b"Snowflake,Token=\"abc\"",
+            b"Bearer abc",
+            b"Snow",
+        ] {
+            let v = http::HeaderValue::from_bytes(header).unwrap();
+            assert!(!snowflake_scheme(Some(&v)), "{header:?}");
+        }
+        assert!(!snowflake_scheme(None));
     }
 
     #[test]
