@@ -46,16 +46,17 @@ async fn a_durable_refusal_has_no_new_coverage_even_while_awaiting_copy_recovery
         .iter()
         .position(|p| p.starts_with("_superheavy/eligibility/"))
         .unwrap();
-    let withdrawal = writes
-        .iter()
-        .enumerate()
-        .skip(verdict + 1)
-        .find(|(_, p)| p.starts_with("_superheavy/tables/"))
-        .unwrap()
-        .0
-        + 1;
+    assert_eq!(
+        writes[..verdict]
+            .iter()
+            .filter(|p| p.starts_with("_superheavy/tables/"))
+            .count(),
+        2,
+        "the copy must begin and withdraw before the refusal is stored"
+    );
+    let refusal = verdict + 1;
     let env = prepared_refusal().await;
-    let crashed = env.store.failing(withdrawal as u64, false, true);
+    let crashed = env.store.failing(refusal as u64, false, true);
     assert!(
         env.controller_with(&crashed, rules.clone())
             .await

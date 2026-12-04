@@ -102,7 +102,7 @@ async fn no_guard_fire_if_a_correct_fixed_read_follows_a_dml_commit() {
 }
 
 #[tokio::test]
-async fn a_crash_between_verdict_and_withdrawal_does_not_leave_an_ineligible_copy() {
+async fn a_crash_between_withdrawal_and_verdict_does_not_leave_an_ineligible_copy() {
     async fn initial() -> Env {
         let env = scenario();
         env.controller(&env.store).await.cycle().await.unwrap();
@@ -128,17 +128,18 @@ async fn a_crash_between_verdict_and_withdrawal_does_not_leave_an_ineligible_cop
         .iter()
         .position(|p| p.starts_with("_superheavy/eligibility/"))
         .unwrap();
-    let withdraw = writes
-        .iter()
-        .enumerate()
-        .skip(verdict + 1)
-        .find(|(_, p)| p.starts_with("_superheavy/tables/"))
-        .unwrap()
-        .0
-        + 1;
+    assert_eq!(
+        writes[..verdict]
+            .iter()
+            .filter(|p| p.starts_with("_superheavy/tables/"))
+            .count(),
+        2,
+        "the copy must begin and withdraw before the refusal is stored"
+    );
+    let refusal = verdict + 1;
 
     let env = initial().await;
-    let crashed = env.store.failing(withdraw as u64, false, true);
+    let crashed = env.store.failing(refusal as u64, false, true);
     assert!(
         env.controller_with(&crashed, config.clone())
             .await

@@ -1,4 +1,5 @@
 mod attacks;
+mod coverage_race;
 mod crash;
 mod edge_cases;
 mod fencing;

@@ -679,8 +679,6 @@ where
             }
             Ok(CopyOutcome::Ineligible { version, reasons }) => {
                 record.result = CopyResult::Ineligible;
-                self.record_verdict(table, &version, attempt.polled.at, &reasons)
-                    .await?;
                 if state.copy.is_some() {
                     let withdraw = |s: &mut TableState| {
                         s.copy = None;
@@ -691,7 +689,9 @@ where
                     self.store_attempt(table, attempt, state, withdraw, |_| false)
                         .await?;
                 }
-                return Ok(());
+                return self
+                    .record_verdict(table, &version, attempt.polled.at, &reasons)
+                    .await;
             }
             Ok(CopyOutcome::Staged(staged)) => staged,
         };
