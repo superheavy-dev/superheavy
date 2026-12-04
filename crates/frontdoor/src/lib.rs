@@ -5,6 +5,7 @@ pub mod audit;
 pub mod config;
 mod edge;
 pub mod protocol;
+pub mod serving;
 pub mod session;
 pub mod statement;
 pub mod store;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HOST};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, DATE, HOST, USER_AGENT};
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -26,15 +27,17 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
+use superheavy_router::{Context, Decision, MetadataKey, Route, Upstream, Written};
 use tokio::net::TcpListener;
 
 use crate::audit::{AuditLog, Event, Outcome};
 use crate::config::Config;
 use crate::edge::Edge;
 use crate::protocol::{Endpoint, MAX_BODY_BYTES};
+use crate::serving::MirrorRouter;
 use crate::session::{Session, SessionId, Sessions, TokenHash};
-use crate::statement::Kind;
+use crate::statement::{Kind, SecondaryRoles};
 use crate::store::SessionStore;
 use superheavy_store::{DirectoryStore, MemoryStore};
 
@@ -62,6 +65,15 @@ const UPLOAD_CHUNK: usize = 256 << 10;
 
 const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+const SOURCE_HEADER: &str = "x-superheavy-source";
+
+/// Snowflake: the error code a statement gets when it reads query history the front door
+/// cannot reproduce. Codes from 390000 make drivers renew their token and retry, so it is not
+/// one of those.
+const HISTORY_CODE: &str = "000709";
+
 const HOP_BY_HOP: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -86,6 +98,10 @@ pub enum Error {
     Store(std::io::Error),
     #[error("TLS client: {0}")]
     Client(std::io::Error),
+    #[error(transparent)]
+    Mirror(#[from] serving::Error),
+    #[error("reading the mirror: {0}")]
+    Refresh(String),
 }
 
 pub struct FrontDoor {
@@ -101,6 +117,7 @@ struct Shared {
     audit: AuditLog,
     slots: Budget,
     small: Budget,
+    router: Option<Arc<MirrorRouter>>,
 }
 
 impl FrontDoor {
@@ -120,6 +137,24 @@ impl FrontDoor {
                 .map_err(|e| Error::Listen(config.listen, e))?,
             uuid::Uuid::new_v4()
         );
+        let router = match &config.mirror {
+            Some(mirror) => {
+                let router = Arc::new(serving::router(mirror).await?);
+                router.refresh().await.map_err(Error::Refresh)?;
+                let refreshing = Arc::downgrade(&router);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(REFRESH_EVERY).await;
+                        let Some(router) = refreshing.upgrade() else {
+                            return;
+                        };
+                        let _ = router.refresh().await;
+                    }
+                });
+                Some(router)
+            }
+            None => None,
+        };
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_platform_verifier(rustls::crypto::aws_lc_rs::default_provider())
             .map_err(Error::Client)?
@@ -136,6 +171,7 @@ impl FrontDoor {
                 audit: AuditLog::open(&config.audit_log, instance).map_err(Error::Audit)?,
                 slots: Budget::new(SLOTS, 1),
                 small: Budget::new(SMALL_BODY_BYTES, CLIENT_SMALL_BODY_BYTES),
+                router,
             }),
         })
     }
@@ -205,6 +241,9 @@ enum Sent {
         request_id: Option<String>,
         generation: u64,
         claimed: bool,
+        live: Option<String>,
+        written: Option<Written>,
+        metadata: Option<MetadataKey>,
     },
     SqlApi {
         request_id: Option<String>,
@@ -474,6 +513,13 @@ impl Shared {
         *upstream.uri_mut() = self.edge.upstream(path_and_query);
         *upstream.headers_mut() = parts.headers;
         strip_hop_by_hop(upstream.headers_mut());
+        let source_header = match &sent {
+            Sent::Statement {
+                live: Some(reason), ..
+            } => HeaderValue::from_str(&format!("live; reason={reason}")).ok(),
+            _ => None,
+        };
+        let sent_at = std::time::Instant::now();
         let forwarded = async {
             if large {
                 self.send_alone(upstream, deadline).await
@@ -511,6 +557,12 @@ impl Shared {
 
         let (mut head, body) = response.into_parts();
         strip_hop_by_hop(&mut head.headers);
+        if let Some(router) = &self.router {
+            router.clock().observe(head.headers.get(DATE), sent_at);
+        }
+        if let Some(value) = source_header {
+            head.headers.insert(SOURCE_HEADER, value);
+        }
         let body: Body = if matches!(sent, Sent::Plain | Sent::RestApi { .. }) {
             if matches!(sent, Sent::RestApi { .. }) {
                 let answer = Answer::Received {
@@ -659,13 +711,105 @@ impl Shared {
                     })
                     .await
                     .map_err(store_error)?;
-                let event = Event::statement(
+                let mut event = Event::statement(
                     client,
                     request_id.as_deref(),
                     &session,
                     &sql_text,
                     &statement.kind,
                 );
+                if statement.reads_query_history && session.answered_locally {
+                    if let Event::Statement { reason, .. } = &mut event {
+                        *reason = Some("query_history");
+                    }
+                    self.audit.write(&event).map_err(|_| audit_unavailable())?;
+                    return Err(answer_error(
+                        HISTORY_CODE,
+                        "Superheavy answered a statement in this session, or ran one of its own, so \
+                         LAST_QUERY_ID and RESULT_SCAN would not name the queries this client ran.",
+                    ));
+                }
+                let written = self.router.as_ref().and_then(|_| match &effect {
+                    Kind::Dml => Some(superheavy_router::written(&sql_text)),
+                    Kind::Ddl { .. } | Kind::Procedure | Kind::Unknown | Kind::Commit => {
+                        Some(Written::Any)
+                    }
+                    _ => None,
+                });
+                let mut live = None;
+                let mut metadata = None;
+                if let Some(router) = &self.router
+                    && matches!(effect, Kind::Query | Kind::Metadata)
+                {
+                    let secondary = secondary_roles(&session);
+                    let cx = context(&session, &secondary);
+                    let upstream = OnSession {
+                        shared: self,
+                        headers,
+                    };
+                    let block = session.serving_block().or_else(|| {
+                        (request.async_exec || request.qualified()).then_some("request_options")
+                    });
+                    let served = match (block, &effect) {
+                        (Some(block), _) => {
+                            live = Some(format!("session:{block}"));
+                            None
+                        }
+                        (None, Kind::Query) => {
+                            let Decision { route, ran } =
+                                router.serve(&sql_text, &cx, &upstream).await;
+                            if ran {
+                                self.mark_local(&session.id, request_id.as_deref(), "statement")
+                                    .await?;
+                            }
+                            match route {
+                                Route::Mirror(served) => Some(served),
+                                Route::Live(reason) => {
+                                    live = Some(reason);
+                                    None
+                                }
+                            }
+                        }
+                        (None, _) => {
+                            metadata = router.metadata_key(&sql_text, &cx);
+                            if let Some(key) = metadata
+                                && let Some(body) = router.metadata(key, &sql_text, &upstream).await
+                            {
+                                self.audit.write(&event).map_err(|_| audit_unavailable())?;
+                                self.mark_local(&session.id, request_id.as_deref(), "metadata")
+                                    .await?;
+                                return Err(answered(body.into(), "metadata"));
+                            }
+                            None
+                        }
+                    };
+                    if let Some(served) = served {
+                        if let Event::Statement { source, .. } = &mut event {
+                            *source = audit::Source::Mirror;
+                        }
+                        self.audit.write(&event).map_err(|_| audit_unavailable())?;
+                        self.audit
+                            .write(&Event::Served {
+                                request_id: request_id.as_deref(),
+                                session: &session.id,
+                                query_id: &served.query_id,
+                                cached: served.cached,
+                                staleness_ms: served.staleness.map(|d| d.as_millis()),
+                                snapshots: served
+                                    .snapshots
+                                    .iter()
+                                    .map(|(t, s)| (t.key(), s.0))
+                                    .collect(),
+                                class_keys: &served.class_keys,
+                            })
+                            .map_err(|_| audit_unavailable())?;
+                        self.mark_local(&session.id, None, "").await?;
+                        return Err(answered(served.body.into(), "mirror"));
+                    }
+                }
+                if let Event::Statement { reason, .. } = &mut event {
+                    *reason = live.as_deref();
+                }
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
                 Sent::Statement {
                     generation: session.generation,
@@ -673,6 +817,9 @@ impl Shared {
                     kind: effect,
                     request_id,
                     claimed,
+                    live,
+                    written,
+                    metadata,
                 }
             }
             (Endpoint::SqlApi, _) => {
@@ -809,7 +956,18 @@ impl Shared {
                 request_id,
                 generation,
                 claimed,
+                live: _,
+                written,
+                metadata,
             } => {
+                if let Some(router) = &self.router {
+                    if let Some(written) = &written {
+                        router.wrote(written);
+                    }
+                    if let (Some(key), Some(json)) = (metadata, &json) {
+                        router.remember_metadata(key, json);
+                    }
+                }
                 let response = json.and_then(protocol::query_response);
                 let accepted = response
                     .as_ref()
@@ -880,10 +1038,23 @@ impl Shared {
                     .and_then(protocol::query_response)
                     .ok_or(AfterError::Unreadable)?;
                 let mut finished = false;
+                let mut pending = None;
                 let updated = self
                     .sessions
-                    .update(&session, |s| finished = s.polled(&query_id, &response))
+                    .update(&session, |s| {
+                        pending = s.pending.get(&query_id).cloned();
+                        finished = s.polled(&query_id, &response);
+                    })
                     .await;
+                if let Some(router) = &self.router
+                    && finished
+                    && matches!(
+                        pending,
+                        Some(Kind::Dml | Kind::Ddl { .. } | Kind::Procedure | Kind::Unknown)
+                    )
+                {
+                    router.wrote(&Written::Any);
+                }
                 let terminal = matches!(
                     response.outcome,
                     session::Outcome::Succeeded | session::Outcome::Failed
@@ -940,6 +1111,152 @@ impl Shared {
         }
         Ok(())
     }
+}
+
+/// Snowflake, reached on the token of the client request whose headers these are.
+struct OnSession<'a> {
+    shared: &'a Shared,
+    headers: &'a HeaderMap,
+}
+
+impl Upstream for OnSession<'_> {
+    async fn describe(&self, sql: &str) -> Option<Json> {
+        self.shared.ask(self.headers, sql, true).await
+    }
+
+    async fn run(&self, sql: &str) -> Option<Json> {
+        self.shared.ask(self.headers, sql, false).await
+    }
+}
+
+impl Shared {
+    /// Sends `sql` to Snowflake on the session of the client request with `headers`.
+    async fn ask(&self, headers: &HeaderMap, sql: &str, describe_only: bool) -> Option<Json> {
+        let submitted = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let mut body = json!({
+            "sqlText": sql,
+            "asyncExec": false,
+            "sequenceId": 0,
+            "querySubmissionTime": submitted,
+        });
+        if describe_only {
+            body["describeOnly"] = Json::Bool(true);
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&body).ok()?);
+        let deadline = tokio::time::Instant::now() + UPLOAD_DEADLINE;
+        let mut request = Request::new(Upload::new(bytes, deadline));
+        *request.method_mut() = http::Method::POST;
+        let path = format!(
+            "/queries/v1/query-request?requestId={}",
+            uuid::Uuid::new_v4()
+        );
+        *request.uri_mut() = self.edge.upstream(PathAndQuery::try_from(path).ok()?);
+        for name in [AUTHORIZATION, USER_AGENT] {
+            if let Some(value) = headers.get(&name) {
+                request.headers_mut().insert(name, value.clone());
+            }
+        }
+        request.headers_mut().insert(
+            ACCEPT,
+            headers
+                .get(ACCEPT)
+                .cloned()
+                .unwrap_or(HeaderValue::from_static("application/snowflake")),
+        );
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let sent = std::time::Instant::now();
+        let response = tokio::time::timeout(UPSTREAM_DEADLINE, self.http.request(request))
+            .await
+            .ok()?
+            .ok()?;
+        let (head, body) = response.into_parts();
+        if let Some(router) = &self.router {
+            router.clock().observe(head.headers.get(DATE), sent);
+        }
+        let bytes = body.collect().await.ok()?.to_bytes();
+        protocol::json_body(head.headers.get(CONTENT_ENCODING), &bytes)
+    }
+
+    /// Records that the session's query history in Snowflake no longer matches what its
+    /// client saw, and audits what did that when `what` names it.
+    async fn mark_local(
+        &self,
+        session: &SessionId,
+        request_id: Option<&str>,
+        what: &str,
+    ) -> Result<(), Response<Body>> {
+        if !what.is_empty() {
+            self.audit
+                .write(&Event::Local {
+                    request_id,
+                    session,
+                    what,
+                })
+                .map_err(|_| audit_unavailable())?;
+        }
+        self.sessions
+            .update(session, |s| s.answered_locally = true)
+            .await
+            .map_err(|e| {
+                refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "390503",
+                    &format!("Superheavy cannot record session state: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+}
+
+fn secondary_roles(session: &Session) -> String {
+    match &session.secondary_roles {
+        None => "default".into(),
+        Some(SecondaryRoles::All) => "all".into(),
+        Some(SecondaryRoles::None) => "none".into(),
+        Some(SecondaryRoles::Roles(roles)) => format!("roles:{}", roles.join(",")),
+    }
+}
+
+fn context<'a>(session: &'a Session, secondary_roles: &'a str) -> Context<'a> {
+    Context {
+        session: &session.id.0,
+        user: session.user.as_deref(),
+        role: session.context.role.as_deref(),
+        secondary_roles,
+        warehouse: session.context.warehouse.as_deref(),
+        database: session.context.database.as_deref(),
+        schema: session.context.schema.as_deref(),
+        parameters: &session.parameters,
+        format: session
+            .result_format
+            .as_deref()
+            .and_then(superheavy_router::Format::from_wire),
+    }
+}
+
+/// A query response the front door answers itself, from `source`.
+fn answered(body: Bytes, source: &'static str) -> Response<Body> {
+    let mut response = Response::new(full(body));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+        .headers_mut()
+        .insert(SOURCE_HEADER, HeaderValue::from_static(source));
+    response
+}
+
+/// A failed statement in Snowflake's shape, which drivers raise as a SQL error.
+fn answer_error(code: &str, message: &str) -> Response<Body> {
+    let mut response = refuse(StatusCode::OK, code, message);
+    response
+        .headers_mut()
+        .insert(SOURCE_HEADER, HeaderValue::from_static("superheavy"));
+    response
 }
 
 fn drain(mut body: Incoming) {

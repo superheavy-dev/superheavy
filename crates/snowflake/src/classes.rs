@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use superheavy_core::policy::RowAccess;
 use superheavy_core::{CopyOutcome, Ident, ObjectPath, ObjectStore, SourceVersion, TableRef};
 
 use crate::Rows;
@@ -43,6 +44,28 @@ pub struct ClassCopies {
     pub key: ClassKey,
     pub roles: Vec<Ident>,
     pub copy: Result<ClassCopy, SourceError>,
+}
+
+/// The last path part of every class copy's table, before the digest that names its class.
+pub const CLASS_PART: &str = "class:";
+
+/// Where the mirror keeps the copy of `table` for sessions of class `key` under the row access
+/// policy `access`: the table's path with one more part that a Snowflake name never has. The
+/// part digests the policy, its body hash, its classification with the mapping tables'
+/// versions, and `key`, so a copy taken under another body, mapping table version or class is
+/// never found under this name.
+pub fn class_table(table: &TableRef, access: &RowAccess, key: &ClassKey) -> TableRef {
+    let parts = serde_json::to_vec(&(access, key)).expect("class keys always serialize");
+    let digest: String = Sha256::digest(parts)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut path = table.path.clone();
+    path.push(Ident(format!("{CLASS_PART}{digest}")));
+    TableRef {
+        source: table.source.clone(),
+        path,
+    }
 }
 
 /// A class copy's version: `version`, a version of its table that already holds the policy

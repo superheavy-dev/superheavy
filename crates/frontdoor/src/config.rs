@@ -22,6 +22,18 @@ use serde::Deserialize;
 /// [tls]
 /// certificate = "front-door.pem"
 /// private_key = "front-door.key"
+///
+/// # Optional: answer eligible SELECTs from the mirror the sync daemon keeps.
+/// [mirror]
+/// source = "MYORG-MYACCOUNT"
+/// # A directory, or s3://bucket/prefix.
+/// store = "mirror"
+/// # Local disk for cached data files and spill, NVMe where the machine has it.
+/// work_dir = "worker"
+/// # How far behind Snowflake an answer may be, in seconds: at least 60, 300 by default.
+/// tolerance_seconds = 300
+/// [mirror.tolerances]
+/// "SALES.PUBLIC.ORDERS" = 120
 /// `@
 ///
 /// Relative paths are relative to the configuration file.
@@ -35,6 +47,21 @@ pub struct Config {
     pub session_store: Option<PathBuf>,
     pub clients: Clients,
     pub tls: Option<Tls>,
+    pub mirror: Option<Mirror>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror {
+    /// The source id the sync daemon stores the mirror's tables under.
+    pub source: String,
+    /// The mirror's object store: a directory, or `s3://bucket/prefix`.
+    pub store: String,
+    pub work_dir: PathBuf,
+    pub tolerance_seconds: Option<u64>,
+    /// Freshness tolerances in seconds by `DATABASE.SCHEMA.TABLE`.
+    #[serde(default)]
+    pub tolerances: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +106,12 @@ impl Config {
         if let Some(tls) = &mut config.tls {
             resolve(&mut tls.certificate);
             resolve(&mut tls.private_key);
+        }
+        if let Some(mirror) = &mut config.mirror {
+            resolve(&mut mirror.work_dir);
+            if !mirror.store.starts_with("s3://") {
+                mirror.store = base.join(&mirror.store).to_string_lossy().into_owned();
+            }
         }
         Ok(config)
     }

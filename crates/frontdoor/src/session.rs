@@ -124,6 +124,13 @@ pub struct Session {
     /// session's token; None once one has.
     #[serde(default)]
     pub unconfirmed: Option<u64>,
+    /// The result format Snowflake last answered one of this session's statements in.
+    #[serde(default)]
+    pub result_format: Option<String>,
+    /// Superheavy answered a statement, or ran one of its own, in this session, so the
+    /// session's query history in Snowflake no longer matches what its client saw.
+    #[serde(default)]
+    pub answered_locally: bool,
 }
 
 impl Session {
@@ -147,6 +154,8 @@ impl Session {
             generation: 0,
             rest_changes_in_flight: 0,
             unconfirmed: None,
+            result_format: None,
+            answered_locally: false,
         }
     }
 
@@ -170,6 +179,8 @@ impl Session {
             generation: 0,
             rest_changes_in_flight: 0,
             unconfirmed: Some(0),
+            result_format: None,
+            answered_locally: false,
         }
     }
 
@@ -331,6 +342,31 @@ impl Session {
             self.role_unknown = false;
         }
         self.parameters.extend(response.parameters.clone());
+        if let Some(format) = &response.result_format {
+            self.result_format = Some(format.clone());
+        }
+    }
+
+    /// Why no statement in this session may be answered from the mirror now, or `None` when
+    /// the session is in a clean read-only state whose context Snowflake reported.
+    pub fn serving_block(&self) -> Option<&'static str> {
+        Some(if !self.pins.is_empty() {
+            "pinned"
+        } else if self.transaction != Transaction::Closed {
+            "transaction"
+        } else if self.autocommit() != Some(true) {
+            "autocommit"
+        } else if self.role_unknown || self.names_unknown || self.secondary_roles_unknown {
+            "context_unknown"
+        } else if self.parameters_unknown || !self.unreported_parameters.is_empty() {
+            "parameters_unknown"
+        } else if !self.pending.is_empty() || self.rest_changes_in_flight > 0 {
+            "statement_pending"
+        } else if self.unconfirmed.is_some() {
+            "unconfirmed"
+        } else {
+            return None;
+        })
     }
 
     fn failed(&mut self, kind: &Kind, code: Option<&str>) {
@@ -643,6 +679,7 @@ mod tests {
             query_id: Some("q".into()),
             context: None,
             parameters: BTreeMap::new(),
+            result_format: None,
         }
     }
 

@@ -23,11 +23,14 @@ serde_json = "1.0.154"
 sha2 = "0.11.3"
 sqlparser = { version = "0.64.0", features = ["visitor"] }
 superheavy-controller = { path = "crates/controller" }
+superheavy-engine = { path = "crates/engine" }
 superheavy-mirror = { path = "crates/mirror" }
+superheavy-router = { path = "crates/router" }
 superheavy-snowflake = { path = "crates/snowflake" }
 superheavy-store = { path = "crates/store" }
 superheavy-telemetry = { path = "crates/telemetry" }
 superheavy-testdata = { path = "crates/testdata" }
+superheavy-translate = { path = "crates/translate" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "time"] }
 uuid = { version = "1", features = ["v4"] }

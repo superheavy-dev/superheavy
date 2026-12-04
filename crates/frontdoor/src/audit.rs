@@ -65,6 +65,26 @@ pub enum Event<'a> {
         statement_sha256: String,
         kind: &'a Kind,
         source: Source,
+        /// Why a statement the mirror might have answered went to Snowflake.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'a str>,
+    },
+    /// A statement answered from the mirror, with every copy it read.
+    Served {
+        request_id: Option<&'a str>,
+        session: &'a SessionId,
+        query_id: &'a str,
+        cached: bool,
+        staleness_ms: Option<u128>,
+        snapshots: Vec<(String, i64)>,
+        class_keys: &'a [String],
+    },
+    /// A statement the front door answered itself, or a statement of its own it ran in a
+    /// client's session.
+    Local {
+        request_id: Option<&'a str>,
+        session: &'a SessionId,
+        what: &'a str,
     },
     RestApi {
         client_ip: IpAddr,
@@ -118,6 +138,7 @@ pub enum Outcome {
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Snowflake,
+    Mirror,
 }
 
 pub fn sha256(bytes: impl AsRef<[u8]>) -> String {
@@ -158,6 +179,7 @@ impl<'a> Event<'a> {
             statement_sha256: sha256(sql),
             kind,
             source: Source::Snowflake,
+            reason: None,
         }
     }
 
@@ -184,6 +206,7 @@ impl<'a> Event<'a> {
             statement_sha256: sha256(sql),
             kind,
             source: Source::Snowflake,
+            reason: None,
         }
     }
 }
