@@ -19,8 +19,10 @@ use tokio::sync::Mutex;
 /// sessions), web identity, and the ECS and EC2 metadata services. Temporary credentials are
 /// renewed before they expire, so a long-running process keeps working. The region comes from
 /// `AWS_REGION`, `AWS_DEFAULT_REGION` or the profile, else `us-east-1`. Keys are used exactly
-/// as given: a path or prefix that S3 or the client would re-encode is refused, so a key listed
-/// is always the key written.
+/// as given: a path that S3 or the client would re-encode is refused, so a key listed is always
+/// the key written. A prefix is made of ASCII letters, digits, `_`, `-` and `.` between
+/// slashes, with no segment empty or starting with `.`, so an external stage on
+/// [`S3Store::url`] names the same keys.
 #[derive(Clone)]
 pub struct S3Store {
     bucket: Arc<dyn object_store::ObjectStore>,
@@ -67,12 +69,28 @@ impl S3Store {
         format!("s3://{}/{}", self.name, self.prefix)
     }
 
-    fn with_client(
+    /// The store at NAME and PREFIX on BUCKET, such as an in-memory object store.
+    pub fn with_client(
         bucket: Arc<dyn object_store::ObjectStore>,
         name: &str,
         prefix: &str,
     ) -> Result<Self, StoreError> {
         let prefix = prefix.trim_matches('/');
+        let plain = prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+            && prefix
+                .split('/')
+                .all(|segment| !segment.is_empty() && !segment.starts_with('.'));
+        if !prefix.is_empty() && !plain {
+            return Err(StoreError::Other(
+                format!(
+                    "S3 prefix {prefix:?} may hold only ASCII letters, digits, '_', '-' and '.' \
+                     between single slashes, with no segment starting with '.'"
+                )
+                .into(),
+            ));
+        }
         let prefix = if prefix.is_empty() {
             String::new()
         } else {
@@ -423,6 +441,35 @@ mod tests {
         assert!(
             S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), "b", "p%x")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_prefix_outside_the_plain_character_set_is_refused_by_name() {
+        for bad in [
+            "mirror dev",
+            "mirror+dev",
+            "mirror/caf\u{e9}",
+            "mirror/./dev",
+            "mirror/../dev",
+            "mirror/.hidden",
+            ".mirror/dev",
+            "mirror//dev",
+            "mirror%20dev",
+            "mirror'dev",
+            "mirror*",
+        ] {
+            let Err(e) =
+                S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), "b", bad)
+            else {
+                panic!("{bad:?} was accepted");
+            };
+            let message = e.to_string();
+            assert!(message.contains(&format!("{bad:?}")), "{message}");
+        }
+        assert_eq!(
+            store("/Mirror_1/dev-2.v3/").url(),
+            "s3://b/Mirror_1/dev-2.v3/"
         );
     }
 

@@ -69,6 +69,18 @@ pub struct CopyInProgress {
     /// The send instant of the earliest poll that went unanswered while the copy was in
     /// progress. Its read may have fallen anywhere after it.
     pub lost_since: Option<SourceInstant>,
+    /// The attempt that began the copy, absent for a copy begun before attempts were stored.
+    /// Only this attempt may open or commit the copy.
+    pub owner: Option<CopyOwner>,
+}
+
+/// One copy attempt and the poller it ran under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyOwner {
+    /// Unique to the attempt.
+    pub attempt: String,
+    /// The poller that held the epoch when the attempt began.
+    pub publisher: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,7 +375,8 @@ impl TableState {
     /// [`TableState::open_copy`] and commits against the stored state; every poll that arrives
     /// meanwhile changes the stored state, so the copier's conditional writes fail and it retries
     /// them on the reloaded state. A copy begun over an abandoned one keeps the earlier
-    /// instant, since the abandoned copy's reads were never all recorded.
+    /// instant, since the abandoned copy's reads were never all recorded. The copy has no
+    /// [`CopyInProgress::owner`] until the copier sets one.
     pub fn begin_copy(&mut self, at: SourceInstant) {
         self.copying = Some(CopyInProgress {
             begun_at: self.copying.as_ref().map_or(at, |c| c.begun_at.min(at)),
@@ -371,6 +384,7 @@ impl TableState {
             seen: Vec::new(),
             overflowed: false,
             lost_since: None,
+            owner: None,
         });
         self.revision += 1;
     }

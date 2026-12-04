@@ -4,9 +4,9 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ColumnSpec, CommittedCopy, CopyInProgress, ETag, IcebergLocation, Ident, MirrorColumn,
-    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading, Sighting,
-    SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef,
+    ColumnSpec, CommittedCopy, CopyInProgress, CopyOwner, ETag, IcebergLocation, Ident,
+    MirrorColumn, MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading,
+    Sighting, SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef,
     TableState,
 };
 
@@ -26,6 +26,9 @@ pub enum CatalogError {
     Store(#[from] StoreError),
 }
 
+/// A stored table state's table key, with the table it names or the error reading it.
+pub type TableEntry = (String, Result<TableRef, CatalogError>);
+
 pub trait Catalog {
     /// Returns the table's state and the token to commit against, or `None` if the table has
     /// never been committed.
@@ -42,8 +45,9 @@ pub trait Catalog {
         expected: Option<&CommitToken>,
     ) -> impl Future<Output = Result<CommitToken, CatalogError>> + Send;
 
-    /// Lists every table with stored state.
-    fn tables(&self) -> impl Future<Output = Result<Vec<TableRef>, CatalogError>> + Send;
+    /// Lists every stored table state by table key, each with the table it names or the error
+    /// that kept it from being read.
+    fn tables(&self) -> impl Future<Output = Result<Vec<TableEntry>, CatalogError>> + Send;
 
     /// The source's latest poll record and the token a poller publishes the next one against.
     fn latest_poll(
@@ -181,11 +185,14 @@ impl<S: ObjectStore + Sync> Catalog for FileCatalog<S> {
             .await
     }
 
-    async fn tables(&self) -> Result<Vec<TableRef>, CatalogError> {
+    async fn tables(&self) -> Result<Vec<TableEntry>, CatalogError> {
         let mut tables = Vec::new();
         for path in self.store.list(&ObjectPath(TABLES.into())).await? {
-            if let Some((stored, _)) = self.read::<StoredState>(&path).await? {
-                tables.push(stored.table.into_table());
+            let key = path.0[TABLES.len()..].trim_end_matches(".json").to_string();
+            match self.read::<StoredState>(&path).await {
+                Ok(Some((stored, _))) => tables.push((key, Ok(stored.table.into_table()))),
+                Ok(None) => {}
+                Err(e) => tables.push((key, Err(e))),
             }
         }
         Ok(tables)
@@ -278,6 +285,14 @@ struct StoredCopying {
     seen: Vec<StoredSighting>,
     overflowed: bool,
     lost_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<StoredOwner>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredOwner {
+    attempt: String,
+    publisher: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -413,6 +428,10 @@ impl From<&TableState> for StoredState {
                 seen: c.seen.iter().map(StoredSighting::from).collect(),
                 overflowed: c.overflowed,
                 lost_since: c.lost_since.map(|t| t.0),
+                owner: c.owner.as_ref().map(|o| StoredOwner {
+                    attempt: o.attempt.clone(),
+                    publisher: o.publisher.clone(),
+                }),
             }),
             changed_at: state.changed_at.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
@@ -468,6 +487,10 @@ impl StoredState {
                     .collect::<Result<_, _>>()?,
                 overflowed: c.overflowed,
                 lost_since: c.lost_since.map(SourceInstant),
+                owner: c.owner.map(|o| CopyOwner {
+                    attempt: o.attempt,
+                    publisher: o.publisher,
+                }),
             }),
         };
         Ok(TableState {

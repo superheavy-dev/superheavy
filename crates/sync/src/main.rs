@@ -963,6 +963,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_prefix_a_stage_url_could_resolve_differently_fails_at_start_naming_it() {
+        for prefix in ["mirrors/sync run", "mirrors/a+b", "mirrors/caf\u{e9}"] {
+            let var = |name: &str| match name {
+                "SUPERHEAVY_S3_BUCKET" => Some("bucket".into()),
+                "SUPERHEAVY_S3_PREFIX" => Some(prefix.into()),
+                "SNOWFLAKE_STORAGE_INTEGRATION" => Some("S3_INT".into()),
+                _ => None,
+            };
+            let error = s3_mirror(&var).await.err().unwrap().to_string();
+            assert!(error.contains(&format!("{prefix:?}")), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_changed_storage_integration_selects_a_different_stage() {
         let stage = async |integration: &str| {
             let var = |name: &str| match name {

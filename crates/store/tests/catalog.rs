@@ -124,7 +124,17 @@ async fn states_round_trip_and_commits_are_conditional() {
     );
 
     catalog.commit(&committed("a/b"), None).await.unwrap();
-    let mut tables = catalog.tables().await.unwrap();
+    let mut tables: Vec<_> = catalog
+        .tables()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(key, table)| {
+            let table = table.unwrap();
+            assert_eq!(key, table.key());
+            table
+        })
+        .collect();
     tables.sort();
     let mut expected = vec![table("T"), table("a/b")];
     expected.sort();
@@ -274,4 +284,54 @@ async fn concurrent_conditional_updates_have_one_winner() {
         }
     }
     assert_eq!(wins, 1);
+}
+
+async fn a_revision_bump_fences_a_byte_identical_write(store: impl ObjectStore + Sync) -> bool {
+    let catalog = FileCatalog::new(store);
+    let mut state = TableState::new(table("FENCED"), SourceInstant(1));
+    state.begin_copy(SourceInstant(1));
+    let first = catalog.commit(&state, None).await.unwrap();
+    let same = catalog.commit(&state, Some(&first)).await.unwrap();
+    state.revision += 1;
+    let fenced = catalog.commit(&state, Some(&same)).await.unwrap();
+    assert_ne!(fenced, same);
+    assert!(matches!(
+        catalog.commit(&state, Some(&same)).await,
+        Err(CatalogError::Conflict(_))
+    ));
+    first == same
+}
+
+#[tokio::test]
+async fn fences_hold_whether_entity_tags_hash_content_or_count_writes() {
+    assert!(a_revision_bump_fences_a_byte_identical_write(MemoryStore::default()).await);
+    let counting = superheavy_store::S3Store::with_client(
+        std::sync::Arc::new(object_store::memory::InMemory::new()),
+        "bucket",
+        "",
+    )
+    .unwrap();
+    assert!(!a_revision_bump_fences_a_byte_identical_write(counting).await);
+}
+
+#[tokio::test]
+async fn a_copy_keeps_its_owner_and_a_state_without_one_still_loads() {
+    let store = MemoryStore::default();
+    let catalog = FileCatalog::new(store);
+    let mut state = TableState::new(table("OWNED"), SourceInstant(1));
+    state.begin_copy(SourceInstant(2));
+    let owner = superheavy_core::CopyOwner {
+        attempt: "a1".into(),
+        publisher: "p1".into(),
+    };
+    state.copying.as_mut().unwrap().owner = Some(owner.clone());
+    catalog.commit(&state, None).await.unwrap();
+    let loaded = catalog.load(&table("OWNED")).await.unwrap().unwrap().0;
+    assert_eq!(loaded.copying.unwrap().owner, Some(owner));
+
+    let mut unowned = TableState::new(table("UNOWNED"), SourceInstant(1));
+    unowned.begin_copy(SourceInstant(2));
+    catalog.commit(&unowned, None).await.unwrap();
+    let loaded = catalog.load(&table("UNOWNED")).await.unwrap().unwrap().0;
+    assert_eq!(loaded.copying.unwrap().owner, None);
 }
