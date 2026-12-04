@@ -17,6 +17,14 @@ For each accepted batch it:
   boolean fields in schema order. `double1` is the value and `index1` the install id. Every
   event also writes an `events` metric of 1, so counting events is a sum over that metric.
 
+When the `POSTHOG_KEY` secret is set, it then sends the batch's events to PostHog's `/batch/`
+endpoint at `POSTHOG_HOST` in one request, once, with a 5 s timeout and no retry. Each event keeps
+its name, uses the install id as `distinct_id`, and carries the envelope fields, its own fields and
+the country as properties, with `$process_person_profile: false` (no person profiles) and
+`$geoip_disable: true`. The client's IP address and request headers are never forwarded, so the
+only address PostHog sees is Cloudflare's. The client gets its `204` whether PostHog answers or
+not. Without the secret, nothing is sent.
+
 Worker logs are off in [wrangler.toml](wrangler.toml), so request metadata is not kept there
 either.
 
@@ -42,7 +50,9 @@ Workers Free plan at the volumes below.
    Settings, Object lifecycle rules, and add a rule that deletes objects 395 days after upload.
 4. Deploy from this directory: `npx wrangler deploy`. The first deploy creates the Analytics
    Engine dataset and the `tel.superheavy.dev` custom domain with its certificate.
-5. Check it: `curl -si -X POST https://tel.superheavy.dev/v1/batch -H 'content-type:
+5. Set the PostHog project API key, read from stdin: `npx wrangler secret put POSTHOG_KEY <
+   /path/to/key`.
+6. Check it: `curl -si -X POST https://tel.superheavy.dev/v1/batch -H 'content-type:
    application/json' --data @test/fixtures/accepted.json` answers `204`, and
    `--data @test/fixtures/rejected/ip-address.json` answers `400`.
 

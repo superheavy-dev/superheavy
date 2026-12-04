@@ -27,6 +27,18 @@ function environment() {
   };
 }
 
+function posthog(answer) {
+  const sent = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push({ url: String(url), init, body: JSON.parse(init.body) });
+    return answer();
+  };
+  return { sent, restore: () => (globalThis.fetch = original) };
+}
+
+const forwarding = { POSTHOG_KEY: "phc_test", POSTHOG_HOST: "https://us.i.posthog.com" };
+
 function post(body, headers = {}) {
   const request = new Request("https://tel.superheavy.dev/v1/batch", {
     method: "POST",
@@ -124,5 +136,94 @@ test("inherited names, labels outside the fixed lists and other schema versions 
     assert.equal(response.status, 400, what);
     assert.equal(stored.length, 0, what);
     assert.equal(written.length, 0, what);
+  }
+});
+
+
+test("each event of an accepted batch goes to PostHog after it is stored, without a person profile or the IP address", async () => {
+  const mock = posthog(() => new Response(null, { status: 200 }));
+  try {
+    const { env, written, stored } = environment();
+    const response = await worker.fetch(post(accepted), { ...env, ...forwarding });
+    assert.equal(response.status, 204);
+    assert.equal(stored.length, 1);
+    assert.ok(written.length > 0);
+    assert.equal(mock.sent.length, 1);
+    const [{ url, init, body }] = mock.sent;
+    assert.equal(url, "https://us.i.posthog.com/batch/");
+    assert.equal(init.method, "POST");
+    assert.equal(Object.keys(init.headers).join(), "content-type");
+    assert.equal(body.api_key, "phc_test");
+    assert.deepEqual(
+      body.batch.map((e) => e.event),
+      accepted.events.map((e) => e.event),
+    );
+    for (const event of body.batch) {
+      assert.equal(event.distinct_id, accepted.install_id);
+      assert.equal(event.properties.$process_person_profile, false);
+      assert.equal(event.properties.$geoip_disable, true);
+      assert.equal(event.properties.product, "estimate");
+      assert.equal(event.properties.country, "US");
+      assert.equal(event.properties.events, undefined);
+    }
+    assert.equal(body.batch[0].properties.command, "estimate");
+    assert.equal(body.batch[0].properties.duration_ms, 1234);
+    assert.ok(!init.body.includes("203.0.113.7"));
+  } finally {
+    mock.restore();
+  }
+});
+
+test("nothing goes to PostHog without a key, or for a rejected batch", async () => {
+  const mock = posthog(() => new Response(null, { status: 200 }));
+  try {
+    const { env } = environment();
+    assert.equal((await worker.fetch(post(accepted), env)).status, 204);
+    for (const [, text] of rejected) {
+      assert.equal((await worker.fetch(post(text), { ...env, ...forwarding })).status, 400);
+    }
+    assert.equal((await worker.fetch(post("{not json"), { ...env, ...forwarding })).status, 400);
+    assert.equal(mock.sent.length, 0);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("a PostHog error or outage does not fail the batch or its storage", async () => {
+  const answers = {
+    "a 500": () => new Response(null, { status: 500 }),
+    "a redirect": () => new Response(null, { status: 302, headers: { location: "https://example.com/" } }),
+    "a network failure": () => Promise.reject(new TypeError("fetch failed")),
+  };
+  for (const [what, answer] of Object.entries(answers)) {
+    const mock = posthog(answer);
+    try {
+      const { env, written, stored } = environment();
+      const response = await worker.fetch(post(accepted), { ...env, ...forwarding });
+      assert.equal(response.status, 204, what);
+      assert.equal(stored.length, 1, what);
+      assert.ok(written.length > 0, what);
+      assert.equal(mock.sent.length, 1, what);
+    } finally {
+      mock.restore();
+    }
+  }
+});
+
+test("the response does not wait for PostHog when the runtime keeps the work alive", async () => {
+  const mock = posthog(() => new Promise(() => {}));
+  try {
+    const { env, stored } = environment();
+    const kept = [];
+    const response = await worker.fetch(post(accepted), { ...env, ...forwarding }, {
+      waitUntil: (promise) => kept.push(promise),
+    });
+    assert.equal(response.status, 204);
+    assert.equal(kept.length, 1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(stored.length, 1);
+    assert.equal(mock.sent.length, 1);
+  } finally {
+    mock.restore();
   }
 });

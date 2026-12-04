@@ -57,6 +57,43 @@ export function points(batch, country) {
   return out;
 }
 
+/**
+ * The PostHog /batch/ body for BATCH: one event per telemetry event, named after it, with the
+ * install id as distinct id, the envelope and event fields as properties, and no person profile
+ * or GeoIP lookup.
+ */
+export function capture(batch, country, apiKey, now) {
+  const { events, install_id, ...envelope } = batch;
+  const timestamp = now.toISOString();
+  return {
+    api_key: apiKey,
+    batch: events.map(({ event, ...fields }) => ({
+      event,
+      distinct_id: install_id,
+      timestamp,
+      properties: {
+        ...envelope,
+        ...fields,
+        country,
+        $process_person_profile: false,
+        $geoip_disable: true,
+      },
+    })),
+  };
+}
+
+async function forward(env, body) {
+  try {
+    await fetch(new URL("/batch/", env.POSTHOG_HOST), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {}
+}
+
 function day(now) {
   return now.toISOString().slice(0, 10).replaceAll("-", "/");
 }
@@ -80,14 +117,19 @@ export default {
 
     const country = /^[A-Z]{2}$/.test(request.cf?.country ?? "") ? request.cf.country : "XX";
     for (const point of points(batch, country)) env.TELEMETRY?.writeDataPoint(point);
+    const now = new Date();
+    let work = Promise.resolve();
     if (env.RAW) {
-      const now = new Date();
       const key = "batches/" + day(now) + "/" + crypto.randomUUID() + ".json";
       const stored = JSON.stringify({ received_at: now.toISOString(), country, batch });
-      const put = env.RAW.put(key, stored, { httpMetadata: { contentType: "application/json" } });
-      if (ctx?.waitUntil) ctx.waitUntil(put);
-      else await put;
+      work = env.RAW.put(key, stored, { httpMetadata: { contentType: "application/json" } });
     }
+    if (env.POSTHOG_KEY && env.POSTHOG_HOST) {
+      const body = capture(batch, country, env.POSTHOG_KEY, now);
+      work = work.finally(() => forward(env, body));
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work);
+    else await work;
     return new Response(null, { status: 204 });
   },
 };
