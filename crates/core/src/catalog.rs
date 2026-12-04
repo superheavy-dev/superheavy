@@ -255,6 +255,7 @@ struct StoredCopy {
 #[derive(Serialize, Deserialize)]
 struct StoredCopying {
     expected: Option<String>,
+    disturbed_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -356,6 +357,7 @@ impl From<&TableState> for StoredState {
             }),
             copying: state.copying.as_ref().map(|c| StoredCopying {
                 expected: c.expected.as_ref().map(|v| hex(v.as_bytes())),
+                disturbed_at: c.disturbed_at.map(|t| t.0),
             }),
             behind_since: state.behind_since.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
@@ -406,6 +408,7 @@ impl StoredState {
                     .map(|v| unhex(&v))
                     .transpose()?
                     .map(SourceVersion::new),
+                disturbed_at: c.disturbed_at.map(SourceInstant),
             }),
         };
         Ok(TableState {

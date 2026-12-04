@@ -48,8 +48,11 @@ pub struct CommittedCopy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyInProgress {
     /// The version the latest poll record held for the table when the copy began, or `None`
-    /// if it held none. A poll that sees another version cancels the copy.
+    /// if it held none.
     pub expected: Option<SourceVersion>,
+    /// The send time of the first poll during the copy that saw another version. A disturbed
+    /// copy still commits and equals the source at its read, but no poll can confirm it.
+    pub disturbed_at: Option<SourceInstant>,
 }
 
 /// The latest complete poll of one source.
@@ -83,8 +86,6 @@ pub enum Observation {
 pub enum CommitRefused {
     #[error("no copy was begun on this state")]
     NotBegun,
-    #[error("the copy read a version other than the one it was begun against")]
-    UnexpectedVersion,
 }
 
 impl TableState {
@@ -137,10 +138,11 @@ impl TableState {
             Observed::Missing => None,
         };
         let mut changed = false;
-        if let Some(copying) = &self.copying
+        if let Some(copying) = &mut self.copying
+            && copying.disturbed_at.is_none()
             && copying.expected.as_ref() != seen
         {
-            self.copying = None;
+            copying.disturbed_at = Some(poll.requested_at);
             changed = true;
         }
         if let Some(copy) = &mut self.copy
@@ -162,19 +164,24 @@ impl TableState {
     }
 
     /// Marks a copy as begun. `expected` is the table's version in the latest published poll
-    /// record. The copier stores this state and commits against it, so a poll that sees a
-    /// different version before the commit changes the state and the commit's conditional
-    /// write fails.
+    /// record. The copier stores this state and commits against it. A poll that sees a
+    /// different version before the commit marks the copy disturbed, which changes the stored
+    /// state, so the copier's conditional write fails and it commits again on the reloaded
+    /// state, now as a disturbed copy.
     pub fn begin_copy(&mut self, expected: Option<SourceVersion>) {
-        self.copying = Some(CopyInProgress { expected });
+        self.copying = Some(CopyInProgress {
+            expected,
+            disturbed_at: None,
+        });
         self.revision += 1;
     }
 
     /// Replaces the committed copy with a new snapshot of `staged`.
     ///
-    /// The snapshot equals the source at its read time. When the source's version moved
-    /// during the copy, the table is behind from the closing read; a change a poll recorded
-    /// after the read stays recorded.
+    /// The snapshot equals the source at its read time. Its version is known only when the
+    /// reads before and after it agree, match the version the copy was begun against, and no
+    /// poll saw another version during the copy; otherwise no poll can confirm it and the
+    /// table stays behind. A change a poll recorded after the read stays recorded.
     pub fn commit(
         &mut self,
         staged: &StagedCopy,
@@ -183,26 +190,25 @@ impl TableState {
     ) -> Result<(), CommitRefused> {
         debug_assert_eq!(mirror.table, self.table);
         let copying = self.copying.take().ok_or(CommitRefused::NotBegun)?;
-        if copying
-            .expected
-            .as_ref()
-            .is_some_and(|expected| *expected != staged.before)
-        {
-            self.copying = Some(copying);
-            return Err(CommitRefused::UnexpectedVersion);
-        }
-        let unchanged = staged.before == staged.after;
+        let known = staged.before == staged.after
+            && copying.disturbed_at.is_none()
+            && copying
+                .expected
+                .as_ref()
+                .is_none_or(|expected| *expected == staged.before);
         let behind_after_read = self.behind_since.filter(|b| *b > staged.read_at);
         self.copy = Some(CommittedCopy {
             mirror,
             metadata,
             columns: staged.columns.clone(),
             rows: staged.rows,
-            source_version: unchanged.then(|| staged.before.clone()),
+            source_version: known.then(|| staged.before.clone()),
             read_at: staged.read_at,
             confirmed_at: None,
         });
-        self.behind_since = behind_after_read.or((!unchanged).then_some(staged.after_requested_at));
+        self.behind_since = behind_after_read.or_else(|| {
+            (!known).then(|| copying.disturbed_at.unwrap_or(staged.after_requested_at))
+        });
         self.revision += 1;
         Ok(())
     }
@@ -366,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_that_sees_another_version_cancels_a_copy_in_progress() {
+    fn a_disturbed_copy_commits_but_no_poll_can_confirm_it() {
         let mut state = committed(10, 1, 1, 20);
         state.begin_copy(Some(v(1)));
         assert_eq!(
@@ -378,26 +384,37 @@ mod tests {
             Observation::Changed
         );
         assert_eq!(
-            state.commit(&staged(31, 1, 1, 33), mirror(), ObjectPath("m2".into())),
+            state.observe(&poll(40, Some(1)), None),
+            Observation::Unchanged
+        );
+        state
+            .commit(&staged(31, 1, 1, 33), mirror(), ObjectPath("m2".into()))
+            .unwrap();
+        assert_eq!(state.copy.as_ref().unwrap().source_version, None);
+        assert_eq!(equal_at(&state, Some(&record(50, Some(1)))), vec![31]);
+        assert!(state.needs_copy());
+        let mut fresh = TableState::new(table(), SourceInstant(0));
+        assert_eq!(
+            fresh.commit(&staged(31, 1, 1, 33), mirror(), ObjectPath("m".into())),
             Err(CommitRefused::NotBegun)
         );
     }
 
     #[test]
-    fn a_copy_that_read_an_unexpected_version_is_refused() {
+    fn a_copy_that_read_an_unexpected_version_commits_unconfirmable() {
         let mut state = TableState::new(table(), SourceInstant(0));
         state.begin_copy(Some(v(1)));
-        assert_eq!(
-            state.commit(&staged(10, 2, 2, 12), mirror(), ObjectPath("m".into())),
-            Err(CommitRefused::UnexpectedVersion)
-        );
-        assert!(state.copy.is_none());
+        state
+            .commit(&staged(10, 2, 2, 12), mirror(), ObjectPath("m".into()))
+            .unwrap();
+        assert_eq!(equal_at(&state, Some(&record(20, Some(2)))), vec![10]);
+        assert!(state.needs_copy());
         let mut fresh = TableState::new(table(), SourceInstant(0));
         fresh.begin_copy(None);
         fresh
             .commit(&staged(10, 2, 2, 12), mirror(), ObjectPath("m".into()))
             .unwrap();
-        assert_eq!(equal_at(&fresh, None), vec![10]);
+        assert_eq!(equal_at(&fresh, Some(&record(20, Some(2)))), vec![10, 20]);
     }
 
     #[test]
