@@ -100,12 +100,27 @@ pub struct SnowflakeSource<S> {
 /// sees. A swap away and back between the two polls with a table sharing the created_on, a clone
 /// sibling, can pair that table's count; the row-count guard then fires against a correct copy
 /// and the table is copied again. Only a poll that started after the earlier one finished can
-/// close the pair, as its token read must follow the count.
+/// close the pair, as its token read must follow the count. A table may hold other data from the
+/// moment a check raises its loss, so a poll that runs while the census holds a loss for the
+/// table, raised, claimed by a copy or settled since the poll started, reads no count, and a
+/// count pairs only under the loss generation it was stored at.
 #[derive(Default)]
 struct Counts {
     /// Polls finished so far.
     finished: u64,
     pending: HashMap<[Ident; 3], Pending>,
+    /// Per table, how many times a check raised its loss or a copy settled it.
+    losses: HashMap<[Ident; 3], u64>,
+}
+
+impl Counts {
+    fn losses(&self, path: &[Ident; 3]) -> u64 {
+        self.losses.get(path).copied().unwrap_or_default()
+    }
+
+    fn lose(&mut self, path: [Ident; 3]) {
+        *self.losses.entry(path).or_default() += 1;
+    }
 }
 
 struct Pending {
@@ -113,6 +128,8 @@ struct Pending {
     rows: u64,
     /// The value of `finished` once the poll that read the count finished.
     after: u64,
+    /// The table's loss generation when the count was stored.
+    losses: u64,
 }
 
 pub(crate) struct Observation {
@@ -316,9 +333,22 @@ impl<S> SnowflakeSource<S> {
             .collect::<Result<_, _>>()?;
         let mut census = self.sibling_census(&paths).await?;
         census.containers = account_containers(self.census_client()).await.ok();
-        let mut stored = self.census.lock().expect("census lock");
-        siblings::follow(stored.take(), &mut census);
-        *stored = Some(census);
+        let raised: Vec<[Ident; 3]> = {
+            let mut stored = self.census.lock().expect("census lock");
+            siblings::follow(stored.take(), &mut census);
+            let raised = census
+                .lost
+                .iter()
+                .filter(|(_, lost)| lost.raised == census.generation)
+                .map(|(path, _)| path.clone())
+                .collect();
+            *stored = Some(census);
+            raised
+        };
+        let mut counts = self.counts.lock().expect("counts lock");
+        for path in raised {
+            counts.lose(path);
+        }
         Ok(())
     }
 
@@ -805,35 +835,52 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     type Error = SourceError;
 
     async fn poll(&self, tables: &[TableRef]) -> Result<Vec<Poll>, SourceError> {
-        let started = self.counts.lock().expect("counts lock").finished;
-        let (requested_at, observed) = self.observe(tables).await?;
         let paths: Vec<[Ident; 3]> = tables
             .iter()
-            .map(|table| self.path(table).expect("observed above").map(Clone::clone))
-            .collect();
-        let lost: Vec<Option<SourceInstant>> = {
+            .map(|table| self.path(table).map(|path| path.map(Clone::clone)))
+            .collect::<Result<_, _>>()?;
+        let (started, losses): (u64, Vec<u64>) = {
+            let counts = self.counts.lock().expect("counts lock");
+            (
+                counts.finished,
+                paths.iter().map(|path| counts.losses(path)).collect(),
+            )
+        };
+        let (requested_at, observed) = self.observe(tables).await?;
+        let (lost, outstanding): (Vec<Option<SourceInstant>>, Vec<bool>) = {
             let census = self.census.lock().expect("census lock");
             paths
                 .iter()
-                .map(|path| {
-                    census
-                        .as_ref()
-                        .and_then(|census| siblings::lost_since(census, path))
+                .map(|path| match census.as_ref() {
+                    Some(census) => (
+                        siblings::lost_since(census, path),
+                        census.lost.contains_key(path),
+                    ),
+                    None => (None, false),
                 })
-                .collect()
+                .unzip()
         };
         let mut counts = self.counts.lock().expect("counts lock");
+        let held: Vec<Option<u64>> = paths
+            .iter()
+            .zip(losses.into_iter().zip(outstanding))
+            .map(|(path, (losses, outstanding))| {
+                let now = counts.losses(path);
+                (!outstanding && losses == now).then_some(now)
+            })
+            .collect();
         let rows: Vec<Option<u64>> = paths
             .iter()
             .zip(&observed)
-            .zip(&lost)
-            .map(|((path, observation), lost_since)| {
-                if lost_since.is_some() {
-                    return None;
-                }
+            .zip(&held)
+            .map(|((path, observation), held)| {
+                let losses = (*held)?;
                 let o = observation.as_ref().filter(|o| o.counted.is_some())?;
                 let earlier = counts.pending.get(path)?;
-                (earlier.after <= started && earlier.version == o.version).then_some(earlier.rows)
+                (earlier.after <= started
+                    && earlier.version == o.version
+                    && earlier.losses == losses)
+                    .then_some(earlier.rows)
             })
             .collect();
         counts.finished += 1;
@@ -841,41 +888,44 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         Ok(tables
             .iter()
             .zip(paths)
-            .zip(observed.into_iter().zip(rows).zip(lost))
-            .map(|((table, path), ((observation, rows), lost_since))| {
-                counts.pending.remove(&path);
-                let Some(o) = observation else {
-                    return Poll {
+            .zip(observed.into_iter().zip(rows).zip(lost).zip(held))
+            .map(
+                |((table, path), (((observation, rows), lost_since), held))| {
+                    counts.pending.remove(&path);
+                    let Some(o) = observation else {
+                        return Poll {
+                            table: table.clone(),
+                            requested_at,
+                            observed_at: requested_at,
+                            confirms: false,
+                            observed: Observed::Missing,
+                            lost_since,
+                        };
+                    };
+                    if let (Some(rows), Some(losses)) = (o.counted, held) {
+                        counts.pending.insert(
+                            path,
+                            Pending {
+                                version: o.version.clone(),
+                                rows,
+                                after: finished,
+                                losses,
+                            },
+                        );
+                    }
+                    Poll {
                         table: table.clone(),
                         requested_at,
-                        observed_at: requested_at,
-                        confirms: false,
-                        observed: Observed::Missing,
-                        lost_since,
-                    };
-                };
-                if let Some(rows) = o.counted.filter(|_| lost_since.is_none()) {
-                    counts.pending.insert(
-                        path,
-                        Pending {
-                            version: o.version.clone(),
+                        observed_at: o.at,
+                        confirms: o.confirms,
+                        observed: Observed::Present {
+                            version: o.version,
                             rows,
-                            after: finished,
                         },
-                    );
-                }
-                Poll {
-                    table: table.clone(),
-                    requested_at,
-                    observed_at: o.at,
-                    confirms: o.confirms,
-                    observed: Observed::Present {
-                        version: o.version,
-                        rows,
-                    },
-                    lost_since,
-                }
-            })
+                        lost_since,
+                    }
+                },
+            )
             .collect())
     }
 
@@ -893,8 +943,17 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         let Ok(path) = self.path(table) else {
             return;
         };
-        if let Some(census) = self.census.lock().expect("census lock").as_mut() {
-            siblings::settle(census, &path.map(Clone::clone), committed);
+        let path = path.map(Clone::clone);
+        let settled = match self.census.lock().expect("census lock").as_mut() {
+            Some(census) => {
+                let settled = census.lost.contains_key(&path);
+                siblings::settle(census, &path, committed);
+                settled
+            }
+            None => false,
+        };
+        if settled {
+            self.counts.lock().expect("counts lock").lose(path);
         }
     }
 }
@@ -2026,6 +2085,73 @@ mod tests {
             None,
             "A now has 2 rows; {second:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_loss_cannot_pair_a_pre_loss_count() {
+        assert_no_pre_loss_count_when_a_copy_claims_loss(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_loss_settled_between_polls_cannot_pair_a_pre_loss_count() {
+        assert_no_pre_loss_count_when_a_copy_claims_loss(true).await;
+    }
+
+    async fn assert_no_pre_loss_count_when_a_copy_claims_loss(committed: bool) {
+        let a = in_d("A");
+        let tables = std::slice::from_ref(&a);
+        let (source, _) = world(
+            vec![Tab {
+                rows: 1,
+                ..empty("A", "1000")
+            }],
+            |show, tables| {
+                if show == 3 {
+                    tables[0].rows = 2;
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        let first = source.poll(tables).await.unwrap();
+        let Observed::Present {
+            version: first_version,
+            rows: None,
+        } = &first[0].observed
+        else {
+            panic!("{first:?}");
+        };
+        let path: [Ident; 3] = a.path.clone().try_into().unwrap();
+        let mut census = Census {
+            at: SourceInstant(1000),
+            tables: HashMap::new(),
+            containers: None,
+            generation: 1,
+            lost: HashMap::from([(
+                path.clone(),
+                siblings::Lost {
+                    since: SourceInstant(999),
+                    raised: 1,
+                    copying: None,
+                },
+            )]),
+        };
+        assert_eq!(
+            siblings::claim(&mut census, &path).unwrap().since,
+            SourceInstant(999)
+        );
+        *source.census.lock().unwrap() = Some(census);
+        if committed {
+            source.copy_ended(&a, true);
+        }
+
+        let next = source.poll(tables).await.unwrap();
+        assert_eq!(next[0].lost_since, None);
+        let Observed::Present { version, .. } = &next[0].observed else {
+            panic!("{next:?}");
+        };
+        assert_eq!(version, first_version);
+        assert_eq!(present_rows(&next[0]), None, "A now has 2 rows: {next:?}");
     }
 
     #[derive(Clone)]
