@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use superheavy_core::{
     Catalog, CatalogError, CommitToken, FileCatalog, IcebergLocation, Ident, MirrorTable,
-    ObjectPath, Observation, Observed, Poll, PollRecord, SnapshotId, SourceId, SourceInstant,
-    SourceVersion, StagedCopy, TableRef, TableState, Watermark,
+    ObjectPath, Observation, Observed, Poll, PollRecord, Sighting, SnapshotId, SourceId,
+    SourceInstant, SourceVersion, StagedCopy, TableRef, TableState, Watermark,
 };
 use superheavy_store::MemoryStore;
 
@@ -57,6 +57,8 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
                 let poll = Poll {
                     table: table(),
                     requested_at: SourceInstant(now),
+                    observed_at: SourceInstant(now),
+                    confirms: true,
                     observed: Observed::Present {
                         version: version_at(now, write_every),
                         rows: 0,
@@ -71,11 +73,20 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
                     Err(e) => panic!("{e}"),
                 }
             }
-            let record = PollRecord {
-                source: source.clone(),
-                requested_at: SourceInstant(now),
-                tables: BTreeMap::from([(table(), Some(version_at(now, write_every)))]),
-            };
+            let record = PollRecord::new(
+                source.clone(),
+                SourceInstant(now),
+                None,
+                BTreeMap::from([(
+                    table(),
+                    Sighting {
+                        at: SourceInstant(now),
+                        version: Some(version_at(now, write_every)),
+                        confirms: true,
+                    },
+                )]),
+                latest.as_ref().map(|(r, _)| r),
+            );
             poll_token = Some(
                 catalog
                     .publish_poll(&record, poll_token.as_ref())
@@ -86,9 +97,13 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
         if copy.is_none() {
             let (mut s, t) = catalog.load(&table()).await.unwrap().unwrap();
             if s.needs_copy() {
-                let latest = catalog.latest_poll(&source).await.unwrap();
-                let expected = latest.and_then(|(r, _)| r.tables.get(&table()).cloned().flatten());
-                s.begin_copy(expected);
+                s.begin_copy(SourceInstant(now));
+                s.open_copy(Sighting {
+                    at: SourceInstant(now + 1),
+                    version: Some(version_at(now + 1, write_every)),
+                    confirms: false,
+                })
+                .unwrap();
                 if let Ok(token) = catalog.commit(&s, Some(&t)).await {
                     out.begun += 1;
                     copy = Some((now, s, token));
@@ -101,8 +116,9 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
             let staged = StagedCopy {
                 read_at: SourceInstant(start + 2),
                 before: version_at(start + 1, write_every),
+                before_at: SourceInstant(start + 1),
                 after: version_at(start + 40, write_every),
-                after_requested_at: SourceInstant(start + 40),
+                after_at: SourceInstant(start + 40),
                 columns: Vec::new(),
                 rows: 0,
                 bytes: 0,
@@ -128,7 +144,7 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
             let committed = s.copy.as_ref().unwrap();
             if let Some(claimed) = &committed.source_version {
                 out.claimed_versions += 1;
-                for t in start + 1..=start + copy_takes {
+                for t in start + 1..=start + 40 {
                     assert_eq!(
                         *claimed,
                         version_at(t, write_every),
@@ -137,9 +153,8 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
                 }
             }
         }
-        let (s, _) = catalog.load(&table()).await.unwrap().unwrap();
-        let latest = catalog.latest_poll(&source).await.unwrap();
-        if let Watermark::Copied { equal_at, .. } = s.watermark(latest.as_ref().map(|(r, _)| r)) {
+        let reading = catalog.reading(&table()).await.unwrap().unwrap();
+        if let Watermark::Copied { equal_at, .. } = reading.watermark() {
             for at in &equal_at {
                 assert!(at.0 <= now);
             }
@@ -160,7 +175,6 @@ async fn a_table_written_every_minute_commits_copies_and_stays_servable() {
     let o = run(60, 150).await;
     assert!(o.committed + 1 >= o.begun);
     assert!(o.committed >= 10);
-    assert_eq!(o.claimed_versions, 0);
     let unservable = RUN - o.servable_seconds;
     assert!(
         unservable <= TOLERANCE + 150,

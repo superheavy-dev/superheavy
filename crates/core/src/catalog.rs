@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ColumnSpec, CommittedCopy, CopyInProgress, ETag, IcebergLocation, Ident, MirrorColumn,
-    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, SnapshotId, SourceId,
-    SourceInstant, SourceType, SourceVersion, StoreError, TableRef, TableState,
+    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading, Sighting,
+    SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef,
+    TableState,
 };
 
 /// Identifies the stored object a conditional write builds on.
@@ -51,6 +52,27 @@ pub trait Catalog {
         &self,
         source: &SourceId,
     ) -> impl Future<Output = Result<Option<(PollRecord, CommitToken)>, CatalogError>> + Send;
+
+    /// Loads the source's latest poll record and then the table's state, the only order in
+    /// which the two can be paired to name instants, or `None` if the table has no state.
+    fn reading(
+        &self,
+        table: &TableRef,
+    ) -> impl Future<Output = Result<Option<Reading>, CatalogError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let latest = self
+                .latest_poll(&table.source)
+                .await?
+                .map(|(record, _)| record);
+            Ok(self
+                .load(table)
+                .await?
+                .map(|(state, _)| Reading { latest, state }))
+        }
+    }
 
     /// Replaces the source's latest poll record if it is still the one `expected` names
     /// (`None`: there is none yet), and returns the token for the next publish.
@@ -236,7 +258,7 @@ struct StoredState {
     revision: u64,
     copy: Option<StoredCopy>,
     copying: Option<StoredCopying>,
-    behind_since: Option<i64>,
+    changed_at: Option<i64>,
     write_fence: Option<i64>,
 }
 
@@ -248,14 +270,47 @@ struct StoredCopy {
     columns: Vec<StoredColumn>,
     rows: u64,
     source_version: Option<String>,
+    opened_at: i64,
     read_at: i64,
     confirmed_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredCopying {
-    expected: Option<String>,
-    disturbed_at: Option<i64>,
+    begun_at: i64,
+    opened: Option<StoredSighting>,
+    seen: Vec<StoredSighting>,
+    overflowed: bool,
+    lost_since: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSighting {
+    at: i64,
+    version: Option<String>,
+    confirms: bool,
+}
+
+impl StoredSighting {
+    fn from(sighting: &Sighting) -> Self {
+        Self {
+            at: sighting.at.0,
+            version: sighting.version.as_ref().map(|v| hex(v.as_bytes())),
+            confirms: sighting.confirms,
+        }
+    }
+
+    fn into_sighting(self) -> Result<Sighting, String> {
+        Ok(Sighting {
+            at: SourceInstant(self.at),
+            version: self
+                .version
+                .map(|v| unhex(&v))
+                .transpose()?
+                .map(SourceVersion::new),
+            confirms: self.confirms,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -352,14 +407,18 @@ impl From<&TableState> for StoredState {
                     .collect(),
                 rows: c.rows,
                 source_version: c.source_version.as_ref().map(|v| hex(v.as_bytes())),
+                opened_at: c.opened_at.0,
                 read_at: c.read_at.0,
                 confirmed_at: c.confirmed_at.map(|t| t.0),
             }),
             copying: state.copying.as_ref().map(|c| StoredCopying {
-                expected: c.expected.as_ref().map(|v| hex(v.as_bytes())),
-                disturbed_at: c.disturbed_at.map(|t| t.0),
+                begun_at: c.begun_at.0,
+                opened: c.opened.as_ref().map(StoredSighting::from),
+                seen: c.seen.iter().map(StoredSighting::from).collect(),
+                overflowed: c.overflowed,
+                lost_since: c.lost_since.map(|t| t.0),
             }),
-            behind_since: state.behind_since.map(|t| t.0),
+            changed_at: state.changed_at.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
         }
     }
@@ -396,6 +455,7 @@ impl StoredState {
                     .map(|v| unhex(&v))
                     .transpose()?
                     .map(SourceVersion::new),
+                opened_at: SourceInstant(c.opened_at),
                 read_at: SourceInstant(c.read_at),
                 confirmed_at: c.confirmed_at.map(SourceInstant),
             }),
@@ -403,12 +463,15 @@ impl StoredState {
         let copying = match self.copying {
             None => None,
             Some(c) => Some(CopyInProgress {
-                expected: c
-                    .expected
-                    .map(|v| unhex(&v))
-                    .transpose()?
-                    .map(SourceVersion::new),
-                disturbed_at: c.disturbed_at.map(SourceInstant),
+                begun_at: SourceInstant(c.begun_at),
+                opened: c.opened.map(StoredSighting::into_sighting).transpose()?,
+                seen: c
+                    .seen
+                    .into_iter()
+                    .map(StoredSighting::into_sighting)
+                    .collect::<Result<_, _>>()?,
+                overflowed: c.overflowed,
+                lost_since: c.lost_since.map(SourceInstant),
             }),
         };
         Ok(TableState {
@@ -417,7 +480,7 @@ impl StoredState {
             revision: self.revision,
             copy,
             copying,
-            behind_since: self.behind_since.map(SourceInstant),
+            changed_at: self.changed_at.map(SourceInstant),
             write_fence: self.write_fence.map(SourceInstant),
         })
     }
@@ -427,13 +490,16 @@ impl StoredState {
 struct StoredPoll {
     source: String,
     requested_at: i64,
+    in_flight_since: Option<i64>,
     tables: Vec<StoredPolledTable>,
+    confirmed: Vec<StoredPolledTable>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredPolledTable {
     path: Vec<String>,
-    version: Option<String>,
+    #[serde(flatten)]
+    sighting: StoredSighting,
 }
 
 impl From<&PollRecord> for StoredPoll {
@@ -441,38 +507,58 @@ impl From<&PollRecord> for StoredPoll {
         Self {
             source: record.source.0.clone(),
             requested_at: record.requested_at.0,
-            tables: record
-                .tables
-                .iter()
-                .map(|(table, version)| StoredPolledTable {
-                    path: table.path.iter().map(|i| i.0.clone()).collect(),
-                    version: version.as_ref().map(|v| hex(v.as_bytes())),
-                })
-                .collect(),
+            in_flight_since: record.in_flight_since.map(|t| t.0),
+            tables: stored_tables(record.tables.iter()),
+            confirmed: stored_tables(
+                record
+                    .confirmed
+                    .iter()
+                    .flat_map(|(table, reads)| reads.iter().map(move |s| (table, s))),
+            ),
         }
     }
+}
+
+fn stored_tables<'a>(
+    tables: impl Iterator<Item = (&'a TableRef, &'a Sighting)>,
+) -> Vec<StoredPolledTable> {
+    tables
+        .map(|(table, sighting)| StoredPolledTable {
+            path: table.path.iter().map(|i| i.0.clone()).collect(),
+            sighting: StoredSighting::from(sighting),
+        })
+        .collect()
+}
+
+fn read_tables(
+    source: &SourceId,
+    tables: Vec<StoredPolledTable>,
+) -> Result<Vec<(TableRef, Sighting)>, String> {
+    tables
+        .into_iter()
+        .map(|t| {
+            let table = TableRef {
+                source: source.clone(),
+                path: t.path.into_iter().map(Ident).collect(),
+            };
+            Ok((table, t.sighting.into_sighting()?))
+        })
+        .collect()
 }
 
 impl StoredPoll {
     fn into_record(self) -> Result<PollRecord, String> {
         let source = SourceId(self.source);
-        let mut tables = BTreeMap::new();
-        for t in self.tables {
-            let table = TableRef {
-                source: source.clone(),
-                path: t.path.into_iter().map(Ident).collect(),
-            };
-            let version = t
-                .version
-                .map(|v| unhex(&v))
-                .transpose()?
-                .map(SourceVersion::new);
-            tables.insert(table, version);
+        let mut confirmed: BTreeMap<TableRef, Vec<Sighting>> = BTreeMap::new();
+        for (table, sighting) in read_tables(&source, self.confirmed)? {
+            confirmed.entry(table).or_default().push(sighting);
         }
         Ok(PollRecord {
-            source,
+            tables: read_tables(&source, self.tables)?.into_iter().collect(),
+            confirmed,
             requested_at: SourceInstant(self.requested_at),
-            tables,
+            in_flight_since: self.in_flight_since.map(SourceInstant),
+            source,
         })
     }
 }

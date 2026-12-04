@@ -53,8 +53,10 @@ pub struct MirrorTable {
 
 /// A point in time on the source's clock, in nanoseconds since the Unix epoch, UTC.
 ///
-/// A poll's send time and a copy's read time are taken so they are not later than the source
-/// evaluated them; a write fence is taken so it is not earlier than the write committed.
+/// A read's instant is taken inside the statement that reads, and a copy's read time so it is
+/// not later than the source evaluated it; a write fence is taken so it is not earlier than the
+/// write committed. Every instant comes from the source's own clock; a host clock only
+/// schedules work and is never compared with a source instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceInstant(pub i64);
 
@@ -125,12 +127,14 @@ pub enum Watermark {
     Copied {
         /// The version the source reported before and after the copy's read, if they agreed.
         source_version: Option<SourceVersion>,
-        /// The source instants at which the mirror equals the source: the copy's read, and
-        /// the send times of polls that saw `source_version`. Nothing is claimed between them.
-        /// Confirmation assumes the source never takes a table from one version to another
-        /// and back to the same version between two reads, including during a copy's own
-        /// reads or while a poll is in flight: such a round trip (a swap or rename and back)
-        /// restores the same version and is undetectable.
+        /// The source instants at which the mirror equals the source: the copy's read, and the
+        /// instant of each confirming read that saw `source_version` with no read between the
+        /// copy's opening read and it, whichever order the reads arrived in, seeing another
+        /// version. Nothing is claimed between these instants.
+        /// A claim can still be wrong after a round trip to another version and back that no
+        /// read saw, or a change inside the reading statement between its instant and its read
+        /// of the version, or a sibling table with the same version swapped in between a
+        /// confirming read and the sibling check that let it confirm.
         equal_at: BTreeSet<SourceInstant>,
     },
     /// Equality is not established. Never treated as current.

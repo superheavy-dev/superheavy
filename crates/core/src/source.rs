@@ -6,8 +6,13 @@ use crate::{Ident, MirrorColumn, ObjectPath, SourceInstant, SourceVersion, Table
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Poll {
     pub table: TableRef,
-    /// Taken before the request was sent, so coverage never extends past what the source saw.
+    /// When the poll was sent. Only scheduling uses it.
     pub requested_at: SourceInstant,
+    /// The source instant taken inside the statement that read the version: the instant
+    /// `observed` describes.
+    pub observed_at: SourceInstant,
+    /// Whether the read may confirm a copy with the same version (see [`crate::Sighting`]).
+    pub confirms: bool,
     pub observed: Observed,
 }
 
@@ -29,11 +34,12 @@ pub struct StagedCopy {
     pub read_at: SourceInstant,
     /// The table's version read before the copy started.
     pub before: SourceVersion,
+    /// The source instant taken inside the statement that read `before`.
+    pub before_at: SourceInstant,
     /// The table's version read after the copy finished.
     pub after: SourceVersion,
-    /// Taken before the request for `after` was sent. When `before` equals `after`, the copy
-    /// equals the source from `read_at` through this instant.
-    pub after_requested_at: SourceInstant,
+    /// The source instant taken inside the statement that read `after`.
+    pub after_at: SourceInstant,
     /// The columns of every staged file, in file order, with how each is staged.
     pub columns: Vec<MirrorColumn>,
     /// The number of rows the source reports writing across all files.
