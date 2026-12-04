@@ -1,6 +1,6 @@
 # Telemetry collector
 
-A Cloudflare Worker that receives the telemetry batches `superheavy-estimate` and `superheavy-sync`
+A Cloudflare Worker that receives the telemetry batches `superheavy estimate` and `superheavy sync`
 send, as described in [TELEMETRY.md](../TELEMETRY.md). It accepts `POST /v1/batch` only, rejects
 any batch that does not match [schema.json](schema.json) (an unknown field, an unknown value, a
 missing field or a batch over 16 KB), and answers `204` to a batch it keeps.

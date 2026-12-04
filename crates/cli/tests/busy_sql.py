@@ -2,7 +2,7 @@
 one busy stretch stay visible, so the estimate can skip a warehouse resized during the window."""
 import json, sqlite3, subprocess, sys
 
-inventory = subprocess.check_output([sys.argv[1], "--show-sql"], text=True)
+inventory = subprocess.check_output([*sys.argv[1:], "--show-sql"], text=True)
 sql = inventory.split("-- Busy stretches for the uptime replay", 1)[1].split("\n", 1)[1].split(";", 1)[0]
 db = sqlite3.connect(":memory:")
 db.execute("create table query_history(warehouse_name, cluster_number, query_type, execution_status, "

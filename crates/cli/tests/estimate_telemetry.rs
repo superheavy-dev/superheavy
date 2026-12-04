@@ -99,8 +99,9 @@ impl Drop for Home {
 }
 
 fn estimate(home: &Path, endpoint: &str, extra: &[(&str, &str)], args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_superheavy"));
     command
+        .arg("estimate")
         .env_clear()
         .env("HOME", home)
         .env("SNOWFLAKE_HOME", home)
@@ -190,7 +191,7 @@ fn every_opt_out_sends_nothing() {
     ] {
         let home = Home::new("opt-out", false);
         if disabled {
-            let status = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"))
+            let status = Command::new(env!("CARGO_BIN_EXE_superheavy"))
                 .env_clear()
                 .env("HOME", &home.0)
                 .args(["telemetry", "disable"])
@@ -237,7 +238,7 @@ fn the_sender_keeps_every_number_exact_on_the_wire_and_in_history() {
     assert_ne!(batch, fixture);
     let (url, bodies) = collector();
     let home = Home::new("exact-numbers", false);
-    let mut sender = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"))
+    let mut sender = Command::new(env!("CARGO_BIN_EXE_superheavy"))
         .env_clear()
         .env("HOME", &home.0)
         .env("SUPERHEAVY_TELEMETRY_SEND", &url)
@@ -272,13 +273,13 @@ fn an_opt_out_value_that_is_not_unicode_still_opts_out() {
         ("NO_OPT_OUT", &b"1"[..]),
     ] {
         let home = Home::new(&format!("not-unicode-{name}"), false);
-        let output = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"))
+        let output = Command::new(env!("CARGO_BIN_EXE_superheavy"))
             .env_clear()
             .env("HOME", &home.0)
             .env("SUPERHEAVY_TELEMETRY_ENDPOINT", &url)
             .env(name, std::ffi::OsStr::from_bytes(value))
             .current_dir(&home.0)
-            .arg("--show-sql")
+            .args(["estimate", "--show-sql"])
             .output()
             .expect("the estimate runs");
         assert!(output.status.success(), "{name}");
@@ -393,8 +394,9 @@ fn an_argument_that_is_not_utf_8_still_runs_the_command() {
     use std::os::unix::ffi::OsStrExt;
     let home = Home::new("not-utf-8", false);
     let (url, _) = collector();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_superheavy"));
     command
+        .arg("estimate")
         .env_clear()
         .env("HOME", &home.0)
         .env("SUPERHEAVY_TELEMETRY_ENDPOINT", &url)
@@ -411,7 +413,7 @@ fn an_argument_that_is_not_utf_8_still_runs_the_command() {
 fn telemetry_status_reports_the_state_and_its_reason() {
     let home = Home::new("status", false);
     let status = |extra: &[(&str, &str)]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"))
+        let output = Command::new(env!("CARGO_BIN_EXE_superheavy"))
             .env_clear()
             .env("HOME", &home.0)
             .envs(extra.iter().copied())

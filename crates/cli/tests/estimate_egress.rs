@@ -61,8 +61,8 @@ fn serve(client: TcpStream, tunnel: bool, record: &Mutex<Vec<String>>) {
 
 fn run(port: u16, env: &[(&str, String)], out: &Path) -> Output {
     let proxy = format!("http://127.0.0.1:{port}");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"));
-    command.env_clear().arg("--out").arg(out);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_superheavy"));
+    command.env_clear().arg("estimate").arg("--out").arg(out);
     for name in [
         "HTTPS_PROXY",
         "HTTP_PROXY",

@@ -43,12 +43,7 @@ impl Fixture {
 
     fn run(&self, action: &str) -> (ExitCode, String) {
         let mut out = Vec::new();
-        let code = command_in(
-            Product::Estimate,
-            &[action.to_string()],
-            &self.env(),
-            &mut out,
-        );
+        let code = command_in(&[action.to_string()], &self.env(), &mut out);
         (code, String::from_utf8(out).expect("utf-8"))
     }
 }
@@ -69,7 +64,7 @@ fn the_first_run_prints_the_notice_stores_an_id_and_records_nothing() {
     let fixture = Fixture::new();
     let (mut first, stderr) = fixture.start();
     assert!(stderr.contains("Nothing is sent from this run"), "{stderr}");
-    assert!(stderr.contains("superheavy-estimate telemetry disable"));
+    assert!(stderr.contains("superheavy telemetry disable"));
     assert!(stderr.contains(DOCS));
     first.record(command_event());
     assert!(first.events.is_empty());
@@ -334,7 +329,6 @@ fn status_with_an_opt_out_in_the_environment_never_opens_the_settings_file() {
     std::thread::spawn(move || {
         let mut out = Vec::new();
         command_in(
-            Product::Estimate,
             &["status".to_string()],
             &|name| env.get(name).cloned(),
             &mut out,

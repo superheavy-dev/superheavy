@@ -4,7 +4,7 @@ opening a browser and waiting."""
 import fcntl, os, pty, subprocess, sys, tempfile, time
 from pathlib import Path
 
-binary = Path(sys.argv[1]).resolve()
+command = [Path(sys.argv[1]).resolve(), *sys.argv[2:]]
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     marker = root / "launched"
@@ -27,7 +27,7 @@ authenticator = "externalbrowser"
                                          ("stderr not a terminal", [], True, False)]:
         main, sub = pty.openpty()
         started = time.monotonic()
-        process = subprocess.Popen([binary, *args], env=env, cwd=root,
+        process = subprocess.Popen([*command, *args], env=env, cwd=root,
                                    stdin=sub if tty_in else subprocess.DEVNULL,
                                    stderr=sub if tty_err else subprocess.PIPE,
                                    stdout=subprocess.PIPE)

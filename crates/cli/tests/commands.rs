@@ -1,0 +1,74 @@
+use std::process::{Command, Output};
+
+fn superheavy(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_superheavy"))
+        .args(args)
+        .env_clear()
+        .output()
+        .expect("superheavy runs")
+}
+
+#[test]
+fn help_lists_every_command_and_version_names_the_binary() {
+    let help = superheavy(&["--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    for command in ["estimate", "sync", "front-door", "telemetry"] {
+        assert!(help.contains(command), "{command} missing from:\n{help}");
+    }
+    let sync = String::from_utf8_lossy(&superheavy(&["sync", "--help"]).stdout).into_owned();
+    for command in ["plan", "approve", "run"] {
+        assert!(sync.contains(command), "{command} missing from:\n{sync}");
+    }
+    let version = superheavy(&["--version"]);
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("superheavy {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn a_usage_error_exits_2_and_a_failed_command_exits_1() {
+    for args in [
+        &["sync", "plan"][..],
+        &["sync", "approve", "--revision", "0f"],
+        &["sync", "run"],
+        &["front-door"],
+        &["estimate", "--days", "0"],
+        &["serve"],
+    ] {
+        let output = superheavy(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("superheavy-commands-{}", std::process::id()));
+    let missing = dir.join("missing.toml");
+    let output = superheavy(&["front-door", missing.to_str().expect("utf-8 path")]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("error: "));
+    let plan = dir.join("plan.json");
+    let output = superheavy(&[
+        "sync",
+        "run",
+        "--root",
+        dir.to_str().expect("utf-8 path"),
+        "--plan",
+        plan.to_str().expect("utf-8 path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("error: ") && stderr.contains("plan.json"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn estimate_show_sql_runs_offline_through_the_single_binary() {
+    let output = superheavy(&["estimate", "--show-sql"]);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .to_lowercase()
+            .contains("snowflake.account_usage")
+    );
+}

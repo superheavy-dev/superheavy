@@ -1,6 +1,6 @@
 # Telemetry
 
-`superheavy-estimate` and `superheavy-sync` send anonymous usage data to the Superheavy project:
+`superheavy estimate` and `superheavy sync` send anonymous usage data to the Superheavy project:
 which commands run and with which flags, how long each stage takes, which kinds of error occur,
 counts of tables and query shapes and why they can or cannot be served, and the savings each
 estimate finds. It shows which features are used, where runs are slow and what keeps queries on
@@ -8,15 +8,15 @@ Snowflake, so that work goes where it saves the most. It never sends your data, 
 of anything in your account, or your credentials.
 
 Telemetry is on by default. This page lists every field that can be sent. The list is the schema
-in [collector/schema.json](collector/schema.json): the binaries drop any batch that does not match
+in [collector/schema.json](collector/schema.json): the CLI drops any batch that does not match
 it before sending, and the collector rejects any batch that does not match it.
 
 ## Turn it off
 
 Any one of these turns telemetry off:
 
-- Run `superheavy-estimate telemetry disable` or `superheavy-sync telemetry disable`. Both write
-  `enabled = false` to the same settings file, so one command covers both binaries.
+- Run `superheavy telemetry disable`. It writes `enabled = false` to the settings file, which
+  every command reads.
 - Set `SUPERHEAVY_TELEMETRY=off` (`0` and `false` work too).
 - Set `DO_NOT_TRACK=1` (any value other than empty, `0` or `false`).
 - Put `enabled = false` in the settings file, `$XDG_CONFIG_HOME/superheavy/telemetry.toml`, or
@@ -31,14 +31,14 @@ Telemetry is also off in CI: when `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKIT
 The environment is checked first. When it turns telemetry off, the settings file is neither read
 nor written, and nothing is sent, not even a record that telemetry is off.
 
-`superheavy-estimate telemetry status` prints whether telemetry is on, why, and the install id.
-`superheavy-estimate telemetry enable` turns it back on.
+`superheavy telemetry status` prints whether telemetry is on, why, and the install id.
+`superheavy telemetry enable` turns it back on.
 
 ## See what is sent
 
 - The first run prints a notice to stderr, never to stdout, so `--json` output stays clean. That
   run sends nothing.
-- `superheavy-estimate telemetry show` prints the last 10 batches the collector accepted from your
+- `superheavy telemetry show` prints the last 10 batches the collector accepted from your
   user account. They are kept in `telemetry-sent.jsonl` next to the settings file.
 - `SUPERHEAVY_TELEMETRY_DEBUG=1` prints each batch to stderr instead of sending it.
 
@@ -48,7 +48,7 @@ nor written, and nothing is sent, not even a record that telemetry is off.
   16 KB and 64 events. `HTTPS_PROXY` is honoured. `SUPERHEAVY_TELEMETRY_ENDPOINT` sends to another
   URL instead, such as a collector of your own.
 - A command sends one batch when it ends. A detached copy of the binary sends it, so the command
-  never waits for the network. `superheavy-sync run` sends its batch when the daemon stops.
+  never waits for the network. `superheavy sync run` sends its batch when the daemon stops.
   Just before it sends, that copy checks the environment and the settings file again and checks
   the batch against the schema, so a batch is not sent when `telemetry disable` has run since
   the command started.
@@ -72,8 +72,8 @@ for 3 months.
 | `schema` | the integer 1 | Version of this schema. Always 1. |
 | `install_id` | uuid | A random UUID v4 made on the first run and kept in telemetry.toml. It is not derived from anything about you, your machine or your account. |
 | `session_id` | uuid | A random UUID v4 made for each process, so the events of one run can be grouped. |
-| `product` | one of `estimate`, `sync` | Which binary sent the batch. |
-| `version` | a version number such as 1.2.3 or 1.2.3-rc.1 | The Superheavy version of the binary, such as 1.2.3 or 1.2.3-rc.1. |
+| `product` | one of `estimate`, `sync` | Which command sent the batch: `superheavy estimate` or `superheavy sync`. |
+| `version` | a version number such as 1.2.3 or 1.2.3-rc.1 | The Superheavy version of the CLI, such as 1.2.3 or 1.2.3-rc.1. |
 | `os` | one of `linux`, `macos`, `windows`, `other` | Operating system. |
 | `arch` | one of `x86_64`, `aarch64`, `other` | CPU architecture. |
 | `cpu_count` | integer | Number of logical CPUs. |

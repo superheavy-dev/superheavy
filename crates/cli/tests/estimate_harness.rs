@@ -7,7 +7,8 @@ fn run(script: &str) {
     let path = format!("{}/tests/{script}", env!("CARGO_MANIFEST_DIR"));
     let output = match Command::new("python3")
         .arg(&path)
-        .arg(env!("CARGO_BIN_EXE_superheavy-estimate"))
+        .arg(env!("CARGO_BIN_EXE_superheavy"))
+        .arg("estimate")
         .output()
     {
         Ok(output) => output,

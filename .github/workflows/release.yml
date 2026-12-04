@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - install.sh
+      - packaging/**
+      - crates/cli/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_STRIP: 'true'
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the version, and check a release tag names it
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "::error::Cargo.toml has no workspace version."
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $REF_NAME does not match the workspace version $version; set version = \"${REF_NAME#v}\" in Cargo.toml first."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build on macOS
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'x86_64-apple-darwin' && '10.12' || '11.0' }}
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+          cargo build --release --locked -p superheavy --target "$TARGET"
+      - name: Build a static binary in Alpine
+        if: runner.os == 'Linux'
+        run: |
+          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e TARGET -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL -e CARGO_PROFILE_RELEASE_STRIP \
+            "rust:$toolchain-alpine" \
+            sh -euc 'apk add --no-cache build-base cmake perl linux-headers && cargo build --release --locked -p superheavy --target "$TARGET"'
+          sudo chown -R "$(id -u):$(id -g)" target
+          file "target/$TARGET/release/superheavy" | tee /dev/stderr | grep -q 'statically linked'
+      - name: Package
+        run: |
+          mkdir -p stage dist
+          cp "target/$TARGET/release/superheavy" LICENSE README.md stage/
+          if [ "$TARGET" != x86_64-apple-darwin ]; then
+            stage/superheavy --version
+          fi
+          archive="superheavy-$TARGET.tar.gz"
+          tar -czf "dist/$archive" -C stage superheavy LICENSE README.md
+          (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+          cat "dist/$archive.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: superheavy-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  assemble:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: superheavy-*
+          path: dist
+          merge-multiple: true
+      - name: Check every archive against its checksum
+        run: cd dist && sha256sum --check --strict ./*.sha256
+      - name: Build the wheels
+        run: |
+          for archive in dist/superheavy-*.tar.gz; do
+            python3 -I packaging/pypi/wheel.py "$VERSION" "$archive" wheels
+          done
+      - name: Write the Homebrew formula
+        run: python3 -I packaging/homebrew/formula.py "$VERSION" dist > dist/superheavy.rb
+      - name: Check the install script
+        run: shellcheck -s sh install.sh
+      - name: Install with the script and with the wheel
+        run: |
+          shim="$(mktemp -d)"
+          cp packaging/test/curl "$shim/curl"
+          home="$(mktemp -d)"
+          env -i HOME="$home" PATH="$shim:/usr/bin:/bin" DIST="$PWD/dist" dash install.sh
+          "$home/.local/bin/superheavy" --version | grep -qx "superheavy $VERSION"
+          python3 -m venv "$home/venv"
+          "$home/venv/bin/pip" install --quiet --no-index wheels/*manylinux_2_17_x86_64*.whl
+          "$home/venv/bin/superheavy" --version | grep -qx "superheavy $VERSION"
+          pipx run twine check --strict wheels/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels
+          path: wheels/*.whl
+          if-no-files-found: error
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag
+
+  pypi:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [github-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/superheavy/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheels
+          path: wheels
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: wheels

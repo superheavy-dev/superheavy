@@ -1,4 +1,4 @@
-//! superheavy-sync's telemetry from the outside: one batch per command, nothing when opted out.
+//! superheavy sync's telemetry from the outside: one batch per command, nothing when opted out.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -42,7 +42,8 @@ fn collector() -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 fn sync(home: &std::path::Path, url: &str, extra: &[(&str, &str)], args: &[&str]) {
-    let output = Command::new(env!("CARGO_BIN_EXE_superheavy-sync"))
+    let output = Command::new(env!("CARGO_BIN_EXE_superheavy"))
+        .arg("sync")
         .env_clear()
         .env("HOME", home)
         .env("SUPERHEAVY_TELEMETRY_ENDPOINT", url)
@@ -51,7 +52,7 @@ fn sync(home: &std::path::Path, url: &str, extra: &[(&str, &str)], args: &[&str]
         .current_dir(home)
         .args(args)
         .output()
-        .expect("superheavy-sync runs");
+        .expect("superheavy sync runs");
     assert!(!output.status.success());
 }
 
