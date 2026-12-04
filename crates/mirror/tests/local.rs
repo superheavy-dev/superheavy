@@ -235,3 +235,76 @@ async fn an_empty_snapshot_builds_an_empty_table() {
         .unwrap();
     assert_eq!(usize::try_from(columns).unwrap(), snapshot.columns.len());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_builders_install_one_whole_snapshot_and_report_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let full = eligible(&table("TYPE_MATRIX"));
+    let mut fewer = full.clone();
+    fewer.rows.retain(|r| {
+        r[0].canonical_text()
+            .is_some_and(|id| id.parse::<u32>().unwrap() % 2 == 0)
+    });
+    let dest = destination(&root.join("store"), &full.name);
+    let layout = layout(&["ID"], &["ID"]);
+    let mut snapshots = Vec::new();
+    for table in [&full, &fewer] {
+        let copy = stage(&store, table, 2).await;
+        let previous = snapshots
+            .last()
+            .map(|s: &superheavy_mirror::Snapshot| s.metadata.clone());
+        snapshots.push(
+            write_snapshot(
+                &store,
+                &copy,
+                &layout,
+                &dest,
+                &root,
+                previous.as_ref(),
+                resources(),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let path = root.join("race.duckdb");
+    for _ in 0..4 {
+        let (a, b) = tokio::join!(
+            build_local_copy(&store, &snapshots[0], &layout, &path, &root, resources()),
+            build_local_copy(&store, &snapshots[1], &layout, &path, &root, resources()),
+        );
+        assert_eq!(a.unwrap(), snapshots[0].mirror.snapshot);
+        assert_eq!(b.unwrap(), snapshots[1].mirror.snapshot);
+        let db = open(&path);
+        let installed: i64 = db
+            .query_row("SELECT snapshot_id FROM superheavy.snapshot", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let table = if installed == snapshots[0].mirror.snapshot.0 {
+            &full
+        } else {
+            assert_eq!(installed, snapshots[1].mirror.snapshot.0);
+            &fewer
+        };
+        let batches: Vec<RecordBatch> = db
+            .prepare("SELECT * FROM \"TYPE_MATRIX\"")
+            .unwrap()
+            .query_arrow([])
+            .unwrap()
+            .collect();
+        assert_eq!(
+            by_id(canonical_rows(table, &batches)),
+            by_id(expected_rows(table))
+        );
+        drop(db);
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("race.duckdb."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}

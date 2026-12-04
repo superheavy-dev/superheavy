@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use superheavy_core::{MirrorType, ObjectStore};
+use superheavy_core::{MirrorType, ObjectStore, SnapshotId};
 
 use crate::rewrite::{connect, ident, literal};
 use crate::{Error, Layout, Resources, Snapshot};
@@ -10,8 +10,10 @@ use crate::{Error, Layout, Resources, Snapshot};
 ///
 /// The table is named after the last part of the mirrored table's path and keeps the data
 /// files' row order, so it is sorted like them. Each `index_on` column gets an ART index. The
-/// database is built beside `db` and renamed into place, replacing any earlier copy, so a
-/// reader never opens a partial one. Data files are downloaded into a fresh directory below
+/// database is built at a path of its own beside `db` and renamed into place, replacing any
+/// earlier copy, so a reader never opens a partial one and concurrent builds never share a
+/// file. The database records the snapshot it holds in `superheavy.snapshot(snapshot_id)`.
+/// Returns the id of the snapshot this call installed; a later build may replace it. Data files are downloaded into a fresh directory below
 /// `work_dir`, which is removed afterwards.
 pub async fn build_local_copy<S: ObjectStore + Sync>(
     store: &S,
@@ -20,7 +22,7 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
     db: &Path,
     work_dir: &Path,
     resources: Resources,
-) -> Result<(), Error> {
+) -> Result<SnapshotId, Error> {
     for column in &layout.index_on {
         if !snapshot.columns.iter().any(|c| c.name == *column) {
             return Err(Error::UnknownColumn(column.clone()));
@@ -36,9 +38,10 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
         files.push(local);
     }
     let building = db.with_file_name(format!(
-        "{}.building",
+        "{}.{}.building",
         db.file_name()
-            .map_or_else(Default::default, |n| n.to_string_lossy())
+            .map_or_else(Default::default, |n| n.to_string_lossy()),
+        uuid::Uuid::new_v4()
     ));
     let table = snapshot
         .mirror
@@ -72,20 +75,28 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
     };
     let spill = work.path().join("spill");
     let target = db.to_owned();
-    tokio::task::spawn_blocking(move || -> Result<(), Error> {
-        for stale in [building.clone(), building.with_extension("building.wal")] {
-            match std::fs::remove_file(&stale) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
+    let snapshot_id = snapshot.mirror.snapshot;
+    tokio::task::spawn_blocking(move || -> Result<SnapshotId, Error> {
+        let wal = building.with_extension("building.wal");
+        let built = (|| {
+            let conn = connect(&resources, &spill, Some(&building))?;
+            conn.execute_batch(&format!(
+                "CREATE TABLE {table} ({columns}); {insert} {indexes} \
+                 CREATE SCHEMA superheavy; \
+                 CREATE TABLE superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id; \
+                 CHECKPOINT;",
+                snapshot_id.0
+            ))?;
+            drop(conn);
+            std::fs::rename(&building, &target)?;
+            Ok(snapshot_id)
+        })();
+        if built.is_err() {
+            for path in [&building, &wal] {
+                let _ = std::fs::remove_file(path);
             }
         }
-        let conn = connect(&resources, &spill, Some(&building))?;
-        conn.execute_batch(&format!(
-            "CREATE TABLE {table} ({columns}); {insert} {indexes} CHECKPOINT;"
-        ))?;
-        drop(conn);
-        std::fs::rename(&building, &target)?;
-        Ok(())
+        built
     })
     .await
     .map_err(|e| Error::Io(std::io::Error::other(e)))?
