@@ -97,6 +97,7 @@ pub(crate) struct Observation {
     pub token: String,
     pub at: SourceInstant,
     pub version: SourceVersion,
+    pub rows: Option<u64>,
     pub confirms: bool,
 }
 
@@ -177,6 +178,11 @@ impl<S> SnowflakeSource<S> {
             tokens.extend(batch.iter().copied().zip(read.into_iter().map(|t| (at, t))));
         }
         let facts_again = self.read_facts(&schemas).await?;
+        let mut tokens_again: HashMap<[&Ident; 3], String> = HashMap::new();
+        for batch in present.chunks(TOKENS_PER_SELECT) {
+            let (_, read) = read_tokens(&self.client, requested_at, batch).await?;
+            tokens_again.extend(batch.iter().copied().zip(read));
+        }
         let observed = {
             let census = self.census.lock().expect("census lock");
             tables
@@ -199,9 +205,13 @@ impl<S> SnowflakeSource<S> {
                             }
                             Standing::Clean | Standing::Unchecked => facts.version(&token),
                         };
-                        let held = facts_again
+                        let again = facts_again
                             .get(&path)
-                            .is_some_and(|again| again.version(&token) == facts.version(&token));
+                            .filter(|again| again.version(&token) == facts.version(&token));
+                        let held = again.is_some();
+                        let rows = again
+                            .filter(|_| tokens_again.get(&path) == Some(&token))
+                            .map(|again| again.table.rows);
                         let confirms = held
                             && standing == Standing::Clean
                             && census.as_ref().is_some_and(|census| {
@@ -213,6 +223,7 @@ impl<S> SnowflakeSource<S> {
                             token,
                             at,
                             version,
+                            rows,
                             confirms,
                         }
                     })
@@ -773,7 +784,7 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
                         confirms: o.confirms,
                         observed: Observed::Present {
                             version: o.version,
-                            rows: o.facts.table.rows,
+                            rows: o.rows,
                         },
                         lost_since,
                     },
@@ -896,6 +907,10 @@ mod tests {
         token: fn(&str) -> &'static str,
         recreated_after_first_read: bool,
         column_added_after_first_read: bool,
+        /// The row count SHOW TABLES reports from its second read on.
+        rows_after_first_read: Option<&'static str>,
+        /// The change token every token read reports from the second on.
+        token_after_first_read: Option<&'static str>,
         containers: Containers,
     }
 
@@ -984,6 +999,8 @@ mod tests {
                         None,
                     )])),
                 ))),
+                rows_after_first_read: None,
+                token_after_first_read: None,
             }
         }
     }
@@ -1001,6 +1018,7 @@ mod tests {
         let ignore_case = std::sync::Mutex::new(account.ignore_case);
         let schema_reads = std::sync::atomic::AtomicUsize::new(0);
         let column_reads = std::sync::atomic::AtomicUsize::new(0);
+        let token_reads = std::sync::atomic::AtomicUsize::new(0);
         let (client, requests) = crate::fake::fake_account(move |sql| {
             Ok(if sql == CLOCK {
                 let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1023,6 +1041,12 @@ mod tests {
                     let created_on = tables.columns.iter().position(|c| c == "created_on");
                     for row in &mut tables.rows {
                         row[created_on.unwrap()] = Some("1.000".into());
+                    }
+                }
+                if let Some(count) = account.rows_after_first_read.filter(|_| reads > 0) {
+                    let column = tables.columns.iter().position(|c| c == "rows").unwrap();
+                    for row in &mut tables.rows {
+                        row[column] = Some(count.into());
                     }
                 }
                 tables
@@ -1064,12 +1088,15 @@ mod tests {
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
                 let read_at =
                     (account.token_clock)(clock.load(std::sync::atomic::Ordering::SeqCst));
+                let reads = token_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut row = vec![read_at.to_string()];
-                row.extend(
-                    calls
-                        .split(", ")
-                        .map(|call| (account.token)(call).to_string()),
-                );
+                row.extend(calls.split(", ").map(|call| {
+                    account
+                        .token_after_first_read
+                        .filter(|_| reads > 0)
+                        .unwrap_or_else(|| (account.token)(call))
+                        .to_string()
+                }));
                 let row: Vec<&str> = row.iter().map(String::as_str).collect();
                 rows(&["NOW"], &[&row])
             } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
@@ -1729,6 +1756,39 @@ mod tests {
             recreated_after_first_read,
             ..Account::default()
         }
+    }
+
+    fn present_rows(poll: &Poll) -> Option<u64> {
+        match poll.observed {
+            Observed::Present { rows, .. } => rows,
+            Observed::Missing => panic!("{poll:?}"),
+        }
+    }
+
+    /// A commit lands between the first SHOW TABLES and the token read: the token is the
+    /// commit's, and only the read after it has the commit's row count.
+    #[tokio::test]
+    async fn a_poll_pairs_its_version_with_the_row_count_read_after_the_token() {
+        let account = Account {
+            rows_after_first_read: Some("4"),
+            ..one_table_account("A", false)
+        };
+        let (source, _) = source(account).await;
+        let polls = source.poll(&[table("M2_ADAPTER", "A")]).await.unwrap();
+        assert_eq!(present_rows(&polls[0]), Some(4), "{polls:?}");
+    }
+
+    /// A commit lands between the two token reads, so no row count read between them is known
+    /// to belong to either token.
+    #[tokio::test]
+    async fn a_poll_whose_token_moves_between_its_reads_reports_no_row_count() {
+        let account = Account {
+            token_after_first_read: Some("8"),
+            ..one_table_account("A", false)
+        };
+        let (source, _) = source(account).await;
+        let polls = source.poll(&[table("M2_ADAPTER", "A")]).await.unwrap();
+        assert_eq!(present_rows(&polls[0]), None, "{polls:?}");
     }
 
     #[tokio::test]

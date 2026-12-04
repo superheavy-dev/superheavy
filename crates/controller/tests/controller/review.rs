@@ -48,7 +48,7 @@ impl SourceAdapter for Script {
                     confirms: true,
                     observed: Observed::Present {
                         version: SourceVersion::new(vec![ver]),
-                        rows,
+                        rows: Some(rows),
                     },
                 }
             })
@@ -376,7 +376,7 @@ impl SourceAdapter for TimedScript {
                 confirms: true,
                 observed: Observed::Present {
                     version: SourceVersion::new(vec![self.tick as u8]),
-                    rows: 1,
+                    rows: Some(1),
                 },
             })
             .collect())

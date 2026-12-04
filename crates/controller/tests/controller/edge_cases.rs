@@ -30,7 +30,7 @@ impl SourceAdapter for Changing {
                 confirms: true,
                 observed: Observed::Present {
                     version: SourceVersion::new(vec![rows]),
-                    rows: rows.into(),
+                    rows: Some(rows.into()),
                 },
             })
             .collect())

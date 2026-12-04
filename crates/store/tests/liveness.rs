@@ -62,7 +62,7 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
                     confirms: true,
                     observed: Observed::Present {
                         version: version_at(now, write_every),
-                        rows: 0,
+                        rows: Some(0),
                     },
                 };
                 if s.observe(&poll, latest.as_ref().map(|(r, _)| r)) == Observation::Unchanged {

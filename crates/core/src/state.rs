@@ -529,7 +529,7 @@ mod tests {
             confirms: true,
             observed: version.map_or(Observed::Missing, |n| Observed::Present {
                 version: v(n),
-                rows: 3,
+                rows: Some(3),
             }),
         }
     }

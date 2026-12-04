@@ -252,7 +252,10 @@ async fn reports_missing_tables_views_and_schemas() {
     ];
     let polls = live.source.poll(&tables).await.expect("poll");
     let observed: Vec<_> = polls.iter().map(|p| &p.observed).collect();
-    assert!(matches!(observed[0], Observed::Present { rows: 0, .. }));
+    assert!(matches!(
+        observed[0],
+        Observed::Present { rows: Some(0), .. }
+    ));
     assert_eq!(observed[0], observed[3]);
     for missing in [1, 2, 4, 5, 6] {
         assert_eq!(
@@ -319,6 +322,38 @@ async fn reports_missing_tables_views_and_schemas() {
             .await
             .is_err()
     );
+}
+
+/// A poll right after each commit pairs the commit's version with the commit's row count: the
+/// row count SHOW TABLES reports does not lag the change token.
+#[tokio::test]
+async fn a_poll_after_each_commit_counts_the_committed_rows() {
+    let Some(live) = live().await else { return };
+    let name = "ROWS_AFTER_COMMIT";
+    let qualified = format!("{}.{}.{name}", live.database, live.schema);
+    live.client
+        .query(&format!("CREATE OR REPLACE TABLE {qualified} (X INT)"), &[])
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    for n in 1..=10u64 {
+        live.client
+            .query(&format!("INSERT INTO {qualified} VALUES ({n})"), &[])
+            .await
+            .unwrap();
+        match live.observed(name).await {
+            Observed::Present { version, rows } => {
+                assert_eq!(rows, Some(n), "after insert {n}");
+                assert!(!seen.contains(&version), "after insert {n}");
+                seen.push(version);
+            }
+            Observed::Missing => panic!("{name} is missing"),
+        }
+    }
+    live.client
+        .query(&format!("DROP TABLE {qualified}"), &[])
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

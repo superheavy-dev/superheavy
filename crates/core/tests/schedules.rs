@@ -305,7 +305,7 @@ impl World {
             confirms: true,
             observed: Observed::Present {
                 version: ver(self.polls[i].version),
-                rows: 0,
+                rows: Some(0),
             },
         }
     }
@@ -765,7 +765,7 @@ fn poll_at(sent: i64, read: i64, v: u64) -> Poll {
         confirms: true,
         observed: Observed::Present {
             version: ver(v),
-            rows: 0,
+            rows: Some(0),
         },
     }
 }

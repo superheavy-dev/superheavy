@@ -173,7 +173,7 @@ async fn run(seed: u64) -> usize {
                     confirms,
                     observed: Observed::Present {
                         version: version(v),
-                        rows: 0,
+                        rows: Some(0),
                     },
                 };
                 let mut next = stored.clone();
