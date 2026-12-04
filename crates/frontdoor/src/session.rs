@@ -20,6 +20,13 @@ use crate::statement::{Kind, SecondaryRoles, Statement};
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SessionId(pub String);
 
+impl SessionId {
+    /// The id of the record kept for a token no front door saw log in.
+    pub fn lost(token: &TokenHash) -> Self {
+        Self(format!("unknown-{}", token.0))
+    }
+}
+
 /// The SHA-256 of a session token, hex encoded.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TokenHash(pub String);
@@ -113,6 +120,10 @@ pub struct Session {
     /// REST API requests that can change the session, sent and not yet answered.
     #[serde(default)]
     pub rest_changes_in_flight: u64,
+    /// Requests sent and not yet answered while no Snowflake answer has accepted this
+    /// session's token; None once one has.
+    #[serde(default)]
+    pub unconfirmed: Option<u64>,
 }
 
 impl Session {
@@ -135,12 +146,13 @@ impl Session {
             tokens: BTreeSet::new(),
             generation: 0,
             rest_changes_in_flight: 0,
+            unconfirmed: None,
         }
     }
 
     fn lost(token: TokenHash) -> Self {
         Self {
-            id: SessionId(format!("unknown-{}", token.0)),
+            id: SessionId::lost(&token),
             user: None,
             context: Context::default(),
             names_unknown: true,
@@ -157,6 +169,36 @@ impl Session {
             tokens: BTreeSet::from([token]),
             generation: 0,
             rest_changes_in_flight: 0,
+            unconfirmed: Some(0),
+        }
+    }
+
+    /// Counts a request about to be sent in this session. Returns whether its answer must be
+    /// passed to `settle`, which it must be when nothing has accepted the session's token yet.
+    pub fn claim(&mut self) -> bool {
+        match &mut self.unconfirmed {
+            Some(in_flight) => {
+                *in_flight += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Settles a request `claim` counted, with whether Snowflake's answer accepted the token.
+    /// Returns whether the session should be removed: no answer accepted its token and no other
+    /// request in it is still waiting for one.
+    pub fn settle(&mut self, accepted: bool) -> bool {
+        match &mut self.unconfirmed {
+            Some(_) if accepted => {
+                self.unconfirmed = None;
+                false
+            }
+            Some(in_flight) => {
+                *in_flight = in_flight.saturating_sub(1);
+                *in_flight == 0
+            }
+            None => false,
         }
     }
 
@@ -368,6 +410,8 @@ pub struct Sessions<S> {
 
 const PREFIX: &str = "front-door";
 
+const ENTER_ATTEMPTS: usize = 3;
+
 fn session_path(id: &SessionId) -> ObjectPath {
     ObjectPath(format!("{PREFIX}/sessions/{}.json", id.0))
 }
@@ -426,30 +470,44 @@ impl<S: ObjectStore> Sessions<S> {
 
     /// Makes `new` a second way to reach the session `old` reaches, as after a token renewal.
     pub async fn alias(&self, old: &TokenHash, new: TokenHash) -> Result<(), Error> {
-        let id = match self.find(old).await? {
-            Some(id) => id,
-            None => self.lost(old.clone()).await?,
-        };
+        let session = self
+            .enter(old, |s| {
+                s.tokens.insert(new.clone());
+                s.unconfirmed = None;
+            })
+            .await?;
         self.store
             .put(
                 &token_path(&new),
-                id.0.clone().into_bytes(),
+                session.id.0.into_bytes(),
                 PutMode::Overwrite,
             )
             .await?;
-        self.update(&id, |s| {
-            s.tokens.insert(new.clone());
-        })
-        .await?;
         Ok(())
     }
 
-    /// Finds the session for `token`, recording one with lost state if no front door saw its login.
-    pub async fn resolve(&self, token: &TokenHash) -> Result<SessionId, Error> {
-        match self.find(token).await? {
-            Some(id) => Ok(id),
-            None => self.lost(token.clone()).await,
+    /// Applies `change` to the session `token` reaches and returns the result. A token no front
+    /// door saw log in, or whose session record is gone, reaches a new record with lost state,
+    /// which lasts only while requests in it are in flight until an answer accepts the token
+    /// (see [`Session::claim`]).
+    pub async fn enter(
+        &self,
+        token: &TokenHash,
+        mut change: impl FnMut(&mut Session),
+    ) -> Result<Session, Error> {
+        let mut found = self.find(token).await?;
+        let mut id = None;
+        for _ in 0..ENTER_ATTEMPTS {
+            let current = match found.take() {
+                Some(current) => current,
+                None => self.lost(token.clone()).await?,
+            };
+            if let Some(session) = self.update(&current, &mut change).await? {
+                return Ok(session);
+            }
+            id = Some(current);
         }
+        Err(Error::Vanished(id.expect("at least one attempt")))
     }
 
     async fn lost(&self, token: TokenHash) -> Result<SessionId, Error> {
@@ -519,15 +577,35 @@ impl<S: ObjectStore> Sessions<S> {
         }
     }
 
+    /// Forgets a session no answer from Snowflake accepted, unless a request in it was sent or
+    /// accepted since its last request settled.
+    pub async fn remove_unconfirmed(&self, id: &SessionId) -> Result<(), Error> {
+        match self.get(id).await? {
+            Some(session) if session.unconfirmed == Some(0) => self.remove(id).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Forgets a session Snowflake has closed with `token`: the record `token` reached when the
+    /// close was sent, the record kept for `token` if no front door saw its login, and the token.
+    pub async fn close(&self, found: Option<&SessionId>, token: &TokenHash) -> Result<(), Error> {
+        if let Some(id) = found {
+            self.remove(id).await?;
+        }
+        self.remove(&SessionId::lost(token)).await?;
+        ignore_missing(self.store.delete(&token_path(token)).await)?;
+        Ok(())
+    }
+
     /// Forgets a session Snowflake has closed.
     pub async fn remove(&self, id: &SessionId) -> Result<(), Error> {
         let Some(session) = self.get(id).await? else {
             return Ok(());
         };
+        ignore_missing(self.store.delete(&session_path(id)).await)?;
         for token in &session.tokens {
             ignore_missing(self.store.delete(&token_path(token)).await)?;
         }
-        ignore_missing(self.store.delete(&session_path(id)).await)?;
         Ok(())
     }
 }
@@ -572,6 +650,25 @@ mod tests {
         let statement = classify(sql);
         s.sent(&statement, false);
         s.answered(&statement.kind, &answer(outcome, code), 0);
+    }
+
+    #[test]
+    fn an_unseen_session_lasts_until_its_requests_settle_unless_one_is_accepted() {
+        let mut s = Session::lost(TokenHash::of("t"));
+        assert!(s.claim());
+        assert!(s.claim());
+        assert!(!s.settle(false));
+        assert!(s.settle(false));
+
+        let mut s = Session::lost(TokenHash::of("t"));
+        assert!(s.claim());
+        assert!(s.claim());
+        assert!(!s.settle(true));
+        assert!(!s.settle(false));
+        assert!(!s.claim());
+        assert_eq!(s.unconfirmed, None);
+
+        assert!(!session().claim());
     }
 
     #[test]

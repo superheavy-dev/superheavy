@@ -204,6 +204,7 @@ enum Sent {
         kind: Kind,
         request_id: Option<String>,
         generation: u64,
+        claimed: bool,
     },
     SqlApi {
         request_id: Option<String>,
@@ -219,9 +220,11 @@ enum Sent {
         session: Option<SessionId>,
         request_id: Option<String>,
         read_only: bool,
+        claimed: bool,
     },
     Close {
-        session: SessionId,
+        session: Option<SessionId>,
+        token: TokenHash,
     },
 }
 
@@ -647,13 +650,15 @@ impl Shared {
                 } else {
                     statement.kind.clone()
                 };
-                let id = self.sessions.resolve(&token).await.map_err(store_error)?;
+                let mut claimed = false;
                 let session = self
                     .sessions
-                    .update(&id, |s| s.sent(&statement, request.async_exec))
+                    .enter(&token, |s| {
+                        s.sent(&statement, request.async_exec);
+                        claimed = s.claim();
+                    })
                     .await
-                    .map_err(store_error)?
-                    .ok_or_else(|| store_error(session::Error::Vanished(id)))?;
+                    .map_err(store_error)?;
                 let event = Event::statement(
                     client,
                     request_id.as_deref(),
@@ -667,6 +672,7 @@ impl Shared {
                     session: session.id,
                     kind: effect,
                     request_id,
+                    claimed,
                 }
             }
             (Endpoint::SqlApi, _) => {
@@ -681,15 +687,18 @@ impl Shared {
             }
             (Endpoint::RestApi, token) => {
                 let read_only = method == http::Method::GET;
+                let mut claimed = false;
                 let session = match token {
                     Some(token) => {
-                        let id = self.sessions.resolve(&token).await.map_err(store_error)?;
-                        self.sessions
-                            .update(&id, |s| s.rest_api_sent(read_only))
+                        let session = self
+                            .sessions
+                            .enter(&token, |s| {
+                                s.rest_api_sent(read_only);
+                                claimed = s.claim();
+                            })
                             .await
-                            .map_err(store_error)?
-                            .ok_or_else(|| store_error(session::Error::Vanished(id.clone())))?;
-                        Some(id)
+                            .map_err(store_error)?;
+                        Some(session.id)
                     }
                     None => None,
                 };
@@ -707,6 +716,7 @@ impl Shared {
                     session,
                     request_id,
                     read_only,
+                    claimed,
                 }
             }
             (Endpoint::SqlApiPoll { handle }, _) => Sent::SqlApiPoll {
@@ -722,10 +732,8 @@ impl Shared {
                 }
             }
             (Endpoint::Close, Some(token)) => {
-                match self.sessions.find(&token).await.map_err(store_error)? {
-                    Some(session) => Sent::Close { session },
-                    None => Sent::Plain,
-                }
+                let session = self.sessions.find(&token).await.map_err(store_error)?;
+                Sent::Close { session, token }
             }
             _ => {
                 if !body.is_empty() {
@@ -800,8 +808,13 @@ impl Shared {
                 kind,
                 request_id,
                 generation,
+                claimed,
             } => {
                 let response = json.and_then(protocol::query_response);
+                let accepted = response
+                    .as_ref()
+                    .is_some_and(|r| r.outcome != session::Outcome::Rejected);
+                let mut unaccepted = false;
                 let audited = self.audit.write(&Event::Result {
                     request_id: request_id.as_deref(),
                     session: Some(&session),
@@ -812,11 +825,17 @@ impl Shared {
                     code: response.as_ref().and_then(|r| r.code.as_deref()),
                 });
                 self.sessions
-                    .update(&session, |s| match &response {
-                        Some(response) => s.answered(&kind, response, generation),
-                        None => s.unanswered(),
+                    .update(&session, |s| {
+                        match &response {
+                            Some(response) => s.answered(&kind, response, generation),
+                            None => s.unanswered(),
+                        }
+                        unaccepted = claimed && s.settle(accepted);
                     })
                     .await?;
+                if unaccepted {
+                    self.sessions.remove_unconfirmed(&session).await?;
+                }
                 audited?;
                 if response.is_none() {
                     return Err(AfterError::Unreadable);
@@ -884,7 +903,9 @@ impl Shared {
                 session,
                 request_id,
                 read_only,
+                claimed,
             } => {
+                let accepted = status.is_some_and(|s| s.is_success());
                 let audited = self.audit.write(&Event::Result {
                     request_id: request_id.as_deref(),
                     session: session.as_ref(),
@@ -898,15 +919,22 @@ impl Shared {
                     code: None,
                 });
                 if let Some(session) = &session {
+                    let mut unaccepted = false;
                     self.sessions
-                        .update(session, |s| s.rest_api_answered(read_only))
+                        .update(session, |s| {
+                            s.rest_api_answered(read_only);
+                            unaccepted = claimed && s.settle(accepted);
+                        })
                         .await?;
+                    if unaccepted {
+                        self.sessions.remove_unconfirmed(session).await?;
+                    }
                 }
                 audited?;
             }
-            Sent::Close { session } => {
+            Sent::Close { session, token } => {
                 if json.is_some_and(|j| j.get("success") == Some(&Json::Bool(true))) {
-                    self.sessions.remove(&session).await?;
+                    self.sessions.close(session.as_ref(), &token).await?;
                 }
             }
         }
