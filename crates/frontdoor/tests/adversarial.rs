@@ -1076,3 +1076,62 @@ async fn e1_revoke_through_the_front_door_within_the_ttl() {
         "revoked class rows served"
     );
 }
+
+/// F1. A write to a table the router's view doesn't list yet (its first copy is still being
+/// committed) must still fence that table once the copy appears.
+#[tokio::test(flavor = "multi_thread")]
+async fn f1_a_write_before_the_first_copy_appears_still_fences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::new();
+    let (o, r) = (table_ref("ORDERS"), table_ref("REGIONS"));
+    mirror.copy(&r, &regions(), at(-20), b"r1").await;
+    mirror.policies(&r, &regions(), &[], None).await;
+    mirror.poll(&[(&r, at(-10), b"r1")]).await;
+    let snowflake = Snowflake::new("json");
+    snowflake.describes(BY_REGION, by_region_rowtype());
+    let addr = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, addr, "").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    assert!(!mirrored(&client.query(BY_REGION).await));
+    client
+        .query("insert into orders values (5, 'SOUTH', 1.00)")
+        .await;
+    mirror.copy(&o, &standard_orders(), at(-20), b"o1").await;
+    mirror.policies(&o, &standard_orders(), &[], None).await;
+    mirror
+        .poll(&[(&o, at(-10), b"o1"), (&r, at(-10), b"r1")])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+    let answer = client.query(BY_REGION).await;
+    assert!(
+        !mirrored(&answer),
+        "served pre-write rows: {}",
+        answer.json["data"]["rowset"]
+    );
+}
+
+/// E2. REVOKE ROLE through the SQL API endpoint drops the cached class key as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2_revoke_through_the_sql_api_drops_cached_class_keys() {
+    let (_dir, _mirror, snowflake, door) = row_access().await;
+    snowflake
+        .0
+        .lock()
+        .unwrap()
+        .held
+        .insert("WEST_READER".into());
+    let client = Client::login(&door).await;
+    client.warm().await;
+    assert!(mirrored(&client.query(ROW_ACCESS).await));
+    client
+        .sql_api("revoke role west_reader from user alice")
+        .await;
+    snowflake.0.lock().unwrap().held.clear();
+    let answer = client.query(ROW_ACCESS).await;
+    assert!(
+        !(mirrored(&answer)
+            && answer.json["data"]["rowset"] == json!([["1", "WEST"], ["3", "WEST"]])),
+        "revoked class rows served"
+    );
+}

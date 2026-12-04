@@ -124,6 +124,14 @@ impl Config {
         }
     }
 
+    fn longest_tolerance(&self) -> i64 {
+        let longest = self
+            .tolerances
+            .values()
+            .fold(self.tolerance, |a, b| a.max(*b));
+        i64::try_from(longest.as_nanos()).unwrap_or(i64::MAX)
+    }
+
     fn tolerance(&self, table: &TableRef) -> Duration {
         self.tolerances
             .get(&display(table))
@@ -258,7 +266,7 @@ pub struct Router<S, W, C> {
 
 #[derive(Default)]
 struct Writes {
-    tables: HashMap<TableRef, SourceInstant>,
+    names: HashMap<String, SourceInstant>,
     any: Option<SourceInstant>,
 }
 
@@ -359,41 +367,45 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     /// Records that a write which may have changed `written` returned at the source's time
     /// now. A table is then served only at an instant after it. A named table matches every
     /// mirrored table with the same last name part in any letter case, whatever its database
-    /// and schema, so no spelling of the name escapes the fence.
+    /// and schema, so no spelling of the name escapes the fence. The match is made when a
+    /// table is served, so a write also fences a table whose first copy appears later.
     pub fn wrote(&self, written: &Written) {
         let at = self.clock.now().unwrap_or(SourceInstant(i64::MAX));
-        let view = self.view();
         let mut writes = self.writes.lock().expect("not poisoned");
-        let tables: Vec<TableRef> = match written {
+        let names: BTreeSet<String> = match written {
             Written::Any => {
                 writes.any = writes.any.max(Some(at));
-                self.results.clear();
-                Vec::new()
+                BTreeSet::new()
             }
-            Written::Named(names) => view
-                .tables
-                .values()
-                .filter(|e| {
-                    let table = e.table.path.last().map(|p| p.0.as_str());
-                    names.iter().any(|name| {
-                        name.last()
-                            .zip(table)
-                            .is_some_and(|(name, table)| name.eq_ignore_ascii_case(table))
-                    })
-                })
-                .map(|e| e.table.clone())
+            Written::Named(names) => names
+                .iter()
+                .filter_map(|n| n.last())
+                .map(|n| n.to_ascii_uppercase())
                 .collect(),
         };
-        for table in &tables {
-            let previous = writes.tables.entry(table.clone()).or_insert(at);
+        let oldest = at.0.saturating_sub(self.config.longest_tolerance());
+        writes.names.retain(|_, w| w.0 >= oldest);
+        for name in &names {
+            let previous = writes.names.entry(name.clone()).or_insert(at);
             *previous = (*previous).max(at);
         }
         drop(writes);
-        self.results
-            .invalidate(&tables.iter().map(TableRef::key).collect());
-        self.metadata.clear();
-        if matches!(written, Written::Any) {
-            self.privileges_changed();
+        match written {
+            Written::Any => {
+                self.results.clear();
+                self.privileges_changed();
+            }
+            Written::Named(_) => {
+                let tables: BTreeSet<String> = self
+                    .view()
+                    .tables
+                    .values()
+                    .filter(|e| last_name(&e.table).is_some_and(|t| names.contains(&t)))
+                    .map(|e| e.table.key())
+                    .collect();
+                self.results.invalidate(&tables);
+                self.metadata.clear();
+            }
         }
     }
 
@@ -410,7 +422,9 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
 
     fn written(&self, table: &TableRef) -> Option<SourceInstant> {
         let writes = self.writes.lock().expect("not poisoned");
-        writes.tables.get(table).copied().max(writes.any)
+        last_name(table)
+            .and_then(|name| writes.names.get(&name).copied())
+            .max(writes.any)
     }
 
     /// Routes one SELECT that Snowflake would run in the session `cx` describes.
@@ -486,6 +500,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             );
         }
         let second = Names::new(Arc::new(defs));
+        let session = params::session(cx.database, cx.schema, &parameters);
         let translation = translate(sql, &session, &second);
         let servable = self.admit(&translation)?;
         if second.resolved() != tables {
@@ -864,6 +879,10 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let bytes = body.len();
         self.metadata.insert(key.0, body, bytes, BTreeSet::new());
     }
+}
+
+fn last_name(table: &TableRef) -> Option<String> {
+    table.path.last().map(|p| p.0.to_ascii_uppercase())
 }
 
 fn display(table: &TableRef) -> String {

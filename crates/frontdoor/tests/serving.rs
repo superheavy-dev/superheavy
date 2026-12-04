@@ -1259,3 +1259,65 @@ async fn a_repeated_show_is_answered_from_the_metadata_cache() {
     client.query("show tables").await;
     assert_eq!(snowflake.ran("show tables"), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probed_null_ordering_reaches_translation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::standard().await;
+    let mut scores = orders(&[
+        (1, "WEST", 250),
+        (2, "WEST", 0),
+        (3, "WEST", -100),
+        (4, "WEST", 0),
+        (5, "WEST", 725),
+    ]);
+    scores.name = "SCORES".into();
+    scores.columns[2].name = "SCORE".into();
+    scores.rows[1][2] = Value::Null;
+    scores.rows[3][2] = Value::Null;
+    let target = table_ref("SCORES");
+    mirror.copy(&target, &scores, at(-20), b"s1").await;
+    mirror.policies(&target, &scores, &[], None).await;
+    let snowflake = Snowflake::new("json");
+    snowflake.0.lock().unwrap().session_parameters =
+        vec![("DEFAULT_NULL_ORDERING".into(), "FIRST".into())];
+    let sql = "SELECT id FROM scores ORDER BY score, id";
+    snowflake.describes(sql, json!([column("ID", "fixed", Some((38, 0)))]));
+    let door = front_door(dir.path(), &mirror, snowflake.start().await, "").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let answer = client.query(sql).await;
+    assert_eq!(snowflake.ran("SHOW PARAMETERS IN SESSION"), 1);
+    if mirrored(&answer) {
+        assert_eq!(
+            answer.json["data"]["rowset"],
+            json!([["2"], ["4"], ["3"], ["1"], ["5"]])
+        );
+    } else {
+        assert_eq!(snowflake.ran(sql), 1, "{:?} {}", answer.source, answer.json);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_write_fences_its_table_when_quoted_case_is_ignored() {
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
+    snowflake
+        .0
+        .lock()
+        .unwrap()
+        .login_parameters
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "QUOTED_IDENTIFIERS_IGNORE_CASE", "value": true}));
+    let client = Client::login(&door).await;
+    client.warm().await;
+    assert!(mirrored(&client.query(BY_REGION).await));
+    let write = client
+        .query(r#"INSERT INTO "orders" VALUES (5, 'SOUTH', 1.00)"#)
+        .await;
+    assert_eq!(write.json["success"], json!(true));
+    live_because(
+        &client.query(BY_REGION).await,
+        "write_fence:SALES.PUBLIC.ORDERS",
+    );
+}
