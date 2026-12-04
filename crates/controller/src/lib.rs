@@ -86,7 +86,8 @@ pub enum CopyResult {
     Ineligible,
     SourceFailed,
     WriterFailed,
-    /// The writer's row count differed from the staged row count.
+    /// A row count disagreed: the staged one with the poll's for the same version, or the
+    /// writer's with the staged one.
     Guard,
     /// The table's stored state no longer holds a copy in progress, because another copier
     /// committed or restarted it.
@@ -117,6 +118,9 @@ pub struct CopyRecord {
 pub enum GuardCheck {
     /// The writer wrote another number of rows than the source staged.
     Commit,
+    /// The source staged another number of rows than the poll the copy began from reported
+    /// for the version the copy read.
+    Staged,
     /// A poll that saw the committed copy's version reported another row count.
     Poll,
 }
@@ -127,7 +131,8 @@ pub struct GuardEvent {
     pub source: String,
     pub table: Vec<String>,
     pub check: GuardCheck,
-    /// The copy's read instant for a commit check, the poll's send time for a poll check.
+    /// The copy's read instant for a commit or staged check, the poll's send time for a poll
+    /// check.
     pub at: i64,
     pub expected_rows: u64,
     pub actual_rows: u64,
@@ -296,8 +301,8 @@ where
         }
 
         for poll in &polls {
-            if let Some(version) = seen(poll) {
-                self.copy(&poll.table, version, requested_at).await?;
+            if let Observed::Present { version, rows } = &poll.observed {
+                self.copy(&poll.table, version, *rows, requested_at).await?;
             }
         }
         Ok(())
@@ -351,6 +356,7 @@ where
         &mut self,
         table: &TableRef,
         expected: &SourceVersion,
+        polled_rows: u64,
         polled_at: SourceInstant,
     ) -> Result<(), ControllerError> {
         let (mut state, token) = match self.catalog.load(table).await? {
@@ -384,7 +390,14 @@ where
             error: None,
         };
         let finished = self
-            .copy_staged(table, polled_at, &staging, state, &token, &mut record)
+            .copy_staged(
+                table,
+                (expected, polled_rows, polled_at),
+                &staging,
+                state,
+                &token,
+                &mut record,
+            )
             .await;
         let cleaned = self.delete_prefix(&staging).await;
         finished?;
@@ -399,7 +412,7 @@ where
     async fn copy_staged(
         &mut self,
         table: &TableRef,
-        polled_at: SourceInstant,
+        (polled, polled_rows, polled_at): (&SourceVersion, u64, SourceInstant),
         staging: &ObjectPath,
         mut state: TableState,
         token: &CommitToken,
@@ -424,6 +437,17 @@ where
         record.read_at = Some(staged.read_at.0);
         record.staged_rows = Some(staged.rows);
         record.staged_bytes = Some(staged.bytes);
+        if staged.before == *polled && staged.rows != polled_rows {
+            record.result = CopyResult::Guard;
+            let event = self.guard_event(
+                table,
+                GuardCheck::Staged,
+                staged.read_at,
+                polled_rows,
+                staged.rows,
+            );
+            return self.record_guard(table, &event).await;
+        }
 
         let started = Instant::now();
         let written = self
@@ -500,6 +524,7 @@ where
     ) -> Result<(), ControllerError> {
         let check = match event.check {
             GuardCheck::Commit => "commit",
+            GuardCheck::Staged => "staged",
             GuardCheck::Poll => "poll",
         };
         let path = ObjectPath(format!(

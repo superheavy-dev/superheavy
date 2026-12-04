@@ -123,7 +123,6 @@ async fn the_guard_fires_when_the_writer_drops_a_row() {
     env.assert_converged().await;
     assert_eq!(ctl.guard_events(), 1);
 }
-
 #[tokio::test]
 async fn the_guard_fires_when_a_copy_reads_another_instant_than_its_version() {
     let mut log = CommitLog::default();
@@ -143,6 +142,34 @@ async fn the_guard_fires_when_a_copy_reads_another_instant_than_its_version() {
         ctl.cycle().await.unwrap();
     }
     assert_eq!(ctl.guard_events(), 1);
+    let events = guard_events(&env, "A").await;
+    assert_eq!(events[0].check, GuardCheck::Staged);
+    assert_eq!((events[0].expected_rows, events[0].actual_rows), (3, 2));
+
+    env.sim.set_faults(Faults::default());
+    for _ in 0..2 {
+        ctl.cycle().await.unwrap();
+    }
+    env.assert_claims_hold().await;
+    env.assert_converged().await;
+}
+
+#[tokio::test]
+async fn the_guard_withdraws_a_copy_when_a_later_poll_counts_other_rows_at_its_version() {
+    let mut log = CommitLog::default();
+    log.create(0, "A", vec![1, 2], true);
+    let env = Env::new(log, vec!["A".into()], 8, Faults::default());
+    let mut ctl = env.controller(&env.store).await;
+    for _ in 0..2 {
+        ctl.cycle().await.unwrap();
+    }
+    env.assert_converged().await;
+
+    env.sim.set_faults(Faults {
+        miscount: true,
+        ..Faults::default()
+    });
+    ctl.cycle().await.unwrap();
     let events = guard_events(&env, "A").await;
     assert_eq!(events[0].check, GuardCheck::Poll);
     assert_eq!((events[0].expected_rows, events[0].actual_rows), (2, 3));

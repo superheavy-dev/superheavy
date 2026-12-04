@@ -191,6 +191,9 @@ pub struct Faults {
     /// Copies report the table ineligible at its own version, as an adapter that tags another
     /// table's verdict with this one would.
     pub misjudge: bool,
+    /// Polls report one row more than the table holds, as a source whose metadata count
+    /// drifted from its content would.
+    pub miscount: bool,
 }
 
 struct Clock {
@@ -272,7 +275,7 @@ impl SourceAdapter for SimAdapter {
                 observed: match self.sim.log.at(name_of(t), at) {
                     Some(snap) => Observed::Present {
                         version: version(snap),
-                        rows: snap.rows.len() as u64,
+                        rows: snap.rows.len() as u64 + u64::from(faults.miscount),
                     },
                     None => Observed::Missing,
                 },
