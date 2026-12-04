@@ -41,8 +41,6 @@ fn oracle_rows(role: &str) -> BTreeSet<&'static str> {
 #[tokio::test]
 async fn an_unpolled_mapping_change_never_stages_one_copy_for_roles_that_read_different_rows() {
     let t = table("M2_ADAPTER", "A");
-    // The state recorded REGION_ROLES at token 5 with Roles(P) = {ADMIN, EAST, WEST}; the fake
-    // account reports token 7 for every table, so the mapping table changed after that poll.
     let (source, requests) = class_source(live_hierarchy, class_state(&t, false, "5", "h1")).await;
     let polled = version(&source.poll(std::slice::from_ref(&t)).await.unwrap()[0]);
     let copies = source
