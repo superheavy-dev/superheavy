@@ -26,6 +26,7 @@ superheavy-controller = { path = "crates/controller" }
 superheavy-mirror = { path = "crates/mirror" }
 superheavy-snowflake = { path = "crates/snowflake" }
 superheavy-store = { path = "crates/store" }
+superheavy-telemetry = { path = "crates/telemetry" }
 superheavy-testdata = { path = "crates/testdata" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "time"] }

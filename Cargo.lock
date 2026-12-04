@@ -3124,6 +3124,7 @@ dependencies = [
  "serde_json",
  "superheavy-core",
  "superheavy-snowflake",
+ "superheavy-telemetry",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
 ]
@@ -3241,10 +3242,26 @@ dependencies = [
  "superheavy-mirror",
  "superheavy-snowflake",
  "superheavy-store",
+ "superheavy-telemetry",
  "superheavy-testdata",
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "superheavy-telemetry"
+version = "0.0.0"
+dependencies = [
+ "regex-lite",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "superheavy-snowflake",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "uuid",
 ]
 

@@ -83,9 +83,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-#[test]
-fn the_only_host_the_estimate_tries_is_the_accounts_snowflake_host() {
-    let dir = scratch("refused");
+fn key(dir: &Path) -> PathBuf {
     let key = dir.join("key.p8");
     let pem = PrivateKey::new(&mut rand::rng(), 2048)
         .expect("key")
@@ -97,20 +95,73 @@ fn the_only_host_the_estimate_tries_is_the_accounts_snowflake_host() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     }
+    key
+}
+
+fn account_env(key: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("SNOWFLAKE_ACCOUNT", "exampleorg-acct1".into()),
+        ("SNOWFLAKE_USER", "ESTIMATE".into()),
+        ("SNOWFLAKE_ROLE", "ESTIMATE".into()),
+        ("SNOWFLAKE_WAREHOUSE", "ESTIMATE_WH".into()),
+        ("SNOWFLAKE_PRIVATE_KEY_PATH", key.display().to_string()),
+    ]
+}
+
+#[test]
+fn with_telemetry_on_the_estimate_tries_only_the_accounts_host_and_the_telemetry_host() {
+    let dir = scratch("telemetry");
+    let key = key(&dir);
+    std::fs::create_dir_all(dir.join(".config/superheavy")).expect("settings dir");
+    std::fs::write(
+        dir.join(".config/superheavy/telemetry.toml"),
+        "install_id = \"9b2f7c1e-3d4a-4b5c-8d6e-7f8091a2b3c4\"\nnotice_shown = true\n",
+    )
+    .expect("settings");
     let (port, seen) = proxy(false);
     let out = dir.join("estimate.csv");
-    let output = run(
-        port,
-        &[
-            ("SNOWFLAKE_ACCOUNT", "exampleorg-acct1".into()),
-            ("SNOWFLAKE_USER", "ESTIMATE".into()),
-            ("SNOWFLAKE_ROLE", "ESTIMATE".into()),
-            ("SNOWFLAKE_WAREHOUSE", "ESTIMATE_WH".into()),
-            ("SNOWFLAKE_PRIVATE_KEY_PATH", key.display().to_string()),
-        ],
-        &out,
-    );
+    let mut env = account_env(&key);
+    env.push(("HOME", dir.display().to_string()));
+    let output = run(port, &env, &out);
     assert!(!output.status.success());
+    let telemetry = "CONNECT telemetry.superheavy.dev:443 HTTP/1.1";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !seen.lock().expect("seen").iter().any(|r| r == telemetry)
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let seen = seen.lock().expect("seen").clone();
+    assert!(seen.iter().any(|r| r == telemetry), "{seen:?}");
+    for request in &seen {
+        assert!(
+            request == "CONNECT exampleorg-acct1.snowflakecomputing.com:443 HTTP/1.1"
+                || request == telemetry,
+            "{request}"
+        );
+    }
+    assert!(!out.exists());
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+#[test]
+fn with_telemetry_off_the_only_host_the_estimate_tries_is_the_accounts_snowflake_host() {
+    let dir = scratch("refused");
+    let key = key(&dir);
+    std::fs::create_dir_all(dir.join(".config/superheavy")).expect("settings dir");
+    std::fs::write(
+        dir.join(".config/superheavy/telemetry.toml"),
+        "install_id = \"9b2f7c1e-3d4a-4b5c-8d6e-7f8091a2b3c4\"\nnotice_shown = true\n",
+    )
+    .expect("settings");
+    let (port, seen) = proxy(false);
+    let out = dir.join("estimate.csv");
+    let mut env = account_env(&key);
+    env.push(("HOME", dir.display().to_string()));
+    env.push(("SUPERHEAVY_TELEMETRY", "off".into()));
+    let output = run(port, &env, &out);
+    assert!(!output.status.success());
+    thread::sleep(std::time::Duration::from_secs(2));
     let seen = seen.lock().expect("seen").clone();
     assert!(!seen.is_empty(), "no connection was attempted");
     for request in &seen {
@@ -128,7 +179,7 @@ fn the_only_host_the_estimate_tries_is_the_accounts_snowflake_host() {
 /// SNOWFLAKE_PRIVATE_KEY_PATH and run with --ignored.
 #[test]
 #[ignore = "needs a Snowflake account"]
-fn a_whole_estimate_connects_only_to_the_accounts_snowflake_host() {
+fn a_whole_estimate_with_telemetry_off_connects_only_to_the_accounts_snowflake_host() {
     let names = [
         "SNOWFLAKE_ACCOUNT",
         "SNOWFLAKE_USER",
@@ -136,7 +187,7 @@ fn a_whole_estimate_connects_only_to_the_accounts_snowflake_host() {
         "SNOWFLAKE_WAREHOUSE",
         "SNOWFLAKE_PRIVATE_KEY_PATH",
     ];
-    let env: Vec<(&str, String)> = names
+    let mut env: Vec<(&str, String)> = names
         .iter()
         .map(|name| {
             (
@@ -146,6 +197,7 @@ fn a_whole_estimate_connects_only_to_the_accounts_snowflake_host() {
         })
         .collect();
     let host = format!("{}.snowflakecomputing.com", env[0].1.to_lowercase());
+    env.push(("SUPERHEAVY_TELEMETRY", "off".into()));
     let dir = scratch("live");
     let out = dir.join("estimate.csv");
     let (port, seen) = proxy(true);

@@ -22,6 +22,7 @@ superheavy-core.workspace = true
 superheavy-mirror.workspace = true
 superheavy-snowflake.workspace = true
 superheavy-store.workspace = true
+superheavy-telemetry.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal", "sync"] }
 uuid.workspace = true

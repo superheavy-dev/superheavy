@@ -21,6 +21,14 @@ Superheavy would save a month, as a conservative range, with every figure's form
 See [docs/estimate.md](docs/estimate.md) for the setup SQL, how the numbers are built and a worked
 example.
 
+## Telemetry
+
+`superheavy-estimate` and `superheavy-sync` send anonymous usage data: commands, flag names,
+durations, error kinds, counts and the estimate's savings figures, never data, SQL, names or
+credentials. [TELEMETRY.md](TELEMETRY.md) lists every field. `DO_NOT_TRACK=1`,
+`SUPERHEAVY_TELEMETRY=off` or `superheavy-estimate telemetry disable` turns it off, and it is off
+in CI.
+
 ## Run a front door
 
 The front door speaks the Snowflake driver protocol on its own address and forwards every request

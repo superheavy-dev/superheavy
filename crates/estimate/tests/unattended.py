@@ -20,7 +20,7 @@ warehouse = "XS"
 authenticator = "externalbrowser"
 ''')
     env = {"PATH": f"{root}:/usr/bin:/bin", "HOME": str(root), "SNOWFLAKE_HOME": str(root),
-           "TERM": "xterm-256color", "NO_COLOR": "1"}
+           "TERM": "xterm-256color", "NO_COLOR": "1", "SUPERHEAVY_TELEMETRY": "off"}
     for label, args, tty_in, tty_err in [("--yes on a terminal", ["--yes"], True, True),
                                          ("--json on a terminal", ["--json"], True, True),
                                          ("stdin not a terminal", [], False, True),

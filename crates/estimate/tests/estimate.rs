@@ -655,3 +655,70 @@ fn separately_billed_resume_minimums_bound_the_cloud_services_rise() {
     assert!(result.cloud_services_increase_bound >= feasible_cloud_increase - 1e-12);
     assert!(result.snowflake_saved_credits_per_month().low <= feasible_low + 1e-12);
 }
+
+#[test]
+fn the_telemetry_event_holds_the_exact_savings_and_no_names() {
+    let mut inputs = inputs(None);
+    inputs.families.push(family(
+        "eee",
+        "ORDERS",
+        0.05,
+        0.0,
+        vec![Exclusion::Construct("function ACME_SECRET_UDF".into())],
+    ));
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let event = superheavy_estimate::telemetry::event(
+        &inputs,
+        &plan,
+        &e,
+        "key_pair",
+        BTreeMap::from([("connect", 12)]),
+    );
+    let rows = rows(&inputs, &plan, &e);
+    let value = |section: &str, item: &str| {
+        rows.iter()
+            .find(|r| r.section == section && r.item == item)
+            .map(|r| r.value)
+            .unwrap_or_else(|| panic!("{section}.{item}"))
+    };
+    let spend = value("spend", "total_usd_per_month");
+    let (low, high) = (
+        value("savings", "net_low_usd_per_month"),
+        value("savings", "net_high_usd_per_month"),
+    );
+    approx(event.spend_usd_per_month, spend);
+    approx(event.net_low_usd_per_month, low);
+    approx(event.net_high_usd_per_month, high);
+    approx(event.savings_low_pct, low / spend * 100.0);
+    approx(event.savings_high_pct, high / spend * 100.0);
+    approx(event.share_pct.values().sum::<f64>(), 100.0);
+    assert_eq!(event.read_families, 5);
+    assert_eq!(event.queries, 50);
+    assert_eq!(event.tables, 3);
+    assert_eq!(event.warehouses, 2);
+    assert_eq!(event.snowflake_cloud, "aws");
+    assert_eq!(event.snowflake_region, "aws_us_east_1");
+    assert_eq!(event.constructs.get("function other"), Some(&1));
+    assert_eq!(event.constructs.get("window function"), Some(&1));
+
+    let event = superheavy_telemetry::Event::Estimate(event);
+    assert!(superheavy_telemetry::matches_schema(&event));
+    let sent = serde_json::to_string(&event).expect("json");
+    for name in [
+        SECRET,
+        "4111",
+        "ORDERS",
+        "V_ORDERS",
+        "PII",
+        "ORG-ACCT",
+        "BI_WH",
+        "ETL_WH",
+        "ANALYST",
+        "ACME_SECRET_UDF",
+        "MASK",
+        "rank(",
+    ] {
+        assert!(!sent.contains(name), "{name} was sent: {sent}");
+    }
+}
