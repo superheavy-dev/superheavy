@@ -1,0 +1,157 @@
+//! Writes a table's mirror from a staged copy.
+//!
+//! [`write_snapshot`] rewrites the staged files of a [`StagedCopy`] into sorted Parquet data
+//! files with the declared types, uploads them under the table's root and returns what the
+//! caller needs to commit them.
+
+mod rewrite;
+mod stats;
+
+use std::path::Path;
+
+use superheavy_core::{
+    IcebergLocation, Ident, ObjectPath, ObjectStore, PutMode, StagedCopy, StoreError, TableRef,
+};
+
+/// How a table's data is laid out for the reads it serves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// Columns the data files are sorted by, ascending with nulls first.
+    pub sort_by: Vec<Ident>,
+    /// Columns the local copy indexes for point lookups.
+    pub index_on: Vec<Ident>,
+}
+
+/// Where a table's mirror lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    pub table: TableRef,
+    /// The table's root key in the store. Data files go under `<root>/data/`.
+    pub root: ObjectPath,
+    /// The URI of `root`, written into metadata so other readers can find the files.
+    pub location: IcebergLocation,
+}
+
+/// The share of the machine the rewrite may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resources {
+    pub threads: usize,
+    /// Above this the rewrite spills to the work directory.
+    pub memory_limit_bytes: u64,
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Self {
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
+            memory_limit_bytes: 4 << 30,
+        }
+    }
+}
+
+/// One data file of a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataFile {
+    pub path: ObjectPath,
+    pub rows: u64,
+    pub bytes: u64,
+    /// One entry per column, in column order.
+    pub columns: Vec<ColumnStats>,
+}
+
+/// One column's statistics in one data file, with bounds in Iceberg's single-value binary
+/// form. A bound is absent when the file cannot prove it, and always for doubles, whose
+/// NaNs a bound cannot describe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnStats {
+    pub field_id: i32,
+    pub bytes: u64,
+    /// Values including nulls.
+    pub values: u64,
+    pub nulls: Option<u64>,
+    pub lower: Option<Vec<u8>>,
+    pub upper: Option<Vec<u8>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("layout column {0:?} is not a column of the copy")]
+    UnknownColumn(Ident),
+    #[error("the source reports {reported} rows but the staged files hold {written}")]
+    RowCount { reported: u64, written: u64 },
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    DuckDb(#[from] duckdb::Error),
+    #[error(transparent)]
+    Parquet(#[from] parquet::errors::ParquetError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Rewrites `copy` into sorted data files under `destination`'s root.
+///
+/// Staged files are downloaded into a fresh directory below `work_dir`, which is removed
+/// afterwards. A staged temporal value that is not a whole microsecond, a decimal the declared
+/// type cannot hold exactly, or a row count other than the one the source reports fails the
+/// rewrite and uploads nothing.
+pub async fn rewrite<S: ObjectStore + Sync>(
+    store: &S,
+    copy: &StagedCopy,
+    layout: &Layout,
+    destination: &Destination,
+    work_dir: &Path,
+    resources: Resources,
+) -> Result<Vec<DataFile>, Error> {
+    for ident in layout.sort_by.iter().chain(&layout.index_on) {
+        if !copy.columns.iter().any(|c| c.name == *ident) {
+            return Err(Error::UnknownColumn(ident.clone()));
+        }
+    }
+    let work = tempfile::Builder::new()
+        .prefix("rewrite-")
+        .tempdir_in(work_dir)?;
+    let staged_dir = work.path().join("staged");
+    tokio::fs::create_dir_all(&staged_dir).await?;
+    let mut staged = Vec::with_capacity(copy.files.len());
+    for (i, file) in copy.files.iter().enumerate() {
+        let local = staged_dir.join(format!("{i}.parquet"));
+        tokio::fs::write(&local, store.get(file).await?.bytes).await?;
+        staged.push(local);
+    }
+    let job = rewrite::Job {
+        columns: copy.columns.clone(),
+        sort_by: layout.sort_by.clone(),
+        staged,
+        out: work.path().join("out"),
+        spill: work.path().join("spill"),
+        resources,
+    };
+    let written = tokio::task::spawn_blocking(move || job.run())
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+    let rows = written.iter().map(|f| f.rows).sum::<u64>();
+    if rows != copy.rows {
+        return Err(Error::RowCount {
+            reported: copy.rows,
+            written: rows,
+        });
+    }
+    let prefix = uuid::Uuid::new_v4();
+    let mut files = Vec::with_capacity(written.len());
+    for (i, file) in written.into_iter().enumerate() {
+        let path = ObjectPath(format!(
+            "{}/data/{prefix}-{i:05}.parquet",
+            destination.root.0
+        ));
+        let bytes = tokio::fs::read(&file.local).await?;
+        store.put(&path, bytes, PutMode::Create).await?;
+        files.push(DataFile {
+            path,
+            rows: file.rows,
+            bytes: file.bytes,
+            columns: file.columns,
+        });
+    }
+    Ok(files)
+}

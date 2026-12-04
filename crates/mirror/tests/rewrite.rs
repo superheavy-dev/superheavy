@@ -1,0 +1,420 @@
+mod common;
+
+use std::sync::Arc;
+
+use arrow_array::Array;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Date32Type, Decimal128Type};
+use arrow_array::{Decimal128Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use common::*;
+use parquet::basic::{
+    ConvertedType, IntType, LogicalType, TimeType, TimeUnit, TimestampType, Type as PhysicalType,
+};
+use parquet::file::metadata::ParquetMetaDataReader;
+use superheavy_core::{Ident, MirrorColumn, MirrorType, ObjectStore};
+use superheavy_mirror::{Error, Layout, Resources, rewrite};
+use superheavy_store::DirectoryStore;
+
+fn layout(sort_by: &[&str]) -> Layout {
+    Layout {
+        sort_by: sort_by.iter().map(|s| Ident((*s).into())).collect(),
+        index_on: Vec::new(),
+    }
+}
+
+fn resources() -> Resources {
+    Resources {
+        threads: 2,
+        memory_limit_bytes: 1 << 30,
+    }
+}
+
+#[tokio::test]
+async fn type_matrix_rewrites_to_the_generator_rows_sorted_with_declared_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let table = eligible(&table("TYPE_MATRIX"));
+    let copy = stage(&store, &table, 3).await;
+    let dest = destination(&root.join("store"), "TYPE_MATRIX");
+    let files = rewrite(
+        &store,
+        &copy,
+        &layout(&["D", "ID"]),
+        &dest,
+        &root,
+        resources(),
+    )
+    .await
+    .unwrap();
+
+    assert!(!files.is_empty());
+    assert_eq!(files.iter().map(|f| f.rows).sum::<u64>(), copy.rows);
+    let mut batches = Vec::new();
+    for file in &files {
+        assert!(file.path.0.starts_with("mirror/TYPE_MATRIX/data/"));
+        batches.extend(read_parquet(&store, &file.path).await);
+    }
+    assert_eq!(
+        by_id(canonical_rows(&table, &batches)),
+        by_id(expected_rows(&table))
+    );
+
+    let keys: Vec<(Option<i32>, i128)> = batches
+        .iter()
+        .flat_map(|b| {
+            let d = b
+                .column_by_name("D")
+                .unwrap()
+                .as_primitive::<Date32Type>()
+                .clone();
+            let id = b
+                .column_by_name("ID")
+                .unwrap()
+                .as_primitive::<Decimal128Type>()
+                .clone();
+            (0..b.num_rows())
+                .map(move |i| ((!d.is_null(i)).then(|| d.value(i)), id.value(i)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        keys.windows(2).all(|w| w[0] <= w[1]),
+        "data files are sorted by D nulls first, then ID"
+    );
+    assert!(keys[0].0.is_none());
+
+    let all_null = canonical_rows(&table, &batches)
+        .into_iter()
+        .find(|r| r[0].as_deref() == Some("0"))
+        .unwrap();
+    assert!(
+        all_null[1..].iter().all(Option::is_none),
+        "the all-NULL row survives"
+    );
+
+    let columns = mirror_columns(&table);
+    for file in &files {
+        let bytes = store.get(&file.path).await.unwrap().bytes;
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap();
+        let schema = metadata.file_metadata().schema_descr();
+        assert_eq!(schema.num_columns(), columns.len());
+        for (i, column) in columns.iter().enumerate() {
+            let descr = schema.column(i);
+            assert_eq!(descr.name(), column.name.0);
+            assert_eq!(
+                descr.self_type().get_basic_info().id(),
+                i32::try_from(i + 1).unwrap()
+            );
+            let (physical, logical) = (descr.physical_type(), descr.logical_type_ref().cloned());
+            let converted = descr.converted_type();
+            let declared = |expected: LogicalType, legacy: ConvertedType| {
+                assert!(
+                    logical.as_ref() == Some(&expected)
+                        || (logical.is_none() && converted == legacy),
+                    "{}: {physical:?} {logical:?} {converted:?}",
+                    column.name.0
+                );
+            };
+            match &column.mirror_type {
+                MirrorType::Decimal { precision, scale } => {
+                    declared(
+                        LogicalType::decimal(i32::from(*scale), i32::from(*precision)),
+                        ConvertedType::DECIMAL,
+                    );
+                    assert_eq!(
+                        (descr.type_precision(), descr.type_scale()),
+                        (i32::from(*precision), i32::from(*scale))
+                    );
+                }
+                MirrorType::Double => assert_eq!((physical, logical), (PhysicalType::DOUBLE, None)),
+                MirrorType::String | MirrorType::Json => {
+                    assert_eq!(physical, PhysicalType::BYTE_ARRAY);
+                    declared(LogicalType::String, ConvertedType::UTF8);
+                }
+                MirrorType::Binary => {
+                    assert_eq!(
+                        (physical, logical, converted),
+                        (PhysicalType::BYTE_ARRAY, None, ConvertedType::NONE)
+                    );
+                }
+                MirrorType::Boolean => {
+                    assert_eq!((physical, logical), (PhysicalType::BOOLEAN, None))
+                }
+                MirrorType::Date => declared(LogicalType::Date, ConvertedType::DATE),
+                MirrorType::Time => assert_eq!(
+                    logical,
+                    Some(LogicalType::Time(TimeType {
+                        is_adjusted_to_u_t_c: false,
+                        unit: TimeUnit::MICROS
+                    })),
+                    "{}",
+                    column.name.0
+                ),
+                MirrorType::Timestamp | MirrorType::TimestampUtc => assert_eq!(
+                    logical,
+                    Some(LogicalType::Timestamp(TimestampType {
+                        is_adjusted_to_u_t_c: column.mirror_type == MirrorType::TimestampUtc,
+                        unit: TimeUnit::MICROS
+                    })),
+                    "{}",
+                    column.name.0
+                ),
+                MirrorType::OffsetMinutes { .. } => {
+                    assert_eq!(physical, PhysicalType::INT32);
+                    assert!(
+                        logical.is_none()
+                            || logical
+                                == Some(LogicalType::Integer(IntType {
+                                    bit_width: 32,
+                                    is_signed: true
+                                })),
+                        "{}",
+                        column.name.0
+                    );
+                }
+            }
+            for group in metadata.row_groups() {
+                let stats = group
+                    .column(i)
+                    .statistics()
+                    .unwrap_or_else(|| panic!("{} has statistics", column.name.0));
+                assert!(stats.null_count_opt().is_some(), "{}", column.name.0);
+                if column.mirror_type != MirrorType::Double {
+                    assert!(
+                        stats.min_bytes_opt().is_some() && stats.max_bytes_opt().is_some(),
+                        "{}",
+                        column.name.0
+                    );
+                }
+            }
+        }
+        assert_eq!(file.columns.len(), columns.len());
+        for (stats, column) in file.columns.iter().zip(&columns) {
+            assert_eq!(stats.values, file.rows);
+            assert!(stats.nulls.is_some());
+            if column.mirror_type != MirrorType::Double {
+                assert!(stats.lower.is_some(), "{} has a lower bound", column.name.0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn semi_structured_json_stays_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let table = table("SEMI_STRUCTURED");
+    let copy = stage(&store, &table, 1).await;
+    let dest = destination(&root.join("store"), "SEMI_STRUCTURED");
+    let files = rewrite(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
+        .await
+        .unwrap();
+    let mut batches = Vec::new();
+    for file in &files {
+        batches.extend(read_parquet(&store, &file.path).await);
+    }
+    assert_eq!(canonical_rows(&table, &batches), expected_rows(&table));
+}
+
+#[tokio::test]
+async fn sub_microsecond_values_fail_and_upload_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let full = table("TYPE_MATRIX");
+    for name in ["T9", "NTZ9", "LTZ9", "TZ9"] {
+        let i = full.columns.iter().position(|c| c.name == name).unwrap();
+        let table = project(&full, &[0, i]);
+        let copy = stage(&store, &table, 1).await;
+        let dest = destination(&root.join("store"), name);
+        let err = rewrite(&store, &copy, &layout(&[]), &dest, &root, resources())
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, Error::DuckDb(_)), "{text}");
+        assert!(text.contains(&format!("column {name} holds")), "{text}");
+        assert!(text.contains("not a whole microsecond"), "{text}");
+        assert!(store.list(&dest.root).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_decimal_the_declared_type_cannot_hold_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let staged = Decimal128Array::from(vec![Some(1_000), Some(1_005)])
+        .with_precision_and_scale(38, 3)
+        .unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "N",
+            DataType::Decimal128(38, 3),
+            true,
+        )])),
+        vec![Arc::new(staged)],
+    )
+    .unwrap();
+    let path = put_staged(&store, &batch).await;
+    let copy = copy_of(
+        &store,
+        vec![MirrorColumn {
+            name: Ident("N".into()),
+            mirror_type: MirrorType::Decimal {
+                precision: 10,
+                scale: 2,
+            },
+            source: None,
+        }],
+        2,
+        vec![path],
+    )
+    .await;
+    let dest = destination(&root.join("store"), "N");
+    let err = rewrite(&store, &copy, &layout(&[]), &dest, &root, resources())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("column N holds 1.005, which DECIMAL(10,2) cannot hold exactly"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn empty_copies_write_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let mut table = eligible(&table("TYPE_MATRIX"));
+    table.rows.clear();
+    let dest = destination(&root.join("store"), "EMPTY");
+    let mut copy = stage(&store, &table, 1).await;
+    assert_eq!(copy.files.len(), 0);
+    assert!(
+        rewrite(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    copy.files = vec![put_staged(&store, &staged_batch(&table, &[])).await];
+    assert!(
+        rewrite(&store, &copy, &layout(&["ID"]), &dest, &root, resources())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.list(&dest.root).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_row_count_other_than_the_source_reports_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let table = table("SEMI_STRUCTURED");
+    let mut copy = stage(&store, &table, 2).await;
+    copy.files.pop();
+    let dest = destination(&root.join("store"), "SHORT");
+    let err = rewrite(&store, &copy, &layout(&[]), &dest, &root, resources())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::RowCount { reported, .. } if reported == copy.rows),
+        "{err}"
+    );
+    assert!(store.list(&dest.root).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_layout_columns_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let copy = stage(&store, &table("SEMI_STRUCTURED"), 1).await;
+    let dest = destination(&root.join("store"), "X");
+    let err = rewrite(&store, &copy, &layout(&["NOPE"]), &dest, &root, resources())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::UnknownColumn(Ident(ref c)) if c == "NOPE"));
+}
+
+#[tokio::test]
+async fn large_inputs_sort_across_row_groups_with_bounded_row_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let rows: i128 = 600_000;
+    let keys = (0..rows).rev().map(|i| Some(i * 7 % rows));
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("K", DataType::Decimal128(18, 0), true),
+            Field::new("S", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(
+                keys.collect::<Decimal128Array>()
+                    .with_precision_and_scale(18, 0)
+                    .unwrap(),
+            ),
+            Arc::new(
+                (0..rows)
+                    .map(|i| Some(format!("value {i}")))
+                    .collect::<StringArray>(),
+            ),
+        ],
+    )
+    .unwrap();
+    let path = put_staged(&store, &batch).await;
+    let copy = copy_of(
+        &store,
+        vec![
+            MirrorColumn {
+                name: Ident("K".into()),
+                mirror_type: MirrorType::Decimal {
+                    precision: 18,
+                    scale: 0,
+                },
+                source: None,
+            },
+            MirrorColumn {
+                name: Ident("S".into()),
+                mirror_type: MirrorType::String,
+                source: None,
+            },
+        ],
+        u64::try_from(rows).unwrap(),
+        vec![path],
+    )
+    .await;
+    let dest = destination(&root.join("store"), "BIG");
+    let files = rewrite(&store, &copy, &layout(&["K"]), &dest, &root, resources())
+        .await
+        .unwrap();
+    let mut previous = i128::MIN;
+    let mut groups = 0;
+    for file in &files {
+        let bytes = store.get(&file.path).await.unwrap().bytes;
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap();
+        for group in metadata.row_groups() {
+            groups += 1;
+            assert!(group.num_rows() <= 245_760);
+        }
+        for batch in read_parquet(&store, &file.path).await {
+            for k in batch.column(0).as_primitive::<Decimal128Type>().values() {
+                assert!(*k >= previous);
+                previous = *k;
+            }
+        }
+    }
+    assert!(groups >= 3, "{groups} row groups");
+    assert_eq!(previous, rows - 1);
+}
