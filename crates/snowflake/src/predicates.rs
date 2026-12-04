@@ -272,23 +272,19 @@ impl Walk<'_> {
             Expr::Nested(inner) => return self.resolve(inner, scope),
             Expr::Identifier(ident) => {
                 let column = normalize(ident);
-                if let [only] = scope {
-                    (only, column)
-                } else {
-                    let known: Vec<Option<bool>> =
-                        scope.iter().map(|r| self.has_column(r, &column)).collect();
-                    if known.contains(&None) {
-                        return None;
-                    }
-                    let mut holders = scope
-                        .iter()
-                        .zip(&known)
-                        .filter(|(_, has)| **has == Some(true));
-                    let (Some((relation, _)), None) = (holders.next(), holders.next()) else {
-                        return None;
-                    };
-                    (relation, column)
+                let known: Vec<Option<bool>> =
+                    scope.iter().map(|r| self.has_column(r, &column)).collect();
+                if known.contains(&None) {
+                    return None;
                 }
+                let mut holders = scope
+                    .iter()
+                    .zip(&known)
+                    .filter(|(_, has)| **has == Some(true));
+                let (Some((relation, _)), None) = (holders.next(), holders.next()) else {
+                    return None;
+                };
+                (relation, column)
             }
             Expr::CompoundIdentifier(parts) => {
                 let [.., qualifier, column] = parts.as_slice() else {
@@ -390,6 +386,9 @@ impl Visitor for Collect {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if matches!(expr, Expr::Lambda(_)) {
+            self.depth += 1;
+        }
         if self.depth > 0 {
             return ControlFlow::Continue(());
         }
@@ -413,6 +412,13 @@ impl Visitor for Collect {
                 ..
             } if list.iter().all(is_constant) => self.column(column, true),
             _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if matches!(expr, Expr::Lambda(_)) {
+            self.depth -= 1;
         }
         ControlFlow::Continue(())
     }
@@ -713,12 +719,7 @@ mod tests {
                 "select 1 from db.\"Mixed Case\".t where \"id\" = 4 and id = 5",
                 &base
             ),
-            expect(&[
-                ("T", "id", false),
-                ("T", "id", true),
-                ("T", "ID", false),
-                ("T", "ID", true)
-            ])
+            expect(&[("T", "id", false), ("T", "id", true)])
         );
         assert_eq!(found("select 1 from u where id = 1", &base), expect(&[]));
         assert_eq!(found("not sql at all", &base), expect(&[]));
