@@ -3599,7 +3599,7 @@ dependencies = [
  "futures-util",
  "parquet",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "superheavy-core",
  "superheavy-mirror",
  "superheavy-store",
