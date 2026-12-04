@@ -1,0 +1,211 @@
+{
+  "snowflake": "select parse_json('{\"b\": [1, 2.5, null], \"a\": {\"c\": \"d\"}}') v, array_construct(1, 'a', null) arr, object_construct('k', 1) obj, parse_json('[]') ea, parse_json('{}') eo, parse_json('\"s\"') s, null::variant n",
+  "json": {
+    "queryResultFormat": "json",
+    "rowtype": [
+      {
+        "name": "V",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      },
+      {
+        "name": "ARR",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "array"
+      },
+      {
+        "name": "OBJ",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "object"
+      },
+      {
+        "name": "EA",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      },
+      {
+        "name": "EO",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      },
+      {
+        "name": "S",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      },
+      {
+        "name": "N",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      }
+    ],
+    "rowset": [
+      [
+        "{\n  \"a\": {\n    \"c\": \"d\"\n  },\n  \"b\": [\n    1,\n    2.5,\n    null\n  ]\n}",
+        "[\n  1,\n  \"a\",\n  undefined\n]",
+        "{\n  \"k\": 1\n}",
+        "[]",
+        "{}",
+        "\"s\"",
+        null
+      ]
+    ],
+    "total": 1,
+    "returned": 1
+  },
+  "arrow": {
+    "queryResultFormat": "arrow",
+    "rowtype": [
+      {
+        "name": "V",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      },
+      {
+        "name": "ARR",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "array"
+      },
+      {
+        "name": "OBJ",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "object"
+      },
+      {
+        "name": "EA",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      },
+      {
+        "name": "EO",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      },
+      {
+        "name": "S",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      },
+      {
+        "name": "N",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "variant"
+      }
+    ],
+    "rowsetBase64": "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",
+    "total": 1,
+    "returned": 1
+  }
+}

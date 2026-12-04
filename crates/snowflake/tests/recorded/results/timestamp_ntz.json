@@ -1,0 +1,184 @@
+{
+  "snowflake": "select '2024-02-29 12:34:56.123456789'::timestamp_ntz(9) s9, '2024-02-29 12:34:56.123456'::timestamp_ntz(6) s6, '2024-02-29 12:34:56.123'::timestamp_ntz(3) s3, '2024-02-29 12:34:56'::timestamp_ntz(0) s0, '1969-12-31 23:59:59.5'::timestamp_ntz(3) neg, null::timestamp_ntz n",
+  "json": {
+    "queryResultFormat": "json",
+    "rowtype": [
+      {
+        "name": "S9",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 0,
+        "collation": null,
+        "scale": 9,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "S6",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 0,
+        "collation": null,
+        "scale": 6,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "S3",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 0,
+        "collation": null,
+        "scale": 3,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "S0",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 0,
+        "collation": null,
+        "scale": 0,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "NEG",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 0,
+        "collation": null,
+        "scale": 3,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "N",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": 0,
+        "collation": null,
+        "scale": 9,
+        "length": null,
+        "type": "timestamp_ntz"
+      }
+    ],
+    "rowset": [
+      [
+        "1709210096.123456789",
+        "1709210096.123456",
+        "1709210096.123",
+        "1709210096",
+        "-0.500",
+        null
+      ]
+    ],
+    "total": 1,
+    "returned": 1
+  },
+  "arrow": {
+    "queryResultFormat": "arrow",
+    "rowtype": [
+      {
+        "name": "S9",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 0,
+        "byteLength": null,
+        "collation": null,
+        "scale": 9,
+        "nullable": false,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "S6",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 0,
+        "byteLength": null,
+        "collation": null,
+        "scale": 6,
+        "nullable": false,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "S3",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 0,
+        "byteLength": null,
+        "collation": null,
+        "scale": 3,
+        "nullable": false,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "S0",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 0,
+        "byteLength": null,
+        "collation": null,
+        "scale": 0,
+        "nullable": false,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "NEG",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 0,
+        "byteLength": null,
+        "collation": null,
+        "scale": 3,
+        "nullable": false,
+        "length": null,
+        "type": "timestamp_ntz"
+      },
+      {
+        "name": "N",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 0,
+        "byteLength": null,
+        "collation": null,
+        "scale": 9,
+        "nullable": true,
+        "length": null,
+        "type": "timestamp_ntz"
+      }
+    ],
+    "rowsetBase64": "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",
+    "total": 1,
+    "returned": 1
+  }
+}
