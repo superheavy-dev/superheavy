@@ -501,15 +501,17 @@ fn integer_literal(expr: &Expr) -> Option<i64> {
     }
 }
 
-/// The integer an ORDER BY key of signs and parentheses around an integer literal folds to.
+/// The position an ORDER BY key of signs and parentheses around a numeric literal folds to.
 /// Snowflake reads such a key as a position: ORDER BY -(-1) sorts by the first column and
-/// ORDER BY -(1) is a compilation error.
+/// ORDER BY -(1) is a compilation error. A literal that is not a whole number folds to no valid
+/// position.
 fn signed_position(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Value(v) => match &v.value {
             Value::Number(text, _) if text.bytes().all(|b| b.is_ascii_digit()) => {
                 Some(text.parse().unwrap_or(i64::MAX))
             }
+            Value::Number(..) => Some(i64::MAX),
             _ => None,
         },
         Expr::Nested(expr) => signed_position(expr),
@@ -1240,7 +1242,7 @@ impl Binder<'_> {
                     (n.to_string(), items[n - 1].0.ty)
                 }
                 _ => {
-                    self.refuse("signed integer as a position");
+                    self.refuse("signed number as a position");
                     (String::new(), Ty::Refused)
                 }
             };

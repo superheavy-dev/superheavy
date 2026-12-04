@@ -81,7 +81,7 @@ const KNOWN_REJECTIONS: [(&str, &str, usize); 2] = [
 /// default corpus it refuses first; the suite fails when a count changes.
 const KNOWN_REFUSALS: [(&str, &str, usize); 5] = [
     (
-        "unsupported:signed integer as a position",
+        "unsupported:signed number as a position",
         "Snowflake reads ORDER BY -(1) as a position, and -(1) is a compilation error",
         10,
     ),
@@ -647,6 +647,18 @@ struct Comparison {
     per_construct: BTreeMap<String, (usize, Vec<String>)>,
 }
 
+/// The part of a column type a served statement must promise exactly: a NUMBER's scale sets how
+/// its values render, and the other parameters are compared through the values themselves.
+fn type_kind(ty: &str) -> String {
+    match ty
+        .strip_prefix("NUMBER(")
+        .and_then(|rest| rest.split_once(','))
+    {
+        Some((_, scale)) => format!("NUMBER(*,{}", scale),
+        None => ty.split('(').next().unwrap_or(ty).to_string(),
+    }
+}
+
 /// Compares each recorded Snowflake answer, one JSON object per line, with DuckDB's answer to
 /// the same statement's translation.
 fn compare_lines(text: &str, batch: &BTreeSet<String>) -> Result<Comparison, String> {
@@ -692,6 +704,28 @@ fn compare_lines(text: &str, batch: &BTreeSet<String>) -> Result<Comparison, Str
             rows: recorded.rows,
             error: recorded.error,
         };
+        let promised: Vec<String> = candidate
+            .output()
+            .iter()
+            .map(|c| {
+                c.ty.map_or_else(|| "untyped".to_string(), |t| t.to_string())
+            })
+            .collect();
+        let recorded_types: Vec<&String> = expected.columns.iter().map(|c| &c[1]).collect();
+        if expected.error.is_none()
+            && promised
+                .iter()
+                .map(|t| type_kind(t))
+                .ne(recorded_types.iter().map(|t| type_kind(t)))
+        {
+            comparison.mismatches.push(format!(
+                "{} under {}: promises {promised:?}, Snowflake returned {recorded_types:?}\n  Snowflake: {}\n  DuckDB: {}",
+                query.id,
+                query.variant.name,
+                query.sql,
+                candidate.unproven_sql()
+            ));
+        }
         let result = run_engine(&conn, candidate.unproven_sql());
         if result.as_ref().is_err_and(|e| unanswerable(e)) {
             comparison.unanswerable += 1;
@@ -889,6 +923,9 @@ fn an_integer_sort_key_outside_the_select_list_goes_to_snowflake() {
         "+(5)",
         "-(1)",
         "0",
+        "(1.0)",
+        "-(-1.0)",
+        "+(1e0)",
     ] {
         let t = translate(
             &format!("SELECT id FROM stores ORDER BY {key}"),
