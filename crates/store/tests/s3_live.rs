@@ -14,7 +14,7 @@ async fn s3_conditional_writes_behave_like_the_local_store() {
             .unwrap()
             .as_nanos()
     );
-    let store = S3Store::new(&bucket, &prefix).unwrap();
+    let store = S3Store::new(&bucket, &prefix).await.unwrap();
     let path = ObjectPath("a/b.json".into());
     assert!(matches!(
         store.get(&path).await,
