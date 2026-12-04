@@ -16,21 +16,10 @@ pub(crate) struct Policies {
 }
 
 impl Policies {
-    fn read(
-        state: Option<&PolicyState>,
-        at: SourceInstant,
-        created_on: i64,
-        max_age: Duration,
-    ) -> Self {
+    fn read(state: Option<&PolicyState>, at: SourceInstant, max_age: Duration) -> Self {
         let read = match state {
             None => Err("the policy poller has not read the table's policies".to_string()),
-            Some(state) => match state.current(at, max_age) {
-                Ok(_) if state.read_from.0 <= created_on => Err(
-                    "the policies were read before the table was created; the next policy cycle reads them"
-                        .to_string(),
-                ),
-                read => read.cloned(),
-            },
+            Some(state) => state.current(at, max_age).cloned(),
         };
         let tag = match &read {
             Ok(read) => {
@@ -65,6 +54,12 @@ impl Policies {
                     .collect::<Vec<_>>()
                     .join(".")
             ));
+        }
+        if read.created_on != facts.table.created_on {
+            return Err(
+                "the policies were read for another table under this name; the next policy cycle reads them"
+                    .into(),
+            );
         }
         if !facts
             .columns
@@ -138,12 +133,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 continue;
             };
             let policies = match states.read(table).await {
-                Ok(state) => Policies::read(
-                    state.as_ref(),
-                    observation.at,
-                    observation.facts.table.created_on,
-                    max_age,
-                ),
+                Ok(state) => Policies::read(state.as_ref(), observation.at, max_age),
                 Err(e) => Policies {
                     tag: "unknown".to_string(),
                     read: Err(e.to_string()),

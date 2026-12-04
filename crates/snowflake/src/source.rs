@@ -2374,8 +2374,11 @@ mod tests {
                     &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", "false"]],
                 ));
             }
-            if sql.starts_with("SHOW TABLES IN SCHEMA") {
-                before_show(shows.fetch_add(1, SeqCst) + 1, &mut tables);
+            let history = sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000";
+            if sql.starts_with("SHOW TABLES IN SCHEMA") || history {
+                if !history {
+                    before_show(shows.fetch_add(1, SeqCst) + 1, &mut tables);
+                }
                 let listed: Vec<Vec<String>> = tables
                     .iter()
                     .map(|t| {
@@ -2386,6 +2389,8 @@ mod tests {
                             "1",
                             "OFF",
                             "TABLE",
+                            "D",
+                            "S",
                         ]
                         .into_iter()
                         .map(str::to_owned)
@@ -2398,7 +2403,7 @@ mod tests {
                     .map(|r| r.iter().map(String::as_str).collect())
                     .collect();
                 let listed: Vec<&[&str]> = listed.iter().map(Vec::as_slice).collect();
-                return Ok(rows(
+                let result = rows(
                     &[
                         "name",
                         "created_on",
@@ -2406,6 +2411,8 @@ mod tests {
                         "retention_time",
                         "change_tracking",
                         "kind",
+                        "database_name",
+                        "schema_name",
                         "is_external",
                         "is_event",
                         "is_hybrid",
@@ -2414,7 +2421,12 @@ mod tests {
                         "is_interactive",
                     ],
                     &listed,
-                ));
+                );
+                return Ok(if history {
+                    with_dropped_on(result)
+                } else {
+                    result
+                });
             }
             if sql.starts_with("SHOW COLUMNS") {
                 let fixed = r#"{"type":"FIXED","precision":10,"scale":0,"nullable":true}"#;
@@ -2436,6 +2448,12 @@ mod tests {
                 }
                 let row: Vec<&str> = row.iter().map(String::as_str).collect();
                 return Ok(rows(&["NOW"], &[&row]));
+            }
+            if sql.starts_with("COPY INTO") {
+                return Ok(rows(&["FILE_NAME", "FILE_SIZE", "ROW_COUNT"], &[]));
+            }
+            if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
+                return Ok(rows(&["status"], &[]));
             }
             panic!("unexpected statement {sql}");
         })
@@ -2644,6 +2662,7 @@ mod tests {
             read_from: SourceInstant(read_from),
             read_until: SourceInstant(read_from + 1),
             policies: TablePolicies::Read(ReadPolicies {
+                created_on: 100,
                 columns: columns
                     .iter()
                     .map(|c| (Ident(c.to_string()), X_TYPE.to_string()))
@@ -2720,6 +2739,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_table_swapped_in_under_the_name_waits_for_its_own_policy_state() {
+        use superheavy_core::policy::{PolicyStates, TablePolicies};
+
+        let (source, requests) = world(
+            vec![empty("A", "0.000000300"), empty("B", "0.000000100")],
+            |show, tables| {
+                if show == 3 {
+                    tables[0].name = "B";
+                    tables[1].name = "A";
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        let source = source.with_policy_states(Duration::from_secs(60));
+        let t = in_d("A");
+        let mut prior = policy_state(&t, 800, &["X"], &[]);
+        let TablePolicies::Read(read) = &mut prior.policies else {
+            unreachable!();
+        };
+        read.columns[0].1 = r#"{"type":"FIXED","precision":10,"scale":0,"nullable":true}"#.into();
+        read.created_on = 300;
+        PolicyStates::new(&source.store)
+            .write(&prior)
+            .await
+            .unwrap();
+
+        let first = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        let swapped = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        assert_ne!(version(&first[0]), version(&swapped[0]));
+        let outcome = source.full_copy(&t, &ObjectPath("staging".into())).await;
+        assert_eq!(unload(&requests), None, "copy outcome: {outcome:?}");
+        assert!(matches!(outcome, Err(SourceError::Policies { .. })));
+    }
+
+    #[tokio::test]
     async fn a_copy_leaves_out_the_columns_a_masking_or_projection_policy_reaches() {
         let t = table("M2_ADAPTER", "A");
         let (source, requests) = policy_source(
@@ -2768,6 +2823,10 @@ mod tests {
         };
         let mut live = policy_state(&t, 200, &["X"], &[]);
         let mut row_access = live.clone();
+        let mut replaced = live.clone();
+        if let TablePolicies::Read(read) = &mut replaced.policies {
+            read.created_on = 99;
+        }
         if let TablePolicies::Read(read) = &mut live.policies {
             read.live.insert("aggregation policy D.S.AGG".into());
         }
@@ -2783,11 +2842,7 @@ mod tests {
         let cases: [(&str, &'static [&'static str], Option<PolicyState>); 8] = [
             ("has not read", &[], None),
             ("003001", &[], Some(unknown)),
-            (
-                "before the table was created",
-                &[],
-                Some(policy_state(&t, 100, &["X"], &[])),
-            ),
+            ("another table under this name", &[], Some(replaced)),
             (
                 "longer than",
                 &[],
