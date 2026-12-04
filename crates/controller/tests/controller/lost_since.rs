@@ -6,7 +6,7 @@ use std::sync::{
 
 use superheavy_controller::{Config, Controller, Layout, SnapshotWriter, Written};
 use superheavy_core::{
-    Catalog, CopyOutcome, FileCatalog, ObjectPath, ObjectStore, Observed, Poll, PutMode,
+    Catalog, CopyOutcome, CopyOwner, FileCatalog, ObjectPath, ObjectStore, Observed, Poll, PutMode,
     SourceAdapter, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef, Watermark,
 };
 
@@ -188,15 +188,14 @@ impl SourceAdapter for LossInCopy {
         if second && matches!(self.ending, Ending::Replaced) {
             let catalog = FileCatalog::new(self.store.clone());
             let (mut state, token) = catalog.load(table).await.unwrap().unwrap();
-            state.revision += 1;
+            state.begin_copy(SourceInstant(0));
+            if let Some(copying) = &mut state.copying {
+                copying.owner = Some(CopyOwner {
+                    attempt: "another attempt".into(),
+                    publisher: "another poller".into(),
+                });
+            }
             catalog.commit(&state, Some(&token)).await.unwrap();
-            self.store
-                .put(
-                    &ObjectPath(format!("_superheavy/attempts/{}.json", table.key())),
-                    b"another attempt".to_vec(),
-                    PutMode::Overwrite,
-                )
-                .await?;
         }
         let file = ObjectPath(format!("{}source.json", staging.0));
         self.store

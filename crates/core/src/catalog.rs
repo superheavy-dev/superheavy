@@ -4,9 +4,9 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ColumnSpec, CommittedCopy, CopyInProgress, ETag, IcebergLocation, Ident, MirrorColumn,
-    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading, Sighting,
-    SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef,
+    ColumnSpec, CommittedCopy, CopyInProgress, CopyOwner, ETag, IcebergLocation, Ident,
+    MirrorColumn, MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading,
+    Sighting, SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef,
     TableState,
 };
 
@@ -278,6 +278,14 @@ struct StoredCopying {
     seen: Vec<StoredSighting>,
     overflowed: bool,
     lost_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<StoredOwner>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredOwner {
+    attempt: String,
+    publisher: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -413,6 +421,10 @@ impl From<&TableState> for StoredState {
                 seen: c.seen.iter().map(StoredSighting::from).collect(),
                 overflowed: c.overflowed,
                 lost_since: c.lost_since.map(|t| t.0),
+                owner: c.owner.as_ref().map(|o| StoredOwner {
+                    attempt: o.attempt.clone(),
+                    publisher: o.publisher.clone(),
+                }),
             }),
             changed_at: state.changed_at.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
@@ -468,6 +480,10 @@ impl StoredState {
                     .collect::<Result<_, _>>()?,
                 overflowed: c.overflowed,
                 lost_since: c.lost_since.map(SourceInstant),
+                owner: c.owner.map(|o| CopyOwner {
+                    attempt: o.attempt,
+                    publisher: o.publisher,
+                }),
             }),
         };
         Ok(TableState {

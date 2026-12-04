@@ -453,6 +453,7 @@ mod tests {
             "mirror/./dev",
             "mirror/../dev",
             "mirror/.hidden",
+            ".mirror/dev",
             "mirror//dev",
             "mirror%20dev",
             "mirror'dev",

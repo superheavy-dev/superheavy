@@ -286,10 +286,10 @@ async fn a_failed_eligibility_lookup_does_not_starve_other_tables() {
     );
 }
 
-struct HeldWriter {
-    inner: FakeWriter,
-    entered: Arc<tokio::sync::Notify>,
-    resume: Arc<tokio::sync::Notify>,
+pub(crate) struct HeldWriter {
+    pub(crate) inner: FakeWriter,
+    pub(crate) entered: Arc<tokio::sync::Notify>,
+    pub(crate) resume: Arc<tokio::sync::Notify>,
 }
 
 impl SnapshotWriter for HeldWriter {
@@ -357,9 +357,9 @@ async fn a_deposed_copier_does_not_consume_its_successors_in_progress_copy() {
     );
 }
 
-struct TimedScript {
-    store: TestStore,
-    tick: i64,
+pub(crate) struct TimedScript {
+    pub(crate) store: TestStore,
+    pub(crate) tick: i64,
 }
 
 impl SourceAdapter for TimedScript {

@@ -2172,7 +2172,13 @@ mod tests {
             )
         })
         .await
-        .expect("both daemons stop in time");
+        .unwrap_or_else(|_| {
+            panic!(
+                "both daemons stop in time\nfirst: {:?}\nsecond: {:?}",
+                events(first),
+                events(second)
+            )
+        });
 
         match first_outcome {
             None => assert!(first_dies),

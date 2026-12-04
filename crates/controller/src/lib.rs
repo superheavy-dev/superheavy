@@ -12,9 +12,10 @@
 //!
 //! Besides the catalog, the controller writes these objects:
 //! - `_superheavy/staging/<key>/<attempt>/`: a copy attempt's staged files, deleted once the
-//!   copy ends. A committed snapshot never refers to them, so at the start of each copy round
-//!   the controller holding the epoch deletes every staging directory that is not the table's
-//!   latest attempt, such as those of a controller that stopped mid-copy;
+//!   copy ends. A committed snapshot never refers to them. After each copy round the controller
+//!   deletes every staging directory of the source that no live attempt owns: one whose table's
+//!   state names no copy in progress by that attempt, or names it under a poller that no
+//!   longer holds the epoch, such as a controller that stopped mid-copy;
 //! - `_superheavy/copies/<key>/<instant>-<attempt>.json`: one [`CopyRecord`] per copy attempt;
 //! - `_superheavy/pending-copies/<key>/<instant>-<attempt>.json`: the record of a copy whose
 //!   state commit is in flight. If the controller stopped before it learned the outcome, the
@@ -27,9 +28,6 @@
 //!   to the one this controller tried to publish was published by this controller. The
 //!   controller that published the latest poll record holds the epoch: only it copies, commits
 //!   copies and settles pending records;
-//! - `_superheavy/attempts/<key>.json`: the copy attempt that last began on the table, written
-//!   before its `begin_copy`, so a copier whose state write conflicts commits only into its own
-//!   attempt;
 //! - `_superheavy/eligibility/<key>.json`: the adapter's latest verdict on the table, with the
 //!   version and the revision of its eligibility rules it was judged at. A table judged
 //!   ineligible is skipped while its version and the rules are unchanged, for at most the
@@ -52,10 +50,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use superheavy_core::{
-    Catalog, CatalogError, CommitToken, CopyOutcome, Ident, Ineligible, MirrorTable, ObjectPath,
-    ObjectStore, Observation, Observed, Poll, PollRecord, PutMode, Sighting, SnapshotId,
-    SourceAdapter, SourceId, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef,
-    TableState, Watermark,
+    Catalog, CatalogError, CommitToken, CopyOutcome, CopyOwner, Ident, Ineligible, MirrorTable,
+    ObjectPath, ObjectStore, Observation, Observed, Poll, PollRecord, PutMode, Sighting,
+    SnapshotId, SourceAdapter, SourceId, SourceInstant, SourceVersion, StagedCopy, StoreError,
+    TableRef, TableState, Watermark,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -631,7 +629,6 @@ where
             return Ok(());
         }
         self.settle_pending_copies().await?;
-        self.remove_abandoned_staging().await?;
         let mut failed = None;
         for table in self.approved.keys() {
             let polled = self
@@ -645,6 +642,9 @@ where
             {
                 failed.get_or_insert(e);
             }
+        }
+        if let Err(e) = self.remove_abandoned_staging().await {
+            failed.get_or_insert(e);
         }
         failed.map_or(Ok(()), Err)
     }
@@ -676,12 +676,16 @@ where
     }
 
     async fn holds_epoch(&self) -> Result<bool, ControllerError> {
+        Ok(self.epoch_holder().await?.as_deref() == Some(self.publisher.as_bytes()))
+    }
+
+    async fn epoch_holder(&self) -> Result<Option<Vec<u8>>, ControllerError> {
         loop {
             let Some((record, _)) = self.catalog.latest_poll(&self.source).await? else {
-                return Ok(false);
+                return Ok(None);
             };
             match self.store.get(&self.claim_path(record.requested_at)).await {
-                Ok(claim) => return Ok(claim.bytes == self.publisher.as_bytes()),
+                Ok(claim) => return Ok(Some(claim.bytes)),
                 Err(StoreError::NotFound(_)) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -691,7 +695,7 @@ where
                 .await?
                 .is_some_and(|(latest, _)| latest.requested_at != record.requested_at);
             if !moved {
-                return Ok(false);
+                return Ok(None);
             }
         }
     }
@@ -846,14 +850,13 @@ where
             return Ok(());
         }
         let id = uuid::Uuid::new_v4().to_string();
-        self.store
-            .put(
-                &attempt_path(table),
-                id.as_bytes().to_vec(),
-                PutMode::Overwrite,
-            )
-            .await?;
         state.begin_copy(polled.at);
+        if let Some(copying) = &mut state.copying {
+            copying.owner = Some(CopyOwner {
+                attempt: id.clone(),
+                publisher: self.publisher.clone(),
+            });
+        }
         let token = match self.catalog.commit(&state, token.as_ref()).await {
             Ok(token) => token,
             Err(CatalogError::Conflict(_)) => return Ok(()),
@@ -1102,7 +1105,7 @@ where
             if landed(&reloaded.0) {
                 return Ok(Stored::Yes(Box::new(reloaded.0), reloaded.1));
             }
-            if self.store.get(&attempt_path(table)).await?.bytes != attempt.id.as_bytes() {
+            if !owns(&reloaded.0, &attempt.id) {
                 return Ok(Stored::Replaced);
             }
             (state, token) = reloaded;
@@ -1173,30 +1176,52 @@ where
     }
 
     async fn remove_abandoned_staging(&self) -> Result<(), ControllerError> {
-        let mut latest: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
-        for path in self.store.list(&ObjectPath(STAGING.into())).await? {
+        let staged = self.store.list(&ObjectPath(STAGING.into())).await?;
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let holder = self.epoch_holder().await?;
+        let mut kept = BTreeMap::new();
+        for table in self.catalog.tables().await? {
+            let owner = self
+                .catalog
+                .load(&table)
+                .await?
+                .and_then(|(state, _)| state.copying)
+                .and_then(|copying| copying.owner);
+            let live = if table.source != self.source {
+                Kept::Everything
+            } else {
+                match owner {
+                    Some(owner)
+                        if owner.publisher != self.publisher
+                            && holder
+                                .as_deref()
+                                .is_none_or(|h| h == owner.publisher.as_bytes()) =>
+                    {
+                        Kept::Attempt(owner.attempt)
+                    }
+                    _ => Kept::Nothing,
+                }
+            };
+            kept.insert(table.key(), live);
+        }
+        let mut failed = None;
+        for path in staged {
             let mut parts = path.0[STAGING.len()..].splitn(3, '/');
             let (Some(key), Some(attempt)) = (parts.next(), parts.next()) else {
                 continue;
             };
-            let current = match latest.get(key) {
-                Some(current) => current.clone(),
-                None => {
-                    let attempt_file = ObjectPath(format!("{ATTEMPTS}{key}.json"));
-                    let current = match self.store.get(&attempt_file).await {
-                        Ok(object) => Some(object.bytes),
-                        Err(StoreError::NotFound(_)) => None,
-                        Err(e) => return Err(e.into()),
-                    };
-                    latest.insert(key.to_owned(), current.clone());
-                    current
-                }
+            let keep = match kept.get(key) {
+                Some(Kept::Everything) => true,
+                Some(Kept::Attempt(live)) => live == attempt,
+                Some(Kept::Nothing) | None => false,
             };
-            if current.as_deref() != Some(attempt.as_bytes()) {
-                self.delete(&path).await?;
+            if !keep && let Err(e) = self.delete(&path).await {
+                failed.get_or_insert(e);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     async fn record_guard(
@@ -1321,6 +1346,12 @@ impl<A: SourceAdapter> Drop for CopyEnded<'_, A> {
     }
 }
 
+enum Kept {
+    Everything,
+    Attempt(String),
+    Nothing,
+}
+
 struct Attempt {
     id: String,
     polled: Polled,
@@ -1344,8 +1375,12 @@ fn guard_event(
     }
 }
 
-fn attempt_path(table: &TableRef) -> ObjectPath {
-    ObjectPath(format!("{ATTEMPTS}{}.json", table.key()))
+fn owns(state: &TableState, attempt: &str) -> bool {
+    state
+        .copying
+        .as_ref()
+        .and_then(|c| c.owner.as_ref())
+        .is_some_and(|o| o.attempt == attempt)
 }
 
 fn verdict_path(table: &TableRef) -> ObjectPath {
@@ -1355,7 +1390,6 @@ fn verdict_path(table: &TableRef) -> ObjectPath {
 const COPIES: &str = "_superheavy/copies/";
 const PENDING_COPIES: &str = "_superheavy/pending-copies/";
 const STAGING: &str = "_superheavy/staging/";
-const ATTEMPTS: &str = "_superheavy/attempts/";
 
 fn record_path(prefix: &str, table: &TableRef, instant: i64, attempt: &str) -> ObjectPath {
     ObjectPath(format!("{prefix}{}/{instant}-{attempt}.json", table.key()))
