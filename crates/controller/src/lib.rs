@@ -90,6 +90,10 @@ pub enum ControllerError {
     /// one send time. Nothing from it is stored or published.
     #[error("the poll answered for other tables than it was asked for, or at several times")]
     UnexpectedPoll,
+    /// Another poller claimed this poll's send time, perhaps without publishing. Nothing was
+    /// published, and the next poll tries again.
+    #[error("another poller claimed this poll's send time")]
+    ClaimTaken,
     #[error(transparent)]
     Catalog(#[from] CatalogError),
     #[error(transparent)]
@@ -385,7 +389,7 @@ where
                 .map(|p| (p.table.clone(), seen(p).cloned()))
                 .collect(),
         };
-        let claim = self.claim(&mut poller, requested_at).await?;
+        let claim = self.claim(requested_at).await?;
         let token = match self
             .catalog
             .publish_poll(&record, poller.record_token.as_ref())
@@ -452,11 +456,7 @@ where
 
     /// Claims the right to publish the poll record sent at `requested_at`. Only the claim's
     /// holder publishes a record with that send time, so a stored record equal to ours is ours.
-    async fn claim(
-        &self,
-        poller: &mut Poller,
-        requested_at: SourceInstant,
-    ) -> Result<ObjectPath, ControllerError> {
+    async fn claim(&self, requested_at: SourceInstant) -> Result<ObjectPath, ControllerError> {
         let key = TableRef {
             source: self.source.clone(),
             path: Vec::new(),
@@ -475,8 +475,7 @@ where
         if self.store.get(&path).await?.bytes == ours {
             return Ok(path);
         }
-        poller.deposed = true;
-        Err(ControllerError::AnotherPoller)
+        Err(ControllerError::ClaimTaken)
     }
 
     async fn apply(&self, poll: &Poll, latest: Option<&PollRecord>) -> Result<(), ControllerError> {
@@ -528,9 +527,10 @@ where
         let judged_now = verdict
             .as_ref()
             .is_some_and(|v| v.rules == self.config.rules);
+        let refusal = judged_now && verdict.as_ref().is_some_and(|v| !v.reasons.is_empty());
+        let unwithdrawn = refusal && state.copy.is_some();
         let refused_now = verdict.as_ref().is_some_and(|v| {
-            judged_now
-                && !v.reasons.is_empty()
+            refusal
                 && v.version == hex(polled.version.as_bytes())
                 && polled.at.0
                     < v.judged_at.saturating_add(
@@ -538,7 +538,7 @@ where
                             .unwrap_or(i64::MAX),
                     )
         });
-        if refused_now || (!state.needs_copy() && judged_now) {
+        if !unwithdrawn && (refused_now || (!state.needs_copy() && judged_now)) {
             return Ok(());
         }
         let id = uuid::Uuid::new_v4().to_string();
@@ -631,7 +631,10 @@ where
         record.read_at = Some(staged.read_at.0);
         record.staged_rows = Some(staged.rows);
         record.staged_bytes = Some(staged.bytes);
-        if staged.before == attempt.polled.version && staged.rows != attempt.polled.rows {
+        if staged.before == attempt.polled.version
+            && staged.after == attempt.polled.version
+            && staged.rows != attempt.polled.rows
+        {
             record.result = CopyResult::Guard;
             let event = guard_event(
                 table,
@@ -783,7 +786,12 @@ where
             } else {
                 CopyResult::Interrupted
             };
-            self.put_record(COPIES, &record, read_at).await?;
+            let bytes = serde_json::to_vec(&record).expect("copy records always serialize");
+            let settled = record_path(COPIES, &table, read_at, &record.attempt);
+            match self.store.put(&settled, bytes, PutMode::Create).await {
+                Ok(_) | Err(StoreError::PreconditionFailed(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
             self.delete(&path).await?;
         }
         Ok(())
