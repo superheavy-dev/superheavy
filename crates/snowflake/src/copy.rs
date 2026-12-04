@@ -4,7 +4,7 @@ use superheavy_core::{
 };
 
 use crate::siblings::{self, Standing};
-use crate::source::{SnowflakeSource, SourceError, quote};
+use crate::source::{SnowflakeSource, SourceError, quote, server_now};
 use crate::stage::{Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
@@ -44,7 +44,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             Err(reasons) => return self.verdict(table, &before, reasons).await,
         };
         let time_travel = before.facts.table.retention_days > 0;
-        let read_at = self.server_now().await?;
+        let read_at = server_now(&self.client).await?;
         let mut from = path.map(quote).join(".");
         if time_travel {
             from.push_str(&format!(

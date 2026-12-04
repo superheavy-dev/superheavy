@@ -284,6 +284,7 @@ async fn a_swap_with_a_written_clone_sibling_during_a_copy_never_stages_the_sibl
 
 /// The census the plan reads lists, for a table, the other tables with its created_on: its live
 /// clone sibling, and the sibling again once it is dropped, but not the table it was cloned from.
+/// Neither clone is written, so their change tokens match and the sibling stops every copy.
 #[tokio::test]
 async fn the_census_lists_a_clone_sibling_live_and_dropped() {
     let Some(live) = clones(
@@ -308,6 +309,7 @@ async fn the_census_lists_a_clone_sibling_live_and_dropped() {
     let sibling = |dropped| CreatedOnSibling {
         table: live.table("B"),
         dropped,
+        refuses_every_copy: true,
     };
     let census = created_on_siblings(&live.client, &tables).await.unwrap();
     assert_eq!(census.get(&a), Some(&vec![sibling(false)]), "{census:?}");

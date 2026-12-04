@@ -48,6 +48,11 @@ pub enum SourceError {
          read tells their data apart; copy it again after either is written or dropped for good"
     )]
     SharedVersion(TableRef),
+    #[error(
+        "{listing} returned {SHOW_LIMIT} rows, the most one listing returns, so the census of \
+         tables sharing a created_on is incomplete"
+    )]
+    IncompleteCensus { listing: String },
 }
 
 /// Mirrors tables of one Snowflake account.
@@ -154,8 +159,10 @@ impl<S> SnowflakeSource<S> {
         &self,
         tables: &[TableRef],
     ) -> Result<(SourceInstant, Vec<Option<Observation>>), SourceError> {
-        let (requested_at, ()) =
-            tokio::try_join!(self.server_now(), self.require_case_sensitive_identifiers())?;
+        let (requested_at, ()) = tokio::try_join!(
+            server_now(&self.client),
+            self.require_case_sensitive_identifiers()
+        )?;
         let mut schemas: BTreeMap<(&Ident, &Ident), BTreeSet<&Ident>> = BTreeMap::new();
         for table in tables {
             let [database, schema, name] = self.path(table)?;
@@ -165,7 +172,7 @@ impl<S> SnowflakeSource<S> {
         let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
         let mut tokens: HashMap<[&Ident; 3], (SourceInstant, String)> = HashMap::new();
         for batch in present.chunks(TOKENS_PER_SELECT) {
-            let (at, read) = self.read_tokens(requested_at, batch).await?;
+            let (at, read) = read_tokens(&self.client, requested_at, batch).await?;
             tokens.extend(batch.iter().copied().zip(read.into_iter().map(|t| (at, t))));
         }
         let facts_again = self.read_facts(&schemas).await?;
@@ -270,14 +277,16 @@ impl<S> SnowflakeSource<S> {
     /// Lists every table in the account, dropped ones still inside retention included, and
     /// reads the change tokens of the tables that share a created_on with one of `paths`.
     pub(crate) async fn sibling_census(&self, paths: &[[Ident; 3]]) -> Result<Census, SourceError> {
-        let (at, ()) =
-            tokio::try_join!(self.server_now(), self.require_case_sensitive_identifiers())?;
+        let (at, ()) = tokio::try_join!(
+            server_now(&self.client),
+            self.require_case_sensitive_identifiers()
+        )?;
         let listed = account_tables(&self.client).await?;
         let wanted = siblings::tokens_to_read(paths, &listed);
         let refs: Vec<[&Ident; 3]> = wanted.iter().map(|p| p.each_ref()).collect();
         let mut tokens = HashMap::new();
         for batch in refs.chunks(TOKENS_PER_SELECT) {
-            let (_, read) = self.read_tokens(at, batch).await?;
+            let (_, read) = read_tokens(&self.client, at, batch).await?;
             tokens.extend(batch.iter().map(|p| p.map(Clone::clone)).zip(read));
         }
         self.require_case_sensitive_identifiers().await?;
@@ -396,21 +405,6 @@ impl<S> SnowflakeSource<S> {
         }
     }
 
-    pub(crate) async fn server_now(&self) -> Result<SourceInstant, SourceError> {
-        let rows = self
-            .client
-            .query(&format!("SELECT {SERVER_NOW}"), &[])
-            .await?;
-        match rows.as_slice() {
-            [row] => match row.as_slice() {
-                [Some(nanos)] => nanos.parse().map(SourceInstant).ok(),
-                _ => None,
-            },
-            _ => None,
-        }
-        .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
-    }
-
     /// With QUOTED_IDENTIFIERS_IGNORE_CASE set for the user or account, Snowflake resolves a
     /// quoted name to any table whose name differs only in case. The SQL API refuses the
     /// parameter per request (error 391917), and setting it in a request of several statements
@@ -447,65 +441,76 @@ impl<S> SnowflakeSource<S> {
         }
         Ok(result)
     }
+}
 
-    /// Reads the change tokens of `tables` in one statement, with the server instant that
-    /// statement took.
-    pub(crate) async fn read_tokens(
-        &self,
-        requested_at: SourceInstant,
-        tables: &[[&Ident; 3]],
-    ) -> Result<(SourceInstant, Vec<String>), SourceError> {
-        let names: Vec<String> = tables
-            .iter()
-            .map(|path| path.map(quote).join("."))
-            .collect();
-        let calls = std::iter::once(SERVER_NOW)
-            .chain(std::iter::repeat_n(
-                "SYSTEM$LAST_CHANGE_COMMIT_TIME(?)",
-                names.len(),
-            ))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let bindings: Vec<&str> = names.iter().map(String::as_str).collect();
-        let rows = self
-            .client
-            .query(&format!("SELECT {calls}"), &bindings)
-            .await?;
-        let (read_at, tokens) = match rows.as_slice() {
-            [row] if row.len() == names.len() + 1 => (&row[0], &row[1..]),
-            _ => {
-                return Err(SourceError::Unexpected(format!(
-                    "change token SELECT for {} tables returned {rows:?}",
-                    names.len()
-                )));
-            }
-        };
-        let read_at = match read_at.as_deref().and_then(|t| t.parse().ok()) {
-            Some(read_at) if SourceInstant(read_at) >= requested_at => SourceInstant(read_at),
-            read_at => {
-                return Err(SourceError::Unexpected(format!(
-                    "change tokens read at {read_at:?}, before the instant {requested_at:?} read ahead of them"
-                )));
-            }
-        };
-        let tokens = tokens
-            .iter()
-            .zip(&names)
-            .map(|(token, name)| match token {
-                Some(t) if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) => Ok(t.clone()),
-                other => Err(SourceError::Unexpected(format!(
-                    "change token of {name} is {other:?}"
-                ))),
-            })
-            .collect::<Result<_, _>>()?;
-        Ok((read_at, tokens))
+pub(crate) async fn server_now(client: &Client) -> Result<SourceInstant, SourceError> {
+    let rows = client.query(&format!("SELECT {SERVER_NOW}"), &[]).await?;
+    match rows.as_slice() {
+        [row] => match row.as_slice() {
+            [Some(nanos)] => nanos.parse().map(SourceInstant).ok(),
+            _ => None,
+        },
+        _ => None,
     }
+    .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
+}
+
+/// Reads the change tokens of `tables` in one statement, with the server instant that
+/// statement took.
+pub(crate) async fn read_tokens(
+    client: &Client,
+    requested_at: SourceInstant,
+    tables: &[[&Ident; 3]],
+) -> Result<(SourceInstant, Vec<String>), SourceError> {
+    let names: Vec<String> = tables
+        .iter()
+        .map(|path| path.map(quote).join("."))
+        .collect();
+    let calls = std::iter::once(SERVER_NOW)
+        .chain(std::iter::repeat_n(
+            "SYSTEM$LAST_CHANGE_COMMIT_TIME(?)",
+            names.len(),
+        ))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bindings: Vec<&str> = names.iter().map(String::as_str).collect();
+    let rows = client.query(&format!("SELECT {calls}"), &bindings).await?;
+    let (read_at, tokens) = match rows.as_slice() {
+        [row] if row.len() == names.len() + 1 => (&row[0], &row[1..]),
+        _ => {
+            return Err(SourceError::Unexpected(format!(
+                "change token SELECT for {} tables returned {rows:?}",
+                names.len()
+            )));
+        }
+    };
+    let read_at = match read_at.as_deref().and_then(|t| t.parse().ok()) {
+        Some(read_at) if SourceInstant(read_at) >= requested_at => SourceInstant(read_at),
+        read_at => {
+            return Err(SourceError::Unexpected(format!(
+                "change tokens read at {read_at:?}, before the instant {requested_at:?} read ahead of them"
+            )));
+        }
+    };
+    let tokens = tokens
+        .iter()
+        .zip(&names)
+        .map(|(token, name)| match token {
+            Some(t) if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) => Ok(t.clone()),
+            other => Err(SourceError::Unexpected(format!(
+                "change token of {name} is {other:?}"
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((read_at, tokens))
 }
 
 /// Every table the role sees in the account, live or dropped inside retention, with its
 /// created_on. SHOW TABLES HISTORY IN ACCOUNT pages only by name across schemas, so when one
 /// page cannot hold the account it is read again schema by schema; that pass misses the
-/// tables of dropped schemas.
+/// tables of dropped schemas. Within a schema SHOW pages by name too, and a page can end
+/// between generations of one name, so every page is cut before its last name and that name is
+/// listed on its own with LIKE, which ignores case.
 pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, SourceError> {
     let parse =
         |rows: &Rows| metadata::parse_show_tables_history(rows).map_err(SourceError::Unexpected);
@@ -523,10 +528,9 @@ pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, 
         .await?;
     let schemas = metadata::parse_show_schemas(&schemas).map_err(SourceError::Unexpected)?;
     if schemas.len() >= SHOW_LIMIT {
-        return Err(SourceError::Unexpected(format!(
-            "SHOW SCHEMAS IN ACCOUNT returned {} rows, the most SHOW returns",
-            schemas.len()
-        )));
+        return Err(SourceError::IncompleteCensus {
+            listing: "SHOW SCHEMAS IN ACCOUNT".into(),
+        });
     }
     let mut tables = Vec::new();
     for [database, schema] in schemas {
@@ -535,7 +539,7 @@ pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, 
         loop {
             let show =
                 format!("SHOW TABLES HISTORY IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}{from}");
-            let page = match client.query_rows(&show, &[]).await {
+            let mut page = match client.query_rows(&show, &[]).await {
                 Err(crate::Error::Statement { code, .. })
                     if DOES_NOT_EXIST.contains(&code.as_str()) =>
                 {
@@ -543,14 +547,26 @@ pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, 
                 }
                 result => parse(&result?)?,
             };
-            let full = page.len() >= SHOW_LIMIT;
-            if let Some(last) = page.last() {
-                from = format!(" FROM {}", literal(&last.path[2].0));
-            }
-            tables.extend(page);
-            if !full {
+            if page.len() < SHOW_LIMIT {
+                tables.extend(page);
                 break;
             }
+            let last = page.last().expect("a full page").path[2].clone();
+            page.retain(|t| t.path[2] != last);
+            tables.extend(page);
+            let pattern = ["\\", "_", "%"]
+                .iter()
+                .fold(last.0.clone(), |p, c| p.replace(c, &format!("\\{c}")));
+            let like = format!(
+                "SHOW TABLES HISTORY LIKE {} IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}",
+                literal(&pattern)
+            );
+            let named = parse(&client.query_rows(&like, &[]).await?)?;
+            if named.len() >= SHOW_LIMIT {
+                return Err(SourceError::IncompleteCensus { listing: like });
+            }
+            tables.extend(named.into_iter().filter(|t| t.path[2] == last));
+            from = format!(" FROM {}", literal(&last.0));
         }
     }
     Ok(tables)
@@ -562,17 +578,50 @@ pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, 
 pub struct CreatedOnSibling {
     pub table: TableRef,
     pub dropped: bool,
+    /// Whether every copy of the table is refused with [`SourceError::SharedVersion`] while
+    /// this sibling exists: it is dropped, its change token equals the table's, or a token could
+    /// not be read. Otherwise only a copy the table is written to during is refused.
+    pub refuses_every_copy: bool,
+}
+
+impl CreatedOnSibling {
+    /// The sibling's name and what it does to copies of the table, worded for its owner.
+    pub fn consequence(&self) -> String {
+        let name = crate::table_name(&self.table);
+        if self.dropped {
+            format!(
+                "{name} (dropped): this table will not mirror until the dropped table is purged"
+            )
+        } else if self.refuses_every_copy {
+            format!("{name}: this table will not mirror until a write separates it from {name}")
+        } else {
+            format!("{name}: a copy written to during its run is refused and retried")
+        }
+    }
 }
 
 /// For each of `tables` that is live, every other table the account lists with its
-/// created_on. Tables cloned together share created_on, and so do tables created in the same
-/// millisecond. While such a table exists, a copy written to during its run is refused with
-/// [`SourceError::SharedVersion`]. SHOW TABLES HISTORY lists only what `client`'s role can see.
+/// created_on, judged against the table's change token as the adapter's sibling check judges
+/// it. Tables cloned together share created_on, and so do tables created in the same
+/// millisecond. SHOW TABLES HISTORY lists only what `client`'s role can see.
 pub async fn created_on_siblings(
     client: &Client,
     tables: &BTreeSet<TableRef>,
 ) -> Result<BTreeMap<TableRef, Vec<CreatedOnSibling>>, SourceError> {
+    let at = server_now(client).await?;
     let listed = account_tables(client).await?;
+    let paths: Vec<[Ident; 3]> = tables
+        .iter()
+        .filter_map(|t| t.path.clone().try_into().ok())
+        .collect();
+    let wanted = siblings::tokens_to_read(&paths, &listed);
+    let refs: Vec<[&Ident; 3]> = wanted.iter().map(|p| p.each_ref()).collect();
+    let mut tokens = HashMap::new();
+    for batch in refs.chunks(TOKENS_PER_SELECT) {
+        if let Ok((_, read)) = read_tokens(client, at, batch).await {
+            tokens.extend(batch.iter().map(|p| p.map(Clone::clone)).zip(read));
+        }
+    }
     let mut siblings = BTreeMap::new();
     for table in tables {
         let Some(created_on) = listed
@@ -582,6 +631,10 @@ pub async fn created_on_siblings(
         else {
             continue;
         };
+        let token = listed
+            .iter()
+            .find(|t| t.path[..] == table.path[..])
+            .and_then(|t| tokens.get(&t.path));
         let others: Vec<CreatedOnSibling> = listed
             .iter()
             .filter(|t| t.created_on == created_on && (t.dropped || t.path[..] != table.path[..]))
@@ -591,6 +644,9 @@ pub async fn created_on_siblings(
                     path: t.path.to_vec(),
                 },
                 dropped: t.dropped,
+                refuses_every_copy: t.dropped
+                    || token.is_none()
+                    || tokens.get(&t.path).is_none_or(|other| Some(other) == token),
             })
             .collect();
         if !others.is_empty() {
@@ -970,6 +1026,7 @@ mod tests {
         let sibling = |name: &str, dropped| CreatedOnSibling {
             table: table("M2_ADAPTER_SIBLINGS", name),
             dropped,
+            refuses_every_copy: true,
         };
         assert_eq!(
             siblings,
@@ -978,10 +1035,215 @@ mod tests {
                 vec![sibling("B", false), sibling("C", true)]
             )])
         );
-        assert_eq!(
-            *requests.lock().unwrap(),
-            ["SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000"]
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("SHOW TABLES HISTORY IN SCHEMA")),
+            "{requests:?}"
         );
+    }
+
+    fn history(rows: Vec<Vec<Option<String>>>) -> Rows {
+        Rows {
+            columns: [
+                "database_name",
+                "schema_name",
+                "name",
+                "created_on",
+                "dropped_on",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            rows,
+        }
+    }
+
+    fn generation(name: &str, created_on: &str, dropped: bool) -> Vec<Option<String>> {
+        let mut row = ["DB", "S", name, created_on]
+            .map(|v| Some(v.to_owned()))
+            .to_vec();
+        row.push(dropped.then(|| "1700000002.000".to_string()));
+        row
+    }
+
+    /// The census of T in a schema whose listing fills one page and stops after the first of
+    /// three generations of `hot`; the last dropped generation of `hot` has T's created_on.
+    /// `padding` is how many rows the listing of `hot` by name returns beyond its generations.
+    async fn census_across_a_page_boundary(
+        hot: &'static str,
+        padding: usize,
+    ) -> (
+        Result<BTreeMap<TableRef, Vec<CreatedOnSibling>>, SourceError>,
+        Vec<String>,
+    ) {
+        let t = TableRef {
+            source: SourceId("s".into()),
+            path: ["DB", "S", "T"].map(|p| Ident(p.into())).to_vec(),
+        };
+        let mut page: Vec<_> = (0..9_999)
+            .map(|i| generation(&format!("A{i:04}"), "1699999999.000", false))
+            .collect();
+        page.push(generation(hot, "1699999998.000", true));
+        let mut generations = vec![
+            generation(hot, "1699999998.000", true),
+            generation(hot, "1700000000.000", true),
+            generation(hot, "1700000001.000", false),
+            generation(&hot.to_lowercase(), "1700000000.000", false),
+        ];
+        generations.extend((0..padding).map(|_| generation(hot, "1699999990.000", true)));
+        let from = format!(
+            r#"SHOW TABLES HISTORY IN SCHEMA "DB"."S" LIMIT 10000 FROM {}"#,
+            literal(hot)
+        );
+        let (client, requests) = crate::fake::fake_account(move |sql| {
+            Ok(match sql {
+                "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000" => history(page.clone()),
+                "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" => {
+                    rows(&["database_name", "name"], &[&["DB", "S"]])
+                }
+                r#"SHOW TABLES HISTORY IN SCHEMA "DB"."S" LIMIT 10000"# => history(page.clone()),
+                CLOCK => rows(&["NOW"], &[&["1000"]]),
+                sql if sql.starts_with(&format!("{CLOCK}, ")) => {
+                    let mut row = vec!["1000"];
+                    row.extend(sql.matches("SYSTEM$LAST_CHANGE_COMMIT_TIME").map(|_| "7"));
+                    rows(&["NOW"], &[&row])
+                }
+                sql if sql.starts_with(r#"SHOW TABLES HISTORY LIKE "#) => {
+                    history(generations.clone())
+                }
+                sql if sql == from => history(vec![generation("T", "1700000000.000", false)]),
+                _ => panic!("unexpected statement {sql}"),
+            })
+        })
+        .await;
+        let census = created_on_siblings(&client, &BTreeSet::from([t])).await;
+        let requests = requests.lock().unwrap().clone();
+        (census, requests)
+    }
+
+    #[tokio::test]
+    async fn a_name_whose_generations_cross_a_full_page_keeps_every_generation() {
+        let (census, requests) = census_across_a_page_boundary("H", 0).await;
+        let census = census.unwrap();
+        let t = TableRef {
+            source: SourceId("s".into()),
+            path: ["DB", "S", "T"].map(|p| Ident(p.into())).to_vec(),
+        };
+        assert_eq!(
+            census.get(&t),
+            Some(&vec![CreatedOnSibling {
+                table: TableRef {
+                    source: SourceId("s".into()),
+                    path: ["DB", "S", "H"].map(|p| Ident(p.into())).to_vec(),
+                },
+                dropped: true,
+                refuses_every_copy: true,
+            }]),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_exact_name_listing_escapes_like_wildcards() {
+        let (_, requests) = census_across_a_page_boundary(r"H_%\", 0).await;
+        assert!(
+            requests.contains(
+                &r#"SHOW TABLES HISTORY LIKE 'H\\_\\%\\\\' IN SCHEMA "DB"."S" LIMIT 10000"#
+                    .to_string()
+            ),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_that_fills_its_own_listing_makes_the_census_incomplete() {
+        let (census, _) = census_across_a_page_boundary("H", 9_996).await;
+        assert!(
+            matches!(
+                census,
+                Err(SourceError::IncompleteCensus { ref listing })
+                    if listing == r#"SHOW TABLES HISTORY LIKE 'H' IN SCHEMA "DB"."S" LIMIT 10000"#
+            ),
+            "{census:?}"
+        );
+    }
+
+    /// A beside one sibling B with A's created_on, the change tokens never moving and nothing
+    /// written: what the plan says B does to copies of A, the copy's outcome, and whether it
+    /// unloaded.
+    async fn copy_beside_a_sibling(
+        dropped: bool,
+        token: fn(&str) -> &'static str,
+    ) -> (String, Result<CopyOutcome, SourceError>, bool) {
+        let mut account = one_table_account("A", false);
+        let rows = &mut account.account_tables;
+        let name = rows.columns.iter().position(|c| c == "name").unwrap();
+        let dropped_on = rows.columns.iter().position(|c| c == "dropped_on").unwrap();
+        let mut sibling = rows.rows[0].clone();
+        sibling[name] = Some("B".into());
+        if dropped {
+            sibling[dropped_on] = Some("2.000".into());
+        }
+        rows.rows.push(sibling);
+        account.token = token;
+        let (source, requests) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let mut siblings = created_on_siblings(&source.client, &BTreeSet::from([a.clone()]))
+            .await
+            .unwrap();
+        let [b] = siblings.remove(&a).unwrap().try_into().unwrap();
+        let outcome = source.full_copy(&a, &ObjectPath("staging".into())).await;
+        let unloaded = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sql| sql.starts_with("COPY INTO"));
+        (b.consequence(), outcome, unloaded)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_sibling_stops_every_copy_and_the_plan_says_so() {
+        let (consequence, outcome, unloaded) = copy_beside_a_sibling(true, |_| "7").await;
+        assert_eq!(
+            consequence,
+            "SUPERHEAVY_TEST.M2_ADAPTER.B (dropped): this table will not mirror until the dropped \
+             table is purged"
+        );
+        assert!(
+            matches!(outcome, Err(SourceError::SharedVersion(_))),
+            "{outcome:?}"
+        );
+        assert!(!unloaded);
+    }
+
+    #[tokio::test]
+    async fn an_untouched_live_clone_stops_every_copy_and_the_plan_says_so() {
+        let (consequence, outcome, unloaded) = copy_beside_a_sibling(false, |_| "7").await;
+        assert_eq!(
+            consequence,
+            "SUPERHEAVY_TEST.M2_ADAPTER.B: this table will not mirror until a write separates it \
+             from SUPERHEAVY_TEST.M2_ADAPTER.B"
+        );
+        assert!(
+            matches!(outcome, Err(SourceError::SharedVersion(_))),
+            "{outcome:?}"
+        );
+        assert!(!unloaded);
+    }
+
+    #[tokio::test]
+    async fn a_written_live_clone_lets_an_unwritten_copy_through_and_the_plan_says_so() {
+        let (consequence, outcome, unloaded) =
+            copy_beside_a_sibling(false, |call| if call.contains("\"B\"") { "5" } else { "7" })
+                .await;
+        assert_eq!(
+            consequence,
+            "SUPERHEAVY_TEST.M2_ADAPTER.B: a copy written to during its run is refused and retried"
+        );
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(unloaded);
     }
 
     #[tokio::test]

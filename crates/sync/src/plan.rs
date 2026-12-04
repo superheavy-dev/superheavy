@@ -20,6 +20,10 @@ pub struct Plan {
     pub exclude: Vec<String>,
     /// What the estimates leave out, so each number can be read as the bound it is.
     pub not_priced: Vec<String>,
+    /// Why the source could not list every table, when it could not. The tables sharing each
+    /// selected table's created_on are then unknown, not absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_sibling_census: Option<String>,
     pub tables: Vec<PlanTable>,
     pub families: Vec<PlanFamily>,
 }
@@ -69,8 +73,9 @@ pub struct PlanTable {
     pub layout: PlanLayout,
     pub approved: Option<Approval>,
     /// For a selected table, every other table the source lists with its created_on, a dropped
-    /// one marked "(dropped)". While one exists, a copy the table is written to during is
-    /// refused and retried.
+    /// one marked "(dropped)", each with what it does to copies of the table: a dropped one, or a
+    /// live one whose change token equals the table's or could not be read, stops every copy;
+    /// any other live one gets a copy the table is written to during refused and retried.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares_created_on_with: Vec<String>,
 }
@@ -168,7 +173,9 @@ pub struct Inputs<'a> {
     pub sync_warehouse: &'a str,
     pub lists: &'a Lists,
     pub listed: &'a BTreeMap<TableRef, ListedTable>,
-    pub siblings: &'a BTreeMap<TableRef, Vec<CreatedOnSibling>>,
+    /// The tables sharing each selected table's created_on, or why the source could not list
+    /// them all.
+    pub siblings: &'a Result<BTreeMap<TableRef, Vec<CreatedOnSibling>>, String>,
     pub unattributed_queries: u64,
 }
 
@@ -226,13 +233,10 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
                 shares_created_on_with: match decision {
                     TableDecision::Selected => inputs
                         .siblings
-                        .get(table)
-                        .into_iter()
+                        .iter()
+                        .flat_map(|siblings| siblings.get(table))
                         .flatten()
-                        .map(|s| match s.dropped {
-                            true => format!("{} (dropped)", table_name(&s.table)),
-                            false => table_name(&s.table),
-                        })
+                        .map(CreatedOnSibling::consequence)
                         .collect(),
                     TableDecision::NotSelected | TableDecision::Blocked => vec![],
                 },
@@ -308,6 +312,7 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
         include: names(&inputs.lists.include),
         exclude: names(&inputs.lists.exclude),
         not_priced: not_priced(model, inputs.unattributed_queries),
+        incomplete_sibling_census: inputs.siblings.as_ref().err().cloned(),
         tables,
         families,
     }
@@ -510,6 +515,13 @@ impl Plan {
                     .any(|r| r.contains("no access-history lineage")))
                 .count(),
         );
+        if let Some(reason) = &self.incomplete_sibling_census {
+            let _ = writeln!(
+                out,
+                "\nThe tables sharing each selected table's created_on are unknown, so a selected \
+                 table may never mirror: {reason}"
+            );
+        }
         let _ = writeln!(out, "\nSelected:");
         for table in &selected {
             let _ = writeln!(
@@ -531,12 +543,8 @@ impl Plan {
                 table.layout.sort_by.join(", "),
                 table.layout.index_on.join(", ")
             );
-            if !table.shares_created_on_with.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "      shares created_on with {}: a copy written to during its run is refused and retried",
-                    table.shares_created_on_with.join(", ")
-                );
+            for sibling in &table.shares_created_on_with {
+                let _ = writeln!(out, "      shares created_on with {sibling}");
             }
         }
         let mut short: Vec<&PlanFamily> = self
@@ -625,7 +633,35 @@ mod tests {
         )
     }
 
+    fn sibling(name: &str, dropped: bool, refuses_every_copy: bool) -> CreatedOnSibling {
+        CreatedOnSibling {
+            table: t(name),
+            dropped,
+            refuses_every_copy,
+        }
+    }
+
     fn plan(created_on_a: &str) -> Plan {
+        plan_with_siblings(
+            created_on_a,
+            &Ok(BTreeMap::from([
+                (
+                    t("DB.S.A"),
+                    vec![
+                        sibling("DB.CLONE.A", false, false),
+                        sibling("DB.TWIN.A", false, true),
+                        sibling("DB.OLD.A", true, true),
+                    ],
+                ),
+                (t("DB.S.P"), vec![sibling("DB.CLONE.P", false, false)]),
+            ])),
+        )
+    }
+
+    fn plan_with_siblings(
+        created_on_a: &str,
+        siblings: &Result<BTreeMap<TableRef, Vec<CreatedOnSibling>>, String>,
+    ) -> Plan {
         let model = CostModel {
             credit_price_usd: 4.0,
             credits_per_hour: 1.0,
@@ -698,28 +734,7 @@ mod tests {
                 sync_warehouse: "SYNC_WH",
                 lists: &Lists::default(),
                 listed: &listed,
-                siblings: &BTreeMap::from([
-                    (
-                        t("DB.S.A"),
-                        vec![
-                            CreatedOnSibling {
-                                table: t("DB.CLONE.A"),
-                                dropped: false,
-                            },
-                            CreatedOnSibling {
-                                table: t("DB.OLD.A"),
-                                dropped: true,
-                            },
-                        ],
-                    ),
-                    (
-                        t("DB.S.P"),
-                        vec![CreatedOnSibling {
-                            table: t("DB.CLONE.P"),
-                            dropped: false,
-                        }],
-                    ),
-                ]),
+                siblings,
                 unattributed_queries: 7,
             },
         )
@@ -728,16 +743,23 @@ mod tests {
     #[test]
     fn a_selected_table_lists_the_tables_that_share_its_created_on() {
         let plan = plan("a0");
-        assert_eq!(
-            table(&plan, "DB.S.A").shares_created_on_with,
-            ["DB.CLONE.A", "DB.OLD.A (dropped)"]
-        );
+        let expected = [
+            "DB.CLONE.A: a copy written to during its run is refused and retried",
+            "DB.TWIN.A: this table will not mirror until a write separates it from DB.TWIN.A",
+            "DB.OLD.A (dropped): this table will not mirror until the dropped table is purged",
+        ];
+        assert_eq!(table(&plan, "DB.S.A").shares_created_on_with, expected);
         assert!(table(&plan, "DB.S.B").shares_created_on_with.is_empty());
         assert_eq!(table(&plan, "DB.S.P").decision, TableDecision::Blocked);
         assert!(table(&plan, "DB.S.P").shares_created_on_with.is_empty());
-        assert!(plan.summary(&[]).contains(
-            "shares created_on with DB.CLONE.A, DB.OLD.A (dropped): a copy written to during its run is refused and retried"
-        ));
+        let summary = plan.summary(&[]);
+        for line in expected {
+            assert!(
+                summary.contains(&format!("      shares created_on with {line}\n")),
+                "{summary}"
+            );
+        }
+        assert!(plan.incomplete_sibling_census.is_none());
         let mut json: serde_json::Value = serde_json::to_value(&plan).unwrap();
         assert!(json["tables"][1].get("shares_created_on_with").is_none());
         for table in json["tables"].as_array_mut().unwrap() {
@@ -750,6 +772,28 @@ mod tests {
         assert!(
             earlier
                 .tables
+                .iter()
+                .all(|t| t.shares_created_on_with.is_empty())
+        );
+    }
+
+    #[test]
+    fn an_incomplete_census_is_reported_in_the_plan() {
+        let reason = "SHOW SCHEMAS IN ACCOUNT returned 10000 rows";
+        let plan = plan_with_siblings("a0", &Err(reason.into()));
+        assert_eq!(plan.incomplete_sibling_census.as_deref(), Some(reason));
+        assert!(
+            plan.summary(&[]).contains(&format!(
+                "The tables sharing each selected table's created_on are unknown, so a selected \
+                 table may never mirror: {reason}"
+            )),
+            "{}",
+            plan.summary(&[])
+        );
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["incomplete_sibling_census"], reason);
+        assert!(
+            plan.tables
                 .iter()
                 .all(|t| t.shares_created_on_with.is_empty())
         );
