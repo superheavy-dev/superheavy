@@ -582,7 +582,7 @@ async fn daemon<S: Future<Output = ()>>(
         .into());
     }
     let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
-    let s3 = s3_mirror(&var)?;
+    let s3 = s3_mirror(&var).await?;
     let kind = s3
         .as_ref()
         .map_or(StageKind::Internal, |(_, kind)| kind.clone());
@@ -612,14 +612,14 @@ async fn daemon<S: Future<Output = ()>>(
 
 /// The S3 store at SUPERHEAVY_S3_BUCKET and SUPERHEAVY_S3_PREFIX, and an external stage on its
 /// root through SNOWFLAKE_STORAGE_INTEGRATION, when SUPERHEAVY_S3_BUCKET is set.
-fn s3_mirror(
+async fn s3_mirror(
     var: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<(S3Store, StageKind)>, Box<dyn Error>> {
     let Some(bucket) = var("SUPERHEAVY_S3_BUCKET") else {
         return Ok(None);
     };
     let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
-    let store = S3Store::new(&bucket, &required("SUPERHEAVY_S3_PREFIX")?)?;
+    let store = S3Store::new(&bucket, &required("SUPERHEAVY_S3_PREFIX")?).await?;
     let kind = StageKind::External {
         url: store.url(),
         integration: Ident(required("SNOWFLAKE_STORAGE_INTEGRATION")?),
@@ -918,15 +918,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_s3_bucket_puts_the_stage_on_the_store_root() {
+    #[tokio::test]
+    async fn an_s3_bucket_puts_the_stage_on_the_store_root() {
         let vars = std::collections::BTreeMap::from([
             ("SUPERHEAVY_S3_BUCKET", "bucket"),
             ("SUPERHEAVY_S3_PREFIX", "/mirrors/sync-run/"),
             ("SNOWFLAKE_STORAGE_INTEGRATION", "S3_INT"),
         ]);
         let var = |name: &str| vars.get(name).map(|v| v.to_string());
-        let (store, kind) = s3_mirror(&var).unwrap().unwrap();
+        let (store, kind) = s3_mirror(&var).await.unwrap().unwrap();
         let url = "s3://bucket/mirrors/sync-run/";
         assert_eq!(store.url(), url);
         assert_eq!(
@@ -949,29 +949,29 @@ mod tests {
         assert_ne!(stage_name(&kind), stage_name(&other_integration));
         assert_eq!(stage_name(&StageKind::Internal), "SYNC_STAGE");
 
-        assert!(s3_mirror(&|_: &str| None).unwrap().is_none());
+        assert!(s3_mirror(&|_: &str| None).await.unwrap().is_none());
         let no_integration = |name: &str| {
             (name != "SNOWFLAKE_STORAGE_INTEGRATION")
                 .then(|| var(name))
                 .flatten()
         };
-        let error = s3_mirror(&no_integration).err().unwrap().to_string();
+        let error = s3_mirror(&no_integration).await.err().unwrap().to_string();
         assert!(
             error.contains("SNOWFLAKE_STORAGE_INTEGRATION is not set"),
             "{error}"
         );
     }
 
-    #[test]
-    fn a_changed_storage_integration_selects_a_different_stage() {
-        let stage = |integration: &str| {
+    #[tokio::test]
+    async fn a_changed_storage_integration_selects_a_different_stage() {
+        let stage = async |integration: &str| {
             let var = |name: &str| match name {
                 "SUPERHEAVY_S3_BUCKET" => Some("bucket".into()),
                 "SUPERHEAVY_S3_PREFIX" => Some("/mirrors/sync-run/".into()),
                 "SNOWFLAKE_STORAGE_INTEGRATION" => Some(integration.into()),
                 _ => None,
             };
-            let (_, kind) = s3_mirror(&var).unwrap().unwrap();
+            let (_, kind) = s3_mirror(&var).await.unwrap().unwrap();
             Stage {
                 database: Ident("D".into()),
                 schema: Ident("S".into()),
@@ -979,8 +979,8 @@ mod tests {
                 kind,
             }
         };
-        let old = stage("S3_INT_OLD");
-        let new = stage("S3_INT_NEW");
+        let old = stage("S3_INT_OLD").await;
+        let new = stage("S3_INT_NEW").await;
         assert_ne!(
             old.name,
             new.name,

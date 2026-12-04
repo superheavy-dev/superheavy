@@ -54,21 +54,24 @@ async fn live() -> Option<Live> {
         kind,
     };
     let internal = stage("SYNC_STAGE", StageKind::Internal);
-    let external = std::env::var("SUPERHEAVY_S3_BUCKET").ok().map(|bucket| {
-        let prefix =
-            std::env::var("SUPERHEAVY_S3_PREFIX").expect("SUPERHEAVY_S3_PREFIX is not set");
-        let integration = std::env::var("SNOWFLAKE_STORAGE_INTEGRATION")
-            .expect("SNOWFLAKE_STORAGE_INTEGRATION is not set");
-        let store = S3Store::new(&bucket, &prefix).expect("S3 store");
-        let stage = stage(
-            "SYNC_S3",
-            StageKind::External {
-                url: store.url(),
-                integration: Ident(integration),
-            },
-        );
-        (stage, store)
-    });
+    let external = match std::env::var("SUPERHEAVY_S3_BUCKET").ok() {
+        None => None,
+        Some(bucket) => {
+            let prefix =
+                std::env::var("SUPERHEAVY_S3_PREFIX").expect("SUPERHEAVY_S3_PREFIX is not set");
+            let integration = std::env::var("SNOWFLAKE_STORAGE_INTEGRATION")
+                .expect("SNOWFLAKE_STORAGE_INTEGRATION is not set");
+            let store = S3Store::new(&bucket, &prefix).await.expect("S3 store");
+            let stage = stage(
+                "SYNC_S3",
+                StageKind::External {
+                    url: store.url(),
+                    integration: Ident(integration),
+                },
+            );
+            Some((stage, store))
+        }
+    };
     let mut setup = vec![
         format!("CREATE SCHEMA IF NOT EXISTS {database}.{schema}"),
         internal.create_statement(),
