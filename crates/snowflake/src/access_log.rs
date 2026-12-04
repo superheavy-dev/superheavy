@@ -1,0 +1,671 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use superheavy_core::selection::{Family, Policy};
+use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
+
+use crate::predicates::{BaseColumns, predicate_columns};
+use crate::{Client, Error};
+
+const SHOW_PAGE: usize = 10_000;
+const TIMESTAMP: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS.FF3TZH:TZM'"#;
+
+/// The period the access logs were read over. It ends at the newest entry both the access
+/// history and the query history hold, because both lag the queries they record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub from: String,
+    pub to: String,
+    pub days: u32,
+}
+
+/// What reads and writes the account's logs hold for one window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageLog {
+    pub window: Window,
+    /// Successful SELECTs grouped by parameterised hash and the base objects they read.
+    pub families: Vec<Family>,
+    /// Reads in the families with no attributed compute credits: queries of about 100 ms or
+    /// less, and queries newer than the attribution history.
+    pub unattributed_queries: u64,
+    /// Queries that modified each table.
+    pub writes: BTreeMap<TableRef, u64>,
+    /// Base objects that are not tables, such as table functions, with the kind the log gives.
+    pub other_objects: BTreeMap<TableRef, String>,
+}
+
+/// One table as SHOW TABLES lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedTable {
+    pub table: TableRef,
+    /// Changes when the table is recreated under the same name.
+    pub created_on: String,
+    pub rows: u64,
+    pub bytes: u64,
+    pub retention_days: u32,
+    /// Why the table's kind of object is not copied.
+    pub ineligible: Vec<Ineligible>,
+}
+
+/// The row and column policies of the account, read from POLICY_REFERENCES and, for policies
+/// attached to tags, TAG_REFERENCES.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Policies {
+    by_prefix: BTreeMap<Vec<String>, BTreeSet<String>>,
+}
+
+impl Policies {
+    /// The policies that apply to TABLE directly, through its columns, or through a tag on the
+    /// table, its columns, its schema or its database.
+    pub fn of(&self, table: &TableRef) -> Policy {
+        let names: BTreeSet<&String> = self
+            .by_prefix
+            .iter()
+            .filter(|(prefix, _)| {
+                prefix.len() <= table.path.len()
+                    && prefix
+                        .iter()
+                        .zip(&table.path)
+                        .all(|(p, ident)| *p == ident.0)
+            })
+            .flat_map(|(_, names)| names)
+            .collect();
+        if names.is_empty() {
+            Policy::None
+        } else {
+            Policy::Protected(names.into_iter().cloned().collect())
+        }
+    }
+}
+
+/// Reads the reads and writes of the DAYS before the logs' newest entries.
+pub async fn read_usage(client: &Client, source: &SourceId, days: u32) -> Result<UsageLog, Error> {
+    let window_sql = format!(
+        "select to_varchar(dateadd(day, -(?::int), w.t), {TIMESTAMP}), to_varchar(w.t, {TIMESTAMP}) \
+         from (select coalesce(least( \
+             (select max(query_start_time) from snowflake.account_usage.access_history \
+              where query_start_time > dateadd(day, -2, current_timestamp())), \
+             (select max(start_time) from snowflake.account_usage.query_history \
+              where start_time > dateadd(day, -2, current_timestamp()))), \
+             current_timestamp()) as t) w"
+    );
+    let rows = client.query(&window_sql, &[&days.to_string()]).await?;
+    let [from, to] = first_row(&rows, &window_sql)?;
+    let window = Window {
+        from: text(from, "window start")?,
+        to: text(to, "window end")?,
+        days,
+    };
+    let bounds = [window.from.as_str(), window.to.as_str()];
+
+    let family_rows = client
+        .query(FAMILIES, &[bounds, bounds, bounds].concat())
+        .await?;
+    let mut keyed = Vec::new();
+    let mut other_objects = BTreeMap::new();
+    let mut unattributed_queries = 0;
+    for row in &family_rows {
+        let [
+            hash,
+            objects,
+            columns,
+            queries,
+            unattributed,
+            compute,
+            cloud,
+            sample,
+        ] = fixed::<8>(row, "families")?;
+        let hash = text(hash, "query_parameterized_hash")?;
+        let mut base = BaseColumns::new();
+        for object in json::<Vec<String>>(objects, "objects")? {
+            let Some((domain, name)) = object.split_once('|') else {
+                return Err(malformed("objects", &object));
+            };
+            let table = parse_table_name(source, name)?;
+            if domain != "Table" {
+                other_objects.insert(table.clone(), domain.to_string());
+            }
+            base.entry(table).or_default();
+        }
+        for [name, column] in json::<Vec<[String; 2]>>(columns, "columns")? {
+            let table = parse_table_name(source, &name)?;
+            base.entry(table).or_default().insert(column);
+        }
+        let unattributed = number::<u64>(unattributed, "unattributed")?;
+        unattributed_queries += unattributed;
+        let predicates = sample
+            .as_deref()
+            .map(|sql| predicate_columns(sql, &base))
+            .unwrap_or_default();
+        keyed.push(Family {
+            id: hash,
+            tables: base.into_keys().collect(),
+            queries: number(queries, "queries")?,
+            credits: number::<f64>(compute, "compute credits")?
+                + number::<f64>(cloud, "cloud services credits")?,
+            predicates,
+        });
+    }
+    let families = unique_ids(keyed);
+
+    let mut writes = BTreeMap::new();
+    for row in &client.query(WRITES, &bounds).await? {
+        let [name, count] = fixed::<2>(row, "writes")?;
+        writes.insert(
+            parse_table_name(source, &text(name, "objectName")?)?,
+            number(count, "writes")?,
+        );
+    }
+
+    Ok(UsageLog {
+        window,
+        families,
+        unattributed_queries,
+        writes,
+        other_objects,
+    })
+}
+
+/// Lists TABLES with SHOW TABLES, one database at a time. A table the role cannot list, or
+/// that no longer exists, is left out.
+pub async fn list_tables(
+    client: &Client,
+    tables: &BTreeSet<TableRef>,
+) -> Result<BTreeMap<TableRef, ListedTable>, Error> {
+    let mut database_kinds = BTreeMap::new();
+    for row in &client
+        .query(r#"show databases ->> select "name", "kind" from $1"#, &[])
+        .await?
+    {
+        let [name, kind] = fixed::<2>(row, "databases")?;
+        database_kinds.insert(text(name, "name")?, text(kind, "kind")?);
+    }
+
+    let mut databases: BTreeMap<(&SourceId, &str), BTreeSet<(&str, &str)>> = BTreeMap::new();
+    for table in tables {
+        if let [database, schema, name] = table.path.as_slice() {
+            databases
+                .entry((&table.source, &database.0))
+                .or_default()
+                .insert((&schema.0, &name.0));
+        }
+    }
+
+    let mut listed = BTreeMap::new();
+    for ((source, database), wanted) in databases {
+        let rows = match show_tables(client, database).await {
+            Ok(rows) => rows,
+            Err(Error::Statement { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        for row in rows {
+            let [
+                schema,
+                name,
+                created_on,
+                kind,
+                rows,
+                bytes,
+                retention,
+                hybrid,
+                iceberg,
+                dynamic,
+                external,
+                event,
+            ] = fixed::<12>(&row, "tables")?;
+            let schema = text(schema, "schema_name")?;
+            let name = text(name, "name")?;
+            if !wanted.contains(&(schema.as_str(), name.as_str())) {
+                continue;
+            }
+            let flag = |value: &Option<String>| value.as_deref() == Some("Y");
+            let mut kinds = Vec::new();
+            for (set, what) in [
+                (flag(hybrid), "hybrid table"),
+                (flag(iceberg), "Iceberg table"),
+                (flag(dynamic), "dynamic table"),
+                (flag(external), "external table"),
+                (flag(event), "event table"),
+                (kind.as_deref() == Some("TEMPORARY"), "temporary table"),
+            ] {
+                if set {
+                    kinds.push(what.to_string());
+                }
+            }
+            match database_kinds.get(database).map(String::as_str) {
+                Some("STANDARD") => {}
+                Some(other) => kinds.push(format!("table in a database of kind {other}")),
+                None => kinds.push("table in a database SHOW DATABASES does not list".into()),
+            }
+            let table = TableRef {
+                source: source.clone(),
+                path: vec![Ident(database.to_string()), Ident(schema), Ident(name)],
+            };
+            listed.insert(
+                table.clone(),
+                ListedTable {
+                    table,
+                    created_on: text(created_on, "created_on")?,
+                    rows: number(rows, "rows")?,
+                    bytes: number(bytes, "bytes")?,
+                    retention_days: number(retention, "retention_time")?,
+                    ineligible: kinds
+                        .into_iter()
+                        .map(|kind| Ineligible::UnsupportedObject { kind })
+                        .collect(),
+                },
+            );
+        }
+    }
+    Ok(listed)
+}
+
+/// Every table in DATABASE, in pages. Snowflake errors on SHOW TABLES of more than 10,000 rows
+/// without LIMIT, and a page resumes FROM a name, inclusively, so names repeated across
+/// schemas are read again and deduplicated.
+async fn show_tables(client: &Client, database: &str) -> Result<Vec<Vec<Option<String>>>, Error> {
+    let mut seen = BTreeSet::new();
+    let mut all = Vec::new();
+    let mut from = String::new();
+    loop {
+        let sql = format!(
+            r#"show tables in database {} limit {SHOW_PAGE}{from} ->> select "schema_name", "name", to_varchar(convert_timezone('UTC', "created_on"), 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'), "kind", "rows", "bytes", "retention_time", "is_hybrid", "is_iceberg", "is_dynamic", "is_external", "is_event" from $1"#,
+            quote(database),
+        );
+        let page = client.query(&sql, &[]).await?;
+        let full = page.len() == SHOW_PAGE;
+        let last = page.last().and_then(|row| row.get(1).cloned().flatten());
+        let mut added = false;
+        for row in page {
+            if seen.insert((
+                row.first().cloned().flatten(),
+                row.get(1).cloned().flatten(),
+            )) {
+                added = true;
+                all.push(row);
+            }
+        }
+        match last {
+            Some(last) if full && added => from = format!(" from {}", string_literal(&last)),
+            _ => return Ok(all),
+        }
+    }
+}
+
+/// Reads every row and column policy, and the tags that carry policies.
+pub async fn read_policies(client: &Client) -> Result<Policies, Error> {
+    let mut policies = Policies::default();
+    let mut by_tag: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
+    for row in &client.query(POLICY_REFERENCES, &[]).await? {
+        let [database, schema, entity, domain, kind, name] = fixed::<6>(row, "policies")?;
+        let path = vec![
+            text(database, "ref_database_name")?,
+            text(schema, "ref_schema_name")?,
+            text(entity, "ref_entity_name")?,
+        ];
+        let label = format!(
+            "{} {}",
+            text(kind, "policy_kind")?.to_lowercase().replace('_', " "),
+            text(name, "policy_name")?
+        );
+        let target = if domain.as_deref() == Some("TAG") {
+            &mut by_tag
+        } else {
+            &mut policies.by_prefix
+        };
+        target.entry(path).or_default().insert(label);
+    }
+    if by_tag.is_empty() {
+        return Ok(policies);
+    }
+    for row in &client.query(TAG_REFERENCES, &[]).await? {
+        let [
+            tag_database,
+            tag_schema,
+            tag_name,
+            domain,
+            database,
+            schema,
+            name,
+        ] = fixed::<7>(row, "tags")?;
+        let tag = vec![
+            text(tag_database, "tag_database")?,
+            text(tag_schema, "tag_schema")?,
+            text(tag_name, "tag_name")?,
+        ];
+        let Some(labels) = by_tag.get(&tag) else {
+            continue;
+        };
+        let prefix = match domain.as_deref() {
+            Some("DATABASE") => vec![text(name, "object_name")?],
+            Some("SCHEMA") => vec![
+                text(database, "object_database")?,
+                text(name, "object_name")?,
+            ],
+            Some("TABLE" | "COLUMN") => vec![
+                text(database, "object_database")?,
+                text(schema, "object_schema")?,
+                text(name, "object_name")?,
+            ],
+            _ => continue,
+        };
+        policies
+            .by_prefix
+            .entry(prefix)
+            .or_default()
+            .extend(labels.iter().cloned());
+    }
+    Ok(policies)
+}
+
+/// Credits per hour of the warehouse named WAREHOUSE, from its size.
+pub async fn warehouse_credits_per_hour(client: &Client, warehouse: &str) -> Result<f64, Error> {
+    let sql = format!(
+        r#"show warehouses like {} ->> select "size" from $1"#,
+        string_literal(warehouse)
+    );
+    let rows = client.query(&sql, &[]).await?;
+    let [size] = first_row(&rows, &sql)?;
+    let size = text(size, "size")?;
+    credits_per_hour(&size).ok_or_else(|| malformed("warehouse size", &size))
+}
+
+/// Standard warehouse credits per hour: one at X-Small, doubling with each size
+/// (https://docs.snowflake.com/en/user-guide/warehouses-overview).
+fn credits_per_hour(size: &str) -> Option<f64> {
+    const SIZES: [&str; 10] = [
+        "X-Small", "Small", "Medium", "Large", "X-Large", "2X-Large", "3X-Large", "4X-Large",
+        "5X-Large", "6X-Large",
+    ];
+    SIZES
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(size))
+        .map(|steps| f64::from(1u32 << steps))
+}
+
+fn unique_ids(mut families: Vec<Family>) -> Vec<Family> {
+    families.sort_by(|a, b| a.id.cmp(&b.id).then(a.tables.cmp(&b.tables)));
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for family in &mut families {
+        let count = seen.entry(family.id.clone()).or_default();
+        *count += 1;
+        if *count > 1 {
+            family.id = format!("{}-{count}", family.id);
+        }
+    }
+    families
+}
+
+/// Splits a qualified name written the way Snowflake prints it, such as `DB."My Schema".T`,
+/// into identifiers.
+pub fn parse_table_name(source: &SourceId, name: &str) -> Result<TableRef, Error> {
+    let mut path = Vec::new();
+    let mut chars = name.chars().peekable();
+    loop {
+        let mut part = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            loop {
+                match chars.next() {
+                    Some('"') if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        part.push('"');
+                    }
+                    Some('"') => break,
+                    Some(c) => part.push(c),
+                    None => return Err(malformed("object name", name)),
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == '.' {
+                    break;
+                }
+                part.push(c);
+                chars.next();
+            }
+        }
+        if part.is_empty() {
+            return Err(malformed("object name", name));
+        }
+        path.push(Ident(part));
+        match chars.next() {
+            None => break,
+            Some('.') => {}
+            Some(_) => return Err(malformed("object name", name)),
+        }
+    }
+    Ok(TableRef {
+        source: source.clone(),
+        path,
+    })
+}
+
+/// Writes TABLE's path the way Snowflake prints it, quoting only the identifiers an unquoted
+/// name would not resolve to; [`parse_table_name`] reads it back.
+pub fn table_name(table: &TableRef) -> String {
+    table
+        .path
+        .iter()
+        .map(|ident| {
+            let mut chars = ident.0.chars();
+            let plain = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+                && chars
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$');
+            if plain {
+                ident.0.clone()
+            } else {
+                quote(&ident.0)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn quote(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn malformed(what: &str, value: &str) -> Error {
+    Error::Response {
+        status: 200,
+        body: format!("unexpected {what}: {value:?}"),
+    }
+}
+
+fn first_row<'a, const N: usize>(
+    rows: &'a [Vec<Option<String>>],
+    sql: &str,
+) -> Result<&'a [Option<String>; N], Error> {
+    match rows {
+        [row] => fixed::<N>(row, sql),
+        _ => Err(malformed(
+            "row count",
+            &format!("{} rows for {sql}", rows.len()),
+        )),
+    }
+}
+
+fn fixed<'a, const N: usize>(
+    row: &'a [Option<String>],
+    what: &str,
+) -> Result<&'a [Option<String>; N], Error> {
+    row.try_into()
+        .map_err(|_| malformed(what, &format!("{} columns", row.len())))
+}
+
+fn text(value: &Option<String>, what: &str) -> Result<String, Error> {
+    value.clone().ok_or_else(|| malformed(what, "NULL"))
+}
+
+fn number<T: std::str::FromStr>(value: &Option<String>, what: &str) -> Result<T, Error> {
+    let value = text(value, what)?;
+    value.parse().map_err(|_| malformed(what, &value))
+}
+
+fn json<T: serde::de::DeserializeOwned>(value: &Option<String>, what: &str) -> Result<T, Error> {
+    let value = text(value, what)?;
+    serde_json::from_str(&value).map_err(|_| malformed(what, &value))
+}
+
+const FAMILIES: &str = r#"
+with ah as (
+    select ah.query_id,
+           array_sort(array_agg(distinct obj.value:"objectDomain"::string || '|' || obj.value:"objectName"::string)) as objects,
+           array_agg(distinct iff(col.value:"columnName" is null, null,
+               array_construct(obj.value:"objectName"::string, col.value:"columnName"::string))) as columns
+    from snowflake.account_usage.access_history ah,
+         lateral flatten(ah.base_objects_accessed) obj,
+         lateral flatten(obj.value:"columns", outer => true) col
+    where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timestamp_tz
+      and array_size(ah.objects_modified) = 0
+    group by ah.query_id
+), qh as (
+    select query_id, query_parameterized_hash, query_text, credits_used_cloud_services
+    from snowflake.account_usage.query_history
+    where start_time >= ?::timestamp_tz and start_time < ?::timestamp_tz
+      and execution_status = 'SUCCESS' and query_type = 'SELECT'
+), qa as (
+    select query_id, sum(credits_attributed_compute) as credits
+    from snowflake.account_usage.query_attribution_history
+    where start_time >= ?::timestamp_tz and start_time < ?::timestamp_tz
+    group by query_id
+)
+select qh.query_parameterized_hash, to_json(ah.objects), to_json(array_union_agg(ah.columns)),
+       count(*), count_if(qa.query_id is null), sum(coalesce(qa.credits, 0)),
+       sum(qh.credits_used_cloud_services), any_value(qh.query_text)
+from qh join ah on ah.query_id = qh.query_id left join qa on qa.query_id = qh.query_id
+group by 1, 2
+"#;
+
+const WRITES: &str = r#"
+select obj.value:"objectName"::string, count(distinct ah.query_id)
+from snowflake.account_usage.access_history ah, lateral flatten(ah.objects_modified) obj
+where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timestamp_tz
+  and obj.value:"objectDomain"::string = 'Table'
+group by 1
+"#;
+
+const POLICY_REFERENCES: &str = r#"
+select ref_database_name, ref_schema_name, ref_entity_name, ref_entity_domain, policy_kind,
+       policy_db || '.' || policy_schema || '.' || policy_name
+from snowflake.account_usage.policy_references
+"#;
+
+const TAG_REFERENCES: &str = r#"
+select tag_database, tag_schema, tag_name, domain, object_database, object_schema, object_name
+from snowflake.account_usage.tag_references
+where object_deleted is null
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> SourceId {
+        SourceId("acct".into())
+    }
+
+    fn path(table: &TableRef) -> Vec<&str> {
+        table.path.iter().map(|i| i.0.as_str()).collect()
+    }
+
+    #[test]
+    fn object_names_split_on_dots_outside_quotes() {
+        let t = parse_table_name(
+            &source(),
+            r#"SUPERHEAVY_TEST."My Schema.1 ""x""".TYPE_MATRIX"#,
+        )
+        .unwrap();
+        assert_eq!(
+            path(&t),
+            ["SUPERHEAVY_TEST", r#"My Schema.1 "x""#, "TYPE_MATRIX"]
+        );
+        assert_eq!(
+            path(&parse_table_name(&source(), "GENERATOR").unwrap()),
+            ["GENERATOR"]
+        );
+        for name in [
+            "DB.S.T_1$",
+            r#"DB."Mixed Case"."a""b""#,
+            r#""1ST".S."lower""#,
+        ] {
+            assert_eq!(
+                table_name(&parse_table_name(&source(), name).unwrap()),
+                name
+            );
+        }
+        for bad in ["", "A..B", "A.", r#"A."B"#, r#"A."B"C"#] {
+            assert!(parse_table_name(&source(), bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn standard_warehouse_sizes_double_from_one_credit() {
+        assert_eq!(credits_per_hour("X-Small"), Some(1.0));
+        assert_eq!(credits_per_hour("Medium"), Some(4.0));
+        assert_eq!(credits_per_hour("6X-Large"), Some(512.0));
+        assert_eq!(credits_per_hour("Huge"), None);
+    }
+
+    #[test]
+    fn policies_reach_tables_through_their_database_schema_or_table() {
+        let t = |p: &str| parse_table_name(&source(), p).unwrap();
+        let mut policies = Policies::default();
+        for (prefix, name) in [
+            (vec!["DB", "S", "T"], "row access policy RAP"),
+            (vec!["DB", "TAGGED"], "masking policy MP_TAG"),
+            (vec!["DB", "S", "T"], "masking policy MP"),
+        ] {
+            policies
+                .by_prefix
+                .entry(prefix.into_iter().map(String::from).collect())
+                .or_default()
+                .insert(name.into());
+        }
+        assert_eq!(
+            policies.of(&t("DB.S.T")),
+            Policy::Protected(vec![
+                "masking policy MP".into(),
+                "row access policy RAP".into()
+            ])
+        );
+        assert_eq!(
+            policies.of(&t("DB.TAGGED.ANY")),
+            Policy::Protected(vec!["masking policy MP_TAG".into()])
+        );
+        assert_eq!(policies.of(&t("DB.S.T2")), Policy::None);
+        assert_eq!(policies.of(&t("DB.TAGGEDX.ANY")), Policy::None);
+    }
+
+    #[test]
+    fn duplicate_hashes_over_different_tables_get_distinct_ids() {
+        let family = |id: &str, table: &str| Family {
+            id: id.into(),
+            tables: [parse_table_name(&source(), table).unwrap()].into(),
+            queries: 1,
+            credits: 0.0,
+            predicates: Vec::new(),
+        };
+        let ids: Vec<String> = unique_ids(vec![
+            family("h", "DB.S.B"),
+            family("g", "DB.S.A"),
+            family("h", "DB.S.A"),
+        ])
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+        assert_eq!(ids, ["g", "h", "h-2"]);
+    }
+
+    #[test]
+    fn literals_and_identifiers_are_escaped() {
+        assert_eq!(quote(r#"a"b"#), r#""a""b""#);
+        assert_eq!(string_literal(r"it's\x"), r"'it''s\\x'");
+    }
+}
