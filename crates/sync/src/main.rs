@@ -695,6 +695,7 @@ fn daemon_source<S>(
     census_every: Duration,
 ) -> SnowflakeSource<S> {
     let source = SnowflakeSource::new(client, account, store, stage)
+        .with_policy_states(crate::policies::POLICY_MAX_AGE)
         .check_siblings_every(census_every, Duration::MAX)
         .expect("intervals are above zero and at most a day");
     match census_client {
