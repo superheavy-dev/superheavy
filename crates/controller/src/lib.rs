@@ -11,6 +11,9 @@
 //! - `_superheavy/publishes/<source key>/<instant>.json`: the poller that publishes the poll
 //!   record sent at that instant, claimed create-only before the publish, so a stored record equal
 //!   to the one this controller tried to publish was published by this controller;
+//! - `_superheavy/attempts/<key>.json`: the copy attempt that last began on the table, written
+//!   before its `begin_copy`, so a copier whose state write conflicts commits only into its own
+//!   attempt;
 //! - `_superheavy/ineligible/<key>.json`: why a table cannot be mirrored, at which version,
 //!   under which revision of the adapter's eligibility rules, and when it was judged.
 //!
@@ -95,8 +98,8 @@ pub enum CopyResult {
     /// A row count disagreed: the staged one with the poll's for the same version, or the
     /// writer's with the staged one.
     Guard,
-    /// The table's stored state no longer holds a copy in progress, because another copier
-    /// committed or restarted it.
+    /// The table's stored state no longer holds this copy attempt, because another copier
+    /// committed it or began another.
     Refused,
     /// The table's stored state disappeared after the copy began.
     Conflict,
@@ -419,6 +422,14 @@ where
         if !state.needs_copy() || self.ineligible_at(table, expected, polled_at).await? {
             return Ok(());
         }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.store
+            .put(
+                &attempt_path(table),
+                id.as_bytes().to_vec(),
+                PutMode::Overwrite,
+            )
+            .await?;
         state.begin_copy(Some(expected.clone()));
         let token = match self.catalog.commit(&state, token.as_ref()).await {
             Ok(token) => token,
@@ -446,10 +457,15 @@ where
         let finished = self
             .copy_staged(
                 table,
-                (expected, polled_rows, polled_at),
+                &Attempt {
+                    id,
+                    expected,
+                    polled_rows,
+                    polled_at,
+                    token,
+                },
                 &staging,
                 state,
-                &token,
                 &mut record,
             )
             .await;
@@ -533,10 +549,9 @@ where
     async fn copy_staged(
         &mut self,
         table: &TableRef,
-        (polled, polled_rows, polled_at): (&SourceVersion, u64, SourceInstant),
+        attempt: &Attempt<'_>,
         staging: &ObjectPath,
         mut state: TableState,
-        token: &CommitToken,
         record: &mut CopyRecord,
     ) -> Result<(), ControllerError> {
         let started = Instant::now();
@@ -550,7 +565,7 @@ where
             Ok(CopyOutcome::Ineligible { version, reasons }) => {
                 record.result = CopyResult::Ineligible;
                 return self
-                    .record_ineligible(table, &version, polled_at, &reasons)
+                    .record_ineligible(table, &version, attempt.polled_at, &reasons)
                     .await;
             }
             Ok(CopyOutcome::Staged(staged)) => staged,
@@ -558,13 +573,13 @@ where
         record.read_at = Some(staged.read_at.0);
         record.staged_rows = Some(staged.rows);
         record.staged_bytes = Some(staged.bytes);
-        if staged.before == *polled && staged.rows != polled_rows {
+        if staged.before == *attempt.expected && staged.rows != attempt.polled_rows {
             record.result = CopyResult::Guard;
             let event = self.guard_event(
                 table,
                 GuardCheck::Staged,
                 staged.read_at,
-                polled_rows,
+                attempt.polled_rows,
                 staged.rows,
             );
             return self.record_guard(table, &event).await;
@@ -600,7 +615,7 @@ where
         record.result = CopyResult::Pending;
         self.put_record(PENDING_COPIES, record, staged.read_at.0)
             .await?;
-        let mut token = token.clone();
+        let mut token = attempt.token.clone();
         loop {
             if let Err(refused) =
                 state.commit(&staged, written.mirror.clone(), written.metadata.clone())
@@ -628,6 +643,10 @@ where
                 .is_some_and(|copy| copy.mirror.snapshot == snapshot)
             {
                 record.result = CopyResult::Committed;
+                return Ok(());
+            }
+            if self.store.get(&attempt_path(table)).await?.bytes != attempt.id.as_bytes() {
+                record.result = CopyResult::Refused;
                 return Ok(());
             }
             (state, token) = reloaded;
@@ -758,6 +777,19 @@ where
         }
         Ok(())
     }
+}
+
+/// One copy attempt: what it was begun against and the state token its begin wrote.
+struct Attempt<'a> {
+    id: String,
+    expected: &'a SourceVersion,
+    polled_rows: u64,
+    polled_at: SourceInstant,
+    token: CommitToken,
+}
+
+fn attempt_path(table: &TableRef) -> ObjectPath {
+    ObjectPath(format!("_superheavy/attempts/{}.json", table.key()))
 }
 
 const COPIES: &str = "_superheavy/copies/";
