@@ -17,6 +17,8 @@ pub enum Error {
     Key(String),
     #[error("account identifier {0:?} is not of the form <org>-<account>")]
     Account(String),
+    #[error("host {0:?} is not a host name under snowflakecomputing.com")]
+    Host(String),
     #[error("signing the login token: {0}")]
     Token(#[from] jsonwebtoken::errors::Error),
     #[error("HTTP: {0}")]
@@ -413,7 +415,7 @@ pub(crate) fn account_host_url(account: &str, host: Option<&str>) -> Result<Stri
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
         });
     if !valid {
-        return Err(Error::Account(host));
+        return Err(Error::Host(host));
     }
     Ok(format!("https://{host}"))
 }
@@ -490,7 +492,10 @@ mod tests {
             "a@b.snowflakecomputing.com",
             "a:1.snowflakecomputing.com",
         ] {
-            assert!(account_host_url("a-b", Some(host)).is_err(), "{host}");
+            assert!(
+                matches!(account_host_url("a-b", Some(host)), Err(Error::Host(_))),
+                "{host}"
+            );
         }
     }
 

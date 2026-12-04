@@ -137,13 +137,17 @@ metering the replay cannot explain, such as manual resumes, stays on the bill. I
 when `AUTO_SUSPEND` is short, reads that bridged other work can save that work from extra resumes,
 each billed at the 60-second minimum, and the warehouse is then marked as costing more. A warehouse
 whose remaining queries never need as many clusters at once is reported as such, but the replay
-keeps every query on the cluster it ran on, so no cluster-count change is proposed or counted. Snowflake checks for suspension about every 30 seconds, so a warehouse stops
+keeps every query on the cluster it ran on, so no cluster-count change is proposed or counted.
+A warehouse resized during the window is marked "not estimated: resized during the window" and
+counts nothing as saved, because uptime across a resize cannot be priced from the query log alone. Snowflake checks for suspension about every 30 seconds, so a warehouse stops
 somewhere between 0 and 30 seconds after `AUTO_SUSPEND`. The range is the least and the most avoided
 compute over that whole interval, found exactly at the delays where runs merge or reach the resume
 minimum rather than by sampling.
 
-**Net range.** The low end takes the least avoided warehouse time, counts no cloud-services saving
-but every increase, and doubles the sync cost. The high end takes the most avoided time, the
+**Net range.** The low end takes the least avoided warehouse time, counts no cloud-services saving,
+and doubles the sync cost. It also subtracts the largest rise in billed cloud services that the
+avoided compute could cause: the 10% daily allowance shrinks with each day's compute, so it takes
+the placement of the avoided compute across UTC days that raises the bill the most. The high end takes the most avoided time, the
 cloud-services saving net of polling and the allowance, and the sync cost once. Infrastructure
 (two instances and a load balancer at AWS us-east-1 on-demand prices, plus S3 for the copies) is
 subtracted from both. A negative result is printed as negative, never rounded to zero.
@@ -157,8 +161,9 @@ An illustration with round numbers, not an account's real figures. Credits cost 
 2. **Gross avoided warehouse hours.** Replayed without those reads, `ANALYTICS_WH` is up 80 to 90
    fewer hours a month: 320 to 360 credits, or $960 to $1,080. This is less than the $1,200 of
    eligible read compute, because the warehouse still resumes for the reads that stay.
-3. **Cloud services.** Fewer queries lower cloud services by 10 credits at the high end; the low end
-   counts nothing.
+3. **Cloud services.** Fewer queries lower cloud services by 10 credits at the high end. The low end
+   counts no saving, and checks the daily 10% allowance: this account's cloud services stay under it
+   on every day even if all the avoided compute came off one day, so the low end adds no rise.
 4. **Minus sync.** Keeping the copies current costs 15 credits a month, doubled to 30 at the low end.
    Snowflake saving: 320 - 30 = 290 credits ($870) to 360 + 10 - 15 = 355 credits ($1,065).
 5. **Minus infrastructure.** Two c8gd.xlarge instances and a load balancer cost
@@ -251,7 +256,7 @@ All dollar figures are per month unless marked.
    Warehouse                        billed       idle              saved  Outcome
    TRANSFORM_WH                       $353        $78           $0 to $0  unchanged: no served reads
    ANALYTICS_WH                       $307        $95           $0 to $0  unchanged: no served reads
-   DASHBOARD_IWH                       $94        $82           $0 to $0  not modelled: interactive warehouse
+   DASHBOARD_IWH                       $94        $82           $0 to $0  not estimated: interactive warehouse
    ADHOC_WH                            $62        $25           $0 to $0  unchanged: no served reads
    COMPUTE_WH                          $35        $35           $0 to $0  unchanged: no served reads
    Idle is billed time with no query running. Statements are for you to review and run; the

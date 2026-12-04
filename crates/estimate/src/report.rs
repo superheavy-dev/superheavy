@@ -60,7 +60,7 @@ fn verdict_label(verdict: &Verdict) -> String {
         }
         Verdict::NeverSuspends => "stays up: AUTO_SUSPEND is off".into(),
         Verdict::Unchanged => "unchanged: no served reads".into(),
-        Verdict::NotModelled(kind) => format!("not modelled: {} warehouse", kind.to_lowercase()),
+        Verdict::NotModelled(reason) => format!("not estimated: {reason}"),
     }
 }
 
@@ -365,8 +365,9 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         row("savings", "avoided_compute_low_credits_per_month", estimate.per_month(range.low), "credits/month", "sum of warehouse avoided_compute_low_credits x months_per_lookback"),
         row("savings", "avoided_compute_high_credits_per_month", estimate.per_month(range.high), "credits/month", "sum of warehouse avoided_compute_high_credits x months_per_lookback"),
         row("savings", "cloud_services_saved_credits_per_month", estimate.per_month(estimate.cloud_services_saved), "credits/month", "(billed cloud services before - after) x months_per_lookback; after = sum over days of max(0, cloud services x (1 - served share) + polling - 0.1 x (warehouse compute x (1 - avoided share) + sync))"),
+        row("savings", "cloud_services_increase_bound_credits_per_month", estimate.per_month(estimate.cloud_services_increase_bound), "credits/month", "sum over days of the cloud-services rise if that day lost min(avoided_compute_low, its compute) and gained the polling, capped at 0.1 x avoided_compute_low + polling; at least the rise of the most adverse placement, x months_per_lookback"),
         row("savings", "sync_credits_per_month", estimate.sync_credits_per_month, "credits/month", format!("sync_credits_per_day x {DAYS_PER_MONTH}")),
-        row("savings", "snowflake_saved_low_credits_per_month", saved.low, "credits/month", "avoided_compute_low + min(0, cloud_services_saved) - 2 x sync"),
+        row("savings", "snowflake_saved_low_credits_per_month", saved.low, "credits/month", "avoided_compute_low - cloud_services_increase_bound - 2 x sync"),
         row("savings", "snowflake_saved_high_credits_per_month", saved.high, "credits/month", "avoided_compute_high + cloud_services_saved - sync"),
         row("savings", "infrastructure_usd_per_month", estimate.infrastructure_usd_per_month, "USD/month", "(2 x instance + load balancer) x 730 h + hot_set_gb x S3 price, us-east-1 on demand"),
         row("savings", "net_low_usd_per_month", net.low, "USD/month", "snowflake_saved_low x credit_price - infrastructure"),
@@ -719,7 +720,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
         (
             "Cloud services saved, net of polling and allowance".to_string(),
             usd_range(Range {
-                low: estimate.cloud_services_saved.min(0.0) * m * price,
+                low: -estimate.cloud_services_increase_bound * m * price,
                 high: estimate.cloud_services_saved * m * price,
             }),
         ),

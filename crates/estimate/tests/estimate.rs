@@ -227,10 +227,15 @@ fn net_savings_follow_the_documented_formula() {
     let high = 100.0 * BI_RATE / 3600.0;
     approx(e.avoided_compute_range.low, low);
     approx(e.avoided_compute_range.high, high);
+    let polls = 0.0023;
+    let worst_day_one = (1.0 + polls - 0.1 * (5.0 - low)).max(0.0) - 0.5;
+    let worst_day_two = (0.2 + polls - 0.1 * (5.0 - low)).max(0.0);
+    let bound = (worst_day_one + worst_day_two).min(0.1 * low + 2.0 * polls);
+    approx(e.cloud_services_increase_bound, bound);
     let net = e.net_usd_per_month(3.0);
     approx(
         net.low,
-        (low * MONTHS - 2.0 * sync_per_month) * 3.0 - infrastructure,
+        ((low - bound) * MONTHS - 2.0 * sync_per_month) * 3.0 - infrastructure,
     );
     approx(
         net.high,
@@ -409,4 +414,30 @@ fn no_cluster_count_change_is_ever_proposed() {
     });
     assert!(matches!(fewer.verdict, Verdict::FewerClusters { .. }));
     assert!(statements(&fewer).iter().all(|s| !s.contains("CLUSTER")));
+}
+
+#[test]
+fn the_low_end_takes_the_most_adverse_day_for_the_cloud_services_allowance() {
+    let days = [
+        DayCredits {
+            day: "2026-11-01".into(),
+            warehouse_compute: 10.0,
+            other_compute: 0.0,
+            cloud_services: 0.0,
+        },
+        DayCredits {
+            day: "2026-11-02".into(),
+            warehouse_compute: 10.0,
+            other_compute: 0.0,
+            cloud_services: 2.0,
+        },
+    ];
+    let polls = 0.0023;
+    let bound = superheavy_estimate::cloud_services_increase_bound(&days, polls, 5.0);
+    let all_on_day_two = ((2.0 + polls) - 0.1 * (10.0 - 5.0)) - (2.0 - 0.1 * 10.0);
+    approx(all_on_day_two, 0.5023);
+    assert!(bound >= all_on_day_two - 1e-12, "{bound}");
+    approx(bound, all_on_day_two);
+    let spread_evenly = ((2.0 + polls) - 0.1 * (10.0 - 2.5)) - 1.0;
+    assert!(bound > spread_evenly);
 }

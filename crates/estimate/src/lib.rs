@@ -11,7 +11,9 @@ use superheavy_core::rightsizing::{self, Assessment};
 use superheavy_core::selection::{
     CostModel, FamilyDecision, Policy, Selection, TableFacts, select,
 };
-use superheavy_snowflake::account_usage::{Exclusion, Lookback, Metering, ReadFamily, Workload};
+use superheavy_snowflake::account_usage::{
+    DayCredits, Exclusion, Lookback, Metering, ReadFamily, Workload,
+};
 
 pub mod cli;
 pub mod connection;
@@ -370,6 +372,26 @@ pub fn partial_day(lookback: &Lookback) -> Option<&str> {
     (time != "00:00:00").then_some(day)
 }
 
+/// The most the billed cloud services of DAYS can rise when AVOIDED compute comes off the
+/// warehouses and POLLS cloud services are added each day, keeping every cloud service the
+/// served reads used. The daily allowance is 10% of each day's compute, so where the avoided
+/// compute falls matters; this is at least the rise of the most adverse placement: no day loses
+/// more than AVOIDED or its own compute, and no day's rise exceeds its polling plus 10% of the
+/// compute it loses.
+pub fn cloud_services_increase_bound(days: &[DayCredits], polls: f64, avoided: f64) -> f64 {
+    let avoided = avoided.max(0.0);
+    let each_day: f64 = days
+        .iter()
+        .map(|d| {
+            billed_cloud_services(
+                d.cloud_services + polls,
+                d.warehouse_compute - avoided.min(d.warehouse_compute),
+            ) - billed_cloud_services(d.cloud_services, d.warehouse_compute)
+        })
+        .sum();
+    each_day.min(CLOUD_SERVICES_ALLOWANCE * avoided + polls * days.len() as f64)
+}
+
 /// Lookbacks shorter than this get a note that their monthly figures are scaled from little
 /// history.
 pub const SHORT_LOOKBACK_DAYS: f64 = 7.0;
@@ -419,6 +441,9 @@ pub struct Estimate {
     /// Billed cloud services saved over the lookback; negative when the shrinking allowance
     /// and polling cost more than the served reads saved.
     pub cloud_services_saved: f64,
+    /// The most billed cloud services can rise over the lookback at the low end of the avoided
+    /// compute, over any placement of it across the days: what the low end counts.
+    pub cloud_services_increase_bound: f64,
     pub sync_credits_per_month: f64,
     pub infrastructure_usd_per_month: f64,
     pub commitment: Option<CommitmentEffect>,
@@ -436,7 +461,7 @@ impl Estimate {
     pub fn snowflake_saved_credits_per_month(&self) -> Range {
         Range {
             low: self
-                .per_month(self.avoided_compute_range.low + self.cloud_services_saved.min(0.0))
+                .per_month(self.avoided_compute_range.low - self.cloud_services_increase_bound)
                 - 2.0 * self.sync_credits_per_month,
             high: self.per_month(self.avoided_compute_range.high + self.cloud_services_saved)
                 - self.sync_credits_per_month,
@@ -552,6 +577,11 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         avoided_compute,
         avoided_compute_range,
         cloud_services_saved: cloud_services_billed - after,
+        cloud_services_increase_bound: cloud_services_increase_bound(
+            days,
+            polls,
+            avoided_compute_range.low,
+        ),
         sync_credits_per_month,
         infrastructure_usd_per_month,
         commitment: None,

@@ -82,7 +82,8 @@ pub enum Verdict {
     NeverSuspends,
     /// No served reads run on the warehouse.
     Unchanged,
-    /// The warehouse bills in a way the replay does not model; nothing is counted as saved.
+    /// The replay does not model the warehouse, for the reason given: it bills some other way,
+    /// or it was resized during the window. Nothing is counted as saved.
     NotModelled(String),
 }
 
@@ -264,7 +265,14 @@ pub fn assess(warehouse: &Warehouse) -> Assessment {
         tune: None,
     };
     if let Billing::Other(kind) = &warehouse.billing {
-        assessment.verdict = Verdict::NotModelled(kind.clone());
+        assessment.verdict = Verdict::NotModelled(format!("{} warehouse", kind.to_lowercase()));
+        return assessment;
+    }
+    let mut rates = warehouse.stretches.iter().map(|s| s.credits_per_hour);
+    if let Some(first) = rates.next()
+        && rates.any(|rate| rate != first)
+    {
+        assessment.verdict = Verdict::NotModelled("resized during the window".into());
         return assessment;
     }
     let seconds = match warehouse.auto_suspend {
@@ -301,7 +309,7 @@ pub fn assess(warehouse: &Warehouse) -> Assessment {
             .min(warehouse.metered_compute)
     };
     assessment.avoided_compute = avoided_at(expected);
-    let (mut low, mut high) = (f64::INFINITY, 0.0f64);
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
     for suspend_after in breakpoints(
         &all,
         &rest,
@@ -496,7 +504,7 @@ mod tests {
         });
         assert_eq!(
             interactive.verdict,
-            Verdict::NotModelled("INTERACTIVE".into())
+            Verdict::NotModelled("interactive warehouse".into())
         );
         approx(interactive.avoided_compute, 0.0);
     }
@@ -584,5 +592,124 @@ mod tests {
         approx(a.avoided_compute, at(45.0));
         assert!(a.avoided_compute < 0.0);
         assert_eq!(a.verdict, Verdict::CostsMore);
+    }
+
+    #[test]
+    fn the_high_end_is_negative_when_every_delay_costs_more() {
+        let stretches = vec![
+            stretch(1, false, 0, 1),
+            stretch(1, true, 2, 38),
+            stretch(1, false, 39, 40),
+        ];
+        let a = assess(&warehouse(AutoSuspend::Seconds(1), stretches.clone()));
+        let rest: Vec<&Stretch> = stretches.iter().filter(|s| !s.served).collect();
+        let at = |delay: f64| {
+            replay(&stretches, 1.0 + delay) - replay(rest.iter().copied(), 1.0 + delay)
+        };
+        approx(at(0.0), -60.0 / 3600.0);
+        approx(at(30.0), (71.0 - 120.0) / 3600.0);
+        approx(a.avoided_compute_low, -60.0 / 3600.0);
+        approx(a.avoided_compute_high, (71.0 - 120.0) / 3600.0);
+        assert!(a.avoided_compute_high < 0.0);
+    }
+
+    #[test]
+    fn a_warehouse_resized_during_the_window_is_not_estimated() {
+        let mut after_resize = stretch(1, true, 3500, 3520);
+        after_resize.credits_per_hour = 2.0;
+        let a = assess(&warehouse(
+            AutoSuspend::Seconds(60),
+            vec![stretch(1, false, 0, 3600), after_resize],
+        ));
+        assert_eq!(
+            a.verdict,
+            Verdict::NotModelled("resized during the window".into())
+        );
+        approx(a.avoided_compute_low, 0.0);
+        approx(a.avoided_compute_high, 0.0);
+    }
+
+    #[test]
+    fn the_range_matches_a_brute_force_sweep_on_random_warehouses() {
+        let mut seed: u64 = 0x05ee_d424;
+        let mut random = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..200 {
+            let auto_suspend = [1u64, 10, 30, 45, 60, 120][random(6) as usize];
+            let rate = [1.0, 2.0, 4.0][random(3) as usize];
+            let mut stretches = Vec::new();
+            let mut t = 0i64;
+            for _ in 0..(2 + random(10)) {
+                t += random(120_000) as i64;
+                let length = 1 + random(90_000) as i64;
+                stretches.push(Stretch {
+                    cluster: 1 + random(2) as u32,
+                    served: random(2) == 0,
+                    start_ms: t,
+                    end_ms: t + length,
+                    credits_per_hour: rate,
+                });
+            }
+            if !stretches.iter().any(|s| s.served) {
+                continue;
+            }
+            let rest: Vec<&Stretch> = stretches.iter().filter(|s| !s.served).collect();
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for step in 0..=3_000 {
+                let suspend_after = auto_suspend as f64 + step as f64 / 100.0;
+                let avoided =
+                    replay(&stretches, suspend_after) - replay(rest.iter().copied(), suspend_after);
+                low = low.min(avoided);
+                high = high.max(avoided);
+            }
+            let a = assess(&Warehouse {
+                metered_compute: 1e9,
+                ..warehouse(AutoSuspend::Seconds(auto_suspend), stretches)
+            });
+            assert!(
+                a.avoided_compute_low <= low + 1e-9,
+                "{} > {low}",
+                a.avoided_compute_low
+            );
+            assert!(
+                a.avoided_compute_high >= high - 1e-9,
+                "{} < {high}",
+                a.avoided_compute_high
+            );
+            assert!(a.avoided_compute_low >= low - 1e-3 * rate);
+            assert!(a.avoided_compute_high <= high + 1e-3 * rate);
+        }
+    }
+
+    #[test]
+    fn the_high_end_is_the_true_maximum_of_an_all_negative_interval() {
+        let mut stretches = Vec::new();
+        for cycle in 0..60 {
+            let t = cycle * 52;
+            stretches.push(stretch(1, false, t, t + 5));
+            stretches.push(stretch(1, true, t + 10, t + 42));
+        }
+        let rest: Vec<&Stretch> = stretches.iter().filter(|s| !s.served).collect();
+        let mut high = f64::NEG_INFINITY;
+        for step in 0..=3_000 {
+            let suspend_after = 10.0 + step as f64 / 100.0;
+            high = high.max(
+                replay(&stretches, suspend_after) - replay(rest.iter().copied(), suspend_after),
+            );
+        }
+        assert!(high < 0.0);
+        let a = assess(&Warehouse {
+            metered_compute: 100.0,
+            ..warehouse(AutoSuspend::Seconds(10), stretches)
+        });
+        assert!(
+            (a.avoided_compute_high - high).abs() < 1e-6,
+            "{} vs {high}",
+            a.avoided_compute_high
+        );
     }
 }
