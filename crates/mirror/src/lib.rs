@@ -155,6 +155,18 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
         }
         None => None,
     };
+    let mut removed = Vec::new();
+    if let Some(list) = previous.as_ref().and_then(iceberg::Previous::manifest_list) {
+        let manifests =
+            iceberg::manifests(&store.get(&object(destination, list)?).await?.bytes, list)?;
+        for (manifest, sequence_number) in manifests {
+            removed.extend(iceberg::live_files(
+                &store.get(&object(destination, &manifest)?).await?.bytes,
+                sequence_number,
+                &manifest,
+            )?);
+        }
+    }
     let field_ids = iceberg::field_ids(&copy.columns, previous.as_ref());
     let files = rewrite(
         store,
@@ -181,13 +193,14 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
         files: &files,
+        removed: &removed,
     }
     .write()?;
-    for (path, bytes) in [
-        written.manifest,
-        written.manifest_list,
-        written.metadata.clone(),
-    ] {
+    for (path, bytes) in written
+        .manifests
+        .into_iter()
+        .chain([written.manifest_list, written.metadata.clone()])
+    {
         store.put(&path, bytes, PutMode::Create).await?;
     }
     Ok(Snapshot {
@@ -200,6 +213,14 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
         columns: copy.columns.clone(),
         files,
     })
+}
+
+fn object(destination: &Destination, uri: &str) -> Result<ObjectPath, Error> {
+    uri.strip_prefix(&destination.location.0)
+        .map(|rest| ObjectPath(format!("{}{rest}", destination.root.0)))
+        .ok_or_else(|| {
+            Error::PreviousMetadata(format!("{uri} is not below {}", destination.location.0))
+        })
 }
 
 async fn rewrite<S: ObjectStore + Sync>(

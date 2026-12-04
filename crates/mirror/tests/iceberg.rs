@@ -863,3 +863,162 @@ async fn extreme_values_survive_and_an_emptied_table_is_the_next_snapshot() {
         [Some((-0.0_f64).to_bits()), Some(0.0_f64.to_bits()), None]
     );
 }
+
+fn avro(path: &std::path::Path) -> Vec<apache_avro::types::Value> {
+    apache_avro::Reader::new(std::fs::read(path).unwrap().as_slice())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn get<'a>(record: &'a apache_avro::types::Value, name: &str) -> &'a apache_avro::types::Value {
+    use apache_avro::types::Value;
+    let Value::Record(fields) = record else {
+        panic!("{record:?} is not a record")
+    };
+    match &fields.iter().find(|(n, _)| n == name).unwrap().1 {
+        Value::Union(_, inner) => inner,
+        value => value,
+    }
+}
+
+fn long(value: &apache_avro::types::Value) -> Option<i64> {
+    match value {
+        apache_avro::types::Value::Long(n) => Some(*n),
+        apache_avro::types::Value::Int(n) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn each_overwrite_marks_every_file_of_the_previous_snapshot_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let objects = root.join("store/objects");
+    let full = eligible(&table("TYPE_MATRIX"));
+    let mut fewer = full.clone();
+    fewer.rows.retain(|r| {
+        r[0].canonical_text()
+            .is_some_and(|id| id.parse::<u32>().unwrap() % 3 == 0)
+    });
+    let mut empty = full.clone();
+    empty.rows.clear();
+    let dest = destination(&root.join("store"), &full.name);
+    let layout = Layout {
+        sort_by: vec![Ident("ID".into())],
+        index_on: Vec::new(),
+    };
+    let mut snapshots: Vec<Snapshot> = Vec::new();
+    for (table, parts) in [(&full, 3), (&fewer, 2), (&empty, 1)] {
+        let copy = stage(&store, table, parts).await;
+        let previous = snapshots.last().map(|s| &s.metadata);
+        snapshots.push(
+            write_snapshot(
+                &store,
+                &copy,
+                &layout,
+                &dest,
+                &root,
+                previous,
+                Resources::default(),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    assert!(!snapshots[0].files.is_empty() && !snapshots[1].files.is_empty());
+    assert!(snapshots[2].files.is_empty());
+    let described = |files: &[superheavy_mirror::DataFile]| -> Vec<(String, i64)> {
+        let mut described: Vec<_> = files
+            .iter()
+            .map(|f| {
+                (
+                    objects.join(&f.path.0).display().to_string(),
+                    i64::try_from(f.rows).unwrap(),
+                )
+            })
+            .collect();
+        described.sort();
+        described
+    };
+    for i in 1..snapshots.len() {
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(objects.join(&snapshots[i].metadata.0)).unwrap())
+                .unwrap();
+        let id = snapshots[i].mirror.snapshot.0;
+        let sequence = i64::try_from(i).unwrap() + 1;
+        let snapshot = metadata["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["snapshot-id"] == id)
+            .unwrap();
+        let list = avro(std::path::Path::new(
+            snapshot["manifest-list"].as_str().unwrap(),
+        ));
+        let mut added = Vec::new();
+        let mut deleted = Vec::new();
+        let mut counted = [0i64; 4];
+        for manifest in &list {
+            assert_eq!(long(get(manifest, "added_snapshot_id")), Some(id));
+            assert_eq!(long(get(manifest, "sequence_number")), Some(sequence));
+            for (slot, name) in [
+                "added_files_count",
+                "deleted_files_count",
+                "added_rows_count",
+                "deleted_rows_count",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                counted[slot] += long(get(manifest, name)).unwrap();
+            }
+            assert_eq!(long(get(manifest, "existing_files_count")), Some(0));
+            let apache_avro::types::Value::String(path) = get(manifest, "manifest_path") else {
+                panic!("manifest path")
+            };
+            for entry in avro(std::path::Path::new(path)) {
+                let file = get(&entry, "data_file");
+                let apache_avro::types::Value::String(file_path) = get(file, "file_path") else {
+                    panic!("file path")
+                };
+                let described = (file_path.clone(), long(get(file, "record_count")).unwrap());
+                match get(&entry, "status") {
+                    apache_avro::types::Value::Int(1) => added.push(described),
+                    apache_avro::types::Value::Int(2) => {
+                        assert_eq!(long(get(&entry, "snapshot_id")), Some(id));
+                        assert_eq!(long(get(&entry, "sequence_number")), Some(sequence - 1));
+                        assert_eq!(
+                            long(get(&entry, "file_sequence_number")),
+                            Some(sequence - 1)
+                        );
+                        deleted.push(described);
+                    }
+                    other => panic!("unexpected status {other:?}"),
+                }
+            }
+        }
+        added.sort();
+        deleted.sort();
+        let previous = described(&snapshots[i - 1].files);
+        let current = described(&snapshots[i].files);
+        assert_eq!(deleted, previous, "snapshot {i} removes every earlier file");
+        assert_eq!(added, current, "snapshot {i} adds its own files");
+        let rows = |files: &[(String, i64)]| files.iter().map(|f| f.1).sum::<i64>();
+        let files = |files: &[(String, i64)]| i64::try_from(files.len()).unwrap();
+        assert_eq!(
+            counted,
+            [
+                files(&current),
+                files(&previous),
+                rows(&current),
+                rows(&previous)
+            ]
+        );
+        let summary = &snapshot["summary"];
+        assert_eq!(summary["operation"], "overwrite");
+        assert_eq!(summary["deleted-data-files"], files(&previous).to_string());
+        assert_eq!(summary["deleted-records"], rows(&previous).to_string());
+    }
+}

@@ -1,5 +1,5 @@
 use apache_avro::types::Value;
-use apache_avro::{Codec, DeflateSettings, Schema, Writer};
+use apache_avro::{Codec, DeflateSettings, Reader, Schema, Writer};
 use serde_json::{Value as Json, json};
 use superheavy_core::{MirrorColumn, MirrorType, ObjectPath};
 
@@ -67,11 +67,94 @@ const MANIFEST_FILE: &str = r#"{
 const SORTED: i64 = 1;
 const UNSORTED: i64 = 0;
 
+const ADDED: i32 = 1;
+const DELETED: i32 = 2;
+
 /// One snapshot's metadata files, in the order they must be written.
 pub(crate) struct Written {
-    pub manifest: (ObjectPath, Vec<u8>),
+    pub manifests: Vec<(ObjectPath, Vec<u8>)>,
     pub manifest_list: (ObjectPath, Vec<u8>),
     pub metadata: (ObjectPath, Vec<u8>),
+}
+
+/// A live data file of the previous snapshot, which the next snapshot removes.
+pub(crate) struct Removed {
+    data_file: Value,
+    sequence_number: i64,
+    file_sequence_number: i64,
+    rows: i64,
+    bytes: i64,
+}
+
+/// The data manifests in a manifest list, each with the sequence number it was added at.
+pub(crate) fn manifests(list: &[u8], uri: &str) -> Result<Vec<(String, i64)>, Error> {
+    let invalid = |why: &str| Error::PreviousMetadata(format!("{uri}: {why}"));
+    let schema = Schema::parse_str(MANIFEST_FILE)?;
+    let mut manifests = Vec::new();
+    for value in Reader::builder(list).reader_schema(&schema).build()? {
+        let value = value?;
+        if field(&value, "content") != Some(&Value::Int(0)) {
+            return Err(invalid("the table has delete files"));
+        }
+        let (Some(Value::String(path)), Some(Value::Long(sequence_number))) = (
+            field(&value, "manifest_path"),
+            field(&value, "sequence_number"),
+        ) else {
+            return Err(invalid("a manifest has no path or sequence number"));
+        };
+        manifests.push((path.clone(), *sequence_number));
+    }
+    Ok(manifests)
+}
+
+/// The added and existing data files in a manifest, with the sequence numbers they inherit
+/// from the manifest made explicit.
+pub(crate) fn live_files(
+    manifest: &[u8],
+    sequence_number: i64,
+    uri: &str,
+) -> Result<Vec<Removed>, Error> {
+    let invalid = |why: &str| Error::PreviousMetadata(format!("{uri}: {why}"));
+    let schema = Schema::parse_str(MANIFEST_ENTRY)?;
+    let mut live = Vec::new();
+    for value in Reader::builder(manifest).reader_schema(&schema).build()? {
+        let value = value?;
+        if field(&value, "status") == Some(&Value::Int(DELETED)) {
+            continue;
+        }
+        let inherited = |name: &str| match field(&value, name) {
+            Some(Value::Long(n)) => *n,
+            _ => sequence_number,
+        };
+        let Some(data_file) = field(&value, "data_file") else {
+            return Err(invalid("an entry has no data file"));
+        };
+        let (Some(Value::Long(rows)), Some(Value::Long(bytes))) = (
+            field(data_file, "record_count"),
+            field(data_file, "file_size_in_bytes"),
+        ) else {
+            return Err(invalid("a data file has no record count or size"));
+        };
+        live.push(Removed {
+            sequence_number: inherited("sequence_number"),
+            file_sequence_number: inherited("file_sequence_number"),
+            rows: *rows,
+            bytes: *bytes,
+            data_file: data_file.clone(),
+        });
+    }
+    Ok(live)
+}
+
+fn field<'a>(record: &'a Value, name: &str) -> Option<&'a Value> {
+    let Value::Record(fields) = record else {
+        return None;
+    };
+    match fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)? {
+        Value::Union(_, inner) if **inner == Value::Null => None,
+        Value::Union(_, inner) => Some(inner),
+        value => Some(value),
+    }
 }
 
 /// A table's current metadata, which the next snapshot extends.
@@ -122,6 +205,11 @@ impl Previous {
 
     fn list(&self, key: &str) -> Vec<Json> {
         self.metadata[key].as_array().cloned().unwrap_or_default()
+    }
+
+    /// The manifest list of the current snapshot, if the table has one.
+    pub fn manifest_list(&self) -> Option<&str> {
+        self.current_snapshot()?["manifest-list"].as_str()
     }
 
     fn current_snapshot(&self) -> Option<&Json> {
@@ -178,6 +266,7 @@ pub(crate) struct Table<'a> {
     pub snapshot_id: i64,
     pub now_ms: i64,
     pub files: &'a [DataFile],
+    pub removed: &'a [Removed],
 }
 
 impl Table<'_> {
@@ -232,8 +321,7 @@ impl Table<'_> {
             }
         };
 
-        let manifest_path = key(format!("{name}-m0.avro"));
-        let manifest = {
+        let manifest = |entries: Vec<Value>| -> Result<Vec<u8>, Error> {
             let avro = Schema::parse_str(MANIFEST_ENTRY)?;
             let mut writer = Writer::with_codec(
                 &avro,
@@ -246,11 +334,66 @@ impl Table<'_> {
             writer.add_user_metadata("partition-spec-id".into(), "0")?;
             writer.add_user_metadata("format-version".into(), "2")?;
             writer.add_user_metadata("content".into(), "data")?;
-            for file in self.files {
-                writer.append_value(self.entry(file, &uri(&file.path), sort_order_id))?;
+            for entry in entries {
+                writer.append_value(entry)?;
             }
-            writer.into_inner()?
+            Ok(writer.into_inner()?)
         };
+        let some = |v: Value| Value::Union(1, Box::new(v));
+        let removed_rows: i64 = self.removed.iter().map(|r| r.rows).sum();
+        let removed_bytes: i64 = self.removed.iter().map(|r| r.bytes).sum();
+        let mut manifests = Vec::new();
+        let mut listed = Vec::new();
+        if !self.files.is_empty() {
+            let path = key(format!("{name}-m0.avro"));
+            let bytes = manifest(
+                self.files
+                    .iter()
+                    .map(|file| self.entry(file, &uri(&file.path), sort_order_id))
+                    .collect(),
+            )?;
+            listed.push(manifest_file(
+                uri(&path),
+                &bytes,
+                sequence_number,
+                self.snapshot_id,
+                [count(self.files.len()), 0, 0],
+                [self.rows(), 0, 0],
+            ));
+            manifests.push((path, bytes));
+        }
+        if !self.removed.is_empty() {
+            let path = key(format!("{name}-m1.avro"));
+            let bytes = manifest(
+                self.removed
+                    .iter()
+                    .map(|removed| {
+                        Value::Record(vec![
+                            ("status".into(), Value::Int(DELETED)),
+                            ("snapshot_id".into(), some(Value::Long(self.snapshot_id))),
+                            (
+                                "sequence_number".into(),
+                                some(Value::Long(removed.sequence_number)),
+                            ),
+                            (
+                                "file_sequence_number".into(),
+                                some(Value::Long(removed.file_sequence_number)),
+                            ),
+                            ("data_file".into(), removed.data_file.clone()),
+                        ])
+                    })
+                    .collect(),
+            )?;
+            listed.push(manifest_file(
+                uri(&path),
+                &bytes,
+                sequence_number,
+                self.snapshot_id,
+                [0, 0, count(self.removed.len())],
+                [0, 0, removed_rows],
+            ));
+            manifests.push((path, bytes));
+        }
 
         let manifest_list_path = key(format!("snap-{}-1-{name}.avro", self.snapshot_id));
         let manifest_list = {
@@ -269,30 +412,8 @@ impl Table<'_> {
             )?;
             writer.add_user_metadata("sequence-number".into(), sequence_number.to_string())?;
             writer.add_user_metadata("format-version".into(), "2")?;
-            if !self.files.is_empty() {
-                writer.append_value(Value::Record(vec![
-                    ("manifest_path".into(), Value::String(uri(&manifest_path))),
-                    ("manifest_length".into(), Value::Long(len(manifest.len()))),
-                    ("partition_spec_id".into(), Value::Int(0)),
-                    ("content".into(), Value::Int(0)),
-                    ("sequence_number".into(), Value::Long(sequence_number)),
-                    ("min_sequence_number".into(), Value::Long(sequence_number)),
-                    ("added_snapshot_id".into(), Value::Long(self.snapshot_id)),
-                    (
-                        "added_files_count".into(),
-                        Value::Int(i32::try_from(self.files.len()).expect("fewer than 2^31 files")),
-                    ),
-                    ("existing_files_count".into(), Value::Int(0)),
-                    ("deleted_files_count".into(), Value::Int(0)),
-                    ("added_rows_count".into(), Value::Long(self.rows())),
-                    ("existing_rows_count".into(), Value::Long(0)),
-                    ("deleted_rows_count".into(), Value::Long(0)),
-                    ("partitions".into(), Value::Union(0, Box::new(Value::Null))),
-                    (
-                        "key_metadata".into(),
-                        Value::Union(0, Box::new(Value::Null)),
-                    ),
-                ]))?;
+            for entry in listed {
+                writer.append_value(entry)?;
             }
             writer.into_inner()?
         };
@@ -312,19 +433,13 @@ impl Table<'_> {
             "total-position-deletes": "0",
             "total-equality-deletes": "0",
         });
-        if let Some(previous) = self.previous {
+        if self.previous.is_some() {
             summary["operation"] = json!("overwrite");
-            if let Some(totals) = previous.current_snapshot().map(|s| &s["summary"]) {
-                for (removed, total) in [
-                    ("deleted-data-files", "total-data-files"),
-                    ("deleted-records", "total-records"),
-                    ("removed-files-size", "total-files-size"),
-                ] {
-                    if totals[total].is_string() {
-                        summary[removed] = totals[total].clone();
-                    }
-                }
-            }
+        }
+        if !self.removed.is_empty() {
+            summary["deleted-data-files"] = json!(self.removed.len().to_string());
+            summary["deleted-records"] = json!(removed_rows.to_string());
+            summary["removed-files-size"] = json!(removed_bytes.to_string());
         }
         let mut snapshot = json!({
             "snapshot-id": self.snapshot_id,
@@ -387,7 +502,7 @@ impl Table<'_> {
             "metadata-log": metadata_log,
         });
         Ok(Written {
-            manifest: (manifest_path, manifest),
+            manifests,
             manifest_list: (manifest_list_path, manifest_list),
             metadata: (
                 key(format!("{timestamp_ms:013}-{name}.metadata.json")),
@@ -493,7 +608,7 @@ impl Table<'_> {
                 .collect())
         };
         Value::Record(vec![
-            ("status".into(), Value::Int(1)),
+            ("status".into(), Value::Int(ADDED)),
             ("snapshot_id".into(), some(Value::Long(self.snapshot_id))),
             ("sequence_number".into(), null()),
             ("file_sequence_number".into(), null()),
@@ -538,6 +653,40 @@ fn iceberg_type(ty: &MirrorType) -> String {
         MirrorType::TimestampUtc => "timestamptz".into(),
         MirrorType::OffsetMinutes { .. } => "int".into(),
     }
+}
+
+fn manifest_file(
+    path: String,
+    manifest: &[u8],
+    sequence_number: i64,
+    snapshot_id: i64,
+    [added, existing, deleted]: [i32; 3],
+    [added_rows, existing_rows, deleted_rows]: [i64; 3],
+) -> Value {
+    Value::Record(vec![
+        ("manifest_path".into(), Value::String(path)),
+        ("manifest_length".into(), Value::Long(len(manifest.len()))),
+        ("partition_spec_id".into(), Value::Int(0)),
+        ("content".into(), Value::Int(0)),
+        ("sequence_number".into(), Value::Long(sequence_number)),
+        ("min_sequence_number".into(), Value::Long(sequence_number)),
+        ("added_snapshot_id".into(), Value::Long(snapshot_id)),
+        ("added_files_count".into(), Value::Int(added)),
+        ("existing_files_count".into(), Value::Int(existing)),
+        ("deleted_files_count".into(), Value::Int(deleted)),
+        ("added_rows_count".into(), Value::Long(added_rows)),
+        ("existing_rows_count".into(), Value::Long(existing_rows)),
+        ("deleted_rows_count".into(), Value::Long(deleted_rows)),
+        ("partitions".into(), Value::Union(0, Box::new(Value::Null))),
+        (
+            "key_metadata".into(),
+            Value::Union(0, Box::new(Value::Null)),
+        ),
+    ])
+}
+
+fn count(n: usize) -> i32 {
+    i32::try_from(n).expect("fewer than 2^31 files")
 }
 
 fn next_id(items: &[Json], key: &str) -> i64 {
