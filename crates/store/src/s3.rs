@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use aws_config::meta::region::RegionProviderChain;
-use aws_config::{BehaviorVersion, Region};
+use aws_config::{BehaviorVersion, ConfigLoader, Region};
 use aws_credential_types::provider::{ProvideCredentials as _, SharedCredentialsProvider};
 use futures_util::TryStreamExt;
 use object_store::CredentialProvider;
@@ -32,15 +32,27 @@ pub struct S3Store {
 
 impl S3Store {
     pub async fn new(name: &str, prefix: &str) -> Result<Self, StoreError> {
+        Self::configured(
+            aws_config::defaults(BehaviorVersion::latest()),
+            name,
+            prefix,
+        )
+        .await
+    }
+
+    async fn configured(
+        loader: ConfigLoader,
+        name: &str,
+        prefix: &str,
+    ) -> Result<Self, StoreError> {
         let region = RegionProviderChain::first_try(
             aws_config::environment::EnvironmentVariableRegionProvider::new(),
         )
         .or_else(aws_config::profile::ProfileFileRegionProvider::new())
         .or_else(Region::from_static("us-east-1"));
-        let config = aws_config::defaults(BehaviorVersion::latest())
-            .region(region)
-            .load()
-            .await;
+        let config = off_runtime(loader.region(region).load())
+            .await
+            .map_err(|e| StoreError::Other(Box::new(e)))?;
         let mut builder = AmazonS3Builder::from_env().with_bucket_name(name);
         if let Some(region) = config.region() {
             builder = builder.with_region(region.as_ref());
@@ -119,32 +131,47 @@ impl CredentialProvider for Renewing {
 
     async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
         let mut current = self.current.lock().await;
-        let now = SystemTime::now();
         if let Some((credential, expiry)) = &*current
-            && expiry.is_none_or(|expiry| now + self.early < expiry)
+            && expiry.is_none_or(|expiry| SystemTime::now() + self.early < expiry)
         {
             return Ok(Arc::clone(credential));
         }
-        let fresh = match self.chain.provide_credentials().await {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                return match &*current {
-                    Some((credential, Some(expiry))) if now < *expiry => Ok(Arc::clone(credential)),
-                    _ => Err(object_store::Error::Generic {
-                        store: "S3",
-                        source: Box::new(e),
-                    }),
-                };
+        let chain = self.chain.clone();
+        let fetched = off_runtime(async move { chain.provide_credentials().await }).await;
+        let now = SystemTime::now();
+        let error: Box<dyn std::error::Error + Send + Sync> = match fetched {
+            Err(e) => Box::new(e),
+            Ok(Err(e)) => Box::new(e),
+            Ok(Ok(fresh)) if fresh.expiry().is_none_or(|expiry| now < expiry) => {
+                let credential = Arc::new(AwsCredential {
+                    key_id: fresh.access_key_id().to_owned(),
+                    secret_key: fresh.secret_access_key().to_owned(),
+                    token: fresh.session_token().map(str::to_owned),
+                });
+                *current = Some((Arc::clone(&credential), fresh.expiry()));
+                return Ok(credential);
+            }
+            Ok(Ok(_)) => {
+                "the AWS credential provider returned credentials that have already expired".into()
             }
         };
-        let credential = Arc::new(AwsCredential {
-            key_id: fresh.access_key_id().to_owned(),
-            secret_key: fresh.secret_access_key().to_owned(),
-            token: fresh.session_token().map(str::to_owned),
-        });
-        *current = Some((Arc::clone(&credential), fresh.expiry()));
-        Ok(credential)
+        match &*current {
+            Some((credential, Some(expiry))) if now < *expiry => Ok(Arc::clone(credential)),
+            _ => Err(object_store::Error::Generic {
+                store: "S3",
+                source: error,
+            }),
+        }
     }
+}
+
+/// Runs `work` on a blocking thread: the AWS SDK reads profile, SSO and sign-in files with
+/// blocking I/O inside its async providers, which would stall a current-thread runtime.
+async fn off_runtime<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(work)).await
 }
 
 fn convert(e: object_store::Error) -> StoreError {
@@ -346,18 +373,21 @@ mod tests {
         (chain, issued)
     }
 
-    async fn mock_s3(issued: Issued) -> String {
+    async fn mock_s3(issued: Issued) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::collections::HashMap;
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let objects = Arc::new(std::sync::Mutex::new(HashMap::<String, Vec<u8>>::new()));
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
         tokio::spawn(async move {
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let issued = Arc::clone(&issued);
                 let objects = Arc::clone(&objects);
+                let requests = Arc::clone(&counted);
                 tokio::spawn(async move {
                     let mut socket = BufReader::new(socket);
                     loop {
@@ -392,6 +422,7 @@ mod tests {
                         }
                         let mut body = vec![0; length];
                         socket.read_exact(&mut body).await.unwrap();
+                        requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let valid = issued.lock().unwrap().iter().any(|(issued, expiry)| {
                             *issued == key && expiry.is_none_or(|e| SystemTime::now() < e)
                         });
@@ -430,7 +461,7 @@ mod tests {
                 });
             }
         });
-        endpoint
+        (endpoint, requests)
     }
 
     fn s3_at(endpoint: &str, credentials: object_store::aws::AwsCredentialProvider) -> S3Store {
@@ -454,7 +485,7 @@ mod tests {
             secret_key: first.secret_access_key().to_owned(),
             token: None,
         });
-        let store = s3_at(&mock_s3(issued).await, Arc::new(fixed));
+        let store = s3_at(&mock_s3(issued).await.0, Arc::new(fixed));
         let path = ObjectPath("a".into());
         store
             .put(&path, b"1".to_vec(), PutMode::Overwrite)
@@ -474,7 +505,7 @@ mod tests {
         let lifetime = Duration::from_secs(2);
         let (chain, issued) = issuer(Some(lifetime));
         let store = s3_at(
-            &mock_s3(Arc::clone(&issued)).await,
+            &mock_s3(Arc::clone(&issued)).await.0,
             Arc::new(Renewing::new(chain, Duration::from_secs(1))),
         );
         let started = std::time::Instant::now();
@@ -498,6 +529,166 @@ mod tests {
             issued * 4 < usize::from(calls),
             "{issued} credentials issued over {calls} rounds"
         );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Outcome {
+        Lasting(Duration),
+        Expired,
+        Failure,
+    }
+
+    #[derive(Debug)]
+    struct Scripted {
+        steps: std::sync::Mutex<std::collections::VecDeque<(Duration, Outcome)>>,
+        issued: Issued,
+    }
+
+    impl aws_credential_types::provider::ProvideCredentials for Scripted {
+        fn provide_credentials<'a>(
+            &'a self,
+        ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            let (after, outcome) = self.steps.lock().unwrap().pop_front().unwrap();
+            aws_credential_types::provider::future::ProvideCredentials::new(async move {
+                tokio::time::sleep(after).await;
+                let expiry = match outcome {
+                    Outcome::Lasting(lifetime) => SystemTime::now() + lifetime,
+                    Outcome::Expired => SystemTime::now() - Duration::from_secs(1),
+                    Outcome::Failure => {
+                        return Err(
+                            aws_credential_types::provider::error::CredentialsError::provider_error(
+                                "scripted failure",
+                            ),
+                        );
+                    }
+                };
+                let mut issued = self.issued.lock().unwrap();
+                let key = format!("KEY{}", issued.len());
+                issued.push((key.clone(), Some(expiry)));
+                Ok(aws_credential_types::Credentials::new(
+                    key,
+                    "secret",
+                    None,
+                    Some(expiry),
+                    "test",
+                ))
+            })
+        }
+    }
+
+    async fn scripted_store(
+        steps: &[(Duration, Outcome)],
+    ) -> (S3Store, Arc<std::sync::atomic::AtomicUsize>) {
+        let issued = Issued::default();
+        let chain = SharedCredentialsProvider::new(Scripted {
+            steps: std::sync::Mutex::new(steps.iter().copied().collect()),
+            issued: Arc::clone(&issued),
+        });
+        let (endpoint, requests) = mock_s3(issued).await;
+        let renewing = Renewing::new(chain, Duration::from_millis(900));
+        (s3_at(&endpoint, Arc::new(renewing)), requests)
+    }
+
+    async fn put_after(store: &S3Store, wait: Duration) -> Result<ETag, StoreError> {
+        tokio::time::sleep(wait).await;
+        store
+            .put(&ObjectPath("a".into()), b"1".to_vec(), PutMode::Overwrite)
+            .await
+    }
+
+    fn sent(requests: &std::sync::atomic::AtomicUsize) -> usize {
+        requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_refresh_failing_after_expiry_sends_nothing_and_is_retried() {
+        let (store, requests) = scripted_store(&[
+            (Duration::ZERO, Outcome::Lasting(Duration::from_secs(1))),
+            (Duration::from_millis(1200), Outcome::Failure),
+            (Duration::ZERO, Outcome::Lasting(Duration::from_secs(1))),
+        ])
+        .await;
+        put_after(&store, Duration::ZERO).await.unwrap();
+        let error = put_after(&store, Duration::from_millis(200))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("loading credentials"), "{error}");
+        assert_eq!(sent(&requests), 1);
+        put_after(&store, Duration::ZERO).await.unwrap();
+        assert_eq!(sent(&requests), 2);
+    }
+
+    #[tokio::test]
+    async fn an_already_expired_replacement_sends_nothing() {
+        let (store, requests) = scripted_store(&[
+            (Duration::ZERO, Outcome::Lasting(Duration::from_secs(1))),
+            (Duration::from_millis(1200), Outcome::Expired),
+        ])
+        .await;
+        put_after(&store, Duration::ZERO).await.unwrap();
+        let error = put_after(&store, Duration::from_millis(200))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already expired"), "{error}");
+        assert_eq!(sent(&requests), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_a_credential_that_is_still_valid() {
+        let (store, requests) = scripted_store(&[
+            (Duration::ZERO, Outcome::Lasting(Duration::from_secs(1))),
+            (Duration::ZERO, Outcome::Failure),
+        ])
+        .await;
+        put_after(&store, Duration::ZERO).await.unwrap();
+        put_after(&store, Duration::from_millis(200)).await.unwrap();
+        assert_eq!(sent(&requests), 2);
+    }
+
+    #[test]
+    fn a_profile_file_that_is_slow_to_read_does_not_stall_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("config");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                std::fs::write(&fifo, "[default]\nregion = us-west-2\n").unwrap();
+            })
+        };
+        let files = aws_runtime::env_config::file::EnvConfigFiles::builder()
+            .with_file(
+                aws_runtime::env_config::file::EnvConfigFileKind::Config,
+                &fifo,
+            )
+            .build();
+        let loader = aws_config::defaults(BehaviorVersion::latest()).profile_files(files);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let (store, ticked) = runtime.block_on(async {
+            tokio::join!(S3Store::configured(loader, "b", "p"), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                started.elapsed()
+            })
+        });
+        writer.join().unwrap();
+        store.unwrap();
+        assert!(ticked < Duration::from_millis(400), "{ticked:?}");
     }
 
     #[tokio::test]
