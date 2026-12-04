@@ -352,6 +352,14 @@ fn describe_ineligible(reason: &Ineligible) -> String {
             source_type,
         } => format!("column {} has type {source_type}", column.0),
         Ineligible::UnsupportedObject { kind } => format!("{kind} is not copied"),
+        Ineligible::CaseCollision { columns } => format!(
+            "columns {} differ only in letter case",
+            columns
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
