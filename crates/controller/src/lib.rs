@@ -68,7 +68,9 @@ pub enum ControllerError {
     AnotherPoller,
     #[error("the poll failed: {0}")]
     Poll(Box<dyn std::error::Error + Send + Sync>),
-    #[error("the poll answered for other tables than it was asked for")]
+    /// The poll answered for other tables than it was asked for, or its tables do not share
+    /// one send time. Nothing from it is stored or published.
+    #[error("the poll answered for other tables than it was asked for, or at several times")]
     UnexpectedPoll,
     #[error(transparent)]
     Catalog(#[from] CatalogError),
@@ -254,12 +256,17 @@ where
             .poll(&tables)
             .await
             .map_err(|e| ControllerError::Poll(e.into()))?;
-        if polls.len() != tables.len() || polls.iter().zip(&tables).any(|(p, t)| p.table != *t) {
-            return Err(ControllerError::UnexpectedPoll);
-        }
-        let Some(requested_at) = polls.iter().map(|p| p.requested_at).min() else {
+        let Some(requested_at) = polls.first().map(|p| p.requested_at) else {
             return Ok(());
         };
+        if polls.len() != tables.len()
+            || polls
+                .iter()
+                .zip(&tables)
+                .any(|(p, t)| p.table != *t || p.requested_at != requested_at)
+        {
+            return Err(ControllerError::UnexpectedPoll);
+        }
         for poll in &polls {
             self.apply(poll, latest.as_ref()).await?;
         }
