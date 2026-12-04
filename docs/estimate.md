@@ -149,8 +149,9 @@ minimum rather than by sampling.
 **Net range.** The low end takes the least avoided warehouse time, counts no cloud-services saving,
 and doubles the sync cost. It also subtracts the largest rise in billed cloud services that the
 removed compute could cause: the 10% daily allowance shrinks with each day's compute, so each UTC
-day is bounded on its own as if it lost all of the compute the served reads' removal takes off
-(counted before any it adds elsewhere), and the days are summed. Compute added on one day never
+day is bounded on its own as if it lost the whole metered compute of every warehouse the served
+reads run on (a bound on what their removal takes off before any it adds elsewhere), and the days
+are summed. Compute added on one day never
 offsets a rise on another. The high end takes the most avoided time, the
 cloud-services saving net of polling and the allowance, and the sync cost once. Infrastructure
 (two instances and a load balancer at AWS us-east-1 on-demand prices, plus S3 for the copies) is

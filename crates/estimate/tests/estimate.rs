@@ -231,7 +231,7 @@ fn net_savings_follow_the_documented_formula() {
     approx(e.avoided_compute_range.low, low);
     approx(e.avoided_compute_range.high, high);
     let polls = 0.0023;
-    let removed = 160.0 * BI_RATE / 3600.0;
+    let removed: f64 = 4.0;
     let worst_day_one = (1.0 + polls - 0.1 * (5.0 - removed)).max(0.0) - 0.5;
     let worst_day_two = (0.2 + polls - 0.1 * (5.0 - removed)).max(0.0);
     let bound = worst_day_one + worst_day_two;
@@ -565,4 +565,93 @@ fn compute_added_on_one_day_never_offsets_a_cloud_services_rise_on_another() {
         result.cloud_services_increase_bound
     );
     assert!(result.snowflake_saved_credits_per_month().low <= oracle_low + 1e-9);
+}
+
+#[test]
+fn separately_billed_resume_minimums_bound_the_cloud_services_rise() {
+    let table = t("T");
+    let inputs = Inputs {
+        lookback: Lookback {
+            from: "2026-12-01T00:00:00+00:00".into(),
+            to: "2026-12-02T00:00:00+00:00".into(),
+            days: 1.0,
+        },
+        region: "AWS_US_EAST_1".into(),
+        price: CreditPrice {
+            usd: 3.0,
+            assumed: false,
+        },
+        commitment: None,
+        metering: Metering {
+            warehouses: vec![WarehouseCredits {
+                warehouse: "BI_WH".into(),
+                compute: 10.0,
+                attributed_compute: Some(4.0),
+                cloud_services: 2.0,
+            }],
+            days: vec![DayCredits {
+                day: "2026-12-01".into(),
+                warehouse_compute: 10.0,
+                other_compute: 0.0,
+                cloud_services: 2.0,
+            }],
+        },
+        workload: Workload {
+            groups: vec![],
+            attributed_by_warehouse: BTreeMap::new(),
+            warehouse_free_reads: 0,
+            tools_visible: false,
+        },
+        families: vec![ReadFamily {
+            family: Family {
+                id: "abc".into(),
+                tables: BTreeSet::from([table.clone()]),
+                queries: 1,
+                credits: 4.5,
+                predicates: vec![],
+                unsupported: vec![],
+            },
+            cloud_services: 0.0,
+            exclusions: vec![],
+        }],
+        table_bytes: BTreeMap::from([(table, 10_000)]),
+        table_writes: BTreeMap::new(),
+        policies: BTreeMap::new(),
+    };
+    let stretches = (0..100)
+        .flat_map(|pair| {
+            [0, 45].map(|offset| {
+                let s = (pair * 120 + offset) * 1000;
+                Stretch {
+                    cluster: 1,
+                    served: true,
+                    start_ms: s,
+                    end_ms: s + 1000,
+                    credits_per_hour: 1.0,
+                }
+            })
+        })
+        .collect();
+    let warehouse = Warehouse {
+        name: "BI_WH".into(),
+        metered_compute: 10.0,
+        attributed_compute: Some(4.0),
+        auto_suspend: AutoSuspend::Seconds(10),
+        billing: Billing::Uptime,
+        stretches,
+    };
+    let p = plan(&inputs);
+    assert!(p.served_hashes.contains("abc"));
+    let result = estimate(&inputs, &p, &[warehouse]);
+    let removed = 200.0 * 60.0 / 3600.0;
+    approx(result.avoided_compute_range.low, removed);
+    approx(result.avoided_compute_range.high, removed);
+    let sync = p.sync_credits_per_day;
+    let poll = POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY;
+    let feasible_cloud_increase = (2.0 + poll - 0.1 * (10.0 - removed + sync)) - 1.0;
+    let feasible_low =
+        result.per_month(removed - feasible_cloud_increase) - 2.0 * result.sync_credits_per_month;
+    assert!(result.warehouses[0].removed_compute_bound >= removed);
+    assert!(result.cloud_services_increase_bound >= feasible_cloud_increase - 1e-12);
+    assert!(result.snowflake_saved_credits_per_month().low <= feasible_low + 1e-12);
 }
