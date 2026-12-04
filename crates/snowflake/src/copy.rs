@@ -5,6 +5,7 @@ use superheavy_core::{
     TableRef,
 };
 
+use crate::classes::{ClassKey, ClassSession};
 use crate::siblings::{self, Census, Standing};
 use crate::source::{SnowflakeSource, SourceError, case_stable, quote, server_now};
 use crate::stage::{Unloaded, parse_unloaded};
@@ -52,7 +53,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             claimed: claimed.is_some(),
             staged: false,
         };
-        let mut outcome = self.copy_once(table, staging).await;
+        let mut outcome = self.copy_once(table, None, staging).await.map(|(o, _)| o);
         if let Ok(CopyOutcome::Staged(staged)) = &mut outcome {
             staged.lost_since = claimed.map(|lost| lost.since);
             held.staged = true;
@@ -60,11 +61,23 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         outcome
     }
 
+    /// Copies `table` as the role `serve_as` alone reads it, and returns the K its probes found.
+    /// The copy's versions are the table's.
+    pub(crate) async fn class_copy(
+        &self,
+        table: &TableRef,
+        serve_as: &Ident,
+        staging: &ObjectPath,
+    ) -> Result<(CopyOutcome, Option<ClassKey>), SourceError> {
+        self.copy_once(table, Some(serve_as), staging).await
+    }
+
     async fn copy_once(
         &self,
         table: &TableRef,
+        serve_as: Option<&Ident>,
         staging: &ObjectPath,
-    ) -> Result<CopyOutcome, SourceError> {
+    ) -> Result<(CopyOutcome, Option<ClassKey>), SourceError> {
         let path = self.path(table)?;
         let owned = path.map(Clone::clone);
         let checked = self.sibling_census(std::slice::from_ref(&owned)).await?;
@@ -98,19 +111,32 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Err(shared_policies(table));
         }
         let before_version = before.data_version();
-        let copied =
-            match &before.policies {
-                None => before.facts.clone(),
-                Some(policies) => policies.copied_facts(&before.facts).map_err(|reason| {
-                    SourceError::Policies {
-                        table: table.clone(),
-                        reason,
-                    }
-                })?,
-            };
+        let refused = |reason| SourceError::Policies {
+            table: table.clone(),
+            reason,
+        };
+        let (copied, tests) = match (&before.policies, serve_as) {
+            (None, None) => (before.facts.clone(), None),
+            (None, Some(_)) => return Err(refused("the source reads no policy states".into())),
+            (Some(policies), None) => {
+                (policies.copied_facts(&before.facts).map_err(refused)?, None)
+            }
+            (Some(policies), Some(_)) => {
+                let (facts, tests) = policies.class_facts(&before.facts).map_err(refused)?;
+                (facts, Some(tests))
+            }
+        };
+        let session = serve_as
+            .zip(tests.as_ref())
+            .map(|(role, tests)| ClassSession { role, tests });
         let columns = match copied.mirror_columns() {
             Ok(columns) => columns,
-            Err(reasons) => return self.verdict(table, &before, reasons).await,
+            Err(reasons) => {
+                return self
+                    .verdict(table, &before, reasons)
+                    .await
+                    .map(|o| (o, None));
+            }
         };
         let time_travel = before.facts.table.retention_days > 0;
         let stage = [&self.stage.database, &self.stage.schema, &self.stage.name];
@@ -126,15 +152,22 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 read_at.0
             ));
         }
-        let precision = self.sub_microsecond(&columns, &from).await?;
+        let (precision, judged_as) = self
+            .sub_microsecond(&columns, &from, session.as_ref())
+            .await?;
         if !precision.is_empty() {
-            return self.verdict(table, &before, precision).await;
+            return self
+                .verdict(table, &before, precision)
+                .await
+                .map(|o| (o, judged_as));
         }
 
         let prefix = uuid::Uuid::new_v4().to_string();
-        let unloaded = self.unload(&columns, &from, &prefix, staging).await;
+        let unloaded = self
+            .unload(&columns, &from, &prefix, staging, session.as_ref())
+            .await;
         let landed = match &unloaded {
-            Ok(files) => {
+            Ok((files, _)) => {
                 self.stage
                     .land(
                         &self.client,
@@ -152,7 +185,12 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if check_case {
             self.require_case_sensitive_identifiers().await?;
         }
-        let unloaded = unloaded?;
+        let (unloaded, unloaded_as) = unloaded?;
+        if judged_as.is_some() && judged_as != unloaded_as {
+            return Err(SourceError::ClassChanged(
+                serve_as.expect("a class session").clone(),
+            ));
+        }
         let rows = unloaded.iter().map(|f| f.rows).sum();
         let bytes = unloaded.iter().map(|f| f.size).sum();
         let files = landed?;
@@ -178,31 +216,35 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if (opening_shared || closing_shared) && !unchanged {
             return Err(SourceError::SharedVersion(table.clone()));
         }
-        if unchanged && rows != after.facts.table.rows {
+        if session.is_none() && unchanged && rows != after.facts.table.rows {
             return Err(SourceError::Unexpected(format!(
                 "unloaded {rows} rows of {table:?}, SHOW TABLES reports {}",
                 after.facts.table.rows
             )));
         }
-        Ok(CopyOutcome::Staged(StagedCopy {
-            lost_since: None,
-            read_at,
-            before: before_version,
-            before_at: before.at,
-            after: after_version,
-            after_at: after.at,
-            columns,
-            rows,
-            bytes,
-            files,
-        }))
+        Ok((
+            CopyOutcome::Staged(StagedCopy {
+                lost_since: None,
+                read_at,
+                before: before_version,
+                before_at: before.at,
+                after: after_version,
+                after_at: after.at,
+                columns,
+                rows,
+                bytes,
+                files,
+            }),
+            unloaded_as,
+        ))
     }
 
     async fn sub_microsecond(
         &self,
         columns: &[MirrorColumn],
         from: &str,
-    ) -> Result<Vec<Ineligible>, SourceError> {
+        session: Option<&ClassSession<'_>>,
+    ) -> Result<(Vec<Ineligible>, Option<ClassKey>), SourceError> {
         let temporal: Vec<&Ident> = columns
             .iter()
             .filter(|c| {
@@ -214,7 +256,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             .map(|c| &c.name)
             .collect();
         if temporal.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let counts: Vec<String> = temporal
             .iter()
@@ -225,11 +267,16 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 )
             })
             .collect();
-        let rows = self
-            .client
-            .query(&format!("SELECT {} FROM {from}", counts.join(", ")), &[])
-            .await?;
-        precision_reasons(&temporal, &rows).map_err(SourceError::Unexpected)
+        let select = format!("SELECT {} FROM {from}", counts.join(", "));
+        let (rows, key) = match session {
+            None => (self.client.query(&select, &[]).await?, None),
+            Some(session) => {
+                let (mut results, key) = session.run(&self.client, &[&select]).await?;
+                (results.remove(0).rows, Some(key))
+            }
+        };
+        let reasons = precision_reasons(&temporal, &rows).map_err(SourceError::Unexpected)?;
+        Ok((reasons, key))
     }
 
     async fn unload(
@@ -238,7 +285,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         from: &str,
         prefix: &str,
         staging: &ObjectPath,
-    ) -> Result<Vec<Unloaded>, SourceError> {
+        session: Option<&ClassSession<'_>>,
+    ) -> Result<(Vec<Unloaded>, Option<ClassKey>), SourceError> {
         let select: Vec<String> = columns
             .iter()
             .map(|c| format!("{} AS {}", staged_expression(c), quote(&c.name)))
@@ -249,14 +297,19 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             self.stage.target(prefix, staging)?,
             select.join(", ")
         );
-        let results = self
-            .client
-            .query_session(&[
-                "ALTER SESSION SET ENABLE_UNLOAD_PHYSICAL_TYPE_OPTIMIZATION = FALSE",
-                &copy,
-            ])
-            .await?;
-        parse_unloaded(&results[1]).map_err(SourceError::Unexpected)
+        let statements = [
+            "ALTER SESSION SET ENABLE_UNLOAD_PHYSICAL_TYPE_OPTIMIZATION = FALSE",
+            copy.as_str(),
+        ];
+        let (results, key) = match session {
+            None => (self.client.query_session(&statements).await?, None),
+            Some(session) => {
+                let (results, key) = session.run(&self.client, &statements).await?;
+                (results, Some(key))
+            }
+        };
+        let files = parse_unloaded(&results[1]).map_err(SourceError::Unexpected)?;
+        Ok((files, key))
     }
 }
 
