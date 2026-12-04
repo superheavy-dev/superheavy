@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use duckdb::{AccessMode, Config, Connection};
 use superheavy_core::{MirrorType, ObjectStore, SnapshotId};
 
 use crate::rewrite::{connect, ident, literal};
@@ -12,9 +13,11 @@ use crate::{Error, Layout, Resources, Snapshot};
 /// files' row order, so it is sorted like them. Each `index_on` column gets an ART index. The
 /// database is built at a path of its own beside `db` and renamed into place, replacing any
 /// earlier copy, so a reader never opens a partial one and concurrent builds never share a
-/// file. The database records the snapshot it holds in `superheavy.snapshot(snapshot_id)`.
-/// Returns the id of the snapshot this call installed; a later build may replace it. Data files are downloaded into a fresh directory below
-/// `work_dir`, which is removed afterwards.
+/// file. The database records the snapshot it holds in
+/// `superheavy.snapshot(snapshot_id, sequence_number)`. A build never replaces a copy of a later
+/// snapshot of the table, so a slow or abandoned build cannot roll the copy back; it fails with
+/// [`Error::Superseded`] instead. Returns the id of the snapshot this call installed. Data
+/// files are downloaded into a fresh directory below `work_dir`, which is removed afterwards.
 pub async fn build_local_copy<S: ObjectStore + Sync>(
     store: &S,
     snapshot: &Snapshot,
@@ -76,6 +79,7 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
     let spill = work.path().join("spill");
     let target = db.to_owned();
     let snapshot_id = snapshot.mirror.snapshot;
+    let sequence_number = snapshot.sequence_number;
     tokio::task::spawn_blocking(move || -> Result<SnapshotId, Error> {
         let wal = building.with_extension("building.wal");
         let built = (|| {
@@ -83,11 +87,34 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
             conn.execute_batch(&format!(
                 "CREATE TABLE {table} ({columns}); {insert} {indexes} \
                  CREATE SCHEMA superheavy; \
-                 CREATE TABLE superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id; \
+                 CREATE TABLE superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id, \
+                 CAST({sequence_number} AS BIGINT) AS sequence_number; \
                  CHECKPOINT;",
                 snapshot_id.0
             ))?;
             drop(conn);
+            let directory = std::fs::File::open(
+                target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )?;
+            directory.lock()?;
+            let installed = Config::default()
+                .access_mode(AccessMode::ReadOnly)
+                .and_then(|config| Connection::open_with_flags(&target, config))
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT snapshot_id, sequence_number FROM superheavy.snapshot",
+                        [],
+                        |row| Ok((SnapshotId(row.get(0)?), row.get::<_, i64>(1)?)),
+                    )
+                });
+            if let Ok((later, installed)) = installed
+                && installed > sequence_number
+            {
+                return Err(Error::Superseded(later));
+            }
             std::fs::rename(&building, &target)?;
             Ok(snapshot_id)
         })();

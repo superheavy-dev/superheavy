@@ -61,6 +61,8 @@ pub struct Snapshot {
     pub mirror: MirrorTable,
     /// The snapshot's Iceberg metadata file, the one a catalog points at.
     pub metadata: ObjectPath,
+    /// The snapshot's Iceberg sequence number: each later commit of the table has a larger one.
+    pub sequence_number: i64,
     pub columns: Vec<MirrorColumn>,
     pub files: Vec<DataFile>,
 }
@@ -115,6 +117,8 @@ pub enum Error {
     RowCount { reported: u64, written: u64 },
     #[error("the source reports {reported} bytes but the staged files hold {found}")]
     ByteCount { reported: u64, found: u64 },
+    #[error("the local copy already holds later snapshot {0:?}")]
+    Superseded(SnapshotId),
     #[error("previous metadata {0}")]
     PreviousMetadata(String),
     #[error(transparent)]
@@ -219,6 +223,7 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
             snapshot: SnapshotId(snapshot_id),
         },
         metadata: written.metadata.0,
+        sequence_number: written.sequence_number,
         columns: copy.columns.clone(),
         files,
     })

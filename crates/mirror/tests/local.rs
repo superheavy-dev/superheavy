@@ -7,7 +7,7 @@ use arrow_schema::{DataType, Field, Schema};
 use common::*;
 use duckdb::{AccessMode, Config, Connection};
 use superheavy_core::{Ident, MirrorColumn, MirrorType};
-use superheavy_mirror::{Layout, Resources, build_local_copy, write_snapshot};
+use superheavy_mirror::{Error, Layout, Resources, build_local_copy, write_snapshot};
 use superheavy_store::DirectoryStore;
 
 fn layout(sort_by: &[&str], index_on: &[&str]) -> Layout {
@@ -275,7 +275,11 @@ async fn racing_builders_install_one_whole_snapshot_and_report_it() {
             build_local_copy(&store, &snapshots[0], &layout, &path, &root, resources()),
             build_local_copy(&store, &snapshots[1], &layout, &path, &root, resources()),
         );
-        assert_eq!(a.unwrap(), snapshots[0].mirror.snapshot);
+        match a {
+            Ok(id) => assert_eq!(id, snapshots[0].mirror.snapshot),
+            Err(Error::Superseded(id)) => assert_eq!(id, snapshots[1].mirror.snapshot),
+            Err(e) => panic!("{e}"),
+        }
         assert_eq!(b.unwrap(), snapshots[1].mirror.snapshot);
         let db = open(&path);
         let installed: i64 = db
@@ -283,12 +287,8 @@ async fn racing_builders_install_one_whole_snapshot_and_report_it() {
                 r.get(0)
             })
             .unwrap();
-        let table = if installed == snapshots[0].mirror.snapshot.0 {
-            &full
-        } else {
-            assert_eq!(installed, snapshots[1].mirror.snapshot.0);
-            &fewer
-        };
+        assert_eq!(installed, snapshots[1].mirror.snapshot.0);
+        let table = &fewer;
         let batches: Vec<RecordBatch> = db
             .prepare("SELECT * FROM \"TYPE_MATRIX\"")
             .unwrap()
@@ -348,4 +348,130 @@ async fn an_abandoned_build_beside_the_copy_does_not_disturb_the_next_one() {
         by_id(canonical_rows(&table, &batches)),
         by_id(expected_rows(&table))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_build_of_an_older_snapshot_never_replaces_a_newer_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let rows: i128 = 1_000_000;
+    let batch = |rows: i128, prefix: &str| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("K", DataType::Decimal128(18, 0), true),
+                Field::new("S", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(
+                    (0..rows)
+                        .map(Some)
+                        .collect::<Decimal128Array>()
+                        .with_precision_and_scale(18, 0)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    (0..rows)
+                        .map(|i| Some(format!("{prefix}-{i:08}")))
+                        .collect::<StringArray>(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+    let columns = vec![
+        MirrorColumn {
+            name: Ident("K".into()),
+            mirror_type: MirrorType::Decimal {
+                precision: 18,
+                scale: 0,
+            },
+            source: None,
+        },
+        MirrorColumn {
+            name: Ident("S".into()),
+            mirror_type: MirrorType::String,
+            source: None,
+        },
+    ];
+    let layout = layout(&["K"], &["K", "S"]);
+    let dest = destination(&root.join("store"), "T");
+    let older_copy = copy_of(
+        &store,
+        columns.clone(),
+        u64::try_from(rows).unwrap(),
+        vec![put_staged(&store, &batch(rows, "old")).await],
+    )
+    .await;
+    let older = write_snapshot(
+        &store,
+        &older_copy,
+        &layout,
+        &dest,
+        &root,
+        None,
+        resources(),
+    )
+    .await
+    .unwrap();
+    let newer_copy = copy_of(
+        &store,
+        columns,
+        3,
+        vec![put_staged(&store, &batch(3, "new")).await],
+    )
+    .await;
+    let newer = write_snapshot(
+        &store,
+        &newer_copy,
+        &layout,
+        &dest,
+        &root,
+        Some(&older.metadata),
+        resources(),
+    )
+    .await
+    .unwrap();
+    let path = root.join("served.duckdb");
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        build_local_copy(&store, &older, &layout, &path, &root, resources()),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "the older build finished before it was cancelled"
+    );
+    let installed = build_local_copy(&store, &newer, &layout, &path, &root, resources())
+        .await
+        .unwrap();
+    assert_eq!(installed, newer.mirror.snapshot);
+    let building = || {
+        std::fs::read_dir(&root)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".building")
+            })
+            .count()
+    };
+    let mut waited = 0;
+    while building() > 0 && waited < 600 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        waited += 1;
+    }
+    assert_eq!(building(), 0, "the cancelled build never finished");
+    let db = open(&path);
+    let held: i64 = db
+        .query_row("SELECT snapshot_id FROM superheavy.snapshot", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM \"T\"", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((held, count), (newer.mirror.snapshot.0, 3));
 }

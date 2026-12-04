@@ -72,6 +72,7 @@ const DELETED: i32 = 2;
 
 /// One snapshot's metadata files, in the order they must be written.
 pub(crate) struct Written {
+    pub sequence_number: i64,
     pub manifests: Vec<(ObjectPath, Vec<u8>)>,
     pub manifest_list: (ObjectPath, Vec<u8>),
     pub metadata: (ObjectPath, Vec<u8>),
@@ -502,6 +503,7 @@ impl Table<'_> {
             "metadata-log": metadata_log,
         });
         Ok(Written {
+            sequence_number,
             manifests,
             manifest_list: (manifest_list_path, manifest_list),
             metadata: (
