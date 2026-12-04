@@ -18,7 +18,7 @@ pub use access_log::{
     warehouse_credits_per_hour,
 };
 pub use predicates::{BaseColumns, predicate_columns};
-pub use row_access::{MappingColumn, Rejection, RoleOnly, classify};
+pub use row_access::{MappingColumn, Rejection, RoleOnly, RoleOnlyBody, TableColumns, classify};
 pub use source::{CreatedOnSibling, SnowflakeSource, SourceError, created_on_siblings};
 pub use sql_api::{Client, Connection, Error, KeyPair, Rows};
 pub use stage::{Stage, StageKind};

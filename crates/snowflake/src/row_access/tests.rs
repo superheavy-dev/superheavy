@@ -24,7 +24,6 @@ struct RowAccessFixture {
 struct MaskingFixture {
     source: String,
     signature: String,
-    return_type: String,
     body: String,
     expected: Expected,
 }
@@ -38,6 +37,10 @@ enum Expected {
         role_columns: BTreeSet<String>,
         mapping_tables: BTreeSet<String>,
         current_role: bool,
+        #[serde(default)]
+        tables: BTreeMap<String, BTreeMap<String, String>>,
+        #[serde(default)]
+        confirmed: bool,
     },
 }
 
@@ -51,39 +54,43 @@ fn fixtures() -> Fixtures {
     serde_json::from_str(include_str!("../testdata/policy_bodies.json")).unwrap()
 }
 
-fn source() -> SourceId {
-    SourceId("acct".into())
-}
-
 fn name(path: &str) -> TableRef {
-    parse_table_name(&source(), path).unwrap()
+    parse_table_name(&SourceId("acct".into()), path).unwrap()
 }
 
-fn dotted(path: &[Ident]) -> String {
-    path.iter()
-        .map(|i| i.0.as_str())
-        .collect::<Vec<_>>()
-        .join(".")
+fn column_name(column: &MappingColumn) -> String {
+    format!("{}.{}", dotted(&column.table), column.column.0)
 }
 
-fn observed(result: Result<RoleOnly, String>) -> Expected {
-    match result {
-        Err(_) => Expected::Unclassifiable(Unclassifiable::Unclassifiable),
-        Ok(role_only) => Expected::RoleOnly {
-            roles: role_only.literal_roles().clone(),
-            role_columns: role_only
-                .role_columns()
+fn observed(body: &RoleOnlyBody) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, bool) {
+    (
+        body.literal_roles().clone(),
+        body.role_columns().iter().map(column_name).collect(),
+        body.mapping_tables().iter().map(dotted).collect(),
+        body.tests_current_role(),
+    )
+}
+
+fn tables(
+    described: &BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeMap<TableRef, TableColumns> {
+    described
+        .iter()
+        .map(|(table, columns)| {
+            let columns = columns
                 .iter()
-                .map(|c| format!("{}.{}", dotted(&c.table.path), c.column.0))
-                .collect(),
-            mapping_tables: role_only
-                .mapping_tables()
-                .iter()
-                .map(|t| dotted(&t.path))
-                .collect(),
-            current_role: role_only.tests_current_role(),
-        },
-    }
+                .map(|(c, t)| (Ident(c.clone()), t.clone()))
+                .collect();
+            (name(table), columns)
+        })
+        .collect()
+}
+
+fn role_values(body: &RoleOnlyBody) -> BTreeMap<MappingColumn, BTreeSet<String>> {
+    body.role_columns()
+        .iter()
+        .map(|c| (c.clone(), BTreeSet::from([format!("{}_ROLE", c.column.0)])))
+        .collect()
 }
 
 fn describe(name: &str, signature: &str, body: &str) -> Vec<Option<String>> {
@@ -93,16 +100,46 @@ fn describe(name: &str, signature: &str, body: &str) -> Vec<Option<String>> {
 }
 
 #[test]
-fn every_published_row_access_body_gets_its_expected_class() {
+fn every_row_access_fixture_gets_its_expected_class() {
     let fixtures = fixtures().row_access;
-    assert_eq!(fixtures.len(), 14);
+    assert_eq!(fixtures.len(), 44);
     for fixture in fixtures {
         let result = classify(&name(&fixture.policy), &fixture.describe);
-        if let Err(Rejection::Shape(shape)) = &result {
-            panic!("{}: {shape}", fixture.source);
+        let source = &fixture.source;
+        match (result, fixture.expected) {
+            (Err(Rejection::Shape(shape)), _) => panic!("{source}: {shape}"),
+            (Err(Rejection::Unclassifiable(_)), Expected::Unclassifiable(_)) => {}
+            (Err(e), expected) => panic!("{source}: {e}, expected {expected:?}"),
+            (Ok(body), Expected::Unclassifiable(_)) => panic!("{source}: accepted {body:?}"),
+            (
+                Ok(body),
+                Expected::RoleOnly {
+                    roles,
+                    role_columns,
+                    mapping_tables,
+                    current_role,
+                    tables: described,
+                    confirmed,
+                },
+            ) => {
+                assert_eq!(
+                    observed(&body),
+                    (roles.clone(), role_columns, mapping_tables, current_role),
+                    "{source}"
+                );
+                let values = role_values(&body);
+                match body.confirm(&tables(&described), &values) {
+                    Ok(role_only) => {
+                        assert!(confirmed, "{source}: confirmed {role_only:?}");
+                        let mut expected = roles;
+                        expected.extend(values.into_values().flatten());
+                        assert_eq!(role_only.roles(), &expected, "{source}");
+                        assert_eq!(role_only.tests_current_role(), current_role, "{source}");
+                    }
+                    Err(e) => assert!(!confirmed, "{source}: {e}"),
+                }
+            }
         }
-        let result = result.map_err(|e| e.to_string());
-        assert_eq!(observed(result), fixture.expected, "{}", fixture.source);
     }
 }
 
@@ -111,48 +148,71 @@ fn every_published_masking_body_gets_the_class_the_whitelist_gives_it() {
     let fixtures = fixtures().masking;
     assert_eq!(fixtures.len(), 30);
     for fixture in fixtures {
-        assert_ne!(fixture.return_type, "", "{}", fixture.source);
-        let args = signature_args(&fixture.signature).expect(&fixture.source);
-        let result = classify_body(&name("DB.SECURITY.MASK"), args, &fixture.body);
-        assert_eq!(observed(result), fixture.expected, "{}", fixture.source);
+        let source = &fixture.source;
+        let result = signature_args(&fixture.signature)
+            .expect(source)
+            .and_then(|args| classify_body(&name("DB.SECURITY.MASK"), args, &fixture.body));
+        match (result, fixture.expected) {
+            (Err(_), Expected::Unclassifiable(_)) => {}
+            (
+                Ok((body, _)),
+                Expected::RoleOnly {
+                    roles,
+                    role_columns,
+                    mapping_tables,
+                    current_role,
+                    ..
+                },
+            ) => assert_eq!(
+                observed(&body),
+                (roles, role_columns, mapping_tables, current_role),
+                "{source}"
+            ),
+            (result, expected) => {
+                panic!("{source}: {:?}, expected {expected:?}", result.map(|r| r.0))
+            }
+        }
     }
 }
 
 #[test]
-fn roles_are_the_literals_plus_every_value_of_the_role_columns() {
-    let policy = name("GOVERNANCE.POLICIES.RAP_REGION");
-    let role_only = classify(
-        &policy,
+fn confirmation_needs_every_mapping_table_and_role_column() {
+    let body = classify(
+        &name("DB.SEC.P"),
         &describe(
-            "RAP_REGION",
+            "P",
             "(REGION VARCHAR)",
-            "IS_ROLE_IN_SESSION('SALES_GLOBAL') OR EXISTS (SELECT 1 FROM ROLE_REGION_MAP m \
-             WHERE m.REGION = region AND IS_ROLE_IN_SESSION(m.ROLE_NAME))",
+            "IS_ROLE_IN_SESSION('ADMIN') OR EXISTS (SELECT 1 FROM ROLE_MAP m \
+             WHERE m.region_name = region AND IS_ROLE_IN_SESSION(m.role_name))",
         ),
     )
     .unwrap();
     let column = MappingColumn {
-        table: name("GOVERNANCE.POLICIES.ROLE_REGION_MAP"),
+        table: name("DB.SEC.ROLE_MAP"),
         column: Ident("ROLE_NAME".into()),
     };
-    assert_eq!(role_only.roles(&BTreeMap::new()), None);
+    let described = BTreeMap::from([(
+        name("DB.SEC.ROLE_MAP"),
+        TableColumns::from([
+            (Ident("ROLE_NAME".into()), "VARCHAR(16777216)".into()),
+            (Ident("REGION_NAME".into()), "VARCHAR(16777216)".into()),
+        ]),
+    )]);
     let values = BTreeMap::from([(
         column,
         BTreeSet::from(["EMEA_SALES".into(), "AMER_SALES".into()]),
     )]);
+    assert!(body.confirm(&BTreeMap::new(), &values).is_err());
+    assert!(body.confirm(&described, &BTreeMap::new()).is_err());
     assert_eq!(
-        role_only.roles(&values),
-        Some(BTreeSet::from([
-            "AMER_SALES".into(),
-            "EMEA_SALES".into(),
-            "SALES_GLOBAL".into()
-        ]))
+        body.confirm(&described, &values).unwrap().roles(),
+        &BTreeSet::from(["ADMIN".into(), "AMER_SALES".into(), "EMEA_SALES".into()])
     );
 }
 
 #[test]
 fn table_names_resolve_against_the_policy_schema_and_quoted_names_keep_their_case() {
-    let role_only = classify(
+    let body = classify(
         &name("DB.SEC.P"),
         &describe(
             "P",
@@ -164,17 +224,40 @@ fn table_names_resolve_against_the_policy_schema_and_quoted_names_keep_their_cas
     )
     .unwrap();
     assert_eq!(
-        role_only
-            .mapping_tables()
-            .iter()
-            .map(|t| dotted(&t.path))
-            .collect::<Vec<_>>(),
+        body.mapping_tables().iter().map(dotted).collect::<Vec<_>>(),
         ["DB.OTHER.B", "DB.SEC.A", "DB2.S2.c"]
     );
-    assert!(role_only.role_columns().contains(&MappingColumn {
+    assert!(body.role_columns().contains(&MappingColumn {
         table: name("DB.SEC.A"),
         column: Ident("role".into()),
     }));
+}
+
+#[test]
+fn a_long_chain_of_terms_is_rejected_without_exhausting_the_stack() {
+    let chain = |n: usize| {
+        (0..n)
+            .map(|i| format!("IS_ROLE_IN_SESSION('R{i}')"))
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    };
+    let run = |body: String| {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || classify(&name("DB.SEC.P"), &describe("P", "(A VARCHAR)", &body)))
+            .unwrap()
+            .join()
+            .expect("the classifier must not overflow its stack")
+    };
+    assert!(run(chain(50)).is_ok());
+    assert!(run(format!("{}TRUE", "TRUE OR ".repeat(2_040))).is_err());
+    assert!(run(format!("{}TRUE{}", "(".repeat(5_000), ")".repeat(5_000))).is_err());
+    for n in [150, 2_000, 30_000] {
+        assert!(
+            matches!(run(chain(n)), Err(Rejection::Unclassifiable(_))),
+            "{n} terms"
+        );
+    }
 }
 
 #[test]

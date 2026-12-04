@@ -15,7 +15,9 @@
         ],
         "role_columns": [],
         "mapping_tables": [],
-        "current_role": true
+        "current_role": true,
+        "tables": {},
+        "confirmed": true
       }
     },
     {
@@ -37,7 +39,14 @@
         "mapping_tables": [
           "SALES.SECURITY.SALESMANAGERREGIONS"
         ],
-        "current_role": true
+        "current_role": true,
+        "tables": {
+          "SALES.SECURITY.SALESMANAGERREGIONS": {
+            "SALES_MANAGER": "VARCHAR(16777216)",
+            "REGION": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
       }
     },
     {
@@ -68,7 +77,14 @@
         "mapping_tables": [
           "APP.SECURITY.MAPPING_TABLE"
         ],
-        "current_role": false
+        "current_role": false,
+        "tables": {
+          "APP.SECURITY.MAPPING_TABLE": {
+            "KEY": "VARCHAR(16777216)",
+            "ROLE_NAME": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
       }
     },
     {
@@ -86,7 +102,9 @@
         ],
         "role_columns": [],
         "mapping_tables": [],
-        "current_role": true
+        "current_role": true,
+        "tables": {},
+        "confirmed": true
       }
     },
     {
@@ -108,8 +126,16 @@
         "mapping_tables": [
           "GOVERNANCE.POLICIES.ROLE_REGION_MAP"
         ],
-        "current_role": false
-      }
+        "current_role": false,
+        "tables": {
+          "GOVERNANCE.POLICIES.ROLE_REGION_MAP": {
+            "REGION": "VARCHAR(16777216)",
+            "ROLE_NAME": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": false
+      },
+      "note": "Snowflake binds the unqualified region in the subquery to the mapping table's REGION column, not to the argument, so confirmation rejects the shadowed argument."
     },
     {
       "source": "https://www.celestinfo.com/snowflake-data-governance-best-practices.html (department_filter, reconstructed from the published description)",
@@ -131,7 +157,14 @@
         "mapping_tables": [
           "ANALYTICS.GOVERNANCE.DEPARTMENT_ACCESS"
         ],
-        "current_role": true
+        "current_role": true,
+        "tables": {
+          "ANALYTICS.GOVERNANCE.DEPARTMENT_ACCESS": {
+            "ROLE_NAME": "VARCHAR(16777216)",
+            "DEPARTMENT_ID": "NUMBER(38,0)"
+          }
+        },
+        "confirmed": true
       }
     },
     {
@@ -155,7 +188,14 @@
         "mapping_tables": [
           "GAMES.SECURITY.GAME_MANAGER_REGIONS"
         ],
-        "current_role": true
+        "current_role": true,
+        "tables": {
+          "GAMES.SECURITY.GAME_MANAGER_REGIONS": {
+            "GAME_MANAGER": "VARCHAR(16777216)",
+            "REGION": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
       }
     },
     {
@@ -175,7 +215,14 @@
         "mapping_tables": [
           "CENSUS.SECURITY.ENTITLEMENT_TABLE"
         ],
-        "current_role": true
+        "current_role": true,
+        "tables": {
+          "CENSUS.SECURITY.ENTITLEMENT_TABLE": {
+            "ROLE": "VARCHAR(16777216)",
+            "COUNTY": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
       }
     },
     {
@@ -239,8 +286,476 @@
           "APP.SECURITY.PRODUCTS",
           "APP.SECURITY.REGIONS"
         ],
-        "current_role": false
+        "current_role": false,
+        "tables": {
+          "APP.SECURITY.REGIONS": {
+            "ID": "NUMBER(38,0)"
+          },
+          "APP.SECURITY.CUSTOMERS": {
+            "ID": "NUMBER(38,0)"
+          },
+          "APP.SECURITY.PRODUCTS": {
+            "ID": "NUMBER(38,0)"
+          }
+        },
+        "confirmed": true
       }
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: a CR ends a -- comment in Snowflake",
+      "policy": "DB.SEC.P_CR",
+      "describe": [
+        "P_CR",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('ACCOUNTADMIN') -- note\rOR CURRENT_USER() = 'SERVICE_USER'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: a quoted argument named CURRENT_USER, which a bare current_user does not reach",
+      "policy": "DB.SEC.P_CU",
+      "describe": [
+        "P_CU",
+        "(CURRENT_USER VARCHAR)",
+        "BOOLEAN",
+        "current_user = 'SERVICE_USER'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: TIMESTAMP_LTZ compared with a string depends on TIMEZONE",
+      "policy": "DB.SEC.P_TZ",
+      "describe": [
+        "P_TZ",
+        "(TS TIMESTAMP_LTZ)",
+        "BOOLEAN",
+        "ts < '2026-01-01 12:00:00'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: DATE compared with a string depends on DATE_INPUT_FORMAT",
+      "policy": "DB.SEC.P_DATE",
+      "describe": [
+        "P_DATE",
+        "(D DATE)",
+        "BOOLEAN",
+        "d >= '01/02/2026'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: a role-gated window on a TIMESTAMP_NTZ mapping column",
+      "policy": "DB.SEC.P_WIN",
+      "describe": [
+        "P_WIN",
+        "(TS TIMESTAMP_LTZ)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM DB.SEC.ROLE_WINDOWS m WHERE IS_ROLE_IN_SESSION(m.role_name) AND ts >= m.visible_from)"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "captured from DESCRIBE ROW ACCESS POLICY on a trial account: a mapping table named without a schema",
+      "policy": "DB.SEC.P_MAP",
+      "describe": [
+        "P_MAP",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM ROLE_MAP WHERE IS_ROLE_IN_SESSION(role_name))"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.ROLE_MAP.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.ROLE_MAP"
+        ],
+        "current_role": false,
+        "tables": {
+          "DB.SEC.ROLE_MAP": {
+            "ROLE_NAME": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "signature with a NUMBER window on a TIMESTAMP_NTZ mapping column",
+      "policy": "DB.SEC.P_NTZ",
+      "describe": [
+        "P_NTZ",
+        "(DAY_NUMBER NUMBER(38,0))",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM ROLE_WINDOWS m WHERE IS_ROLE_IN_SESSION(m.role_name) AND m.visible_from <= '2026-01-01')"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.ROLE_WINDOWS.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.ROLE_WINDOWS"
+        ],
+        "current_role": false,
+        "tables": {
+          "DB.SEC.ROLE_WINDOWS": {
+            "ROLE_NAME": "VARCHAR(16777216)",
+            "VISIBLE_FROM": "TIMESTAMP_NTZ(9)"
+          }
+        },
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a role column with a case-insensitive collation",
+      "policy": "DB.SEC.P_CI",
+      "describe": [
+        "P_CI",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM ROLE_MAP_CI m WHERE m.role_name = CURRENT_ROLE())"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.ROLE_MAP_CI.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.ROLE_MAP_CI"
+        ],
+        "current_role": true,
+        "tables": {
+          "DB.SEC.ROLE_MAP_CI": {
+            "ROLE_NAME": "VARCHAR(16777216) COLLATE 'en-ci'"
+          }
+        },
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a number argument compared with a string literal",
+      "policy": "DB.SEC.P_NUM_STR",
+      "describe": [
+        "P_NUM_STR",
+        "(AMOUNT NUMBER(38,2))",
+        "BOOLEAN",
+        "amount > '100' AND IS_ROLE_IN_SESSION('FINANCE')"
+      ],
+      "expected": {
+        "roles": [
+          "FINANCE"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": false,
+        "tables": {},
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a text mapping column compared with a number argument",
+      "policy": "DB.SEC.P_TXT_NUM",
+      "describe": [
+        "P_TXT_NUM",
+        "(DEPT_ID NUMBER(38,0))",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM DEPT_MAP m WHERE m.dept = dept_id AND IS_ROLE_IN_SESSION(m.role_name))"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.DEPT_MAP.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.DEPT_MAP"
+        ],
+        "current_role": false,
+        "tables": {
+          "DB.SEC.DEPT_MAP": {
+            "DEPT": "VARCHAR(16777216)",
+            "ROLE_NAME": "VARCHAR(16777216)"
+          }
+        },
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a correlated column that exists only in the outer table",
+      "policy": "DB.SEC.P_NESTED",
+      "describe": [
+        "P_NESTED",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM m1 WHERE EXISTS (SELECT 1 FROM m2 WHERE role_name = CURRENT_ROLE()))"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "the same body with every column qualified",
+      "policy": "DB.SEC.P_NESTED_QUALIFIED",
+      "describe": [
+        "P_NESTED_QUALIFIED",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM m1 a WHERE EXISTS (SELECT 1 FROM m2 b WHERE a.role_name = CURRENT_ROLE() AND b.x = a.x))"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.M1.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.M1",
+          "DB.SEC.M2"
+        ],
+        "current_role": true,
+        "tables": {
+          "DB.SEC.M1": {
+            "ROLE_NAME": "VARCHAR(16777216)",
+            "X": "NUMBER(38,0)"
+          },
+          "DB.SEC.M2": {
+            "X": "NUMBER(38,0)"
+          }
+        },
+        "confirmed": true
+      }
+    },
+    {
+      "source": "a mapping column that does not exist",
+      "policy": "DB.SEC.P_MISSING",
+      "describe": [
+        "P_MISSING",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM m2 b WHERE b.role_name = CURRENT_ROLE())"
+      ],
+      "expected": {
+        "roles": [],
+        "role_columns": [
+          "DB.SEC.M2.ROLE_NAME"
+        ],
+        "mapping_tables": [
+          "DB.SEC.M2"
+        ],
+        "current_role": true,
+        "tables": {
+          "DB.SEC.M2": {
+            "X": "NUMBER(38,0)"
+          }
+        },
+        "confirmed": false
+      }
+    },
+    {
+      "source": "a block comment, which Snowflake does not nest",
+      "policy": "DB.SEC.P_BLOCK",
+      "describe": [
+        "P_BLOCK",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('A') /* /* */ OR CURRENT_USER() = 'B' -- */"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a # comment",
+      "policy": "DB.SEC.P_HASH",
+      "describe": [
+        "P_HASH",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('A') # OR CURRENT_USER() = 'B'"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a -- comment ended by a line feed",
+      "policy": "DB.SEC.P_LF",
+      "describe": [
+        "P_LF",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "IS_ROLE_IN_SESSION('A') -- admins\nOR IS_ROLE_IN_SESSION('B')"
+      ],
+      "expected": {
+        "roles": [
+          "A",
+          "B"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": false,
+        "tables": {},
+        "confirmed": true
+      }
+    },
+    {
+      "source": "a lower-case argument name, which only a quoted name can produce",
+      "policy": "DB.SEC.P_LOWER",
+      "describe": [
+        "P_LOWER",
+        "(region VARCHAR)",
+        "BOOLEAN",
+        "region = 'US' AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a double-dot table name",
+      "policy": "DB.SEC.P_DOTS",
+      "describe": [
+        "P_DOTS",
+        "(REGION VARCHAR)",
+        "BOOLEAN",
+        "EXISTS (SELECT 1 FROM db2..m x WHERE IS_ROLE_IN_SESSION(x.role_name))"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a boolean argument and a float argument",
+      "policy": "DB.SEC.P_BOOL",
+      "describe": [
+        "P_BOOL",
+        "(ACTIVE BOOLEAN, SCORE FLOAT)",
+        "BOOLEAN",
+        "(active OR score >= 0.5) AND CURRENT_ROLE() IN ('ANALYST', 'AUDITOR')"
+      ],
+      "expected": {
+        "roles": [
+          "ANALYST",
+          "AUDITOR"
+        ],
+        "role_columns": [],
+        "mapping_tables": [],
+        "current_role": true,
+        "tables": {},
+        "confirmed": true
+      }
+    },
+    {
+      "source": "a signature argument of TIME",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(T TIME)",
+        "BOOLEAN",
+        "T IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of VARIANT",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(V VARIANT)",
+        "BOOLEAN",
+        "V IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of OBJECT",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(O OBJECT)",
+        "BOOLEAN",
+        "O IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of ARRAY",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(A ARRAY)",
+        "BOOLEAN",
+        "A IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of BINARY",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(B BINARY)",
+        "BOOLEAN",
+        "B IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of GEOGRAPHY",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(G GEOGRAPHY)",
+        "BOOLEAN",
+        "G IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of TIMESTAMP_NTZ",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(TS TIMESTAMP_NTZ(9))",
+        "BOOLEAN",
+        "TS IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of TIMESTAMP_TZ",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(TS TIMESTAMP_TZ(9))",
+        "BOOLEAN",
+        "TS IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of an argument named CURRENT_DATE",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(CURRENT_DATE VARCHAR)",
+        "BOOLEAN",
+        "CURRENT_DATE IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of an argument named LOCALTIME",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(LOCALTIME VARCHAR)",
+        "BOOLEAN",
+        "LOCALTIME IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
+    },
+    {
+      "source": "a signature argument of an argument named SYSDATE",
+      "policy": "DB.SEC.P_SIG",
+      "describe": [
+        "P_SIG",
+        "(SYSDATE VARCHAR)",
+        "BOOLEAN",
+        "SYSDATE IS NOT NULL AND IS_ROLE_IN_SESSION('A')"
+      ],
+      "expected": "unclassifiable"
     }
   ],
   "masking": [

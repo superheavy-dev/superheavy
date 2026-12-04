@@ -134,6 +134,38 @@ const POISONS: &[&str] = &[
     "EXISTS (SELECT 1 FROM M9 WHERE M9.owner = CURRENT_ROLE() || '')",
     "EXISTS (SELECT 1 FROM M9 g9(a, b) WHERE IS_ROLE_IN_SESSION(g9.a))",
     "EXISTS (SELECT 1 FROM M9 WHERE EXISTS (SELECT 1 FROM v_users WHERE name = CURRENT_USER()))",
+    "IS_ROLE_IN_SESSION('A') -- note\rOR CURRENT_USER() = 'B'",
+    "IS_ROLE_IN_SESSION('A') // note\rOR CURRENT_USER() = 'B'",
+    "IS_ROLE_IN_SESSION('A') -- note\u{2028}OR CURRENT_USER() = 'B'",
+    "IS_ROLE_IN_SESSION('A') -- note\u{85}OR CURRENT_USER() = 'B'",
+    "IS_ROLE_IN_SESSION('A')\u{b}OR TRUE",
+    "IS_ROLE_IN_SESSION('A')\u{c}OR TRUE",
+    "IS_ROLE_IN_SESSION('A') /* /* */ OR CURRENT_USER() = 'B' -- */",
+    "IS_ROLE_IN_SESSION('A') /* note */",
+    "IS_ROLE_IN_SESSION('A') # OR CURRENT_USER() = 'B'",
+    "region = 1",
+    "amount = '100'",
+    "amount > 'A'",
+    "region",
+    "amount",
+    "IS_ROLE_IN_SESSION('A') = 1",
+    "COALESCE(region, 1) = 'A'",
+    "CASE WHEN TRUE THEN region ELSE 1 END = 'A'",
+    "region IN ('A', 1)",
+    "NOT region",
+    "region IS TRUE",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE g9.created < '2026-01-01')",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE g9.visible_from IS NOT NULL AND IS_ROLE_IN_SESSION(g9.role_name))",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE g9.label = CURRENT_ROLE())",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE g9.roles IS NOT NULL)",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE g9.no_such_column = 'A')",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE g9.amount_cap = region)",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE g9.region_name = amount)",
+    "EXISTS (SELECT 1 FROM SHADOW s WHERE s.k = region AND IS_ROLE_IN_SESSION(s.role_name))",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE EXISTS (SELECT 1 FROM M8 h9 WHERE role_name = CURRENT_ROLE()))",
+    "EXISTS (SELECT 1 FROM M9 g9 WHERE EXISTS (SELECT 1 FROM M8 h9 WHERE h9.k = k))",
+    "EXISTS (SELECT 1 FROM db2..m x WHERE IS_ROLE_IN_SESSION(x.role_name))",
+    "EXISTS (SELECT 1 FROM UNDESCRIBED u WHERE IS_ROLE_IN_SESSION(u.role_name))",
 ];
 
 const STANDALONE_POISONS: &[&str] = &[
@@ -148,13 +180,14 @@ const STANDALONE_POISONS: &[&str] = &[
 
 struct Expectation {
     roles: BTreeSet<String>,
-    columns: BTreeSet<MappingColumn>,
+    role_columns: BTreeSet<MappingColumn>,
     tables: BTreeSet<TableRef>,
     current_role: bool,
 }
 
 struct Generator {
     rng: StdRng,
+    aliases: usize,
     expected: Expectation,
     leaves: Vec<String>,
 }
@@ -167,15 +200,45 @@ fn table(name: &str) -> TableRef {
     parse_table_name(&SourceId("acct".into()), &format!("DB.SEC.{name}")).unwrap()
 }
 
+const ROLE_VALUE: &str = "MAPPED_ROLE";
+
+fn described(table: &TableRef) -> Option<TableColumns> {
+    let name = table.path.last()?.0.as_str();
+    if name == "UNDESCRIBED" || table.path[..2] != policy().path[..2] {
+        return None;
+    }
+    let mut columns: TableColumns = [
+        ("ROLE_NAME", "VARCHAR(16777216)"),
+        ("REGION_NAME", "VARCHAR(16777216)"),
+        ("REGION_CODE", "VARCHAR(2)"),
+        ("AMOUNT_CAP", "NUMBER(38,2)"),
+        ("USER_NAME", "VARCHAR(16777216)"),
+        ("OWNER", "VARCHAR(16777216)"),
+        ("K", "VARCHAR(16777216)"),
+        ("CREATED", "TIMESTAMP_NTZ(9)"),
+        ("VISIBLE_FROM", "TIMESTAMP_LTZ(9)"),
+        ("ROLES", "VARIANT"),
+        ("LABEL", "VARCHAR(16) COLLATE 'en-ci'"),
+    ]
+    .into_iter()
+    .map(|(c, t)| (Ident(c.into()), t.into()))
+    .collect();
+    if name == "SHADOW" {
+        columns.insert(Ident("REGION".into()), "VARCHAR(16777216)".into());
+    }
+    Some(columns)
+}
+
 const HOLE: char = '\u{1}';
 
 impl Generator {
     fn new(seed: u64) -> Self {
         Generator {
             rng: StdRng::seed_from_u64(seed),
+            aliases: 0,
             expected: Expectation {
                 roles: BTreeSet::new(),
-                columns: BTreeSet::new(),
+                role_columns: BTreeSet::new(),
                 tables: BTreeSet::new(),
                 current_role: false,
             },
@@ -189,16 +252,17 @@ impl Generator {
         role
     }
 
-    fn mapping(&mut self, role_column: bool) -> String {
+    fn mapping(&mut self, role_column: bool) -> (String, String) {
         let name = format!("M{}", self.rng.random_range(0..4));
         self.expected.tables.insert(table(&name));
         if role_column {
-            self.expected.columns.insert(MappingColumn {
+            self.expected.role_columns.insert(MappingColumn {
                 table: table(&name),
                 column: Ident("ROLE_NAME".into()),
             });
         }
-        name
+        self.aliases += 1;
+        (name, format!("gen{}", self.aliases))
     }
 
     fn current_role(&mut self) -> &'static str {
@@ -206,8 +270,8 @@ impl Generator {
         "CURRENT_ROLE()"
     }
 
-    fn leaf(&mut self) -> String {
-        let text = match self.rng.random_range(0..14) {
+    fn leaf(&mut self, in_subquery: bool) -> String {
+        let text = match self.rng.random_range(0..15) {
             0 => format!("IS_ROLE_IN_SESSION('{}')", self.role()),
             1 => format!("{} = '{}'", self.current_role(), self.role()),
             2 => format!("'{}' <> {}", self.role(), self.current_role()),
@@ -226,29 +290,42 @@ impl Generator {
             5 => "amount >= 100".into(),
             6 => "region IS NOT NULL".into(),
             7 => "TRUE".into(),
-            8 => format!(
-                "EXISTS (SELECT 1 FROM {} g WHERE g.region = region AND IS_ROLE_IN_SESSION(g.role_name))",
-                self.mapping(true)
-            ),
-            9 => format!(
-                "EXISTS (SELECT 1 FROM {} WHERE role_name = {} AND amount_cap >= amount)",
-                self.mapping(true),
-                self.current_role()
-            ),
-            10 => format!(
-                "region IN (SELECT g.region FROM {} g WHERE IS_ROLE_IN_SESSION(g.role_name))",
-                self.mapping(true)
-            ),
-            11 => format!(
-                "{} IN (SELECT role_name FROM {})",
-                self.current_role(),
-                self.mapping(true)
-            ),
+            8 => {
+                let (t, g) = self.mapping(true);
+                format!(
+                    "EXISTS (SELECT 1 FROM {t} {g} WHERE {g}.region_name = region AND IS_ROLE_IN_SESSION({g}.role_name))"
+                )
+            }
+            9 => {
+                let (t, g) = self.mapping(true);
+                let current_role = self.current_role();
+                format!(
+                    "EXISTS (SELECT 1 FROM {t} {g} WHERE {g}.role_name = {current_role} AND {g}.amount_cap >= amount)"
+                )
+            }
+            10 => {
+                let (t, g) = self.mapping(true);
+                format!(
+                    "region IN (SELECT {g}.region_name FROM {t} {g} WHERE IS_ROLE_IN_SESSION({g}.role_name))"
+                )
+            }
+            11 => {
+                let (t, g) = self.mapping(true);
+                let current_role = self.current_role();
+                format!("{current_role} IN (SELECT {g}.role_name FROM {t} {g})")
+            }
             12 => format!(
                 "CASE {} WHEN '{}' THEN TRUE ELSE FALSE END",
                 self.current_role(),
                 self.role()
             ),
+            13 if !in_subquery => {
+                let (t, _) = self.mapping(true);
+                let current_role = self.current_role();
+                format!(
+                    "EXISTS (SELECT 1 FROM {t} WHERE role_name = {current_role} AND amount_cap >= amount)"
+                )
+            }
             _ => format!(
                 "IS_ROLE_IN_SESSION('{}') IS NOT DISTINCT FROM TRUE",
                 self.role()
@@ -258,34 +335,44 @@ impl Generator {
         HOLE.to_string()
     }
 
-    fn boolean(&mut self, depth: u32) -> String {
+    fn boolean(&mut self, depth: u32, in_subquery: bool) -> String {
         if depth == 0 || self.rng.random_bool(0.2) {
-            return self.leaf();
+            return self.leaf(in_subquery);
         }
         let d = depth - 1;
         match self.rng.random_range(0..7) {
-            0 => format!("({} AND {})", self.boolean(d), self.boolean(d)),
-            1 => format!("({} OR {})", self.boolean(d), self.boolean(d)),
-            2 => format!("NOT ({})", self.boolean(d)),
+            0 => format!(
+                "({} AND {})",
+                self.boolean(d, in_subquery),
+                self.boolean(d, in_subquery)
+            ),
+            1 => format!(
+                "({} OR {})",
+                self.boolean(d, in_subquery),
+                self.boolean(d, in_subquery)
+            ),
+            2 => format!("NOT ({})", self.boolean(d, in_subquery)),
             3 => format!(
                 "CASE WHEN {} THEN {} ELSE {} END",
-                self.boolean(d),
-                self.boolean(d),
-                self.boolean(d)
+                self.boolean(d, in_subquery),
+                self.boolean(d, in_subquery),
+                self.boolean(d, in_subquery)
             ),
-            4 => format!("COALESCE({}, FALSE)", self.boolean(d)),
+            4 => format!("COALESCE({}, FALSE)", self.boolean(d, in_subquery)),
             5 => format!(
                 "CASE {} WHEN '{}' THEN {} ELSE {} END",
                 self.current_role(),
                 self.role(),
-                self.boolean(d),
-                self.boolean(d)
+                self.boolean(d, in_subquery),
+                self.boolean(d, in_subquery)
             ),
-            _ => format!(
-                "EXISTS (SELECT 1 FROM {} WHERE region_code = region AND ({}))",
-                self.mapping(false),
-                self.boolean(d)
-            ),
+            _ => {
+                let (t, g) = self.mapping(false);
+                format!(
+                    "EXISTS (SELECT 1 FROM {t} {g} WHERE {g}.region_code = region AND ({}))",
+                    self.boolean(d, true)
+                )
+            }
         }
     }
 
@@ -301,9 +388,21 @@ impl Generator {
     }
 }
 
-fn run(body: &str) -> Result<RoleOnly, Rejection> {
+fn run(body: &str) -> Result<(RoleOnlyBody, RoleOnly), Rejection> {
     let describe = ["P", SIGNATURE, "BOOLEAN", body].map(|s| Some(s.to_string()));
-    classify(&policy(), &describe)
+    let classified = classify(&policy(), &describe)?;
+    let tables = classified
+        .mapping_tables()
+        .iter()
+        .filter_map(|t| Some((t.clone(), described(t)?)))
+        .collect();
+    let values = classified
+        .role_columns()
+        .iter()
+        .map(|c| (c.clone(), BTreeSet::from([ROLE_VALUE.to_string()])))
+        .collect();
+    let role_only = classified.confirm(&tables, &values)?;
+    Ok((classified, role_only))
 }
 
 fn full_sweep() -> bool {
@@ -329,20 +428,26 @@ fn whitelisted_bodies_are_role_only_with_exactly_the_roles_they_test() {
     for seed in 0..cases() {
         let mut generator = Generator::new(seed);
         let depth = generator.rng.random_range(0..6);
-        let template = generator.boolean(depth);
+        let template = generator.boolean(depth, false);
         let body = Generator::fill(&template, &generator.leaves);
-        let role_only = run(&body).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{body}"));
+        let (classified, role_only) =
+            run(&body).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{body}"));
         let expected = &generator.expected;
+        let mut roles = expected.roles.clone();
+        if !expected.role_columns.is_empty() {
+            roles.insert(ROLE_VALUE.into());
+        }
         assert_eq!(
-            role_only.literal_roles(),
+            classified.literal_roles(),
             &expected.roles,
             "seed {seed}: {body}"
         );
         assert_eq!(
-            role_only.role_columns(),
-            &expected.columns,
+            classified.role_columns(),
+            &expected.role_columns,
             "seed {seed}: {body}"
         );
+        assert_eq!(role_only.roles(), &roles, "seed {seed}: {body}");
         assert_eq!(
             role_only.mapping_tables(),
             &expected.tables,
@@ -361,7 +466,7 @@ fn one_poisoned_leaf_at_any_depth_makes_the_body_unclassifiable() {
     for seed in 0..cases() {
         let mut generator = Generator::new(seed);
         let depth = generator.rng.random_range(0..6);
-        let template = generator.boolean(depth);
+        let template = generator.boolean(depth, false);
         let mut leaves = generator.leaves.clone();
         let at = generator.rng.random_range(0..leaves.len());
         let poison = POISONS[(seed as usize) % POISONS.len()];
