@@ -15,7 +15,9 @@ pub struct Poll {
     pub observed: Observed,
     /// An instant after which the table may have become other data without its version
     /// changing, as when another table holding the same version appears. The table counts as
-    /// changed from there, as for a poll sent then that never answered.
+    /// changed from there, as for a poll sent then that never answered. An adapter reports it
+    /// on every poll until a copy of the table that began after the adapter found the loss, so
+    /// a poll that is never applied does not drop it; applying it again is idempotent.
     pub lost_since: Option<SourceInstant>,
 }
 

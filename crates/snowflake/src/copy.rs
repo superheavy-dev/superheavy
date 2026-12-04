@@ -1,16 +1,62 @@
+use std::sync::Mutex;
+
 use superheavy_core::{
     CopyOutcome, Ident, Ineligible, MirrorColumn, MirrorType, ObjectPath, ObjectStore, StagedCopy,
     TableRef,
 };
 
-use crate::siblings::{self, Standing};
+use crate::siblings::{self, Census, Standing};
 use crate::source::{SnowflakeSource, SourceError, quote, server_now};
 use crate::stage::{Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
 
+/// A copy's hold on its table's loss, settled when the copy ends or is dropped.
+struct HeldLoss<'a> {
+    census: &'a Mutex<Option<Census>>,
+    path: [Ident; 3],
+    raised: Option<u64>,
+    staged: bool,
+}
+
+impl Drop for HeldLoss<'_> {
+    fn drop(&mut self) {
+        let Some(raised) = self.raised else {
+            return;
+        };
+        if let Some(census) = self.census.lock().expect("census lock").as_mut() {
+            siblings::settle(census, &self.path, raised, self.staged);
+        }
+    }
+}
+
 impl<S: ObjectStore + Sync> SnowflakeSource<S> {
+    /// Copies `table`. A copy that stages opened after every check before it, so it settles the
+    /// table's loss those checks found.
     pub(crate) async fn copy(
+        &self,
+        table: &TableRef,
+        staging: &ObjectPath,
+    ) -> Result<CopyOutcome, SourceError> {
+        let path = self.path(table)?.map(Clone::clone);
+        let raised = self
+            .census
+            .lock()
+            .expect("census lock")
+            .as_mut()
+            .and_then(|census| siblings::claim(census, &path));
+        let mut held = HeldLoss {
+            census: &self.census,
+            path,
+            raised,
+            staged: false,
+        };
+        let outcome = self.copy_once(table, staging).await;
+        held.staged = matches!(outcome, Ok(CopyOutcome::Staged(_)));
+        outcome
+    }
+
+    async fn copy_once(
         &self,
         table: &TableRef,
         staging: &ObjectPath,

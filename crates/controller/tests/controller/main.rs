@@ -4,6 +4,7 @@ mod crash;
 mod edge_cases;
 mod fencing;
 mod late_polls;
+mod lost_since;
 mod review;
 mod schedules;
 mod sim;
