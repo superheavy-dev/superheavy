@@ -8,10 +8,6 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[[bin]]
-name = "superheavy"
-path = "src/main.rs"
-
 [dependencies]
 arrow-array.workspace = true
 bytes = "1"

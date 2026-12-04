@@ -105,7 +105,7 @@ pub(crate) async fn run<S: MirrorStore>(
     let source_id = approved
         .keys()
         .next()
-        .ok_or("the plan approves no tables; approve some with superheavy-sync approve")?
+        .ok_or("the plan approves no tables; approve some with superheavy sync approve")?
         .source
         .clone();
     std::fs::create_dir_all(root)?;
@@ -456,7 +456,7 @@ impl Log {
         if let Err(e) = lock_file.try_lock() {
             return Err(match e {
                 std::fs::TryLockError::WouldBlock => std::io::Error::other(format!(
-                    "another superheavy-sync run holds {}; run one daemon per root",
+                    "another superheavy sync run holds {}; run one daemon per root",
                     lock.display()
                 )),
                 std::fs::TryLockError::Error(e) => e,

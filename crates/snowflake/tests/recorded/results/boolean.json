@@ -1,0 +1,103 @@
+{
+  "snowflake": "select true a, false b, null::boolean c",
+  "json": {
+    "queryResultFormat": "json",
+    "rowtype": [
+      {
+        "name": "A",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": true,
+        "byteLength": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "boolean"
+      },
+      {
+        "name": "B",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": true,
+        "byteLength": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "boolean"
+      },
+      {
+        "name": "C",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": true,
+        "byteLength": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "boolean"
+      }
+    ],
+    "rowset": [
+      [
+        "1",
+        "0",
+        null
+      ]
+    ],
+    "total": 1,
+    "returned": 1
+  },
+  "arrow": {
+    "queryResultFormat": "arrow",
+    "rowtype": [
+      {
+        "name": "A",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "boolean"
+      },
+      {
+        "name": "B",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "boolean"
+      },
+      {
+        "name": "C",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": null,
+        "type": "boolean"
+      }
+    ],
+    "rowsetBase64": "//////ABAAAQAAAAAAAKAA4ABgANAAgACgAAAAAABAAQAAAAAAEKAAwAAAAIAAQACgAAAAgAAAAIAAAAAAAAAAMAAAAkAQAAjAAAAAQAAAD6/v//FAAAAGwAAABsAAAAAAAGAWgAAAACAAAAMAAAAAQAAADA/v//CAAAABAAAAAHAAAAQk9PTEVBTgALAAAAbG9naWNhbFR5cGUA6P7//wgAAAAMAAAAAwAAAFNCMQAMAAAAcGh5c2ljYWxUeXBlAAAAAAAAAADg/v//AQAAAEMAAAB+////FAAAAGwAAABsAAAAAAAGAWgAAAACAAAAMAAAAAQAAABE////CAAAABAAAAAHAAAAQk9PTEVBTgALAAAAbG9naWNhbFR5cGUAbP///wgAAAAMAAAAAwAAAFNCMQAMAAAAcGh5c2ljYWxUeXBlAAAAAAAAAABk////AQAAAEIAEgAYABQAEwASAAwAAAAIAAQAEgAAABQAAAB0AAAAeAAAAAAABgF0AAAAAgAAADgAAAAEAAAA2P///wgAAAAQAAAABwAAAEJPT0xFQU4ACwAAAGxvZ2ljYWxUeXBlAAgADAAIAAQACAAAAAgAAAAMAAAAAwAAAFNCMQAMAAAAcGh5c2ljYWxUeXBlAAAAAAAAAAAEAAQABAAAAAEAAABBAAAA/////+gAAAAUAAAAAAAAAAwAFgAOABUAEAAEAAwAAAAwAAAAAAAAAAAABAAQAAAAAAMKABgADAAIAAQACgAAABQAAAB4AAAAAQAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAQAAAAAAAAAIAAAAAAAAAAEAAAAAAAAAEAAAAAAAAAABAAAAAAAAABgAAAAAAAAAAQAAAAAAAAAgAAAAAAAAAAEAAAAAAAAAKAAAAAAAAAABAAAAAAAAAAAAAAADAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/////wAAAAA=",
+    "total": 1,
+    "returned": 1
+  }
+}

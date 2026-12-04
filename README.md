@@ -6,6 +6,24 @@ else to Snowflake.
 
 It is in early development and not usable yet.
 
+## Install
+
+Superheavy is one command, `superheavy`, for macOS 11 or later and Linux, on arm64 and x86_64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/superheavy-dev/superheavy/main/install.sh | sh
+```
+
+The script installs the latest release to `~/.local/bin` after checking its SHA-256. The same
+binary is on Homebrew (`brew install superheavy-dev/tap/superheavy`) and PyPI, so
+`uvx superheavy estimate` runs it with nothing installed. `superheavy --help` lists the commands:
+
+| Command | What it does |
+| --- | --- |
+| `superheavy estimate` | Estimates what Superheavy would save on your Snowflake bill. |
+| `superheavy sync plan`, `approve`, `run` | Picks the tables to mirror, records their approval, and keeps the mirror fresh. |
+| `superheavy front-door <config.toml>` | Serves the Snowflake driver protocol and forwards to your account. |
+
 ## Development
 
 ```sh
@@ -16,17 +34,17 @@ cargo test --workspace
 
 ## Estimate your savings
 
-`superheavy-estimate` reads your account's usage logs with a read-only role and prints what
+`superheavy estimate` reads your account's usage logs with a read-only role and prints what
 Superheavy would save a month, as a conservative range, with every figure's formula in a CSV file.
 See [docs/estimate.mdx](docs/estimate.mdx) for the setup SQL, how the numbers are built and a worked
 example.
 
 ## Telemetry
 
-`superheavy-estimate` and `superheavy-sync` send anonymous usage data: commands, flag names,
+`superheavy estimate` and `superheavy sync` send anonymous usage data: commands, flag names,
 durations, error kinds, counts and the estimate's savings figures, never data, SQL, names or
 credentials. [TELEMETRY.md](TELEMETRY.md) lists every field. `DO_NOT_TRACK=1`,
-`SUPERHEAVY_TELEMETRY=off` or `superheavy-estimate telemetry disable` turns it off, and it is off
+`SUPERHEAVY_TELEMETRY=off` or `superheavy telemetry disable` turns it off, and it is off
 in CI.
 
 ## Run a front door
@@ -46,7 +64,7 @@ allow = ["127.0.0.1/32", "::1/128"]
 Start it, then point a driver's host, port and protocol at it, keeping your account name:
 
 ```sh
-cargo run --release -p superheavy-frontdoor -- front-door front-door.toml
+superheavy front-door front-door.toml
 ```
 
 ```python
@@ -90,7 +108,7 @@ These checks need a Snowflake account, so they run by hand, not in CI. Set `SNOW
 `SNOWFLAKE_DATABASE`, load the generated tables with `superheavy-testdata snowflake`, then run:
 
 ```sh
-cargo build -p superheavy-frontdoor
+cargo build -p superheavy
 uv run crates/frontdoor/tests/live/session_map.py target/debug/superheavy
 uv run crates/frontdoor/tests/live/results.py 127.0.0.1 8085 http
 uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy /tmp/front-door-adversarial

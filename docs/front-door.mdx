@@ -17,7 +17,7 @@ allow = ["127.0.0.1/32", "::1/128"]
 Start it, then point a driver's host, port and protocol at it, keeping your account name:
 
 ```sh
-cargo run --release -p superheavy-frontdoor -- front-door front-door.toml
+superheavy front-door front-door.toml
 ```
 
 ```python
@@ -61,7 +61,7 @@ These checks need a Snowflake account, so they run by hand, not in CI. Set `SNOW
 `SNOWFLAKE_DATABASE`, load the generated tables with `superheavy-testdata snowflake`, then run:
 
 ```sh
-cargo build -p superheavy-frontdoor
+cargo build -p superheavy
 uv run crates/frontdoor/tests/live/session_map.py target/debug/superheavy
 uv run crates/frontdoor/tests/live/results.py 127.0.0.1 8085 http
 uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy /tmp/front-door-adversarial

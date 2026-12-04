@@ -5,6 +5,8 @@
 //! and \`recorded\` once it carries Snowflake's rowtype and rows, or its error. Expected values
 //! come only from Snowflake; DuckDB's output is compared against them, never the reverse.
 
+mod oracle;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -16,7 +18,8 @@ use superheavy_translate::{
     SqlType, TableDef, TimestampMapping, translate,
 };
 
-const NULL: &str = "\\N";
+use oracle::{EngineResult, Expected, NULL, canonical, run_engine};
+
 const DATABASE: &str = "GOLDEN";
 const SCHEMA: &str = "PUBLIC";
 
@@ -261,252 +264,19 @@ fn duckdb_with(area: &Area, null_order: &str) -> Connection {
     conn
 }
 
-struct EngineResult {
-    columns: Vec<(String, String)>,
-    rows: Vec<Vec<Option<String>>>,
-}
-
-fn run_engine(conn: &Connection, sql: &str) -> Result<EngineResult, String> {
-    let mut describe = conn
-        .prepare(&format!("DESCRIBE {sql}"))
-        .map_err(|e| e.to_string())?;
-    let columns: Vec<(String, String)> = describe
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM ({sql}) AS q"
-        ))
-        .map_err(|e| e.to_string())?;
-    let width = columns.len();
-    let rows = stmt
-        .query_map([], |row| {
-            (0..width)
-                .map(|i| row.get::<_, Option<String>>(i))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(EngineResult { columns, rows })
-}
-
-fn decimal_digits(text: &str) -> Option<(bool, String, String)> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
-    if int.is_empty() && frac.is_empty()
-        || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let int = int.trim_start_matches('0');
-    Some((
-        negative,
-        if int.is_empty() {
-            "0".into()
-        } else {
-            int.into()
-        },
-        frac.into(),
-    ))
-}
-
-/// The value in Snowflake's canonical text for \`ty\`, or why DuckDB's value cannot be
-/// encoded in that type without loss.
-/// Whether DuckDB's column type can carry Snowflake's type without loss of meaning, checked
-/// on the column so an all-NULL column of the wrong type still fails.
-fn encodable(duck_type: &str, ty: SqlType) -> Result<(), String> {
-    let duck = duck_type.to_ascii_uppercase();
-    let ok = match ty {
-        SqlType::Number { .. } => {
-            ["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"].contains(&duck.as_str())
-                || duck.starts_with("DECIMAL")
-        }
-        SqlType::Float => duck == "DOUBLE",
-        SqlType::Varchar => duck == "VARCHAR",
-        SqlType::Boolean => duck == "BOOLEAN",
-        SqlType::Date => duck == "DATE",
-        SqlType::TimestampNtz { .. } => {
-            duck.starts_with("TIMESTAMP") && !duck.contains("TIME ZONE")
-        }
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("{duck} where Snowflake returns {ty}"))
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ErrorClass {
-    DivisionByZero,
-    Overflow,
-    Conversion,
-}
-
-/// The class of a Snowflake or DuckDB error message; two errors agree only when both have
-/// the same known class. Snowflake's codes are from
-/// https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses.
-fn error_class(message: &str) -> Option<ErrorClass> {
-    let lower = message.to_ascii_lowercase();
-    if lower.starts_with("100051") || lower.contains("division by zero") {
-        Some(ErrorClass::DivisionByZero)
-    } else if lower.starts_with("100046")
-        || lower.contains("overflow")
-        || lower.contains("out of range")
-    {
-        Some(ErrorClass::Overflow)
-    } else if lower.contains("is not recognized")
-        || lower.contains("conversion error")
-        || lower.contains("could not convert")
-    {
-        Some(ErrorClass::Conversion)
-    } else {
-        None
-    }
-}
-
-fn canonical(value: &str, duck_type: &str, ty: SqlType) -> Result<String, String> {
-    encodable(duck_type, ty)?;
-    match ty {
-        SqlType::Number { scale, .. } => {
-            let (negative, int, frac) =
-                decimal_digits(value).ok_or_else(|| format!("not a decimal: {value}"))?;
-            let scale = scale as usize;
-            if frac.len() > scale && frac[scale..].bytes().any(|b| b != b'0') {
-                return Err(format!("{value} does not fit scale {scale}"));
-            }
-            let mut frac: String = frac.chars().take(scale).collect();
-            while frac.len() < scale {
-                frac.push('0');
-            }
-            let zero = int == "0" && frac.bytes().all(|b| b == b'0');
-            let sign = if negative && !zero { "-" } else { "" };
-            Ok(if scale == 0 {
-                format!("{sign}{int}")
-            } else {
-                format!("{sign}{int}.{frac}")
-            })
-        }
-        SqlType::Float => {
-            let v: f64 = value.parse().map_err(|_| format!("not a float: {value}"))?;
-            Ok(float_text(v))
-        }
-        SqlType::Boolean => Ok(value.to_ascii_lowercase()),
-        SqlType::TimestampNtz { .. } => {
-            let (date_time, frac) = value.split_once('.').unwrap_or((value, ""));
-            Ok(format!("{date_time}.{frac:0<9}"))
-        }
-        _ => Ok(value.to_string()),
-    }
-}
-
-fn float_text(v: f64) -> String {
-    if v.is_nan() {
-        "NaN".into()
-    } else if v.is_infinite() {
-        if v > 0.0 { "inf".into() } else { "-inf".into() }
-    } else {
-        format!("{v:e}")
-    }
-}
-
-fn snowflake_canonical(value: &str, ty: SqlType) -> String {
-    match ty {
-        SqlType::Float => value
-            .parse::<f64>()
-            .map(float_text)
-            .unwrap_or_else(|_| value.into()),
-        SqlType::Boolean => value.to_ascii_lowercase(),
-        SqlType::TimestampNtz { .. } => {
-            let (date_time, frac) = value.split_once('.').unwrap_or((value, ""));
-            format!("{date_time}.{frac:0<9}")
-        }
-        _ => value.to_string(),
-    }
-}
-
 fn compare(case: &Case, recorded: &Recorded, result: Result<EngineResult, String>) -> Verdict {
-    let result = match (&recorded.error, result) {
-        (Some(error), Err(e)) => {
-            return match (error_class(error), error_class(&e)) {
-                (Some(a), Some(b)) if a == b => Verdict::Equal,
-                _ => Verdict::Mismatch(format!(
-                    "Snowflake errors ({error}) but DuckDB errors differently ({e})"
-                )),
-            };
-        }
-        (Some(error), Ok(_)) => {
-            return Verdict::Mismatch(format!(
-                "Snowflake errors ({error}) but DuckDB returned rows"
-            ));
-        }
-        (None, Err(e)) => return Verdict::Mismatch(format!("DuckDB errors: {e}")),
-        (None, Ok(result)) => result,
+    let expected = Expected {
+        columns: recorded.columns.clone(),
+        rows: recorded
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|v| (v != NULL).then(|| v.clone())).collect())
+            .collect(),
+        error: recorded.error.clone(),
     };
-    if result.columns.len() != recorded.columns.len() {
-        return Verdict::Mismatch("column count".into());
-    }
-    let mut types = Vec::new();
-    for ((name, duck), [sf_name, sf_type]) in result.columns.iter().zip(&recorded.columns) {
-        if name != sf_name {
-            return Verdict::Mismatch(format!(
-                "column name {name} where Snowflake returns {sf_name}"
-            ));
-        }
-        let ty = SqlType::parse(sf_type, TimestampMapping::Ntz)
-            .unwrap_or_else(|| panic!("{}: recorded type {sf_type}", case.name));
-        if let Err(e) = encodable(duck, ty) {
-            return Verdict::Mismatch(format!("column {name}: {e}"));
-        }
-        types.push((duck.clone(), ty));
-    }
-    let mut ours = Vec::new();
-    for row in &result.rows {
-        let mut out = Vec::new();
-        for (value, (duck, ty)) in row.iter().zip(&types) {
-            out.push(match value {
-                None => NULL.to_string(),
-                Some(v) => match canonical(v, duck, *ty) {
-                    Ok(v) => v,
-                    Err(e) => return Verdict::Mismatch(e),
-                },
-            });
-        }
-        ours.push(out);
-    }
-    let mut theirs: Vec<Vec<String>> = recorded
-        .rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .zip(&types)
-                .map(|(v, (_, ty))| {
-                    if v == NULL {
-                        v.clone()
-                    } else {
-                        snowflake_canonical(v, *ty)
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    if !case.ordered {
-        ours.sort();
-        theirs.sort();
-    }
-    if ours == theirs {
-        Verdict::Equal
-    } else {
-        Verdict::Mismatch(format!("rows {ours:?} where Snowflake returns {theirs:?}"))
+    match oracle::compare(&case.name, &expected, case.ordered, result) {
+        Ok(()) => Verdict::Equal,
+        Err(why) => Verdict::Mismatch(why),
     }
 }
 

@@ -4,10 +4,7 @@ use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Wareh
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
 use superheavy_estimate::report::{csv, rows, statements, text};
-use superheavy_estimate::{
-    Commitment, CreditPrice, Inputs, POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY, Share, estimate,
-    plan,
-};
+use superheavy_estimate::{Commitment, CreditPrice, Inputs, Share, estimate, plan};
 use superheavy_snowflake::account_usage::{
     DayCredits, Exclusion, Lookback, Metering, QueryGroup, ReadFamily, WarehouseCredits, Workload,
 };
@@ -219,7 +216,9 @@ fn net_savings_follow_the_documented_formula() {
 
     let compute_left = 1.0 - avoided / 10.0;
     let sync_per_day = 60.0 / 3600.0;
-    let day_one = (1.0 * (1.0 - 0.15 / 1.2) + 0.0023) - 0.1 * (5.0 * compute_left + sync_per_day);
+    let polls = 1440.0 * (9.1e-5 + 5.4e-7) + 144.0 * 4.3e-4 + 7.4e-4;
+    approx(plan.daemon_cloud_services_per_day, polls);
+    let day_one = (1.0 * (1.0 - 0.15 / 1.2) + polls) - 0.1 * (5.0 * compute_left + sync_per_day);
     approx(e.cloud_services_saved, 0.5 - day_one);
 
     let sync_per_month = sync_per_day * 30.4375;
@@ -230,7 +229,6 @@ fn net_savings_follow_the_documented_formula() {
     let high = 100.0 * BI_RATE / 3600.0;
     approx(e.avoided_compute_range.low, low);
     approx(e.avoided_compute_range.high, high);
-    let polls = 0.0023;
     let removed: f64 = 4.0;
     let worst_day_one = (1.0 + polls - 0.1 * (5.0 - removed)).max(0.0) - 0.5;
     let worst_day_two = (0.2 + polls - 0.1 * (5.0 - removed)).max(0.0);
@@ -246,6 +244,44 @@ fn net_savings_follow_the_documented_formula() {
         ((high + 0.5 - day_one) * MONTHS - sync_per_month) * 3.0 - infrastructure,
     );
     assert!(net.low < 0.0 && net.low < net.high);
+}
+
+#[test]
+fn the_daemon_pays_each_poll_census_and_copy_once_and_each_further_schema_again() {
+    let f = superheavy_estimate::daemon_cloud_services_per_day;
+    approx(f(0, 0, 0.0), 0.0);
+    approx(
+        f(100, 1, 0.0),
+        1440.0 * (9.1e-5 + 100.0 * 5.4e-7) + 144.0 * 4.3e-4,
+    );
+
+    let mut inputs = inputs(None);
+    let mirrored = |inputs: &mut Inputs, table: TableRef| {
+        let mut read = family("x", "ORDERS", 1.5, 0.0, Vec::new());
+        read.family.id = format!("{}-0", table.path[2].0);
+        read.family.tables = BTreeSet::from([table.clone()]);
+        inputs.families.push(read);
+        inputs.table_bytes.insert(table.clone(), 10_000_000_000);
+        inputs.table_writes.insert(table, 2);
+        plan(inputs)
+    };
+    let in_schema = |schema: &str, name: &str| TableRef {
+        source: SourceId("ORG-ACCT".into()),
+        path: ["DB", schema, name].map(|p| Ident(p.into())).to_vec(),
+    };
+    let one = plan(&inputs);
+    let same_schema = mirrored(&mut inputs, in_schema("S", "ITEMS"));
+    let other_schema = mirrored(&mut inputs, in_schema("S2", "SALES"));
+    assert_eq!((one.tables.len(), other_schema.tables.len()), (1, 3));
+    let copy = 7.4e-4;
+    approx(
+        same_schema.daemon_cloud_services_per_day - one.daemon_cloud_services_per_day,
+        1440.0 * 5.4e-7 + copy,
+    );
+    approx(
+        other_schema.daemon_cloud_services_per_day - same_schema.daemon_cloud_services_per_day,
+        1440.0 * (6.4e-5 + 5.4e-7) + copy,
+    );
 }
 
 #[test]
@@ -552,7 +588,7 @@ fn compute_added_on_one_day_never_offsets_a_cloud_services_rise_on_another() {
     assert!(p.served_hashes.contains("abc"));
     let result = estimate(&inputs, &p, &[bi, bridge]);
     let sync = p.sync_credits_per_day;
-    let poll = POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY;
+    let poll = p.daemon_cloud_services_per_day;
     let day_a = (3120.0 - 3600.0) * 32.0 / 3600.0;
     let day_b = (5.0 * 3600.0 - 15.0) / 3600.0;
     let net = day_a + day_b;
@@ -647,7 +683,7 @@ fn separately_billed_resume_minimums_bound_the_cloud_services_rise() {
     approx(result.avoided_compute_range.low, removed);
     approx(result.avoided_compute_range.high, removed);
     let sync = p.sync_credits_per_day;
-    let poll = POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY;
+    let poll = p.daemon_cloud_services_per_day;
     let feasible_cloud_increase = (2.0 + poll - 0.1 * (10.0 - removed + sync)) - 1.0;
     let feasible_low =
         result.per_month(removed - feasible_cloud_increase) - 2.0 * result.sync_credits_per_month;

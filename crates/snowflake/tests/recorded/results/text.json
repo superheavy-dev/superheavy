@@ -1,0 +1,184 @@
+{
+  "snowflake": "select 'x' a, '' b, 'naïve ☃ 🚀' c, null::varchar d, 'abc'::varchar(10) e, 'tab\there' f",
+  "json": {
+    "queryResultFormat": "json",
+    "rowtype": [
+      {
+        "name": "A",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": false,
+        "byteLength": 4,
+        "collation": null,
+        "scale": null,
+        "length": 1,
+        "type": "text"
+      },
+      {
+        "name": "B",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": false,
+        "byteLength": 4,
+        "collation": null,
+        "scale": null,
+        "length": 1,
+        "type": "text"
+      },
+      {
+        "name": "C",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": false,
+        "byteLength": 36,
+        "collation": null,
+        "scale": null,
+        "length": 9,
+        "type": "text"
+      },
+      {
+        "name": "D",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": true,
+        "byteLength": 134217728,
+        "collation": null,
+        "scale": null,
+        "length": 134217728,
+        "type": "text"
+      },
+      {
+        "name": "E",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": false,
+        "byteLength": 40,
+        "collation": null,
+        "scale": null,
+        "length": 10,
+        "type": "text"
+      },
+      {
+        "name": "F",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": false,
+        "byteLength": 32,
+        "collation": null,
+        "scale": null,
+        "length": 8,
+        "type": "text"
+      }
+    ],
+    "rowset": [
+      [
+        "x",
+        "",
+        "naïve ☃ 🚀",
+        null,
+        "abc",
+        "tab\there"
+      ]
+    ],
+    "total": 1,
+    "returned": 1
+  },
+  "arrow": {
+    "queryResultFormat": "arrow",
+    "rowtype": [
+      {
+        "name": "A",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": 4,
+        "nullable": false,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 1,
+        "type": "text"
+      },
+      {
+        "name": "B",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": 4,
+        "nullable": false,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 1,
+        "type": "text"
+      },
+      {
+        "name": "C",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": 36,
+        "nullable": false,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 9,
+        "type": "text"
+      },
+      {
+        "name": "D",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": 134217728,
+        "nullable": true,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 134217728,
+        "type": "text"
+      },
+      {
+        "name": "E",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": 40,
+        "nullable": false,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 10,
+        "type": "text"
+      },
+      {
+        "name": "F",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": 32,
+        "nullable": false,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 8,
+        "type": "text"
+      }
+    ],
+    "rowsetBase64": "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",
+    "total": 1,
+    "returned": 1
+  }
+}

@@ -1,0 +1,184 @@
+{
+  "snowflake": "select 1::number(38,0) n38, -12345.67::number(10,2) d, 0::number(18,0) z, 99999999999999999999999999999999999999::number(38,0) big, -0.001::number(38,3) tiny, null::number(5,1) nul",
+  "json": {
+    "queryResultFormat": "json",
+    "rowtype": [
+      {
+        "name": "N38",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 38,
+        "collation": null,
+        "scale": 0,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "D",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 10,
+        "collation": null,
+        "scale": 2,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "Z",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 18,
+        "collation": null,
+        "scale": 0,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "BIG",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 38,
+        "collation": null,
+        "scale": 0,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "TINY",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": false,
+        "precision": 38,
+        "collation": null,
+        "scale": 3,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "NUL",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "nullable": true,
+        "precision": 5,
+        "collation": null,
+        "scale": 1,
+        "length": null,
+        "type": "fixed"
+      }
+    ],
+    "rowset": [
+      [
+        "1",
+        "-12345.67",
+        "0",
+        "99999999999999999999999999999999999999",
+        "-0.001",
+        null
+      ]
+    ],
+    "total": 1,
+    "returned": 1
+  },
+  "arrow": {
+    "queryResultFormat": "arrow",
+    "rowtype": [
+      {
+        "name": "N38",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 38,
+        "byteLength": null,
+        "collation": null,
+        "scale": 0,
+        "nullable": false,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "D",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 10,
+        "byteLength": null,
+        "collation": null,
+        "scale": 2,
+        "nullable": false,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "Z",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 18,
+        "byteLength": null,
+        "collation": null,
+        "scale": 0,
+        "nullable": false,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "BIG",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 38,
+        "byteLength": null,
+        "collation": null,
+        "scale": 0,
+        "nullable": false,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "TINY",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 38,
+        "byteLength": null,
+        "collation": null,
+        "scale": 3,
+        "nullable": false,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "NUL",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 5,
+        "byteLength": null,
+        "collation": null,
+        "scale": 1,
+        "nullable": true,
+        "length": null,
+        "type": "fixed"
+      }
+    ],
+    "rowsetBase64": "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",
+    "total": 1,
+    "returned": 1
+  }
+}

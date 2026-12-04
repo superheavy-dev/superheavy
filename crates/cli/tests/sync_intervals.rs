@@ -29,7 +29,8 @@ fn an_interval_that_is_not_utf8_stops_plan_and_run_naming_the_variable() {
                 plan.as_os_str(),
             ],
         ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_superheavy-sync"))
+            let output = Command::new(env!("CARGO_BIN_EXE_superheavy"))
+                .arg("sync")
                 .args(&args)
                 .env_clear()
                 .env(name, OsStr::from_bytes(b"\xff"))

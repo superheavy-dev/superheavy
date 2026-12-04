@@ -1,0 +1,71 @@
+{
+  "snowflake": "select 1::number(38,0) n, 'x' s from table(generator(rowcount => 1)) where false",
+  "json": {
+    "queryResultFormat": "json",
+    "rowtype": [
+      {
+        "name": "N",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": 38,
+        "nullable": false,
+        "byteLength": null,
+        "collation": null,
+        "scale": 0,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "S",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "nullable": false,
+        "byteLength": 4,
+        "collation": null,
+        "scale": null,
+        "length": 1,
+        "type": "text"
+      }
+    ],
+    "rowset": [],
+    "total": 0,
+    "returned": 0
+  },
+  "arrow": {
+    "queryResultFormat": "arrow",
+    "rowtype": [
+      {
+        "name": "N",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "nullable": false,
+        "byteLength": null,
+        "precision": 38,
+        "collation": null,
+        "scale": 0,
+        "length": null,
+        "type": "fixed"
+      },
+      {
+        "name": "S",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "nullable": false,
+        "byteLength": 4,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 1,
+        "type": "text"
+      }
+    ],
+    "rowsetBase64": "",
+    "total": 0,
+    "returned": 0
+  }
+}

@@ -94,6 +94,11 @@ jobs:
       - run: npm ci --prefix conformance/mocha --ignore-scripts --no-audit --no-fund
       - run: python3 -m compileall -q conformance/harness
       - run: python3 conformance/test_harness.py
+      - name: Test the Snowflake sweep runner against the connector it pins
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sweep"
+          "$RUNNER_TEMP/sweep/bin/pip" install --quiet 'snowflake-connector-python[pandas]==4.1.0' pandas==2.3.3 pyarrow==26.0.1
+          "$RUNNER_TEMP/sweep/bin/python" crates/translate/sweep/test_sweep.py
 
   collector:
     runs-on: ubuntu-24.04

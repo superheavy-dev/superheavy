@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+url=""
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output) out="$2"; shift ;;
+        https://*) url="$1" ;;
+    esac
+    shift
+done
+cp "$DIST/${url##*/}" "$out"

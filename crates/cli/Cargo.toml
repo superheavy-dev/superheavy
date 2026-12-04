@@ -1,0 +1,26 @@
+[package]
+name = "superheavy"
+description = "The superheavy command: estimate the savings, plan and run the mirror, and serve the front door."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+superheavy-estimate.workspace = true
+superheavy-frontdoor.workspace = true
+superheavy-sync.workspace = true
+superheavy-telemetry.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+
+[dev-dependencies]
+rand = "0.10.4"
+rsa.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

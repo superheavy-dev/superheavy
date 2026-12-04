@@ -1,0 +1,103 @@
+{
+  "snowflake": "select to_binary('00ff7f', 'HEX') a, to_binary('', 'HEX') b, null::binary c",
+  "json": {
+    "queryResultFormat": "json",
+    "rowtype": [
+      {
+        "name": "A",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "byteLength": 67108864,
+        "collation": null,
+        "scale": null,
+        "nullable": false,
+        "length": 67108864,
+        "type": "binary"
+      },
+      {
+        "name": "B",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "byteLength": 67108864,
+        "collation": null,
+        "scale": null,
+        "nullable": false,
+        "length": 67108864,
+        "type": "binary"
+      },
+      {
+        "name": "C",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "precision": null,
+        "byteLength": 67108864,
+        "collation": null,
+        "scale": null,
+        "nullable": true,
+        "length": 67108864,
+        "type": "binary"
+      }
+    ],
+    "rowset": [
+      [
+        "00FF7F",
+        "",
+        null
+      ]
+    ],
+    "total": 1,
+    "returned": 1
+  },
+  "arrow": {
+    "queryResultFormat": "arrow",
+    "rowtype": [
+      {
+        "name": "A",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "nullable": false,
+        "byteLength": 67108864,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 67108864,
+        "type": "binary"
+      },
+      {
+        "name": "B",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "nullable": false,
+        "byteLength": 67108864,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 67108864,
+        "type": "binary"
+      },
+      {
+        "name": "C",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "nullable": true,
+        "byteLength": 67108864,
+        "precision": null,
+        "collation": null,
+        "scale": null,
+        "length": 67108864,
+        "type": "binary"
+      }
+    ],
+    "rowsetBase64": "/////xADAAAQAAAAAAAKAA4ABgANAAgACgAAAAAABAAQAAAAAAEKAAwAAAAIAAQACgAAAAgAAAAIAAAAAAAAAAMAAADkAQAA7AAAAAQAAAA6/v//FAAAAMwAAADMAAAAAAAEAcgAAAAEAAAAkAAAAGAAAAA0AAAABAAAAKj9//8IAAAAFAAAAAgAAAA2NzEwODg2NAAAAAAKAAAAY2hhckxlbmd0aAAA1P3//wgAAAAQAAAABgAAAEJJTkFSWQAACwAAAGxvZ2ljYWxUeXBlAPz9//8IAAAAFAAAAAgAAAA2NzEwODg2NAAAAAAKAAAAYnl0ZUxlbmd0aAAAKP7//wgAAAAMAAAAAwAAAExPQgAMAAAAcGh5c2ljYWxUeXBlAAAAAAAAAAAg/v//AQAAAEMAAAAe////FAAAAMwAAADMAAAAAAAEAcgAAAAEAAAAkAAAAGAAAAA0AAAABAAAAIz+//8IAAAAFAAAAAgAAAA2NzEwODg2NAAAAAAKAAAAY2hhckxlbmd0aAAAuP7//wgAAAAQAAAABgAAAEJJTkFSWQAACwAAAGxvZ2ljYWxUeXBlAOD+//8IAAAAFAAAAAgAAAA2NzEwODg2NAAAAAAKAAAAYnl0ZUxlbmd0aAAADP///wgAAAAMAAAAAwAAAExPQgAMAAAAcGh5c2ljYWxUeXBlAAAAAAAAAAAE////AQAAAEIAEgAYABQAEwASAAwAAAAIAAQAEgAAABQAAADUAAAA2AAAAAAABAHUAAAABAAAAJgAAABgAAAANAAAAAQAAACA////CAAAABQAAAAIAAAANjcxMDg4NjQAAAAACgAAAGNoYXJMZW5ndGgAAKz///8IAAAAEAAAAAYAAABCSU5BUlkAAAsAAABsb2dpY2FsVHlwZQDU////CAAAABQAAAAIAAAANjcxMDg4NjQAAAAACgAAAGJ5dGVMZW5ndGgAAAgADAAIAAQACAAAAAgAAAAMAAAAAwAAAExPQgAMAAAAcGh5c2ljYWxUeXBlAAAAAAAAAAAEAAQABAAAAAEAAABBAAAA/////xgBAAAUAAAAAAAAAAwAFgAOABUAEAAEAAwAAAA4AAAAAAAAAAAABAAQAAAAAAMKABgADAAIAAQACgAAABQAAACoAAAAAQAAAAAAAAAAAAAACQAAAAAAAAAAAAAAAQAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAEAAAAAAAAAADAAAAAAAAABgAAAAAAAAAAQAAAAAAAAAgAAAAAAAAAAgAAAAAAAAAKAAAAAAAAAAAAAAAAAAAACgAAAAAAAAAAQAAAAAAAAAwAAAAAAAAAAgAAAAAAAAAOAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAAAAAAAAwAAAAD/fwAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/////AAAAAA==",
+    "total": 1,
+    "returned": 1
+  }
+}

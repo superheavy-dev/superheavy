@@ -3,7 +3,7 @@ semantics supplied as functions, and checks that the newest 8 hours are always l
 that the window starts on a UTC day boundary or at the account's first metering."""
 import datetime as dt, re, sqlite3, subprocess, sys
 
-sql = subprocess.check_output([sys.argv[1], "--show-sql"], text=True)
+sql = subprocess.check_output([*sys.argv[1:], "--show-sql"], text=True)
 sql = next(line for line in sql.splitlines() if line.startswith("select to_varchar(f,"))
 assert sql.count("?::int") == 2 and "dateadd(hour, -8" in sql
 sql = sql.replace("snowflake.account_usage.", "").replace("?::int", "?")

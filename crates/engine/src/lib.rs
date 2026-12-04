@@ -194,6 +194,7 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> Engine for Session<'_, C, S> {
         let batches = tokio::task::spawn_blocking(move || -> Result<Vec<RecordBatch>, Error> {
             one_select(&connection, &sql, &relations)?;
             connection.execute_batch(&setup)?;
+            binds_only_pinned_scans(&connection, &sql)?;
             let mut statement = connection.prepare(&sql)?;
             let batches = statement.query_arrow([])?.collect();
             drop(leases);
@@ -231,10 +232,26 @@ fn one_select(
     }
 }
 
+/// Table functions that compute rows from their arguments alone and read no file, setting or
+/// catalog entry.
+const PURE_TABLE_FUNCTIONS: [&str; 3] = ["unnest", "range", "generate_series"];
+
+/// DuckDB: these scalar functions read or write the process's settings, variables or log, or
+/// parse and bind SQL text that neither the parsed statement nor its plan shows.
+const PROCESS_FUNCTIONS: [&str; 6] = [
+    "current_setting",
+    "getvariable",
+    "json_serialize_plan",
+    "json_serialize_sql",
+    "json_deserialize_sql",
+    "write_log",
+];
+
 /// DuckDB: a SELECT can call table functions that read any file or setting the process can
-/// reach, so the parsed statement may name only the pinned relations and the CTEs in scope. A
-/// CTE body sees the CTEs before it, and itself only when recursive; a non-recursive CTE that
-/// names itself reads the catalog object of that name.
+/// reach, so the parsed statement may name only the pinned relations, the CTEs in scope and
+/// [`PURE_TABLE_FUNCTIONS`]. A CTE body sees the CTEs before it; a recursive CTE sees itself
+/// only after its anchor. A non-recursive CTE or an anchor that names itself reads the catalog
+/// object of that name.
 fn reads_only(
     node: &serde_json::Value,
     relations: &HashSet<String>,
@@ -244,10 +261,27 @@ fn reads_only(
         serde_json::Value::Object(fields) => {
             match fields.get("type").and_then(serde_json::Value::as_str) {
                 Some("TABLE_FUNCTION") => {
-                    return Err(Error::Unpinned(format!(
-                        "table function {}",
-                        node["function"]["function_name"]
-                    )));
+                    let function = &node["function"];
+                    let name = function["function_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let qualified = function["schema"] != "" || function["catalog"] != "";
+                    if qualified || !PURE_TABLE_FUNCTIONS.contains(&name.as_str()) {
+                        return Err(Error::Unpinned(format!(
+                            "table function {}",
+                            function["function_name"]
+                        )));
+                    }
+                }
+                Some("FUNCTION") => {
+                    let name = node["function_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if PROCESS_FUNCTIONS.contains(&name.as_str()) {
+                        return Err(Error::Unpinned(format!("function {name}")));
+                    }
                 }
                 Some("BASE_TABLE") => {
                     let name = node["table_name"]
@@ -261,30 +295,12 @@ fn reads_only(
                 }
                 _ => {}
             }
-            let Some(map) = fields.get("cte_map").and_then(|m| m["map"].as_array()) else {
-                return fields
-                    .values()
-                    .try_for_each(|v| reads_only(v, relations, ctes));
-            };
-            let mut scope = ctes.clone();
-            for entry in map {
-                let name = entry["key"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let query = &entry["value"]["query_node"];
-                if query["type"] == "RECURSIVE_CTE_NODE" {
-                    scope.insert(name);
-                    reads_only(query, relations, &scope)?;
-                } else {
-                    reads_only(query, relations, &scope)?;
-                    scope.insert(name);
-                }
-            }
+            let scope = with_ctes(fields, relations, ctes)?;
+            let scope = scope.as_ref().unwrap_or(ctes);
             fields
                 .iter()
                 .filter(|(key, _)| key.as_str() != "cte_map")
-                .try_for_each(|(_, v)| reads_only(v, relations, &scope))
+                .try_for_each(|(_, v)| reads_only(v, relations, scope))
         }
         serde_json::Value::Array(items) => items
             .iter()
@@ -293,6 +309,112 @@ fn reads_only(
     }
 }
 
+/// The CTEs in scope after `node`'s own WITH clause, or `None` when it has none. DuckDB moves
+/// the WITH clause of a recursive CTE's body onto the recursive node and binds it before both
+/// terms.
+fn with_ctes(
+    node: &serde_json::Map<String, serde_json::Value>,
+    relations: &HashSet<String>,
+    ctes: &HashSet<String>,
+) -> Result<Option<HashSet<String>>, Error> {
+    let Some(map) = node.get("cte_map").and_then(|m| m["map"].as_array()) else {
+        return Ok(None);
+    };
+    let mut scope = ctes.clone();
+    for entry in map {
+        let name = entry["key"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let query = &entry["value"]["query_node"];
+        match query.as_object() {
+            Some(recursive) if query["type"] == "RECURSIVE_CTE_NODE" => {
+                let local = with_ctes(recursive, relations, &scope)?;
+                let mut local = local.unwrap_or_else(|| scope.clone());
+                reads_only(&recursive["left"], relations, &local)?;
+                local.insert(name.clone());
+                recursive
+                    .iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), "left" | "cte_map"))
+                    .try_for_each(|(_, v)| reads_only(v, relations, &local))?;
+            }
+            _ => reads_only(query, relations, &scope)?,
+        }
+        scope.insert(name);
+    }
+    Ok(Some(scope))
+}
+
+/// DuckDB: a name the parsed statement shows as a CTE can still bind to a catalog view or a
+/// replacement scan of a file, and a catalog macro expands into catalog scans, so the plan
+/// DuckDB binds is checked as well. Its scans may be the `read_parquet` of the pinned views and
+/// [`PURE_TABLE_FUNCTIONS`]; a file named in the FROM clause binds to `parquet_scan` or another
+/// reader and is refused. A table function whose arguments read a column shows no function name
+/// in the plan, so only [`reads_only`] refuses it.
+fn binds_only_pinned_scans(connection: &duckdb::Connection, sql: &str) -> Result<(), Error> {
+    let plan: String =
+        connection.query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {
+            row.get(1)
+        })?;
+    let plan: serde_json::Value =
+        serde_json::from_str(&plan).map_err(|e| Error::Unpinned(format!("a plan: {e}")))?;
+    scans_only(&plan)
+}
+
+fn scans_only(node: &serde_json::Value) -> Result<(), Error> {
+    match node {
+        serde_json::Value::Object(fields) => {
+            let info = &node["extra_info"];
+            if let Some(table) = info.get("Table") {
+                return Err(Error::Unpinned(format!("table {table}")));
+            }
+            if let Some(function) = info.get("Function") {
+                let name = function.as_str().unwrap_or_default().to_ascii_lowercase();
+                if name != "read_parquet" && !PURE_TABLE_FUNCTIONS.contains(&name.as_str()) {
+                    return Err(Error::Unpinned(format!("table function {name}")));
+                }
+            }
+            fields.get("children").map_or(Ok(()), scans_only)
+        }
+        serde_json::Value::Array(items) => items.iter().try_for_each(scans_only),
+        _ => Ok(()),
+    }
+}
+
 fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bound_plan_admits_only_pinned_parquet_and_pure_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = literal(&dir.path().join("t.parquet").to_string_lossy());
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "COPY (SELECT 1 AS x) TO {file}; CREATE TEMP VIEW mirror_t AS SELECT * FROM read_parquet([{file}]);"
+        ))
+        .unwrap();
+        for sql in [
+            "SELECT * FROM mirror_t".to_owned(),
+            "SELECT * FROM mirror_t, range(2), unnest([1]), generate_series(1, 2)".to_owned(),
+            "WITH RECURSIVE r AS (SELECT 1 x UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT * FROM r".to_owned(),
+        ] {
+            binds_only_pinned_scans(&db, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for sql in [
+            format!("SELECT * FROM {file}"),
+            "SELECT * FROM duckdb_views".to_owned(),
+            "SELECT * FROM sqlite_master".to_owned(),
+            "SELECT pg_get_viewdef(1)".to_owned(),
+        ] {
+            assert!(
+                matches!(binds_only_pinned_scans(&db, &sql), Err(Error::Unpinned(_))),
+                "{sql}"
+            );
+        }
+    }
 }

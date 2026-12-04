@@ -15,6 +15,11 @@
     "duckdb": "select 1.5::double A, 1e300::double B, -0.0::double C, 0.1::double D, 'NaN'::double E, 'inf'::double F, '-inf'::double G, 1.7976931348623157e308::double H, 5e-324::double I, 123456789012345680::double J, null::double K"
   },
   {
+    "name": "real_digits",
+    "snowflake": "select 1.2345678901234567::float a, 1.2345678901234567e2::float b, 1.2345678901234567e3::float c, 1.2345678901234567e4::float d, 1.2345678901234567e5::float e, 1.2345678901234567e14::float f, 1.2345678901234567e15::float g, 9.87654321098765e-4::float h, 1.2345678901234567e-4::float i, 1.2345678901234567e-5::float j, 0.99999999999::float k, 99999.9999999999::float l, 999999.999999999::float m, 1e14::float n, 1e15::float o, 1e-5::float p, -1.5e-7::float q, 2.2250738585072014e-308::float r, 1e-310::float s, -12.345678901234567::float t",
+    "duckdb": "select 1.2345678901234567::double A, 1.2345678901234567e2::double B, 1.2345678901234567e3::double C, 1.2345678901234567e4::double D, 1.2345678901234567e5::double E, 1.2345678901234567e14::double F, 1.2345678901234567e15::double G, 9.87654321098765e-4::double H, 1.2345678901234567e-4::double I, 1.2345678901234567e-5::double J, 0.99999999999::double K, 99999.9999999999::double L, 999999.999999999::double M, 1e14::double N, 1e15::double O, 1e-5::double P, -1.5e-7::double Q, 2.2250738585072014e-308::double R, 1e-310::double S, -12.345678901234567::double T"
+  },
+  {
     "name": "text",
     "snowflake": "select 'x' a, '' b, 'naïve ☃ 🚀' c, null::varchar d, 'abc'::varchar(10) e, 'tab\there' f",
     "duckdb": "select 'x' A, '' B, 'naïve ☃ 🚀' C, null::varchar D, 'abc' E, 'tab' || chr(9) || 'here' F"
