@@ -113,6 +113,10 @@ pub struct Session {
     /// REST API requests that can change the session, sent and not yet answered.
     #[serde(default)]
     pub rest_changes_in_flight: u64,
+    /// Requests sent and not yet answered while no Snowflake answer has accepted this
+    /// session's token; None once one has.
+    #[serde(default)]
+    pub unconfirmed: Option<u64>,
 }
 
 impl Session {
@@ -135,6 +139,7 @@ impl Session {
             tokens: BTreeSet::new(),
             generation: 0,
             rest_changes_in_flight: 0,
+            unconfirmed: None,
         }
     }
 
@@ -157,6 +162,36 @@ impl Session {
             tokens: BTreeSet::from([token]),
             generation: 0,
             rest_changes_in_flight: 0,
+            unconfirmed: Some(0),
+        }
+    }
+
+    /// Counts a request about to be sent in this session. Returns whether its answer must be
+    /// passed to `settle`, which it must be when nothing has accepted the session's token yet.
+    pub fn claim(&mut self) -> bool {
+        match &mut self.unconfirmed {
+            Some(in_flight) => {
+                *in_flight += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Settles a request `claim` counted, with whether Snowflake's answer accepted the token.
+    /// Returns whether the session should be removed: no answer accepted its token and no other
+    /// request in it is still waiting for one.
+    pub fn settle(&mut self, accepted: bool) -> bool {
+        match &mut self.unconfirmed {
+            Some(_) if accepted => {
+                self.unconfirmed = None;
+                false
+            }
+            Some(in_flight) => {
+                *in_flight = in_flight.saturating_sub(1);
+                *in_flight == 0
+            }
+            None => false,
         }
     }
 
@@ -426,25 +461,28 @@ impl<S: ObjectStore> Sessions<S> {
 
     /// Makes `new` a second way to reach the session `old` reaches, as after a token renewal.
     pub async fn alias(&self, old: &TokenHash, new: TokenHash) -> Result<(), Error> {
-        let id = match self.find(old).await? {
-            Some(id) => id,
-            None => self.lost(old.clone()).await?,
-        };
-        self.store
-            .put(
-                &token_path(&new),
-                id.0.clone().into_bytes(),
-                PutMode::Overwrite,
-            )
+        let id = self.resolve(old).await?;
+        let session = self
+            .update(&id, |s| {
+                s.tokens.insert(new.clone());
+                s.unconfirmed = None;
+            })
             .await?;
-        self.update(&id, |s| {
-            s.tokens.insert(new.clone());
-        })
-        .await?;
+        if session.is_some() {
+            self.store
+                .put(
+                    &token_path(&new),
+                    id.0.clone().into_bytes(),
+                    PutMode::Overwrite,
+                )
+                .await?;
+        }
         Ok(())
     }
 
     /// Finds the session for `token`, recording one with lost state if no front door saw its login.
+    /// That record lasts only while requests in it are in flight, until an answer accepts the
+    /// token (see [`Session::claim`]).
     pub async fn resolve(&self, token: &TokenHash) -> Result<SessionId, Error> {
         match self.find(token).await? {
             Some(id) => Ok(id),
@@ -519,6 +557,15 @@ impl<S: ObjectStore> Sessions<S> {
         }
     }
 
+    /// Forgets a session no answer from Snowflake accepted, unless a request in it was sent or
+    /// accepted since its last request settled.
+    pub async fn remove_unconfirmed(&self, id: &SessionId) -> Result<(), Error> {
+        match self.get(id).await? {
+            Some(session) if session.unconfirmed == Some(0) => self.remove(id).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Forgets a session Snowflake has closed.
     pub async fn remove(&self, id: &SessionId) -> Result<(), Error> {
         let Some(session) = self.get(id).await? else {
@@ -572,6 +619,25 @@ mod tests {
         let statement = classify(sql);
         s.sent(&statement, false);
         s.answered(&statement.kind, &answer(outcome, code), 0);
+    }
+
+    #[test]
+    fn an_unseen_session_lasts_until_its_requests_settle_unless_one_is_accepted() {
+        let mut s = Session::lost(TokenHash::of("t"));
+        assert!(s.claim());
+        assert!(s.claim());
+        assert!(!s.settle(false));
+        assert!(s.settle(false));
+
+        let mut s = Session::lost(TokenHash::of("t"));
+        assert!(s.claim());
+        assert!(s.claim());
+        assert!(!s.settle(true));
+        assert!(!s.settle(false));
+        assert!(!s.claim());
+        assert_eq!(s.unconfirmed, None);
+
+        assert!(!session().claim());
     }
 
     #[test]

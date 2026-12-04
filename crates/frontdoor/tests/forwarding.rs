@@ -17,6 +17,8 @@ const DROP: (&str, &str) = ("x-test", "drop");
 
 const SLOW: (&str, &str) = ("x-test", "slow");
 
+const GATE: (&str, &str) = ("x-test", "gate");
+
 #[derive(Clone, Debug)]
 struct Received {
     method: String,
@@ -29,6 +31,7 @@ struct Received {
 struct Upstream {
     received: Arc<Mutex<Vec<Received>>>,
     replies: Arc<Mutex<VecDeque<Reply>>>,
+    gate: Arc<tokio::sync::Notify>,
 }
 
 impl Upstream {
@@ -59,6 +62,9 @@ impl Upstream {
                                     .unwrap()
                                     .pop_front()
                                     .expect("a scripted reply for every request");
+                                if headers.contains(&GATE) {
+                                    this.gate.notified().await;
+                                }
                                 if headers.contains(&DROP) {
                                     return Err(std::io::Error::other("connection dropped"));
                                 }
@@ -105,6 +111,16 @@ impl Upstream {
 
     fn received(&self) -> Vec<Received> {
         self.received.lock().unwrap().clone()
+    }
+
+    async fn all_replies_taken(&self) {
+        while !self.replies.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn open_gate(&self) {
+        self.gate.notify_one();
     }
 }
 
@@ -2312,5 +2328,234 @@ async fn rest_api_requests_with_another_scheme_pass_through() {
             header,
             "{header}"
         );
+    }
+}
+
+fn stored(dir: &Path) -> Vec<String> {
+    fn walk(path: &Path, root: &Path, found: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, found);
+            } else {
+                found.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    let root = dir.join("sessions/objects/front-door");
+    let mut found = Vec::new();
+    walk(&root, &root, &mut found);
+    found.sort();
+    found
+}
+
+fn send_statement(door: &Door, token: &'static str) -> tokio::task::JoinHandle<u16> {
+    let addr = door.addr;
+    tokio::spawn(async move {
+        client()
+            .post(format!(
+                "http://{addr}/queries/v1/query-request?requestId=r1"
+            ))
+            .header("authorization", format!("Snowflake Token=\"{token}\""))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&query("select 1")).unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+}
+
+fn invalid_token_reply(upstream: &Upstream, extra: Option<(&'static str, &'static str)>) {
+    let mut headers = vec![JSON_TYPE, ("x-test-status", "401")];
+    headers.extend(extra);
+    upstream.reply_raw(
+        headers,
+        Bytes::from_static(
+            br#"{"data":null,"code":"390104","message":"Invalid session token.","success":false}"#,
+        ),
+    );
+}
+
+fn close_reply(upstream: &Upstream) {
+    upstream.reply(json!({"data": null, "success": true}));
+}
+
+#[tokio::test]
+async fn a_token_snowflake_refuses_leaves_nothing_in_the_session_store() {
+    for (method, target, body) in [
+        (
+            "POST",
+            "/queries/v1/query-request?requestId=r1",
+            serde_json::to_vec(&query("select 1")).unwrap(),
+        ),
+        ("POST", "/api/v2/databases", br#"{"name":"DB2"}"#.to_vec()),
+        ("GET", "/api/v2/databases", Vec::new()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        invalid_token_reply(&upstream, None);
+        let (status, _) = raw(
+            &door,
+            method,
+            target,
+            &[("authorization", "Snowflake Token=\"forged\""), JSON_TYPE],
+            &body,
+        )
+        .await;
+        assert_eq!(status, 401, "{method} {target}");
+        assert_eq!(upstream.received().len(), 1, "{method} {target}");
+        assert_eq!(
+            stored(dir.path()),
+            Vec::<String>::new(),
+            "{method} {target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_forged_token_request_whose_answer_is_lost_leaves_nothing() {
+    for (method, target, body) in [
+        (
+            "POST",
+            "/queries/v1/query-request?requestId=r1",
+            serde_json::to_vec(&query("select 1")).unwrap(),
+        ),
+        ("POST", "/api/v2/databases", br#"{"name":"DB2"}"#.to_vec()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        upstream.reply_raw(vec![DROP], Bytes::new());
+        let (status, _) = raw(
+            &door,
+            method,
+            target,
+            &[("authorization", "Snowflake Token=\"forged\""), JSON_TYPE],
+            &body,
+        )
+        .await;
+        assert_eq!(status, 502, "{method} {target}");
+        assert_eq!(upstream.received().len(), 1, "{method} {target}");
+        assert_eq!(
+            stored(dir.path()),
+            Vec::<String>::new(),
+            "{method} {target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_close_while_the_first_statement_answer_is_in_transit_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    upstream.reply_raw(
+        vec![JSON_TYPE, GATE],
+        serde_json::to_vec(&query_reply("q1", "PUBLIC"))
+            .unwrap()
+            .into(),
+    );
+    let first = send_statement(&door, "t9");
+    upstream.all_replies_taken().await;
+    close_reply(&upstream);
+    let closed = post(&door, "/session?delete=true", Some("t9"), json!({})).await;
+    assert_eq!(closed["success"], true);
+    upstream.open_gate();
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(stored(dir.path()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_close_between_two_first_statement_answers_on_other_doors_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let snowflake = upstream.start().await;
+    let a = front_door(dir.path(), "a", snowflake, "127.0.0.1/32").await;
+    let b = front_door(dir.path(), "b", snowflake, "127.0.0.1/32").await;
+    upstream.reply_raw(
+        vec![JSON_TYPE, GATE],
+        serde_json::to_vec(&query_reply("q1", "PUBLIC"))
+            .unwrap()
+            .into(),
+    );
+    let held = send_statement(&a, "t9");
+    upstream.all_replies_taken().await;
+    upstream.reply(query_reply("q2", "PUBLIC"));
+    assert_eq!(send_statement(&b, "t9").await.unwrap(), 200);
+    assert_eq!(stored(dir.path()).len(), 2);
+    close_reply(&upstream);
+    let closed = post(&b, "/session?delete=true", Some("t9"), json!({})).await;
+    assert_eq!(closed["success"], true);
+    upstream.open_gate();
+    assert_eq!(held.await.unwrap(), 200);
+    assert_eq!(stored(dir.path()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_successful_close_without_requests_in_flight_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    close_reply(&upstream);
+    post(&door, "/session?delete=true", Some("t9"), json!({})).await;
+    assert_eq!(stored(dir.path()), Vec::<String>::new());
+
+    login(&door, &upstream, 7, "t1").await;
+    upstream.reply(query_reply("q1", "PUBLIC"));
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r1",
+        Some("t1"),
+        query("select 1"),
+    )
+    .await;
+    close_reply(&upstream);
+    post(&door, "/session?delete=true", Some("t1"), json!({})).await;
+    assert_eq!(stored(dir.path()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_unseen_session_is_kept_once_snowflake_accepts_any_of_its_first_requests() {
+    for held_back in ["refused", "lost"] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        match held_back {
+            "refused" => invalid_token_reply(&upstream, Some(GATE)),
+            _ => upstream.reply_raw(vec![GATE, DROP], Bytes::new()),
+        }
+        let held = send_statement(&door, "t9");
+        upstream.all_replies_taken().await;
+        upstream.reply(query_reply("q2", "STAGING"));
+        assert_eq!(send_statement(&door, "t9").await.unwrap(), 200);
+        upstream.open_gate();
+        held.await.unwrap();
+        let sessions: Vec<_> = stored(dir.path())
+            .into_iter()
+            .filter(|p| p.starts_with("sessions/"))
+            .collect();
+        assert_eq!(sessions.len(), 1, "{held_back}");
+        let s = session(
+            dir.path(),
+            sessions[0]
+                .trim_start_matches("sessions/")
+                .trim_end_matches(".json"),
+        )
+        .unwrap();
+        assert!(
+            s["pins"].as_array().unwrap().contains(&json!("state_lost")),
+            "{held_back}"
+        );
+        assert_eq!(s["unconfirmed"], Json::Null, "{held_back}");
+
+        upstream.reply(query_reply("q3", "STAGING"));
+        assert_eq!(send_statement(&door, "t9").await.unwrap(), 200);
+        assert_eq!(stored(dir.path()).len(), 2, "{held_back}");
     }
 }
