@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use aws_config::meta::region::RegionProviderChain;
@@ -11,8 +11,6 @@ use object_store::aws::{AmazonS3Builder, AwsCredential};
 use object_store::{ObjectStore as _, ObjectStoreExt as _, PutOptions, UpdateVersion};
 use superheavy_core::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
 use tokio::sync::Mutex;
-
-const REFRESH_BEFORE_EXPIRY: Duration = Duration::from_secs(5 * 60);
 
 /// An S3 bucket, or a prefix in one, using S3's conditional writes.
 ///
@@ -58,8 +56,7 @@ impl S3Store {
             builder = builder.with_region(region.as_ref());
         }
         if let Some(chain) = config.credentials_provider() {
-            builder =
-                builder.with_credentials(Arc::new(Renewing::new(chain, REFRESH_BEFORE_EXPIRY)));
+            builder = builder.with_credentials(Arc::new(Renewing::new(chain, TIMING)));
         }
         Self::with_client(Arc::new(builder.build().map_err(convert)?), name, prefix)
     }
@@ -108,20 +105,146 @@ fn exact(key: &str) -> Result<object_store::path::Path, StoreError> {
     Ok(parsed)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    early: Duration,
+    timeout: Duration,
+    retry_after: Duration,
+}
+
+const TIMING: Timing = Timing {
+    early: Duration::from_secs(5 * 60),
+    timeout: Duration::from_secs(10),
+    retry_after: Duration::from_secs(10),
+};
+
 #[derive(Debug)]
 struct Renewing {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
     chain: SharedCredentialsProvider,
-    early: Duration,
-    current: Mutex<Option<(Arc<AwsCredential>, Option<SystemTime>)>>,
+    timing: Timing,
+    state: std::sync::Mutex<State>,
+    refresh: Arc<Mutex<()>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    current: Option<(Arc<AwsCredential>, Option<SystemTime>)>,
+    failed: Option<(Instant, String)>,
 }
 
 impl Renewing {
-    fn new(chain: SharedCredentialsProvider, early: Duration) -> Self {
+    fn new(chain: SharedCredentialsProvider, timing: Timing) -> Self {
         Self {
-            chain,
-            early,
-            current: Mutex::new(None),
+            inner: Arc::new(Inner {
+                chain,
+                timing,
+                state: std::sync::Mutex::default(),
+                refresh: Arc::default(),
+            }),
         }
+    }
+
+    fn refresh_in_background(&self) {
+        if self.inner.backing_off().is_some() {
+            return;
+        }
+        let Ok(guard) = Arc::clone(&self.inner.refresh).try_lock_owned() else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = inner.fetch().await;
+        });
+    }
+}
+
+impl Inner {
+    fn valid(&self) -> Option<(Arc<AwsCredential>, bool)> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (credential, expiry) = state.current.as_ref()?;
+        let now = SystemTime::now();
+        match expiry {
+            None => Some((Arc::clone(credential), false)),
+            Some(expiry) if now < *expiry => {
+                Some((Arc::clone(credential), now + self.timing.early >= *expiry))
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn backing_off(&self) -> Option<String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (at, message) = state.failed.as_ref()?;
+        (at.elapsed() < self.timing.retry_after).then(|| message.clone())
+    }
+
+    async fn fetch(&self) -> object_store::Result<Arc<AwsCredential>> {
+        let chain = self.chain.clone();
+        let timeout = self.timing.timeout;
+        let fetched = tokio::time::timeout(
+            timeout,
+            off_runtime(
+                async move { tokio::time::timeout(timeout, chain.provide_credentials()).await },
+            ),
+        )
+        .await;
+        let now = SystemTime::now();
+        let message = match fetched {
+            Ok(Ok(Ok(Ok(fresh)))) if fresh.expiry().is_none_or(|expiry| now < expiry) => {
+                let credential = Arc::new(AwsCredential {
+                    key_id: fresh.access_key_id().to_owned(),
+                    secret_key: fresh.secret_access_key().to_owned(),
+                    token: fresh.session_token().map(str::to_owned),
+                });
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.current = Some((Arc::clone(&credential), fresh.expiry()));
+                state.failed = None;
+                return Ok(credential);
+            }
+            Ok(Ok(Ok(Ok(_)))) => {
+                "the provider returned credentials that have already expired".to_owned()
+            }
+            Ok(Ok(Ok(Err(e)))) => chain_message(&e),
+            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(Err(_))) | Err(_) => format!("the provider did not answer within {timeout:?}"),
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failed = Some((Instant::now(), message.clone()));
+        Err(unavailable(&message))
+    }
+}
+
+fn chain_message(e: &dyn std::error::Error) -> String {
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        message = format!("{message}: {cause}");
+        source = cause.source();
+    }
+    message
+}
+
+fn unavailable(message: &str) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "S3",
+        source: format!("AWS credentials are unavailable: {message}").into(),
     }
 }
 
@@ -130,38 +253,20 @@ impl CredentialProvider for Renewing {
     type Credential = AwsCredential;
 
     async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-        let mut current = self.current.lock().await;
-        if let Some((credential, expiry)) = &*current
-            && expiry.is_none_or(|expiry| SystemTime::now() + self.early < expiry)
-        {
-            return Ok(Arc::clone(credential));
-        }
-        let chain = self.chain.clone();
-        let fetched = off_runtime(async move { chain.provide_credentials().await }).await;
-        let now = SystemTime::now();
-        let error: Box<dyn std::error::Error + Send + Sync> = match fetched {
-            Err(e) => Box::new(e),
-            Ok(Err(e)) => Box::new(e),
-            Ok(Ok(fresh)) if fresh.expiry().is_none_or(|expiry| now < expiry) => {
-                let credential = Arc::new(AwsCredential {
-                    key_id: fresh.access_key_id().to_owned(),
-                    secret_key: fresh.secret_access_key().to_owned(),
-                    token: fresh.session_token().map(str::to_owned),
-                });
-                *current = Some((Arc::clone(&credential), fresh.expiry()));
-                return Ok(credential);
+        if let Some((credential, stale)) = self.inner.valid() {
+            if stale {
+                self.refresh_in_background();
             }
-            Ok(Ok(_)) => {
-                "the AWS credential provider returned credentials that have already expired".into()
-            }
-        };
-        match &*current {
-            Some((credential, Some(expiry))) if now < *expiry => Ok(Arc::clone(credential)),
-            _ => Err(object_store::Error::Generic {
-                store: "S3",
-                source: error,
-            }),
+            return Ok(credential);
         }
+        let _guard = self.inner.refresh.lock().await;
+        if let Some((credential, _)) = self.inner.valid() {
+            return Ok(credential);
+        }
+        if let Some(message) = self.inner.backing_off() {
+            return Err(unavailable(&message));
+        }
+        self.inner.fetch().await
     }
 }
 
@@ -506,7 +611,13 @@ mod tests {
         let (chain, issued) = issuer(Some(lifetime));
         let store = s3_at(
             &mock_s3(Arc::clone(&issued)).await.0,
-            Arc::new(Renewing::new(chain, Duration::from_secs(1))),
+            Arc::new(Renewing::new(
+                chain,
+                Timing {
+                    early: Duration::from_secs(1),
+                    ..TIMING
+                },
+            )),
         );
         let started = std::time::Instant::now();
         let mut calls = 0_u8;
@@ -541,6 +652,7 @@ mod tests {
     #[derive(Debug)]
     struct Scripted {
         steps: std::sync::Mutex<std::collections::VecDeque<(Duration, Outcome)>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
         issued: Issued,
     }
 
@@ -551,7 +663,13 @@ mod tests {
         where
             Self: 'a,
         {
-            let (after, outcome) = self.steps.lock().unwrap().pop_front().unwrap();
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (after, outcome) = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((Duration::ZERO, Outcome::Failure));
             aws_credential_types::provider::future::ProvideCredentials::new(async move {
                 tokio::time::sleep(after).await;
                 let expiry = match outcome {
@@ -579,75 +697,146 @@ mod tests {
         }
     }
 
-    async fn scripted_store(
-        steps: &[(Duration, Outcome)],
-    ) -> (S3Store, Arc<std::sync::atomic::AtomicUsize>) {
-        let issued = Issued::default();
-        let chain = SharedCredentialsProvider::new(Scripted {
-            steps: std::sync::Mutex::new(steps.iter().copied().collect()),
-            issued: Arc::clone(&issued),
-        });
-        let (endpoint, requests) = mock_s3(issued).await;
-        let renewing = Renewing::new(chain, Duration::from_millis(900));
-        (s3_at(&endpoint, Arc::new(renewing)), requests)
+    const SCRIPTED: Timing = Timing {
+        early: Duration::from_millis(900),
+        timeout: Duration::from_secs(2),
+        retry_after: Duration::from_millis(500),
+    };
+
+    struct Scenario {
+        store: S3Store,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        started: std::time::Instant,
     }
 
-    async fn put_after(store: &S3Store, wait: Duration) -> Result<ETag, StoreError> {
-        tokio::time::sleep(wait).await;
-        store
-            .put(&ObjectPath("a".into()), b"1".to_vec(), PutMode::Overwrite)
-            .await
+    impl Scenario {
+        async fn new(timing: Timing, steps: &[(Duration, Outcome)]) -> Self {
+            let issued = Issued::default();
+            let calls = Arc::default();
+            let chain = SharedCredentialsProvider::new(Scripted {
+                steps: std::sync::Mutex::new(steps.iter().copied().collect()),
+                calls: Arc::clone(&calls),
+                issued: Arc::clone(&issued),
+            });
+            let (endpoint, requests) = mock_s3(issued).await;
+            Self {
+                store: s3_at(&endpoint, Arc::new(Renewing::new(chain, timing))),
+                requests,
+                calls,
+                started: std::time::Instant::now(),
+            }
+        }
+
+        async fn put_at(&self, at: Duration) -> (Result<ETag, StoreError>, Duration) {
+            tokio::time::sleep(at.saturating_sub(self.started.elapsed())).await;
+            let began = std::time::Instant::now();
+            let path = ObjectPath("a".into());
+            let put = self.store.put(&path, b"1".to_vec(), PutMode::Overwrite);
+            let result = tokio::time::timeout(Duration::from_secs(5), put)
+                .await
+                .expect("a put waited more than 5 s");
+            (result, began.elapsed())
+        }
+
+        fn sent(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
-    fn sent(requests: &std::sync::atomic::AtomicUsize) -> usize {
-        requests.load(std::sync::atomic::Ordering::SeqCst)
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
     }
 
     #[tokio::test]
     async fn a_refresh_failing_after_expiry_sends_nothing_and_is_retried() {
-        let (store, requests) = scripted_store(&[
-            (Duration::ZERO, Outcome::Lasting(Duration::from_secs(1))),
-            (Duration::from_millis(1200), Outcome::Failure),
-            (Duration::ZERO, Outcome::Lasting(Duration::from_secs(1))),
-        ])
+        let scenario = Scenario::new(
+            SCRIPTED,
+            &[
+                (Duration::ZERO, Outcome::Lasting(ms(1000))),
+                (ms(1200), Outcome::Failure),
+                (Duration::ZERO, Outcome::Lasting(ms(1000))),
+            ],
+        )
         .await;
-        put_after(&store, Duration::ZERO).await.unwrap();
-        let error = put_after(&store, Duration::from_millis(200))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("loading credentials"), "{error}");
-        assert_eq!(sent(&requests), 1);
-        put_after(&store, Duration::ZERO).await.unwrap();
-        assert_eq!(sent(&requests), 2);
+        scenario.put_at(Duration::ZERO).await.0.unwrap();
+        scenario.put_at(ms(200)).await.0.unwrap();
+        let error = scenario.put_at(ms(1600)).await.0.unwrap_err().to_string();
+        assert!(error.contains("scripted failure"), "{error}");
+        assert_eq!(scenario.sent(), 2);
+        scenario.put_at(ms(2200)).await.0.unwrap();
+        assert_eq!((scenario.sent(), scenario.calls()), (3, 3));
     }
 
     #[tokio::test]
     async fn an_already_expired_replacement_sends_nothing() {
-        let (store, requests) = scripted_store(&[
-            (Duration::ZERO, Outcome::Lasting(Duration::from_secs(1))),
-            (Duration::from_millis(1200), Outcome::Expired),
-        ])
+        let scenario = Scenario::new(
+            SCRIPTED,
+            &[
+                (Duration::ZERO, Outcome::Lasting(ms(1000))),
+                (ms(1200), Outcome::Expired),
+            ],
+        )
         .await;
-        put_after(&store, Duration::ZERO).await.unwrap();
-        let error = put_after(&store, Duration::from_millis(200))
-            .await
-            .unwrap_err()
-            .to_string();
+        scenario.put_at(Duration::ZERO).await.0.unwrap();
+        scenario.put_at(ms(200)).await.0.unwrap();
+        let error = scenario.put_at(ms(1600)).await.0.unwrap_err().to_string();
         assert!(error.contains("already expired"), "{error}");
-        assert_eq!(sent(&requests), 1);
+        assert_eq!(scenario.sent(), 2);
     }
 
     #[tokio::test]
-    async fn a_failed_refresh_keeps_a_credential_that_is_still_valid() {
-        let (store, requests) = scripted_store(&[
-            (Duration::ZERO, Outcome::Lasting(Duration::from_secs(1))),
-            (Duration::ZERO, Outcome::Failure),
-        ])
+    async fn a_refresh_that_never_answers_delays_nothing_and_ends_in_an_error() {
+        let timeout = ms(300);
+        let hang = (Duration::from_secs(3600), Outcome::Lasting(ms(1000)));
+        let scenario = Scenario::new(
+            Timing {
+                timeout,
+                ..SCRIPTED
+            },
+            &[(Duration::ZERO, Outcome::Lasting(ms(1000))), hang, hang],
+        )
         .await;
-        put_after(&store, Duration::ZERO).await.unwrap();
-        put_after(&store, Duration::from_millis(200)).await.unwrap();
-        assert_eq!(sent(&requests), 2);
+        scenario.put_at(Duration::ZERO).await.0.unwrap();
+        let (put, waited) = scenario.put_at(ms(200)).await;
+        put.unwrap();
+        assert!(waited < ms(150), "{waited:?}");
+        let (put, waited) = scenario.put_at(ms(1200)).await;
+        let error = put.unwrap_err().to_string();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(waited <= timeout + ms(150), "{waited:?}");
+        assert_eq!((scenario.sent(), scenario.calls()), (2, 3));
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_one_failed_refresh_and_back_off() {
+        let scenario = Arc::new(
+            Scenario::new(
+                SCRIPTED,
+                &[
+                    (Duration::ZERO, Outcome::Lasting(Duration::from_secs(60))),
+                    (ms(100), Outcome::Failure),
+                ],
+            )
+            .await,
+        );
+        scenario.put_at(Duration::ZERO).await.0.unwrap();
+        let mut puts = tokio::task::JoinSet::new();
+        for round in 0..8 {
+            for _ in 0..4 {
+                let scenario = Arc::clone(&scenario);
+                puts.spawn(async move {
+                    scenario.put_at(ms(100 * round)).await.0.unwrap();
+                });
+            }
+        }
+        puts.join_all().await;
+        assert_eq!(scenario.sent(), 33);
+        assert!(scenario.calls() <= 3, "{} provider calls", scenario.calls());
     }
 
     #[test]
@@ -694,7 +883,7 @@ mod tests {
     #[tokio::test]
     async fn credentials_without_an_expiry_are_fetched_once() {
         let (chain, issued) = issuer(None);
-        let renewing = Renewing::new(chain, REFRESH_BEFORE_EXPIRY);
+        let renewing = Renewing::new(chain, TIMING);
         for _ in 0..3 {
             assert_eq!(renewing.get_credential().await.unwrap().key_id, "KEY0");
         }
