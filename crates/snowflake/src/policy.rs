@@ -261,8 +261,9 @@ impl PolicyPoller {
     /// Every policy attached to each table, directly, to its columns or through a tag, read
     /// with one POLICY_REFERENCES call per table: called by policy name, a policy attached
     /// through a tag lists the tag instead of the columns it reaches (Snowflake behaviour).
-    /// Calls are batched; a batch that fails is read again table by table, so one table the
-    /// role cannot see does not hide the others.
+    /// Calls are batched; a batch that fails with a statement error is read again table by
+    /// table, so one table the role cannot see does not hide the others. Any other failure,
+    /// such as a response the poller cannot parse, fails the whole cycle.
     async fn attachments(
         &self,
         paths: &[&[Ident; 3]],
@@ -275,15 +276,19 @@ impl PolicyPoller {
                         attached.insert((*path).clone(), Ok(attach(&rows)?));
                     }
                 }
-                Err(_) => {
+                Err(crate::Error::Statement { .. }) => {
                     for path in batch {
                         let read = match self.references(std::slice::from_ref(path)).await {
                             Ok(mut read) => Ok(attach(&read.remove(0))?),
-                            Err(e) => Err(format!("POLICY_REFERENCES failed: {}", why(&e))),
+                            Err(e @ crate::Error::Statement { .. }) => {
+                                Err(format!("POLICY_REFERENCES failed: {}", why(&e)))
+                            }
+                            Err(e) => return Err(format!("POLICY_REFERENCES failed: {}", why(&e))),
                         };
                         attached.insert((*path).clone(), read);
                     }
                 }
+                Err(e) => return Err(format!("POLICY_REFERENCES failed: {}", why(&e))),
             }
         }
         Ok(attached)
@@ -469,11 +474,11 @@ impl PolicyPoller {
                 describe_table(&described)
                     .map_err(|e| format!("unexpected DESCRIBE TABLE result for {dotted}: {e}"))?,
             );
-            let at = server_now(&self.client).await.map_err(|e| e.to_string())?;
+            let at = server_now(&self.client).await.map_err(source_why)?;
             let path = [database, schema, name];
             let (_, before) = read_tokens(&self.client, at, &[path])
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(source_why)?;
             for column in body.role_columns().iter().filter(|c| c.table == *table) {
                 let sql = format!("SELECT DISTINCT {} FROM {qualified}", quote(&column.column));
                 let rows = self
@@ -495,7 +500,7 @@ impl PolicyPoller {
             }
             let (_, after) = read_tokens(&self.client, at, &[path])
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(source_why)?;
             if before != after {
                 return Err(format!("{dotted} changed while its role names were read"));
             }
@@ -583,6 +588,16 @@ mod tests;
 fn why(e: &crate::Error) -> String {
     match e {
         crate::Error::Statement { code, .. } => format!("Snowflake error {code}"),
+        crate::Error::Response { status, .. } if *status != 200 => {
+            format!("unexpected response (HTTP {status})")
+        }
+        other => other.to_string(),
+    }
+}
+
+fn source_why(e: SourceError) -> String {
+    match e {
+        SourceError::Snowflake(e) => why(&e),
         other => other.to_string(),
     }
 }

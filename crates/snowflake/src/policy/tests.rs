@@ -35,6 +35,9 @@ struct World {
     column_added: bool,
     unreadable: BTreeSet<&'static str>,
     mapping_token_moves: bool,
+    mapping_token_advance: i64,
+    mapping_token_refused: bool,
+    invalid_attachment_index: bool,
     mapping_has_policy: bool,
     describe_refused: bool,
 }
@@ -48,6 +51,9 @@ impl World {
             column_added: false,
             unreadable: BTreeSet::new(),
             mapping_token_moves: false,
+            mapping_token_advance: 0,
+            mapping_token_refused: false,
+            invalid_attachment_index: false,
             mapping_has_policy: false,
             describe_refused: false,
         }
@@ -303,9 +309,13 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
                 };
                 for row in attached {
                     found.push(
-                        std::iter::once(Some(index.to_string()))
-                            .chain(row)
-                            .collect(),
+                        std::iter::once(Some(if world.invalid_attachment_index {
+                            "not-an-index".to_string()
+                        } else {
+                            index.to_string()
+                        }))
+                        .chain(row)
+                        .collect(),
                     );
                 }
             }
@@ -368,6 +378,9 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
             ));
         }
         if statement.contains("SYSTEM$LAST_CHANGE_COMMIT_TIME") {
+            if world.mapping_token_refused {
+                return Err("002003 role REDACTION_TEST_ROLE cannot read the token".into());
+            }
             let token = if world.mapping_token_moves {
                 tokens.fetch_add(1, Ordering::SeqCst)
             } else {
@@ -375,7 +388,10 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
             };
             return Ok(rows(
                 &["NOW", "TOKEN"],
-                vec![vec![Some(now), Some(token.to_string())]],
+                vec![vec![
+                    Some(now),
+                    Some((token + world.mapping_token_advance).to_string()),
+                ]],
             ));
         }
         if statement.starts_with("SELECT DISTINCT \"ROLE_NAME\"") {
@@ -401,6 +417,68 @@ fn table(name: &str) -> TableRef {
     TableRef {
         source: SourceId("ACME-PROD".into()),
         path: [DATABASE, SCHEMA, name].map(|p| Ident(p.into())).to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn a_mapping_token_read_that_fails_stores_only_the_error_code() {
+    let (poller, _) = account(Arc::new(Mutex::new(World {
+        mapping_token_refused: true,
+        ..World::reader()
+    })))
+    .await;
+    let states = poller.cycle(&[table("ORD")]).await.unwrap();
+    let classification = &read(&states[0].policies)
+        .row_access
+        .as_ref()
+        .unwrap()
+        .classification;
+    assert!(matches!(
+        classification,
+        Classification::Unclassifiable { .. }
+    ));
+    let persisted = serde_json::to_string(&states[0]).unwrap();
+    assert!(persisted.contains("002003"), "{persisted}");
+    assert!(!persisted.contains("REDACTION_TEST_ROLE"), "{persisted}");
+    assert!(!persisted.contains("02000"), "{persisted}");
+}
+
+#[tokio::test]
+async fn an_attachment_response_the_poller_cannot_parse_makes_every_table_unknown() {
+    let states = cycle(
+        World {
+            invalid_attachment_index: true,
+            ..World::reader()
+        },
+        &["ORD", "REGION_MAP"],
+    )
+    .await;
+    for (name, policies) in &states {
+        assert!(
+            matches!(policies, TablePolicies::Unknown { .. }),
+            "{name}: {policies:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_mapping_table_write_changes_its_token_and_not_the_body_hash() {
+    let world = Arc::new(Mutex::new(World::reader()));
+    let (poller, _) = account(world.clone()).await;
+    for (advance, expected_token) in [(0, "1796000000000"), (23, "1796000000023")] {
+        world.lock().unwrap().mapping_token_advance = advance;
+        let states = poller.cycle(&[table("ORD")]).await.unwrap();
+        let row = read(&states[0].policies).row_access.as_ref().unwrap();
+        assert_eq!(
+            row.body_hash,
+            "52aa0792c3832329f25f9e4fcd8463fd5ada8fc7a7ac1b3c37c0c6a48ec812e8"
+        );
+        let Classification::RoleOnly { mapping_tables, .. } = &row.classification else {
+            panic!("{row:?}");
+        };
+        assert_eq!(mapping_tables.len(), 1);
+        assert_eq!(mapping_tables[0].table, table("REGION_MAP"));
+        assert_eq!(mapping_tables[0].change_token, expected_token);
     }
 }
 
