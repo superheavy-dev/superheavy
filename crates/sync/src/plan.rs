@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use superheavy_controller::Layout;
@@ -8,6 +9,16 @@ use superheavy_core::selection::{
 };
 use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{CreatedOnSibling, ListedTable, Window, parse_table_name, table_name};
+
+/// How stale a mirrored table may be and still be served, unless its plan entry sets another
+/// value.
+pub const DEFAULT_TOLERANCE_SECONDS: u64 = 300;
+/// The tightest tolerance a plan entry may set.
+pub const TIGHTEST_TOLERANCE_SECONDS: u64 = 60;
+
+fn default_tolerance() -> u64 {
+    DEFAULT_TOLERANCE_SECONDS
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -66,6 +77,9 @@ pub struct PlanTable {
     pub bytes: Option<u64>,
     pub layout: PlanLayout,
     pub approved: Option<Approval>,
+    /// Seconds the table may lag Snowflake and still be served.
+    #[serde(default = "default_tolerance")]
+    pub tolerance_seconds: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares_created_on_with: Vec<String>,
 }
@@ -211,6 +225,7 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
                     index_on: choice.layout.index_on.iter().map(|i| i.0.clone()).collect(),
                 },
                 approved: None,
+                tolerance_seconds: DEFAULT_TOLERANCE_SECONDS,
                 shares_created_on_with: match decision {
                     TableDecision::Selected => inputs
                         .siblings
@@ -399,9 +414,14 @@ impl Plan {
         })
     }
 
+    /// Keeps each table's tolerance, and the approvals of tables whose identity, selection and
+    /// layout are unchanged. Returns the tables whose approval was dropped.
     pub fn carry_approvals(&mut self, previous: &Plan) -> Vec<String> {
         let mut dropped = Vec::new();
         for old in &previous.tables {
+            if let Some(table) = self.tables.iter_mut().find(|t| t.table == old.table) {
+                table.tolerance_seconds = old.tolerance_seconds;
+            }
             let Some(approval) = &old.approved else {
                 continue;
             };
@@ -418,6 +438,23 @@ impl Plan {
             }
         }
         dropped
+    }
+
+    /// The interval to poll the approved tables at: `configured`, or a third of the tightest
+    /// approved tolerance when that is shorter, so a table stays servable through one failed
+    /// poll.
+    pub fn poll_every(&self, configured: Duration) -> Result<Duration, String> {
+        let mut every = configured;
+        for table in self.tables.iter().filter(|t| t.approved.is_some()) {
+            if table.tolerance_seconds < TIGHTEST_TOLERANCE_SECONDS {
+                return Err(format!(
+                    "{}: tolerance_seconds is {}, below the tightest tolerance of {TIGHTEST_TOLERANCE_SECONDS}",
+                    table.table, table.tolerance_seconds
+                ));
+            }
+            every = every.min(Duration::from_secs(table.tolerance_seconds) / 3);
+        }
+        Ok(every)
     }
 
     pub fn approve(&mut self, names: &[String], at: &str, revision: &str) -> Result<(), String> {
@@ -519,12 +556,13 @@ impl Plan {
         for table in &selected {
             let _ = writeln!(
                 out,
-                "  {}  ratio {}  removes {:.6}/day  sync {:.6}/day  retention {} d  {}",
+                "  {}  ratio {}  removes {:.6}/day  sync {:.6}/day  retention {} d  tolerance {} s  {}",
                 table.table,
                 table.ratio.map_or("-".into(), |r| r.to_string()),
                 table.removed_credits_per_day,
                 table.sync.as_ref().map_or(0.0, |s| s.credits_per_day),
                 table.retention_days.map_or("?".into(), |d| d.to_string()),
+                table.tolerance_seconds,
                 table
                     .approved
                     .as_ref()
@@ -593,6 +631,10 @@ impl Plan {
         let _ = writeln!(
             out,
             "\nNothing is mirrored until approved: superheavy-sync approve --revision <revision> <table>..."
+        );
+        let _ = writeln!(
+            out,
+            "A table's tolerance_seconds in the plan file sets how stale it may be and still be served, {DEFAULT_TOLERANCE_SECONDS} by default and at least {TIGHTEST_TOLERANCE_SECONDS}; run shortens the poll interval to a third of the tightest approved tolerance."
         );
         out
     }
@@ -882,6 +924,66 @@ mod tests {
                 .summary(&["DB.S.A".into()])
                 .contains("Approvals dropped")
         );
+    }
+
+    fn set_tolerance(plan: &mut Plan, name: &str, seconds: u64) {
+        plan.tables
+            .iter_mut()
+            .find(|t| t.table == name)
+            .unwrap()
+            .tolerance_seconds = seconds;
+    }
+
+    #[test]
+    fn approved_tables_poll_every_third_of_the_tightest_tolerance_or_the_configured_interval() {
+        let minute = Duration::from_secs(60);
+        let mut plan = plan("a0");
+        assert_eq!(table(&plan, "DB.S.A").tolerance_seconds, 300);
+        assert_eq!(plan.poll_every(minute), Ok(minute));
+        set_tolerance(&mut plan, "DB.S.A", 60);
+        assert_eq!(plan.poll_every(minute), Ok(minute));
+        plan.approve(&["DB.S.A".into(), "DB.S.B".into()], "t1", "r1")
+            .unwrap();
+        assert_eq!(plan.poll_every(minute), Ok(Duration::from_secs(20)));
+        set_tolerance(&mut plan, "DB.S.A", 300);
+        set_tolerance(&mut plan, "DB.S.B", 90);
+        assert_eq!(plan.poll_every(minute), Ok(Duration::from_secs(30)));
+        set_tolerance(&mut plan, "DB.S.B", 180);
+        assert_eq!(plan.poll_every(minute), Ok(minute));
+        set_tolerance(&mut plan, "DB.S.B", 100);
+        assert_eq!(
+            plan.poll_every(minute),
+            Ok(Duration::from_nanos(33_333_333_333))
+        );
+        assert_eq!(
+            plan.poll_every(Duration::from_secs(10)),
+            Ok(Duration::from_secs(10))
+        );
+        set_tolerance(&mut plan, "DB.S.B", 59);
+        assert_eq!(
+            plan.poll_every(minute),
+            Err("DB.S.B: tolerance_seconds is 59, below the tightest tolerance of 60".into())
+        );
+    }
+
+    #[test]
+    fn a_replan_keeps_each_tolerance_and_a_plan_without_one_reads_as_five_minutes() {
+        let mut first = plan("a0");
+        first.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+        set_tolerance(&mut first, "DB.S.A", 120);
+        set_tolerance(&mut first, "DB.S.B", 60);
+        let mut recreated = plan("a1");
+        assert_eq!(recreated.carry_approvals(&first), ["DB.S.A"]);
+        assert_eq!(table(&recreated, "DB.S.A").tolerance_seconds, 120);
+        assert_eq!(table(&recreated, "DB.S.B").tolerance_seconds, 60);
+        assert_eq!(table(&recreated, "DB.S.P").tolerance_seconds, 300);
+
+        let mut json = serde_json::to_value(&first).unwrap();
+        for table in json["tables"].as_array_mut().unwrap() {
+            table.as_object_mut().unwrap().remove("tolerance_seconds");
+        }
+        let old: Plan = serde_json::from_value(json).unwrap();
+        assert!(old.tables.iter().all(|t| t.tolerance_seconds == 300));
     }
 
     #[test]

@@ -39,11 +39,12 @@ select or approve, so a policy set since the access logs were last refreshed blo
 records the owner's approval of selected tables; nothing is mirrored until it is approved.
 run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
 copy, row-count check and commit to <dir>/events.jsonl. On a stop the poll and copy in flight
-finish first; a run started on the same <dir> resumes from its state. It polls every 60 s and
-lists the account for cloned siblings every 600 s; SUPERHEAVY_POLL_EVERY_SECONDS and
-SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers of seconds from 1 to 86400. Each poll and
-listing runs metadata statements that count as Snowflake cloud-services usage, so these
-intervals set the fixed cost of keeping the mirror fresh. plan prices copies on the same poll interval.
+finish first; a run started on the same <dir> resumes from its state. It polls every 60 s, or
+every third of the tightest tolerance_seconds of an approved table in the plan file when that
+is shorter (300 by default, at least 60), and lists the account for cloned siblings every 600 s;
+SUPERHEAVY_POLL_EVERY_SECONDS and SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers of
+seconds from 1 to 86400. Each poll and listing runs metadata statements that count as Snowflake
+cloud-services usage, so these intervals set the fixed cost of keeping the mirror fresh. plan prices copies on the same poll interval.
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
@@ -570,6 +571,10 @@ async fn daemon<S: Future<Output = ()>>(
 ) -> Result<(), Box<dyn Error>> {
     let plan = read_plan(path)?;
     let approved = plan.approved()?;
+    let timing = run::Timing {
+        poll_every: plan.poll_every(timing.poll_every)?,
+        ..timing
+    };
     let (client, policy_client) = connect()?;
     let account = connected_account(&client).await?;
     if plan.source != account.0 {
@@ -842,6 +847,34 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn run_refuses_an_approved_tolerance_under_a_minute_before_connecting() {
+        let path = plan_file("tolerance");
+        let mut plan = read_plan(&path).unwrap();
+        plan.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+        plan.tables[0].tolerance_seconds = 59;
+        write_plan(&path, &plan).unwrap();
+        let error = daemon(
+            &path,
+            &std::env::temp_dir(),
+            |_| None,
+            || -> Result<(Client, Client), Box<dyn Error>> { panic!("connected") },
+            run::Timing {
+                poll_every: Duration::from_secs(60),
+                poll_timeout: POLL_TIMEOUT,
+            },
+            Duration::from_secs(600),
+            || -> std::io::Result<std::future::Pending<()>> { panic!("started") },
+        )
+        .await
+        .unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            error.to_string(),
+            "DB.S.A: tolerance_seconds is 59, below the tightest tolerance of 60"
+        );
     }
 
     #[test]
