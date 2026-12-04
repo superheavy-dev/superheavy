@@ -223,7 +223,7 @@ enum Sent {
         claimed: bool,
     },
     Close {
-        session: SessionId,
+        session: Option<SessionId>,
         token: TokenHash,
     },
 }
@@ -732,10 +732,8 @@ impl Shared {
                 }
             }
             (Endpoint::Close, Some(token)) => {
-                match self.sessions.find(&token).await.map_err(store_error)? {
-                    Some(session) => Sent::Close { session, token },
-                    None => Sent::Plain,
-                }
+                let session = self.sessions.find(&token).await.map_err(store_error)?;
+                Sent::Close { session, token }
             }
             _ => {
                 if !body.is_empty() {
@@ -936,7 +934,7 @@ impl Shared {
             }
             Sent::Close { session, token } => {
                 if json.is_some_and(|j| j.get("success") == Some(&Json::Bool(true))) {
-                    self.sessions.close(&session, &token).await?;
+                    self.sessions.close(session.as_ref(), &token).await?;
                 }
             }
         }

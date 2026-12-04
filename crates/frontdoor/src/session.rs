@@ -20,6 +20,13 @@ use crate::statement::{Kind, SecondaryRoles, Statement};
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SessionId(pub String);
 
+impl SessionId {
+    /// The id of the record kept for a token no front door saw log in.
+    pub fn lost(token: &TokenHash) -> Self {
+        Self(format!("unknown-{}", token.0))
+    }
+}
+
 /// The SHA-256 of a session token, hex encoded.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TokenHash(pub String);
@@ -145,7 +152,7 @@ impl Session {
 
     fn lost(token: TokenHash) -> Self {
         Self {
-            id: SessionId(format!("unknown-{}", token.0)),
+            id: SessionId::lost(&token),
             user: None,
             context: Context::default(),
             names_unknown: true,
@@ -579,9 +586,13 @@ impl<S: ObjectStore> Sessions<S> {
         }
     }
 
-    /// Forgets a session Snowflake has closed, and the token it was closed with.
-    pub async fn close(&self, id: &SessionId, token: &TokenHash) -> Result<(), Error> {
-        self.remove(id).await?;
+    /// Forgets a session Snowflake has closed with `token`: the record `token` reached when the
+    /// close was sent, the record kept for `token` if no front door saw its login, and the token.
+    pub async fn close(&self, found: Option<&SessionId>, token: &TokenHash) -> Result<(), Error> {
+        if let Some(id) = found {
+            self.remove(id).await?;
+        }
+        self.remove(&SessionId::lost(token)).await?;
         ignore_missing(self.store.delete(&token_path(token)).await)?;
         Ok(())
     }

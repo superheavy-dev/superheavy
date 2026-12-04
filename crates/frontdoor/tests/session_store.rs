@@ -170,3 +170,55 @@ async fn two_refused_requests_racing_a_removal_leave_nothing_behind() {
         assert_eq!(left, Vec::<String>::new(), "{prefix}");
     }
 }
+
+#[tokio::test]
+async fn a_session_closed_after_its_first_answer_was_lost_leaves_nothing_behind() {
+    let store = Arc::new(PauseBeforeDelete {
+        prefix: "front-door/tokens/",
+        ..Default::default()
+    });
+    let sessions = Sessions::new(Paused(store.clone()));
+    let token = TokenHash::of("valid-token-after-front-door-restart");
+    let first = sessions.enter(&token, claim).await.unwrap();
+
+    store.armed.store(true, Ordering::SeqCst);
+    let lost = async {
+        let mut unaccepted = false;
+        sessions
+            .update(&first.id, |s| {
+                s.unanswered();
+                unaccepted = s.settle(false);
+            })
+            .await
+            .unwrap();
+        assert!(unaccepted);
+        sessions.remove_unconfirmed(&first.id).await.unwrap();
+    };
+    let second = async {
+        store.reached.notified().await;
+        let entered = sessions.enter(&token, claim).await;
+        store.release.notify_one();
+        entered
+    };
+    let ((), second) = tokio::join!(lost, second);
+    let second = second.unwrap();
+    let mut unaccepted = true;
+    sessions
+        .update(&second.id, |s| unaccepted = s.settle(true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!unaccepted);
+
+    let found = sessions.find(&token).await.unwrap();
+    sessions.close(found.as_ref(), &token).await.unwrap();
+    let left: Vec<String> = store
+        .inner
+        .list(&ObjectPath("front-door/".into()))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+}
