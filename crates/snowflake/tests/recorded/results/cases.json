@@ -1,0 +1,67 @@
+[
+  {
+    "name": "fixed",
+    "snowflake": "select 1::number(38,0) n38, -12345.67::number(10,2) d, 0::number(18,0) z, 99999999999999999999999999999999999999::number(38,0) big, -0.001::number(38,3) tiny, null::number(5,1) nul",
+    "duckdb": "select 1::decimal(38,0) N38, -12345.67::decimal(10,2) D, 0::decimal(18,0) Z, 99999999999999999999999999999999999999::decimal(38,0) BIG, -0.001::decimal(38,3) TINY, null::decimal(5,1) NUL"
+  },
+  {
+    "name": "fixed_widths",
+    "snowflake": "select seq4()::number(38,0) i, (seq4() * 1000)::number(38,0) k, (seq4() * 100000000)::number(38,0) m, (seq4() * 10000000000000)::number(38,0) g from table(generator(rowcount => 200)) order by i",
+    "duckdb": "select i::decimal(38,0) I, (i * 1000)::decimal(38,0) K, (i * 100000000)::decimal(38,0) M, (i * 10000000000000)::decimal(38,0) G from range(200) t(i) order by i"
+  },
+  {
+    "name": "real",
+    "snowflake": "select 1.5::float a, 1e300::float b, -0.0::float c, 0.1::float d, 'NaN'::float e, 'inf'::float f, '-inf'::float g, 1.7976931348623157e308::float h, 5e-324::float i, 123456789012345680::float j, null::float k",
+    "duckdb": "select 1.5::double A, 1e300::double B, -0.0::double C, 0.1::double D, 'NaN'::double E, 'inf'::double F, '-inf'::double G, 1.7976931348623157e308::double H, 5e-324::double I, 123456789012345680::double J, null::double K"
+  },
+  {
+    "name": "text",
+    "snowflake": "select 'x' a, '' b, 'naïve ☃ 🚀' c, null::varchar d, 'abc'::varchar(10) e, 'tab\there' f",
+    "duckdb": "select 'x' A, '' B, 'naïve ☃ 🚀' C, null::varchar D, 'abc' E, 'tab' || chr(9) || 'here' F"
+  },
+  {
+    "name": "binary",
+    "snowflake": "select to_binary('00ff7f', 'HEX') a, to_binary('', 'HEX') b, null::binary c",
+    "duckdb": "select '\\x00\\xFF\\x7F'::blob A, ''::blob B, null::blob C"
+  },
+  {
+    "name": "boolean",
+    "snowflake": "select true a, false b, null::boolean c",
+    "duckdb": "select true A, false B, null::boolean C"
+  },
+  {
+    "name": "date",
+    "snowflake": "select '1970-01-01'::date a, '2024-02-29'::date b, '0001-01-01'::date c, '9999-12-31'::date d, '1969-12-31'::date e, null::date f",
+    "duckdb": "select '1970-01-01'::date A, '2024-02-29'::date B, '0001-01-01'::date C, '9999-12-31'::date D, '1969-12-31'::date E, null::date F"
+  },
+  {
+    "name": "time",
+    "snowflake": "select '00:00:00'::time(0) a, '23:59:59.123456789'::time(9) b, '12:34:56.789'::time(3) c, '01:02:03.456789'::time(6) d, null::time e",
+    "duckdb": "select '00:00:00'::time A, '23:59:59.123456789'::time_ns B, '12:34:56.789'::time C, '01:02:03.456789'::time D, null::time E"
+  },
+  {
+    "name": "timestamp_ntz",
+    "snowflake": "select '2024-02-29 12:34:56.123456789'::timestamp_ntz(9) s9, '2024-02-29 12:34:56.123456'::timestamp_ntz(6) s6, '2024-02-29 12:34:56.123'::timestamp_ntz(3) s3, '2024-02-29 12:34:56'::timestamp_ntz(0) s0, '1969-12-31 23:59:59.5'::timestamp_ntz(3) neg, null::timestamp_ntz n",
+    "duckdb": "select '2024-02-29 12:34:56.123456789'::timestamp_ns S9, '2024-02-29 12:34:56.123456'::timestamp S6, '2024-02-29 12:34:56.123'::timestamp S3, '2024-02-29 12:34:56'::timestamp S0, '1969-12-31 23:59:59.5'::timestamp NEG, null::timestamp N"
+  },
+  {
+    "name": "timestamp_ltz",
+    "snowflake": "select '2024-02-29 12:34:56.123456789 +00:00'::timestamp_ltz(9) s9, '2024-02-29 12:34:56.123 +00:00'::timestamp_ltz(3) s3, '2024-02-29 12:34:56 +00:00'::timestamp_ltz(0) s0, null::timestamp_ltz n",
+    "duckdb": "select '2024-02-29 12:34:56.123456789'::timestamp_ns S9, '2024-02-29 12:34:56.123'::timestamptz S3, '2024-02-29 12:34:56'::timestamptz S0, null::timestamptz N"
+  },
+  {
+    "name": "timestamp_tz",
+    "snowflake": "select '2024-02-29 12:34:56.123456789 -08:00'::timestamp_tz(9) s9, '2024-02-29 12:34:56.123 +05:30'::timestamp_tz(3) s3, '2024-02-29 12:34:56 +00:00'::timestamp_tz(0) s0, null::timestamp_tz n",
+    "duckdb": "select {'utc': '2024-02-29 20:34:56.123456789'::timestamp_ns, 'offset': -480} S9, {'utc': '2024-02-29 07:04:56.123'::timestamp, 'offset': 330} S3, {'utc': '2024-02-29 12:34:56'::timestamp, 'offset': 0} S0, null::struct(utc timestamp, \"offset\" integer) N"
+  },
+  {
+    "name": "semi_structured",
+    "snowflake": "select parse_json('{\"b\": [1, 2.5, null], \"a\": {\"c\": \"d\"}}') v, array_construct(1, 'a', null) arr, object_construct('k', 1) obj, parse_json('[]') ea, parse_json('{}') eo, parse_json('\"s\"') s, null::variant n",
+    "duckdb": "select '{\"a\":{\"c\":\"d\"},\"b\":[1,2.5,null]}' V, '[1,\"a\",undefined]' ARR, '{\"k\":1}' OBJ, '[]' EA, '{}' EO, '\"s\"' S, null::varchar N"
+  },
+  {
+    "name": "empty",
+    "snowflake": "select 1::number(38,0) n, 'x' s from table(generator(rowcount => 1)) where false",
+    "duckdb": "select 1::decimal(38,0) N, 'x' S where false"
+  }
+]

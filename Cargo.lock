@@ -3691,8 +3691,12 @@ name = "superheavy-snowflake"
 version = "0.0.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
+ "arrow-ipc",
+ "arrow-schema",
  "base64",
  "bytes",
+ "duckdb",
  "jsonwebtoken",
  "parquet",
  "rand",

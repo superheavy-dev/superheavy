@@ -9,6 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+arrow-array.workspace = true
+arrow-buffer = "60.2.0"
+arrow-ipc = { version = "60.2.0", default-features = false }
+arrow-schema = "60.2.0"
 base64.workspace = true
 jsonwebtoken.workspace = true
 rand = { version = "0.10", optional = true }
@@ -27,8 +31,8 @@ uuid.workspace = true
 fake = ["dep:rand", "tokio/io-util", "tokio/net"]
 
 [dev-dependencies]
-arrow-array.workspace = true
 bytes = "1"
+duckdb = { version = "1.20001.0", features = ["bundled", "bundled-icu", "json", "parquet"] }
 rand = "0.10"
 tokio = { workspace = true, features = ["io-util", "net"] }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap"] }
