@@ -98,54 +98,13 @@ pub async fn read_usage(client: &Client, source: &SourceId, days: u32) -> Result
     let bounds = [window.from.as_str(), window.to.as_str()];
 
     let family_rows = client
-        .query(FAMILIES, &[bounds, bounds, bounds].concat())
+        .query(FAMILIES, &[bounds, bounds, bounds, bounds].concat())
         .await?;
-    let mut keyed = Vec::new();
-    let mut other_objects = BTreeMap::new();
-    let mut unattributed_queries = 0;
-    for row in &family_rows {
-        let [
-            hash,
-            objects,
-            columns,
-            queries,
-            unattributed,
-            compute,
-            cloud,
-            sample,
-        ] = fixed::<8>(row, "families")?;
-        let hash = text(hash, "query_parameterized_hash")?;
-        let mut base = BaseColumns::new();
-        for object in json::<Vec<String>>(objects, "objects")? {
-            let Some((domain, name)) = object.split_once('|') else {
-                return Err(malformed("objects", &object));
-            };
-            let table = parse_table_name(source, name)?;
-            if domain != "Table" {
-                other_objects.insert(table.clone(), domain.to_string());
-            }
-            base.entry(table).or_default();
-        }
-        for [name, column] in json::<Vec<[String; 2]>>(columns, "columns")? {
-            let table = parse_table_name(source, &name)?;
-            base.entry(table).or_default().insert(column);
-        }
-        let unattributed = number::<u64>(unattributed, "unattributed")?;
-        unattributed_queries += unattributed;
-        let predicates = sample
-            .as_deref()
-            .map(|sql| predicate_columns(sql, &base))
-            .unwrap_or_default();
-        keyed.push(Family {
-            id: hash,
-            tables: base.into_keys().collect(),
-            queries: number(queries, "queries")?,
-            credits: number::<f64>(compute, "compute credits")?
-                + number::<f64>(cloud, "cloud services credits")?,
-            predicates,
-        });
-    }
-    let families = unique_ids(keyed);
+    let Families {
+        families,
+        other_objects,
+        unattributed_queries,
+    } = families(&family_rows, source)?;
 
     let mut writes = BTreeMap::new();
     for row in &client.query(WRITES, &bounds).await? {
@@ -162,6 +121,88 @@ pub async fn read_usage(client: &Client, source: &SourceId, days: u32) -> Result
         unattributed_queries,
         writes,
         other_objects,
+    })
+}
+
+struct Families {
+    families: Vec<Family>,
+    other_objects: BTreeMap<TableRef, String>,
+    unattributed_queries: u64,
+}
+
+/// Builds families from rows of FAMILIES. A family is unsupported when its reads go through
+/// anything but base tables, touch a row or column policy, or, for some reads of its
+/// parameterised hash, have no access-history lineage at all.
+fn families(rows: &[Vec<Option<String>>], source: &SourceId) -> Result<Families, Error> {
+    let mut keyed = Vec::new();
+    let mut other_objects = BTreeMap::new();
+    let mut unattributed_queries = 0;
+    let mut missing_lineage: BTreeMap<String, u64> = BTreeMap::new();
+    for row in rows {
+        let [
+            hash,
+            objects,
+            columns,
+            queries,
+            unattributed,
+            compute,
+            cloud,
+            sample,
+            indirect,
+            policies,
+            missing,
+        ] = fixed::<11>(row, "families")?;
+        let hash = text(hash, "query_parameterized_hash")?;
+        let mut base = BaseColumns::new();
+        for object in optional_json::<Vec<String>>(objects, "objects")? {
+            let Some((domain, name)) = object.split_once('|') else {
+                return Err(malformed("objects", &object));
+            };
+            let table = parse_table_name(source, name)?;
+            if domain != "Table" {
+                other_objects.insert(table.clone(), domain.to_string());
+            }
+            base.entry(table).or_default();
+        }
+        for [name, column] in optional_json::<Vec<[String; 2]>>(columns, "columns")? {
+            let table = parse_table_name(source, &name)?;
+            base.entry(table).or_default().insert(column);
+        }
+        unattributed_queries += number::<u64>(unattributed, "unattributed")?;
+        *missing_lineage.entry(hash.clone()).or_default() += number::<u64>(missing, "missing")?;
+        let mut unsupported: Vec<String> =
+            optional_json::<Vec<String>>(indirect, "direct objects")?
+                .into_iter()
+                .map(|object| format!("reads {object} directly"))
+                .collect();
+        if number::<u64>(policies, "policies")? > 0 {
+            unsupported.push("reads data under a row or column policy".into());
+        }
+        let predicates = sample
+            .as_deref()
+            .map(|sql| predicate_columns(sql, &base))
+            .unwrap_or_default();
+        keyed.push(Family {
+            id: hash,
+            tables: base.into_keys().collect(),
+            queries: number(queries, "queries")?,
+            credits: number::<f64>(compute, "compute credits")?
+                + number::<f64>(cloud, "cloud services credits")?,
+            predicates,
+            unsupported,
+        });
+    }
+    for family in &mut keyed {
+        if let Some(&missing) = missing_lineage.get(&family.id).filter(|m| **m > 0) {
+            family.unsupported.push(format!(
+                "{missing} reads of this shape have no access-history lineage"
+            ));
+        }
+    }
+    Ok(Families {
+        families: unique_ids(keyed),
+        other_objects,
+        unattributed_queries,
     })
 }
 
@@ -508,9 +549,14 @@ fn number<T: std::str::FromStr>(value: &Option<String>, what: &str) -> Result<T,
     value.parse().map_err(|_| malformed(what, &value))
 }
 
-fn json<T: serde::de::DeserializeOwned>(value: &Option<String>, what: &str) -> Result<T, Error> {
-    let value = text(value, what)?;
-    serde_json::from_str(&value).map_err(|_| malformed(what, &value))
+fn optional_json<T: serde::de::DeserializeOwned + Default>(
+    value: &Option<String>,
+    what: &str,
+) -> Result<T, Error> {
+    match value {
+        None => Ok(T::default()),
+        Some(value) => serde_json::from_str(value).map_err(|_| malformed(what, value)),
+    }
 }
 
 const FAMILIES: &str = r#"
@@ -522,6 +568,17 @@ with ah as (
     from snowflake.account_usage.access_history ah,
          lateral flatten(ah.base_objects_accessed) obj,
          lateral flatten(obj.value:"columns", outer => true) col
+    where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timestamp_tz
+      and array_size(ah.objects_modified) = 0
+    group by ah.query_id
+), da as (
+    select ah.query_id,
+           array_agg(distinct iff(lower(d.value:"objectDomain"::string) = 'table', null,
+               coalesce(d.value:"objectDomain"::string, 'object of unknown kind') || ' '
+               || coalesce(d.value:"objectName"::string, 'without a name'))) as indirect,
+           max(iff(array_size(ah.policies_referenced) > 0, 1, 0)) as policies
+    from snowflake.account_usage.access_history ah,
+         lateral flatten(ah.direct_objects_accessed, outer => true) d
     where ah.query_start_time >= ?::timestamp_tz and ah.query_start_time < ?::timestamp_tz
       and array_size(ah.objects_modified) = 0
     group by ah.query_id
@@ -538,8 +595,13 @@ with ah as (
 )
 select qh.query_parameterized_hash, to_json(ah.objects), to_json(array_union_agg(ah.columns)),
        count(*), count_if(qa.query_id is null), sum(coalesce(qa.credits, 0)),
-       sum(qh.credits_used_cloud_services), any_value(qh.query_text)
-from qh join ah on ah.query_id = qh.query_id left join qa on qa.query_id = qh.query_id
+       sum(qh.credits_used_cloud_services), any_value(qh.query_text),
+       to_json(array_union_agg(da.indirect)), max(coalesce(da.policies, 0)),
+       count_if(ah.query_id is null)
+from qh
+left join ah on ah.query_id = qh.query_id
+left join da on da.query_id = qh.query_id
+left join qa on qa.query_id = qh.query_id
 group by 1, 2
 "#;
 
@@ -644,6 +706,97 @@ mod tests {
     }
 
     #[test]
+    fn views_policies_and_missing_lineage_make_a_family_unsupported() {
+        let row = |cells: [Option<&str>; 11]| cells.map(|c| c.map(String::from)).to_vec();
+        let one_table = Some(r#"["Table|DB.S.T"]"#);
+        let id_column = Some(r#"[["DB.S.T","ID"]]"#);
+        let rows = vec![
+            row([
+                Some("plain"),
+                one_table,
+                id_column,
+                Some("5"),
+                Some("0"),
+                Some("0.5"),
+                Some("0.01"),
+                Some("select id from db.s.t where id = 1"),
+                Some("[]"),
+                Some("0"),
+                Some("0"),
+            ]),
+            row([
+                Some("view"),
+                one_table,
+                id_column,
+                Some("2"),
+                Some("0"),
+                Some("1"),
+                Some("0"),
+                None,
+                Some(r#"["View DB.S.V"]"#),
+                Some("0"),
+                Some("0"),
+            ]),
+            row([
+                Some("policy"),
+                one_table,
+                id_column,
+                Some("1"),
+                Some("1"),
+                Some("0"),
+                Some("0"),
+                None,
+                Some("[]"),
+                Some("1"),
+                Some("0"),
+            ]),
+            row([
+                Some("partly"),
+                one_table,
+                id_column,
+                Some("3"),
+                Some("0"),
+                Some("0"),
+                Some("0"),
+                None,
+                Some("[]"),
+                Some("0"),
+                Some("0"),
+            ]),
+            row([
+                Some("partly"),
+                None,
+                None,
+                Some("2"),
+                Some("2"),
+                Some("0"),
+                Some("0"),
+                None,
+                None,
+                Some("0"),
+                Some("2"),
+            ]),
+        ];
+        let parsed = families(&rows, &source()).unwrap();
+        assert_eq!(parsed.unattributed_queries, 3);
+        let by_id: BTreeMap<&str, &Family> =
+            parsed.families.iter().map(|f| (f.id.as_str(), f)).collect();
+        assert!(by_id["plain"].unsupported.is_empty());
+        assert!((by_id["plain"].credits - 0.51).abs() < 1e-12);
+        assert_eq!(by_id["plain"].predicates.len(), 2);
+        assert_eq!(by_id["view"].unsupported, ["reads View DB.S.V directly"]);
+        assert_eq!(
+            by_id["policy"].unsupported,
+            ["reads data under a row or column policy"]
+        );
+        let lineage = ["2 reads of this shape have no access-history lineage"];
+        assert_eq!(by_id["partly"].unsupported, lineage);
+        assert_eq!(by_id["partly-2"].unsupported, lineage);
+        assert!(by_id["partly"].tables.is_empty());
+        assert_eq!(by_id["partly-2"].tables.len(), 1);
+    }
+
+    #[test]
     fn duplicate_hashes_over_different_tables_get_distinct_ids() {
         let family = |id: &str, table: &str| Family {
             id: id.into(),
@@ -651,6 +804,7 @@ mod tests {
             queries: 1,
             credits: 0.0,
             predicates: Vec::new(),
+            unsupported: Vec::new(),
         };
         let ids: Vec<String> = unique_ids(vec![
             family("h", "DB.S.B"),

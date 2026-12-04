@@ -129,6 +129,7 @@ pub enum FamilyOutcome {
     Picked,
     BelowRatio,
     Blocked,
+    Unsupported,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +144,8 @@ pub struct PlanFamily {
     /// Sync cost the family added when picked, or would still add if it is below the ratio.
     pub sync_credits_per_day: Option<f64>,
     pub blocked_by: Vec<String>,
+    /// Why the family cannot move off the source whatever is mirrored; it is never scored.
+    pub unsupported_because: Vec<String>,
 }
 
 /// Everything the plan records besides the selection itself.
@@ -215,6 +218,7 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
         .families
         .iter()
         .map(|family| {
+            let mut unsupported_because = Vec::new();
             let (outcome, order, ratio, sync, blocked_by) = match &family.decision {
                 FamilyDecision::Picked {
                     order,
@@ -240,6 +244,10 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
                 FamilyDecision::Blocked { tables } => {
                     (FamilyOutcome::Blocked, None, None, None, names(tables))
                 }
+                FamilyDecision::Unsupported { reasons } => {
+                    unsupported_because.clone_from(reasons);
+                    (FamilyOutcome::Unsupported, None, None, None, vec![])
+                }
             };
             PlanFamily {
                 id: family.id.clone(),
@@ -251,6 +259,7 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
                 ratio,
                 sync_credits_per_day: sync,
                 blocked_by,
+                unsupported_because,
             }
         })
         .collect();
@@ -445,11 +454,19 @@ impl Plan {
         );
         let _ = writeln!(
             out,
-            "Families: {} picked, {} below the ratio of {}, {} blocked.",
+            "Families: {} picked, {} below the ratio of {}, {} blocked, {} unsupported ({} with incomplete lineage).",
             count(FamilyOutcome::Picked),
             count(FamilyOutcome::BelowRatio),
             self.cost_model.stop_ratio,
             count(FamilyOutcome::Blocked),
+            count(FamilyOutcome::Unsupported),
+            self.families
+                .iter()
+                .filter(|f| f
+                    .unsupported_because
+                    .iter()
+                    .any(|r| r.contains("no access-history lineage")))
+                .count(),
         );
         let _ = writeln!(out, "\nSelected:");
         for table in &selected {
@@ -578,6 +595,7 @@ mod tests {
                     column: Ident("ID".into()),
                     point_lookup: true,
                 }],
+                unsupported: vec![],
             },
             Family {
                 id: "masked".into(),
@@ -585,6 +603,15 @@ mod tests {
                 queries: 1,
                 credits: 5.0,
                 predicates: vec![],
+                unsupported: vec![],
+            },
+            Family {
+                id: "view".into(),
+                tables: [t("DB.S.A")].into(),
+                queries: 4,
+                credits: 9.0,
+                predicates: vec![],
+                unsupported: vec!["reads View DB.S.V directly".into()],
             },
         ];
         let listed: BTreeMap<_, _> = [
@@ -637,7 +664,7 @@ mod tests {
         let a = table(&plan, "DB.S.A");
         assert_eq!(a.decision, TableDecision::Selected);
         assert_eq!(a.selected_for.as_deref(), Some("join"));
-        assert_eq!(a.families, ["join"]);
+        assert_eq!(a.families, ["join", "view"]);
         assert_eq!(a.removed_credits_per_day, 1.0);
         let sync = a.sync.as_ref().unwrap();
         assert!((sync.credits_per_day - 0.4).abs() < 1e-12);
@@ -653,6 +680,10 @@ mod tests {
             p.not_eligible_because,
             ["protected by masking policy DB.S.MP"]
         );
+        let view = plan.families.iter().find(|f| f.id == "view").unwrap();
+        assert_eq!(view.outcome, FamilyOutcome::Unsupported);
+        assert_eq!(view.unsupported_because, ["reads View DB.S.V directly"]);
+        assert_eq!(view.ratio, None);
         let masked = plan.families.iter().find(|f| f.id == "masked").unwrap();
         assert_eq!(masked.outcome, FamilyOutcome::Blocked);
         assert_eq!(masked.blocked_by, ["DB.S.P"]);

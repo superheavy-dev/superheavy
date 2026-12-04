@@ -25,6 +25,9 @@ pub struct Family {
     pub credits: f64,
     /// The columns the family's predicates compare.
     pub predicates: Vec<PredicateColumn>,
+    /// Why the family cannot move off the source whatever is mirrored, such as reads through
+    /// a view or lineage the source did not record. An unsupported family is never scored.
+    pub unsupported: Vec<String>,
 }
 
 /// A column a read's predicates compare.
@@ -201,6 +204,8 @@ pub enum FamilyDecision {
     },
     /// These tables can never be selected.
     Blocked { tables: Vec<TableRef> },
+    /// The family cannot move off the source, for these reasons.
+    Unsupported { reasons: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -275,10 +280,8 @@ pub fn select(
         .filter(|table| !is_blocked(table))
         .map(|table| (table, Selected::Included))
         .collect();
-    let open: Vec<&Family> = families
-        .iter()
-        .filter(|f| !f.tables.iter().any(is_blocked))
-        .collect();
+    let is_open = |f: &Family| f.unsupported.is_empty() && !f.tables.iter().any(is_blocked);
+    let open: Vec<&Family> = families.iter().filter(|f| is_open(f)).collect();
     let mut picked: BTreeMap<&str, (usize, Ratio, f64)> = BTreeMap::new();
     loop {
         let best = open
@@ -310,6 +313,10 @@ pub fn select(
                     order,
                     ratio,
                     added_sync_credits_per_day: added,
+                }
+            } else if !family.unsupported.is_empty() {
+                FamilyDecision::Unsupported {
+                    reasons: family.unsupported.clone(),
                 }
             } else if family.tables.iter().any(is_blocked) {
                 FamilyDecision::Blocked {
@@ -345,7 +352,7 @@ pub fn select(
                 .collect();
             let removed_credits_per_day = reading
                 .iter()
-                .filter(|f| !f.tables.iter().any(is_blocked))
+                .filter(|f| is_open(f))
                 .map(|f| credits_per_day(f) / f.tables.len() as f64)
                 .fold(0.0, |total, x| total + x);
             let estimate = sync.get(table).copied();
@@ -460,6 +467,7 @@ mod tests {
             queries: 10,
             credits,
             predicates: Vec::new(),
+            unsupported: Vec::new(),
         }
     }
 
@@ -727,6 +735,29 @@ mod tests {
             selection.tables[&t("P")].removed_credits_per_day.to_bits(),
             0.0f64.to_bits()
         );
+    }
+
+    #[test]
+    fn an_unsupported_family_is_never_scored_and_saves_nothing() {
+        let families = [
+            Family {
+                unsupported: vec!["reads View DB.S.V directly".into()],
+                ..family("through a view", &["A"], 7.0 * 100.0)
+            },
+            family("direct", &["A"], 7.0 * 0.1),
+        ];
+        let tables = [facts("A", GB, 24 * 7)];
+        let selection = select(&families, &tables, &Lists::default(), &model(), 7.0);
+        assert_eq!(
+            *decision(&selection, "through a view"),
+            FamilyDecision::Unsupported {
+                reasons: vec!["reads View DB.S.V directly".into()]
+            }
+        );
+        let a = &selection.tables[&t("A")];
+        assert_eq!(a.decision, Decision::NotSelected);
+        approx(a.removed_credits_per_day, 0.1);
+        approx(finite(a.ratio.as_ref().expect("ratio")), 0.25);
     }
 
     #[test]
