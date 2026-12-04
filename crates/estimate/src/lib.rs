@@ -31,7 +31,7 @@ pub const SYNC_CREDITS_PER_HOUR: f64 = 1.0;
 /// Unload throughput measured on an X-Small warehouse.
 pub const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
 /// How often Superheavy polls a mirrored table for changes.
-pub const POLL_INTERVAL_SECONDS: f64 = 20.0;
+pub const POLL_INTERVAL_SECONDS: f64 = 60.0;
 /// Cloud-services credits a day that change polling costs per mirrored table at the poll
 /// interval, from SHOW TABLES and change-token calls measured on a trial account.
 pub const POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY: f64 = 0.0023;
