@@ -575,6 +575,17 @@ async fn copies_a_table_without_time_travel_when_it_does_not_change() {
 }
 
 #[tokio::test]
+async fn an_empty_table_with_nanosecond_columns_copies_to_no_files() {
+    let Some(live) = live().await else { return };
+    live.run("CREATE OR REPLACE TABLE {s}.COPY_EMPTY (TS TIMESTAMP_NTZ(9), T TIME(9))")
+        .await;
+    let staged = live.staged("COPY_EMPTY", "staging/COPY_EMPTY").await;
+    assert_eq!(staged.before, staged.after);
+    assert_eq!((staged.rows, staged.bytes), (0, 0));
+    assert!(staged.files.is_empty());
+}
+
+#[tokio::test]
 async fn a_copy_without_time_travel_reads_at_an_instant_after_the_last_commit_it_saw() {
     let Some(live) = live().await else { return };
     live.run("CREATE OR REPLACE TABLE {s}.COPY_NO_RETENTION_RACE (X INT) DATA_RETENTION_TIME_IN_DAYS = 0")

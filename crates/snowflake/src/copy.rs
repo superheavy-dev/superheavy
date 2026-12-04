@@ -136,37 +136,18 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         }
         let counts: Vec<String> = temporal
             .iter()
-            .map(|c| format!("COUNT_IF(DATE_PART(NANOSECOND, {}) % 1000 <> 0)", quote(c)))
+            .map(|c| {
+                format!(
+                    "COALESCE(COUNT_IF(DATE_PART(NANOSECOND, {}) % 1000 <> 0), 0)",
+                    quote(c)
+                )
+            })
             .collect();
         let rows = self
             .client
             .query(&format!("SELECT {} FROM {from}", counts.join(", ")), &[])
             .await?;
-        let counts = match rows.as_slice() {
-            [row] if row.len() == temporal.len() => row,
-            _ => {
-                return Err(SourceError::Unexpected(format!(
-                    "sub-microsecond check returned {rows:?}"
-                )));
-            }
-        };
-        temporal
-            .into_iter()
-            .zip(counts)
-            .filter_map(|(column, count)| match count.as_deref() {
-                Some("0") => None,
-                Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
-                    Some(Ok(Ineligible::Precision {
-                        column: column.clone(),
-                        detail: format!("{n} values have digits below a microsecond"),
-                    }))
-                }
-                other => Some(Err(SourceError::Unexpected(format!(
-                    "sub-microsecond count of {} is {other:?}",
-                    column.0
-                )))),
-            })
-            .collect()
+        precision_reasons(&temporal, &rows).map_err(SourceError::Unexpected)
     }
 
     async fn unload(
@@ -198,6 +179,36 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
     }
 }
 
+/// Reads the one row of per-column counts of values with digits below a microsecond.
+fn precision_reasons(
+    temporal: &[&Ident],
+    rows: &[Vec<Option<String>>],
+) -> Result<Vec<Ineligible>, String> {
+    let counts = match rows {
+        [row] if row.len() == temporal.len() => row,
+        _ => return Err(format!("sub-microsecond check returned {rows:?}")),
+    };
+    let mut reasons = Vec::new();
+    for (column, count) in temporal.iter().zip(counts) {
+        let count: u64 = match count.as_deref().map(crate::metadata::parse_number) {
+            Some(Ok(count)) => count,
+            _ => {
+                return Err(format!(
+                    "sub-microsecond count of {} is {count:?}",
+                    column.0
+                ));
+            }
+        };
+        if count > 0 {
+            reasons.push(Ineligible::Precision {
+                column: (*column).clone(),
+                detail: format!("{count} values have digits below a microsecond"),
+            });
+        }
+    }
+    Ok(reasons)
+}
+
 /// The expression that stages a column as its mirror type documents.
 fn staged_expression(column: &MirrorColumn) -> String {
     let c = quote(&column.name);
@@ -222,5 +233,34 @@ fn staged_expression(column: &MirrorColumn) -> String {
         | MirrorType::String
         | MirrorType::Binary
         | MirrorType::Date => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_sub_microsecond_counts_and_rejects_anything_else() {
+        let (a, b) = (Ident("A".into()), Ident("B".into()));
+        let row =
+            |cells: &[Option<&str>]| vec![cells.iter().map(|c| c.map(String::from)).collect()];
+        assert_eq!(
+            precision_reasons(&[&a, &b], &row(&[Some("0"), Some("3")])),
+            Ok(vec![Ineligible::Precision {
+                column: b.clone(),
+                detail: "3 values have digits below a microsecond".into(),
+            }])
+        );
+        assert_eq!(precision_reasons(&[&a], &row(&[Some("0")])), Ok(Vec::new()));
+        for bad in [
+            row(&[None]),
+            row(&[Some("")]),
+            row(&[Some("-1")]),
+            row(&[Some("0"), Some("0")]),
+            Vec::new(),
+        ] {
+            assert!(precision_reasons(&[&a], &bad).is_err(), "{bad:?}");
+        }
     }
 }
