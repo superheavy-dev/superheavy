@@ -3,7 +3,7 @@
 //!
 //! Runs with the same environment as live_copy. Each test clones its own scratch schema.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use arrow_array::{Array, LargeStringArray, StringArray};
@@ -13,7 +13,10 @@ use superheavy_core::{
     ObjectStore, Observed, Poll, PollRecord, Sighting, SnapshotId, SourceAdapter, SourceId,
     StagedCopy, TableRef, TableState, Watermark,
 };
-use superheavy_snowflake::{Client, Connection, KeyPair, SnowflakeSource, Stage, StageKind};
+use superheavy_snowflake::{
+    Client, Connection, CreatedOnSibling, KeyPair, SnowflakeSource, Stage, StageKind,
+    created_on_siblings,
+};
 use superheavy_store::MemoryStore;
 
 fn connect() -> Option<Client> {
@@ -277,6 +280,41 @@ async fn a_swap_with_a_written_clone_sibling_during_a_copy_never_stages_the_sibl
         }
     }
     println!("{after_read} of 12 copies staged with the swap after their read");
+}
+
+/// The census the plan reads lists, for a table, the other tables with its created_on: its live
+/// clone sibling, and the sibling again once it is dropped, but not the table it was cloned from.
+#[tokio::test]
+async fn the_census_lists_a_clone_sibling_live_and_dropped() {
+    let Some(live) = clones(
+        "PLAN",
+        &[
+            "CREATE TABLE {s}.A (X INT) AS SELECT 1",
+            "CREATE TABLE {s}.B (X INT) AS SELECT 2",
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let a = live.table("A");
+    let origin = TableRef {
+        source: a.source.clone(),
+        path: [&live.database, &format!("{}_SRC", live.clones), "A"]
+            .map(|p| Ident(p.to_string()))
+            .to_vec(),
+    };
+    let tables = BTreeSet::from([a.clone(), origin.clone()]);
+    let sibling = |dropped| CreatedOnSibling {
+        table: live.table("B"),
+        dropped,
+    };
+    let census = created_on_siblings(&live.client, &tables).await.unwrap();
+    assert_eq!(census.get(&a), Some(&vec![sibling(false)]), "{census:?}");
+    assert!(!census.contains_key(&origin), "{census:?}");
+    live.run("DROP TABLE {s}.B").await;
+    let census = created_on_siblings(&live.client, &tables).await.unwrap();
+    assert_eq!(census.get(&a), Some(&vec![sibling(true)]), "{census:?}");
 }
 
 /// A clone sibling dropped while A is copied, then undropped and renamed into A's place after A

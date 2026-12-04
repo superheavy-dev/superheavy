@@ -6,7 +6,7 @@ use superheavy_core::selection::{
     Selection,
 };
 use superheavy_core::{Ineligible, SourceId, TableRef};
-use superheavy_snowflake::{ListedTable, Window, parse_table_name, table_name};
+use superheavy_snowflake::{CreatedOnSibling, ListedTable, Window, parse_table_name, table_name};
 
 /// A reviewable selection: which tables are worth mirroring, why, and which of them the
 /// table's owner approved. Only approved tables are mirrored.
@@ -68,6 +68,11 @@ pub struct PlanTable {
     pub bytes: Option<u64>,
     pub layout: PlanLayout,
     pub approved: Option<Approval>,
+    /// For a selected table, every other table the source lists with its created_on, a dropped
+    /// one marked "(dropped)". While one exists, a copy the table is written to during is
+    /// refused and retried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares_created_on_with: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,6 +168,7 @@ pub struct Inputs<'a> {
     pub sync_warehouse: &'a str,
     pub lists: &'a Lists,
     pub listed: &'a BTreeMap<TableRef, ListedTable>,
+    pub siblings: &'a BTreeMap<TableRef, Vec<CreatedOnSibling>>,
     pub unattributed_queries: u64,
 }
 
@@ -217,6 +223,19 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
                     index_on: choice.layout.index_on.iter().map(|i| i.0.clone()).collect(),
                 },
                 approved: None,
+                shares_created_on_with: match decision {
+                    TableDecision::Selected => inputs
+                        .siblings
+                        .get(table)
+                        .into_iter()
+                        .flatten()
+                        .map(|s| match s.dropped {
+                            true => format!("{} (dropped)", table_name(&s.table)),
+                            false => table_name(&s.table),
+                        })
+                        .collect(),
+                    TableDecision::NotSelected | TableDecision::Blocked => vec![],
+                },
             }
         })
         .collect();
@@ -512,6 +531,13 @@ impl Plan {
                 table.layout.sort_by.join(", "),
                 table.layout.index_on.join(", ")
             );
+            if !table.shares_created_on_with.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "      shares created_on with {}: a copy written to during its run is refused and retried",
+                    table.shares_created_on_with.join(", ")
+                );
+            }
         }
         let mut short: Vec<&PlanFamily> = self
             .families
@@ -672,9 +698,61 @@ mod tests {
                 sync_warehouse: "SYNC_WH",
                 lists: &Lists::default(),
                 listed: &listed,
+                siblings: &BTreeMap::from([
+                    (
+                        t("DB.S.A"),
+                        vec![
+                            CreatedOnSibling {
+                                table: t("DB.CLONE.A"),
+                                dropped: false,
+                            },
+                            CreatedOnSibling {
+                                table: t("DB.OLD.A"),
+                                dropped: true,
+                            },
+                        ],
+                    ),
+                    (
+                        t("DB.S.P"),
+                        vec![CreatedOnSibling {
+                            table: t("DB.CLONE.P"),
+                            dropped: false,
+                        }],
+                    ),
+                ]),
                 unattributed_queries: 7,
             },
         )
+    }
+
+    #[test]
+    fn a_selected_table_lists_the_tables_that_share_its_created_on() {
+        let plan = plan("a0");
+        assert_eq!(
+            table(&plan, "DB.S.A").shares_created_on_with,
+            ["DB.CLONE.A", "DB.OLD.A (dropped)"]
+        );
+        assert!(table(&plan, "DB.S.B").shares_created_on_with.is_empty());
+        assert_eq!(table(&plan, "DB.S.P").decision, TableDecision::Blocked);
+        assert!(table(&plan, "DB.S.P").shares_created_on_with.is_empty());
+        assert!(plan.summary(&[]).contains(
+            "shares created_on with DB.CLONE.A, DB.OLD.A (dropped): a copy written to during its run is refused and retried"
+        ));
+        let mut json: serde_json::Value = serde_json::to_value(&plan).unwrap();
+        assert!(json["tables"][1].get("shares_created_on_with").is_none());
+        for table in json["tables"].as_array_mut().unwrap() {
+            table
+                .as_object_mut()
+                .unwrap()
+                .remove("shares_created_on_with");
+        }
+        let earlier: Plan = serde_json::from_value(json).unwrap();
+        assert!(
+            earlier
+                .tables
+                .iter()
+                .all(|t| t.shares_created_on_with.is_empty())
+        );
     }
 
     fn table<'a>(plan: &'a Plan, name: &str) -> &'a PlanTable {

@@ -67,6 +67,7 @@ fn plan_with(policy_on_a: Policy, lists: &Lists) -> Plan {
             sync_warehouse: "WH",
             lists,
             listed: &listed,
+            siblings: &Default::default(),
             unattributed_queries: 0,
         },
     )

@@ -272,7 +272,7 @@ impl<S> SnowflakeSource<S> {
     pub(crate) async fn sibling_census(&self, paths: &[[Ident; 3]]) -> Result<Census, SourceError> {
         let (at, ()) =
             tokio::try_join!(self.server_now(), self.require_case_sensitive_identifiers())?;
-        let listed = self.account_tables().await?;
+        let listed = account_tables(&self.client).await?;
         let wanted = siblings::tokens_to_read(paths, &listed);
         let refs: Vec<[&Ident; 3]> = wanted.iter().map(|p| p.each_ref()).collect();
         let mut tokens = HashMap::new();
@@ -411,63 +411,6 @@ impl<S> SnowflakeSource<S> {
         .ok_or_else(|| SourceError::Unexpected(format!("CURRENT_TIMESTAMP returned {rows:?}")))
     }
 
-    /// Every table the role sees in the account, live or dropped inside retention, with its
-    /// created_on. SHOW TABLES HISTORY IN ACCOUNT pages only by name across schemas, so when one
-    /// page cannot hold the account it is read again schema by schema; that pass misses the
-    /// tables of dropped schemas.
-    pub(crate) async fn account_tables(&self) -> Result<Vec<ListedTable>, SourceError> {
-        let parse = |rows: &Rows| {
-            metadata::parse_show_tables_history(rows).map_err(SourceError::Unexpected)
-        };
-        let all = self
-            .client
-            .query_rows(
-                &format!("SHOW TABLES HISTORY IN ACCOUNT LIMIT {SHOW_LIMIT}"),
-                &[],
-            )
-            .await?;
-        if all.rows.len() < SHOW_LIMIT {
-            return parse(&all);
-        }
-        let schemas = self
-            .client
-            .query_rows(&format!("SHOW SCHEMAS IN ACCOUNT LIMIT {SHOW_LIMIT}"), &[])
-            .await?;
-        let schemas = metadata::parse_show_schemas(&schemas).map_err(SourceError::Unexpected)?;
-        if schemas.len() >= SHOW_LIMIT {
-            return Err(SourceError::Unexpected(format!(
-                "SHOW SCHEMAS IN ACCOUNT returned {} rows, the most SHOW returns",
-                schemas.len()
-            )));
-        }
-        let mut tables = Vec::new();
-        for [database, schema] in schemas {
-            let qualified = format!("{}.{}", quote(&database), quote(&schema));
-            let mut from = String::new();
-            loop {
-                let show =
-                    format!("SHOW TABLES HISTORY IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}{from}");
-                let page = match self.client.query_rows(&show, &[]).await {
-                    Err(crate::Error::Statement { code, .. })
-                        if DOES_NOT_EXIST.contains(&code.as_str()) =>
-                    {
-                        break;
-                    }
-                    result => parse(&result?)?,
-                };
-                let full = page.len() >= SHOW_LIMIT;
-                if let Some(last) = page.last() {
-                    from = format!(" FROM {}", literal(&last.path[2].0));
-                }
-                tables.extend(page);
-                if !full {
-                    break;
-                }
-            }
-        }
-        Ok(tables)
-    }
-
     /// With QUOTED_IDENTIFIERS_IGNORE_CASE set for the user or account, Snowflake resolves a
     /// quoted name to any table whose name differs only in case. The SQL API refuses the
     /// parameter per request (error 391917), and setting it in a request of several statements
@@ -557,6 +500,104 @@ impl<S> SnowflakeSource<S> {
             .collect::<Result<_, _>>()?;
         Ok((read_at, tokens))
     }
+}
+
+/// Every table the role sees in the account, live or dropped inside retention, with its
+/// created_on. SHOW TABLES HISTORY IN ACCOUNT pages only by name across schemas, so when one
+/// page cannot hold the account it is read again schema by schema; that pass misses the
+/// tables of dropped schemas.
+pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, SourceError> {
+    let parse =
+        |rows: &Rows| metadata::parse_show_tables_history(rows).map_err(SourceError::Unexpected);
+    let all = client
+        .query_rows(
+            &format!("SHOW TABLES HISTORY IN ACCOUNT LIMIT {SHOW_LIMIT}"),
+            &[],
+        )
+        .await?;
+    if all.rows.len() < SHOW_LIMIT {
+        return parse(&all);
+    }
+    let schemas = client
+        .query_rows(&format!("SHOW SCHEMAS IN ACCOUNT LIMIT {SHOW_LIMIT}"), &[])
+        .await?;
+    let schemas = metadata::parse_show_schemas(&schemas).map_err(SourceError::Unexpected)?;
+    if schemas.len() >= SHOW_LIMIT {
+        return Err(SourceError::Unexpected(format!(
+            "SHOW SCHEMAS IN ACCOUNT returned {} rows, the most SHOW returns",
+            schemas.len()
+        )));
+    }
+    let mut tables = Vec::new();
+    for [database, schema] in schemas {
+        let qualified = format!("{}.{}", quote(&database), quote(&schema));
+        let mut from = String::new();
+        loop {
+            let show =
+                format!("SHOW TABLES HISTORY IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}{from}");
+            let page = match client.query_rows(&show, &[]).await {
+                Err(crate::Error::Statement { code, .. })
+                    if DOES_NOT_EXIST.contains(&code.as_str()) =>
+                {
+                    break;
+                }
+                result => parse(&result?)?,
+            };
+            let full = page.len() >= SHOW_LIMIT;
+            if let Some(last) = page.last() {
+                from = format!(" FROM {}", literal(&last.path[2].0));
+            }
+            tables.extend(page);
+            if !full {
+                break;
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// Another table that SHOW TABLES HISTORY lists with a table's created_on: live, or dropped and
+/// still inside retention, so it can be undropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedOnSibling {
+    pub table: TableRef,
+    pub dropped: bool,
+}
+
+/// For each of `tables` that is live, every other table the account lists with its
+/// created_on. Tables cloned together share created_on, and so do tables created in the same
+/// millisecond. While such a table exists, a copy written to during its run is refused with
+/// [`SourceError::SharedVersion`]. SHOW TABLES HISTORY lists only what `client`'s role can see.
+pub async fn created_on_siblings(
+    client: &Client,
+    tables: &BTreeSet<TableRef>,
+) -> Result<BTreeMap<TableRef, Vec<CreatedOnSibling>>, SourceError> {
+    let listed = account_tables(client).await?;
+    let mut siblings = BTreeMap::new();
+    for table in tables {
+        let Some(created_on) = listed
+            .iter()
+            .find(|t| !t.dropped && t.path[..] == table.path[..])
+            .map(|t| t.created_on)
+        else {
+            continue;
+        };
+        let others: Vec<CreatedOnSibling> = listed
+            .iter()
+            .filter(|t| t.created_on == created_on && (t.dropped || t.path[..] != table.path[..]))
+            .map(|t| CreatedOnSibling {
+                table: TableRef {
+                    source: table.source.clone(),
+                    path: t.path.to_vec(),
+                },
+                dropped: t.dropped,
+            })
+            .collect();
+        if !others.is_empty() {
+            siblings.insert(table.clone(), others);
+        }
+    }
+    Ok(siblings)
 }
 
 impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
@@ -915,6 +956,32 @@ mod tests {
             assert!(matches!(polls[0].observed, Observed::Present { .. }));
             assert_eq!(polls[0].confirms, !added, "column added: {added}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_census_lists_every_other_table_with_a_tables_created_on() {
+        let (source, requests) = source(siblings_account(|_| "7")).await;
+        let tables = BTreeSet::from([
+            table("M2_ADAPTER_SIBLINGS", "A"),
+            table("M2_ADAPTER_SIBLINGS_SRC", "A"),
+            table("M2_ADAPTER_SIBLINGS", "C"),
+        ]);
+        let siblings = created_on_siblings(&source.client, &tables).await.unwrap();
+        let sibling = |name: &str, dropped| CreatedOnSibling {
+            table: table("M2_ADAPTER_SIBLINGS", name),
+            dropped,
+        };
+        assert_eq!(
+            siblings,
+            BTreeMap::from([(
+                table("M2_ADAPTER_SIBLINGS", "A"),
+                vec![sibling("B", false), sibling("C", true)]
+            )])
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            ["SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000"]
+        );
     }
 
     #[tokio::test]
