@@ -52,6 +52,7 @@ use superheavy_core::{
     Catalog, CatalogError, CommitToken, CopyOutcome, Ident, Ineligible, MirrorTable, ObjectPath,
     ObjectStore, Observation, Observed, Poll, PollRecord, PutMode, Sighting, SourceAdapter,
     SourceId, SourceInstant, SourceVersion, StagedCopy, StoreError, TableRef, TableState,
+    Watermark,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -198,8 +199,15 @@ pub enum Event {
         check: GuardEvent,
         fired: bool,
     },
-    /// A copy attempt ended, or a pending one was settled after a restart.
-    Copy(CopyRecord),
+    /// A copy attempt ended, or the pending record of one was settled after a restart. The
+    /// record's `attempt` names the copy: a copy is reported once when it ends, and again,
+    /// marked `recovered`, only if no copy record was stored for it before its controller
+    /// stopped.
+    Copy {
+        #[serde(flatten)]
+        record: CopyRecord,
+        recovered: bool,
+    },
     /// A copy's snapshot became the table's mirror.
     Commit {
         source: String,
@@ -209,14 +217,19 @@ pub enum Event {
     },
 }
 
-/// What one poll read of one table.
+/// What one poll read of one table, and what the catalog claims for it once the poll record
+/// is published.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PolledTable {
     pub table: Vec<String>,
     pub observed_at: i64,
     /// The source's row count, absent when the table is missing.
     pub rows: Option<u64>,
-    pub confirms: bool,
+    /// The latest instant at which the catalog claims the mirror equals the source, absent
+    /// while it claims none.
+    pub confirmed_at: Option<i64>,
+    /// Whether this poll's read is that instant: the poll moved the claim forward.
+    pub confirmed_now: bool,
 }
 
 /// Why polls were given up on.
@@ -317,7 +330,7 @@ enum Stored {
 impl<A, C, S, W> Controller<A, C, S, W>
 where
     A: SourceAdapter,
-    C: Catalog,
+    C: Catalog + Sync,
     S: ObjectStore,
     W: SnapshotWriter,
 {
@@ -506,23 +519,7 @@ where
                 .await?;
             poller.hold = None;
         }
-        let polled = Event::Poll {
-            source: self.source.0.clone(),
-            requested_at: requested_at.0,
-            held_since: poller.hold.as_ref().map(|h| h.mark.0),
-            tables: polls
-                .iter()
-                .map(|p| PolledTable {
-                    table: names(&p.table),
-                    observed_at: p.observed_at.0,
-                    rows: match &p.observed {
-                        Observed::Present { rows, .. } => *rows,
-                        Observed::Missing => None,
-                    },
-                    confirms: tables.get(&p.table).is_some_and(|s| s.confirms),
-                })
-                .collect(),
-        };
+        let held_since = poller.hold.as_ref().map(|h| h.mark.0);
         let record = PollRecord::new(
             self.source.clone(),
             requested_at,
@@ -550,7 +547,6 @@ where
             }
         };
         poller.record_token = Some(token);
-        (self.events)(&polled);
         if let Some(hold) = &mut poller.hold {
             hold.until
                 .get_or_insert(tokio::time::Instant::now() + self.config.poll_timeout);
@@ -574,6 +570,35 @@ where
         {
             self.delete(&previous).await?;
         }
+        let mut polled = Vec::with_capacity(polls.len());
+        for poll in &polls {
+            let confirmed_at = match self.catalog.reading(&poll.table).await {
+                Ok(reading) => reading.and_then(|reading| match reading.watermark() {
+                    Watermark::Copied { equal_at, .. } => equal_at.last().map(|at| at.0),
+                    Watermark::Unknown { .. } => None,
+                }),
+                Err(e) => {
+                    failed.get_or_insert(e.into());
+                    None
+                }
+            };
+            polled.push(PolledTable {
+                table: names(&poll.table),
+                observed_at: poll.observed_at.0,
+                rows: match &poll.observed {
+                    Observed::Present { rows, .. } => *rows,
+                    Observed::Missing => None,
+                },
+                confirmed_at,
+                confirmed_now: confirmed_at == Some(poll.observed_at.0),
+            });
+        }
+        (self.events)(&Event::Poll {
+            source: self.source.0.clone(),
+            requested_at: requested_at.0,
+            held_since,
+            tables: polled,
+        });
         failed.map_or(Ok(()), Err)
     }
 
@@ -846,7 +871,10 @@ where
         let cleaned = self.delete_prefix(&staging).await;
         finished?;
         cleaned?;
-        (self.events)(&Event::Copy(record.clone()));
+        (self.events)(&Event::Copy {
+            record: record.clone(),
+            recovered: false,
+        });
         if record.result != CopyResult::Committed && !self.holds_epoch().await? {
             return Ok(());
         }
@@ -1107,9 +1135,17 @@ where
             };
             let bytes = serde_json::to_vec(&record).expect("copy records always serialize");
             let settled = record_path(COPIES, &table, read_at, &record.attempt);
+            let reported = match self.store.get(&settled).await {
+                Ok(_) => true,
+                Err(StoreError::NotFound(_)) => false,
+                Err(e) => return Err(e.into()),
+            };
             match self.store.put(&settled, bytes, mode).await {
-                Ok(_) => (self.events)(&Event::Copy(record)),
-                Err(StoreError::PreconditionFailed(_)) => {}
+                Ok(_) if !reported => (self.events)(&Event::Copy {
+                    record,
+                    recovered: true,
+                }),
+                Ok(_) | Err(StoreError::PreconditionFailed(_)) => {}
                 Err(e) => return Err(e.into()),
             }
             self.delete(&path).await?;
