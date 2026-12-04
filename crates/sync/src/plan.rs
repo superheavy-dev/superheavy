@@ -313,7 +313,7 @@ fn not_priced(model: &CostModel, unattributed_queries: u64) -> Vec<String> {
             model.unload_bytes_per_second * 60.0 / 1e9
         ),
         "AWS storage, requests and the worker time that rewrites each copy are not priced.".into(),
-        "Policies come from account usage views that lag the account by up to two hours.".into(),
+        "Policies of the selected tables are read live; the account usage views that narrow the candidates lag the account by up to two hours, so a policy set since can leave a table out.".into(),
         "Eligibility here covers the kind of object; column types and values are checked when \
          a table is first copied."
             .into(),
@@ -364,8 +364,8 @@ impl Plan {
         })
     }
 
-    /// Keeps each approval from PREVIOUS whose table still has the same identity, and returns
-    /// the tables whose approval was dropped because the table was recreated or is gone.
+    /// Keeps each approval from PREVIOUS whose table is still selected with the same identity,
+    /// and returns the tables whose approval was dropped.
     pub fn carry_approvals(&mut self, previous: &Plan) -> Vec<String> {
         let mut dropped = Vec::new();
         for old in &previous.tables {
@@ -373,7 +373,10 @@ impl Plan {
                 continue;
             };
             match self.tables.iter_mut().find(|t| t.table == old.table) {
-                Some(table) if table.created_on.as_ref() == Some(&approval.created_on) => {
+                Some(table)
+                    if table.decision == TableDecision::Selected
+                        && table.created_on.as_ref() == Some(&approval.created_on) =>
+                {
                     table.approved = Some(approval.clone());
                 }
                 _ => dropped.push(old.table.clone()),
@@ -391,7 +394,7 @@ impl Plan {
                 return Err(format!("{name} is not in the plan"));
             };
             let table = &self.tables[index];
-            if table.decision != TableDecision::Selected {
+            if table.decision != TableDecision::Selected || !table.not_eligible_because.is_empty() {
                 return Err(format!(
                     "{name} is not selected; add it with --include and plan again"
                 ));
@@ -532,7 +535,7 @@ impl Plan {
         if !dropped_approvals.is_empty() {
             let _ = writeln!(
                 out,
-                "\nApprovals dropped because the table was recreated or is gone: {}",
+                "\nApprovals dropped because the table was recreated, is gone or is no longer selected: {}",
                 dropped_approvals.join(", ")
             );
         }

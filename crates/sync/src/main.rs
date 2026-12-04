@@ -4,13 +4,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
-use superheavy_core::selection::{CostModel, Policy, TableFacts, select};
+use superheavy_core::selection::{
+    CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
+};
 use superheavy_core::{Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, list_tables, parse_table_name, read_policies, read_usage,
-    warehouse_credits_per_hour,
+    Client, Connection, KeyPair, list_tables, live_policies, parse_table_name, read_policies,
+    read_usage, warehouse_credits_per_hour,
 };
 
+#[cfg(test)]
+mod adversarial;
 mod plan;
 
 use plan::{Inputs, Plan};
@@ -22,8 +26,9 @@ const USAGE: &str = "usage:
 plan reads the Snowflake account's access logs for the last <n> days (default 7), picks the
 tables worth mirroring and writes them to the plan file (superheavy-plan.json by default). A
 re-plan keeps the include and exclude lists, and the approvals of tables that were not
-recreated. approve records the owner's approval of selected tables; nothing is mirrored until
-it is approved.
+recreated and are still selected. plan and approve re-read the policies of each table they
+select or approve, so a policy set since the access logs were last refreshed blocks it. approve
+records the owner's approval of selected tables; nothing is mirrored until it is approved.
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
@@ -101,18 +106,14 @@ fn main() -> ExitCode {
             include,
             exclude,
             plan,
-        } => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the Tokio runtime starts")
-            .block_on(plan_tables(
-                credit_price_usd,
-                days,
-                &include,
-                &exclude,
-                &plan,
-            )),
-        Command::Approve { tables, plan } => approve(&tables, &plan),
+        } => runtime().block_on(plan_tables(
+            credit_price_usd,
+            days,
+            &include,
+            &exclude,
+            &plan,
+        )),
+        Command::Approve { tables, plan } => runtime().block_on(approve_tables(&tables, &plan)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -123,6 +124,40 @@ fn main() -> ExitCode {
     }
 }
 
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the Tokio runtime starts")
+}
+
+fn env(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} is not set"))
+}
+
+fn connect() -> Result<Client, Box<dyn Error>> {
+    Ok(Client::new(
+        Connection {
+            account: env("SNOWFLAKE_ACCOUNT")?,
+            user: env("SNOWFLAKE_USER")?,
+            role: env("SNOWFLAKE_ROLE")?,
+            warehouse: env("SNOWFLAKE_WAREHOUSE")?,
+            database: env("SNOWFLAKE_DATABASE")?,
+            schema: None,
+        },
+        KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH")?.as_ref())?,
+    )?
+    .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(DEFAULT_QUERY_TAG.into())))
+}
+
+async fn policy_now(client: &Client, table: &TableRef) -> Policy {
+    match live_policies(client, table).await {
+        Ok(policies) if policies.is_empty() => Policy::None,
+        Ok(policies) => Policy::Protected(policies),
+        Err(e) => Policy::Unreadable(e.to_string()),
+    }
+}
+
 async fn plan_tables(
     credit_price_usd: f64,
     days: u32,
@@ -130,22 +165,9 @@ async fn plan_tables(
     exclude: &[String],
     path: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let env = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set"));
-    let account = env("SNOWFLAKE_ACCOUNT")?;
     let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
-    let client = Client::new(
-        Connection {
-            account: account.clone(),
-            user: env("SNOWFLAKE_USER")?,
-            role: env("SNOWFLAKE_ROLE")?,
-            warehouse: warehouse.clone(),
-            database: env("SNOWFLAKE_DATABASE")?,
-            schema: None,
-        },
-        KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH")?.as_ref())?,
-    )?
-    .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(DEFAULT_QUERY_TAG.into()));
-    let source = SourceId(account);
+    let client = connect()?;
+    let source = SourceId(env("SNOWFLAKE_ACCOUNT")?);
 
     let previous = if path.exists() {
         Some(read_plan(path)?)
@@ -203,7 +225,15 @@ async fn plan_tables(
         resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
         poll_interval_seconds: POLL_INTERVAL_SECONDS,
     };
-    let selection = select(&usage.families, &facts, &lists, &model, f64::from(days));
+    let selection = select_checked(
+        &usage.families,
+        facts,
+        &lists,
+        &model,
+        f64::from(days),
+        async |table| policy_now(&client, table).await,
+    )
+    .await;
     let mut plan = plan::build(
         &selection,
         &Inputs {
@@ -226,10 +256,69 @@ async fn plan_tables(
     Ok(())
 }
 
-fn approve(tables: &[String], path: &Path) -> Result<(), Box<dyn Error>> {
+/// Selects as `select` does, then re-reads the policies of every selected table with LIVE and
+/// selects again without the tables that carry one, until every selected table is checked.
+async fn select_checked(
+    families: &[Family],
+    mut facts: Vec<TableFacts>,
+    lists: &Lists,
+    model: &CostModel,
+    days: f64,
+    mut live: impl AsyncFnMut(&TableRef) -> Policy,
+) -> Selection {
+    let mut checked = BTreeSet::new();
+    loop {
+        let selection = select(families, &facts, lists, model, days);
+        let unchecked: Vec<&TableRef> = selection
+            .tables
+            .iter()
+            .filter(|(table, choice)| {
+                matches!(choice.decision, Decision::Selected(_)) && !checked.contains(*table)
+            })
+            .map(|(table, _)| table)
+            .collect();
+        if unchecked.is_empty() {
+            return selection;
+        }
+        for table in unchecked {
+            let policy = live(table).await;
+            if policy != Policy::None {
+                for fact in facts.iter_mut().filter(|f| &f.table == table) {
+                    fact.policy = policy.clone();
+                }
+            }
+            checked.insert(table.clone());
+        }
+    }
+}
+
+async fn approve_tables(tables: &[String], path: &Path) -> Result<(), Box<dyn Error>> {
+    let client = connect()?;
+    approve(tables, path, async |table| policy_now(&client, table).await).await
+}
+
+/// Records the approval of TABLES in the plan at PATH, refusing all of them if LIVE finds a
+/// policy on any.
+async fn approve(
+    tables: &[String],
+    path: &Path,
+    mut live: impl AsyncFnMut(&TableRef) -> Policy,
+) -> Result<(), Box<dyn Error>> {
     let mut plan = read_plan(path)?;
     let at = now();
     plan.approve(tables, &at)?;
+    let source = SourceId(plan.source.clone());
+    for name in tables {
+        match live(&parse_table_name(&source, name)?).await {
+            Policy::None => {}
+            Policy::Protected(policies) => {
+                return Err(format!("{name} is protected by {}", policies.join(", ")).into());
+            }
+            Policy::Unreadable(e) => {
+                return Err(format!("the policies on {name} could not be read: {e}").into());
+            }
+        }
+    }
     write_plan(path, &plan)?;
     for table in tables {
         println!("approved {table} at {at}");
@@ -261,6 +350,125 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
+    }
+
+    fn t(name: &str) -> TableRef {
+        parse_table_name(&SourceId("acct".into()), name).unwrap()
+    }
+
+    fn protected_a(table: &TableRef) -> Policy {
+        if *table == t("DB.S.A") {
+            Policy::Protected(vec!["masking policy DB.S.MP".into()])
+        } else {
+            Policy::None
+        }
+    }
+
+    #[test]
+    fn a_policy_the_logs_do_not_show_yet_blocks_selected_and_included_tables() {
+        let families = [Family {
+            id: "reads_a_and_b".into(),
+            tables: [t("DB.S.A"), t("DB.S.B")].into(),
+            queries: 10,
+            credits: 50.0,
+            predicates: Vec::new(),
+            unsupported: Vec::new(),
+        }];
+        let facts: Vec<TableFacts> = ["DB.S.A", "DB.S.B", "DB.S.C"]
+            .map(|name| TableFacts {
+                table: t(name),
+                bytes: 1_000,
+                writes: 1,
+                policy: Policy::None,
+                ineligible: Vec::new(),
+            })
+            .to_vec();
+        let lists = Lists {
+            include: [t("DB.S.A"), t("DB.S.C")].into(),
+            exclude: Default::default(),
+        };
+        let model = CostModel {
+            credit_price_usd: 4.0,
+            credits_per_hour: 1.0,
+            unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
+            resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
+            poll_interval_seconds: POLL_INTERVAL_SECONDS,
+        };
+        let mut asked = Vec::new();
+        let selection = runtime().block_on(select_checked(
+            &families,
+            facts,
+            &lists,
+            &model,
+            1.0,
+            async |table: &TableRef| {
+                asked.push(table.clone());
+                protected_a(table)
+            },
+        ));
+        let decision = |name: &str| selection.tables[&t(name)].decision.clone();
+        assert!(matches!(decision("DB.S.A"), Decision::Blocked(_)));
+        assert!(matches!(decision("DB.S.C"), Decision::Selected(_)));
+        assert!(!matches!(decision("DB.S.B"), Decision::Selected(_)));
+        asked.sort();
+        asked.dedup();
+        assert_eq!(asked, [t("DB.S.A"), t("DB.S.B"), t("DB.S.C")]);
+    }
+
+    fn plan_file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "superheavy-sync-{}-{name}.json",
+            std::process::id()
+        ));
+        let tables = ["DB.S.A", "DB.S.B"].map(|table| {
+            serde_json::json!({
+                "table": table, "created_on": "c0", "decision": "selected",
+                "not_eligible_because": [], "families": [], "removed_credits_per_day": 0,
+                "layout": {"sort_by": [], "index_on": []}
+            })
+        });
+        let plan = serde_json::json!({
+            "generated_at": "2026-12-03T01:00:00Z", "source": "acct",
+            "window": {"from": "f", "to": "t", "days": 1},
+            "cost_model": {"credit_price_usd": 1, "sync_warehouse": "WH", "credits_per_hour": 1,
+                           "unload_bytes_per_second": 1, "resume_minimum_seconds": 60,
+                           "poll_interval_seconds": 20, "stop_ratio": 2},
+            "include": [], "exclude": [], "not_priced": [], "families": [],
+            "tables": tables
+        });
+        std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn approve_refuses_every_table_when_one_has_a_policy_now() {
+        let path = plan_file("refuse");
+        let before = std::fs::read(&path).unwrap();
+        let refused = runtime().block_on(approve(
+            &["DB.S.B".into(), "DB.S.A".into()],
+            &path,
+            async |table: &TableRef| protected_a(table),
+        ));
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("DB.S.MP"));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn approve_records_tables_without_a_policy() {
+        let path = plan_file("record");
+        runtime()
+            .block_on(approve(
+                &["DB.S.B".into()],
+                &path,
+                async |table: &TableRef| protected_a(table),
+            ))
+            .unwrap();
+        let plan = read_plan(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(plan.tables[1].approved.is_some());
+        assert!(plan.tables[0].approved.is_none());
     }
 
     #[test]

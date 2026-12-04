@@ -427,6 +427,61 @@ pub async fn read_policies(client: &Client) -> Result<Policies, Error> {
     policies(&policy_rows, &tag_rows)
 }
 
+/// The row and column policies on TABLE now, read from the information schema of its
+/// database, which unlike the account usage views does not lag: policies set on the table or
+/// its columns, and policies on the tags the table, its columns, its schema or its database
+/// carry.
+pub async fn live_policies(client: &Client, table: &TableRef) -> Result<Vec<String>, Error> {
+    let [database, _, _] = table.path.as_slice() else {
+        return Err(malformed("table name", &table_name(table)));
+    };
+    let name = table_name(table);
+    let mut found = BTreeSet::new();
+    let on_table = format!(
+        "select policy_kind, policy_db || '.' || policy_schema || '.' || policy_name \
+         from table({}.information_schema.policy_references(ref_entity_name => ?, ref_entity_domain => 'table'))",
+        quote(&database.0)
+    );
+    for row in &client.query(&on_table, &[&name]).await? {
+        let [kind, policy] = fixed::<2>(row, "policies")?;
+        found.insert(policy_label(kind, policy)?);
+    }
+    let tags = format!(
+        "select tag_database, tag_schema, tag_name from table({db}.information_schema.tag_references(?, 'table')) \
+         union select tag_database, tag_schema, tag_name from table({db}.information_schema.tag_references_all_columns(?, 'table'))",
+        db = quote(&database.0)
+    );
+    for row in &client.query(&tags, &[&name, &name]).await? {
+        let [tag_database, tag_schema, tag_name] = fixed::<3>(row, "tags")?;
+        let tag_database = text(tag_database, "tag_database")?;
+        let tag = [
+            tag_database.clone(),
+            text(tag_schema, "tag_schema")?,
+            text(tag_name, "tag_name")?,
+        ]
+        .map(|part| quote(&part))
+        .join(".");
+        let on_tag = format!(
+            "select policy_kind, policy_db || '.' || policy_schema || '.' || policy_name \
+             from table({}.information_schema.policy_references(ref_entity_name => ?, ref_entity_domain => 'tag'))",
+            quote(&tag_database)
+        );
+        for row in &client.query(&on_tag, &[&tag]).await? {
+            let [kind, policy] = fixed::<2>(row, "tag policies")?;
+            found.insert(policy_label(kind, policy)?);
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+fn policy_label(kind: &Option<String>, name: &Option<String>) -> Result<String, Error> {
+    Ok(format!(
+        "{} {}",
+        text(kind, "policy_kind")?.to_lowercase().replace('_', " "),
+        text(name, "policy_name")?
+    ))
+}
+
 /// Builds the policies from rows of POLICY_REFERENCES and TAG_REFERENCES. Policies set on
 /// anything but tables, views, columns and tags, such as network or authentication policies on
 /// the account or a user, restrict no table's data and are left out.
@@ -451,11 +506,7 @@ fn policies(
             text(schema, "ref_schema_name")?,
             text(entity, "ref_entity_name")?,
         ];
-        let label = format!(
-            "{} {}",
-            text(kind, "policy_kind")?.to_lowercase().replace('_', " "),
-            text(name, "policy_name")?
-        );
+        let label = policy_label(kind, name)?;
         let target = if domain == "TAG" {
             &mut by_tag
         } else {
@@ -544,6 +595,16 @@ fn unique_ids(mut families: Vec<Family>) -> Vec<Family> {
 /// Splits a qualified name written the way Snowflake prints it, such as `DB."My Schema".T`,
 /// into identifiers.
 pub fn parse_table_name(source: &SourceId, name: &str) -> Result<TableRef, Error> {
+    parse_name(source, name, false)
+}
+
+/// Parses a table name as a Snowflake user types it: unquoted identifiers are upper-cased, as
+/// Snowflake resolves them, and quoted ones are kept exactly.
+pub fn parse_typed_table_name(source: &SourceId, name: &str) -> Result<TableRef, Error> {
+    parse_name(source, name, true)
+}
+
+fn parse_name(source: &SourceId, name: &str, fold_unquoted: bool) -> Result<TableRef, Error> {
     let mut path = Vec::new();
     let mut chars = name.chars().peekable();
     loop {
@@ -568,6 +629,9 @@ pub fn parse_table_name(source: &SourceId, name: &str) -> Result<TableRef, Error
                 }
                 part.push(c);
                 chars.next();
+            }
+            if fold_unquoted {
+                part = part.to_uppercase();
             }
         }
         if part.is_empty() {
