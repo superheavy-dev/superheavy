@@ -174,6 +174,53 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(calls, ["CREATE SCHEMA", "USE SCHEMA", "DROP SCHEMA IF EXISTS", "ALTER WAREHOUSE"])
         self.assertTrue(closed)
 
+    def run_answered_sweep(self, fail: str):
+        admin, calls = mock.Mock(), []
+
+        def execute(sql):
+            calls.append(sql.split('"')[0].strip())
+            if sql.startswith(fail):
+                raise RuntimeError("003001 (42501): SQL access control error: Insufficient privileges to operate on warehouse")
+
+        admin.cursor.return_value.execute.side_effect = execute
+        queries = [{"id": f"q{i}", "seed": 1, "index": i, "variant": "v", "session": {}, "sql": "SELECT 1"} for i in range(3)]
+
+        def run_group(schema, session, qs):
+            return [{"id": q["id"], "seed": 1, "index": q["index"], "sql": q["sql"], "columns": [], "rows": []} for q in qs]
+
+        env = {key: "dummy" for key in sweep.VARIABLES} | {sweep.GATE: "1"}
+        with (
+            tempfile.TemporaryDirectory() as out,
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(sweep, "connect", return_value=admin),
+            mock.patch.object(sweep, "export", return_value=dict(tables=[], queries=queries)),
+            mock.patch.object(sweep, "run_group", side_effect=run_group),
+            mock.patch.object(sweep, "run_compare") as compare,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            raised = None
+            try:
+                code = sweep.sweep(SimpleNamespace(start=0, count=0, out=out))
+            except sweep.HarnessError as e:
+                code, raised = None, e
+            written = (pathlib.Path(out) / "snowflake.jsonl").read_text().splitlines()
+        return code, raised, written, compare.called, err.getvalue()
+
+    def test_a_refused_suspend_keeps_the_answers_and_warns(self):
+        code, raised, written, compared, err = self.run_answered_sweep("ALTER WAREHOUSE")
+        self.assertIsNone(raised)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(written), 3)
+        self.assertTrue(compared)
+        self.assertIn("AUTO_SUSPEND", err)
+
+    def test_answers_reach_disk_before_a_failed_cleanup(self):
+        code, raised, written, compared, _ = self.run_answered_sweep("DROP SCHEMA")
+        self.assertIsInstance(raised, sweep.HarnessError)
+        self.assertEqual(len(written), 3)
+        self.assertFalse(compared)
+
     def test_a_failed_work_unit_cancels_the_units_not_yet_started(self):
         import threading
 

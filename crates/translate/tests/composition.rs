@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use duckdb::Connection;
 use serde::{Deserialize, Serialize};
-use superheavy_translate::{Allowlist, Candidate, MemoryCatalog, translate};
+use superheavy_translate::{Allowlist, Candidate, MemoryCatalog, UNANSWERABLE, translate};
 
 use generator::{Query, SEEDS, TABLES, VARIANTS};
 use oracle::{ErrorClass, Expected, canonical, encodable, error_class, run_engine};
@@ -47,6 +47,16 @@ enum Outcome {
     Rows { values: bool },
     Error(ErrorClass),
     Rejected(&'static str),
+    Unanswerable,
+}
+
+/// Whether DuckDB's error is the translation declining the data it read.
+fn unanswerable(error: &str) -> bool {
+    error
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("Invalid Input Error: "))
+        .is_some_and(|l| l.starts_with(UNANSWERABLE))
 }
 
 /// Translator defects this suite has found: DuckDB rejects the translation of an admitted
@@ -57,21 +67,73 @@ const KNOWN_REJECTIONS: [(&str, &str, usize); 2] = [
     (
         "Binder Error: ORDER BY non-integer literal has no effect.",
         "a constant string sort key is passed through, which DuckDB rejects",
-        103,
+        95,
     ),
     (
         "Binder Error: ORDER BY window expressions cannot be volatile",
         "a division in a window ORDER BY becomes a CASE with error(), which DuckDB treats as volatile",
-        53,
+        42,
     ),
 ];
+
+/// Statements the translator refuses, so the router answers them from Snowflake. Each entry is
+/// a refusal prefix, why the statement is not served, and how many compositions of the
+/// default corpus it refuses first; the suite fails when a count changes.
+const KNOWN_REFUSALS: [(&str, &str, usize); 5] = [
+    (
+        "unsupported:signed integer as a position",
+        "Snowflake reads ORDER BY -(1) as a position, and -(1) is a compilation error",
+        10,
+    ),
+    (
+        "unsupported:FLOAT sort key over a set operation",
+        "Snowflake orders -0.0 before 0.0, which DuckDB cannot express over a set operation",
+        0,
+    ),
+    (
+        "unsupported:FLOAT key in a window frame ORDER BY",
+        "Snowflake keeps -0.0 and 0.0 peers in a window frame and returns -0.0 as 0.0",
+        96,
+    ),
+    (
+        "not-allowlisted:group(FLOAT)",
+        "Snowflake returns a FLOAT group holding -0.0 and 0.0 with the sign of a row it picks by scan order, and no recorded case proves a FLOAT group without both",
+        860,
+    ),
+    (
+        "not-allowlisted:",
+        "Snowflake types 10.00 as NUMBER(2,0), and no recorded case yet covers the types that follow",
+        710,
+    ),
+];
+
+/// Allowlisted constructs whose only compositions under a session variant are refused as
+/// not allowlisted: ROUND(score, 2) > 10.00 compares FLOAT with NUMBER(2,0), not NUMBER(4,2).
+const KNOWN_COVERAGE_GAPS: [(&str, &str); 1] = [(
+    "fn:ROUND(NUMBER(*,1),NUMBER(*,0),VARCHAR)",
+    "tz-los-angeles",
+)];
+
+/// The `KNOWN_REFUSALS` entry a refusal reason falls under.
+fn known_refusal(reason: &str) -> Option<&'static str> {
+    KNOWN_REFUSALS
+        .iter()
+        .map(|(prefix, _, _)| *prefix)
+        .find(|prefix| reason.starts_with(prefix))
+}
+
+enum Admission {
+    Served(Candidate),
+    /// Refused for the `KNOWN_REFUSALS` entry named, so the router answers from Snowflake.
+    Refused(&'static str),
+}
 
 /// Translates `query` and admits it through the shipped allowlist.
 fn admit(
     query: &Query,
     catalog: &MemoryCatalog,
     allowlist: &Allowlist,
-) -> Result<Candidate, String> {
+) -> Result<Admission, String> {
     let session = query.variant.session();
     let run = || {
         catch_unwind(AssertUnwindSafe(|| {
@@ -84,6 +146,11 @@ fn admit(
         run().map_err(|_| format!("{}: the translator panicked\n  {}", query.id, query.sql))?;
     if let Err(refusals) = allowlist.admit(&first) {
         let reasons: Vec<String> = refusals.iter().map(ToString::to_string).collect();
+        if let Some(first) = known_refusal(&reasons[0])
+            && reasons.iter().all(|r| known_refusal(r).is_some())
+        {
+            return Ok(Admission::Refused(first));
+        }
         return Err(format!(
             "{}: refused ({}) under {}\n  {}",
             query.id,
@@ -104,7 +171,7 @@ fn admit(
             query.id, query.sql
         ));
     }
-    Ok(candidate)
+    Ok(Admission::Served(candidate))
 }
 
 fn sorted(rows: &[Vec<Option<String>>]) -> Vec<Vec<Option<String>>> {
@@ -183,6 +250,7 @@ fn classify(
             }
             Ok(Outcome::Rows { values })
         }
+        (Err(a), Err(b)) if a == b && unanswerable(&a) => Ok(Outcome::Unanswerable),
         (Err(a), Err(b)) => match (error_class(&a), error_class(&b)) {
             (Some(x), Some(y)) if x == y => Ok(Outcome::Error(x)),
             _ => match KNOWN_REJECTIONS
@@ -228,7 +296,14 @@ fn run_seed(seed: u64, count: u64) -> SeedRun {
     };
     for query in generator::corpus(seed, 0, count) {
         let candidate = match admit(&query, &catalog, &allowlist) {
-            Ok(c) => c,
+            Ok(Admission::Served(c)) => c,
+            Ok(Admission::Refused(reason)) => {
+                run.compositions += 1;
+                *run.outcomes
+                    .entry(format!("refused: {reason}"))
+                    .or_default() += 1;
+                continue;
+            }
             Err(e) => {
                 run.failures.push(e);
                 continue;
@@ -247,6 +322,7 @@ fn run_seed(seed: u64, count: u64) -> SeedRun {
             Outcome::Rows { values: false } => "rows, all NULL or empty".to_string(),
             Outcome::Error(class) => format!("error: {class:?}"),
             Outcome::Rejected(defect) => format!("known defect: {defect}"),
+            Outcome::Unanswerable => "no DuckDB answer for the data read".to_string(),
         };
         *run.outcomes.entry(label).or_default() += 1;
         for construct in candidate.constructs() {
@@ -254,7 +330,7 @@ fn run_seed(seed: u64, count: u64) -> SeedRun {
             c.compositions += 1;
             match outcome {
                 Outcome::Rows { values: true } => c.with_values += 1,
-                Outcome::Rows { values: false } | Outcome::Rejected(_) => {}
+                Outcome::Rows { values: false } | Outcome::Rejected(_) | Outcome::Unanswerable => {}
                 Outcome::Error(_) => c.errors += 1,
             }
             c.seeds.insert(seed);
@@ -376,6 +452,9 @@ fn every_composition_translates_admits_and_runs_cleanly() {
             .iter()
             .map(|v| v.name)
             .filter(|v| !c.variants.contains(v))
+            .filter(|v| {
+                count != PER_SEED || !KNOWN_COVERAGE_GAPS.contains(&(construct.0.as_str(), *v))
+            })
             .collect();
         if !missing.is_empty() {
             gaps.push(format!(
@@ -403,6 +482,32 @@ fn every_composition_translates_admits_and_runs_cleanly() {
         gaps.join("\n")
     );
     if count == PER_SEED {
+        for (construct, variant) in KNOWN_COVERAGE_GAPS {
+            assert!(
+                !coverage
+                    .get(construct)
+                    .is_some_and(|c| c.variants.contains(variant)),
+                "{construct} is now covered under {variant}; remove the known gap"
+            );
+        }
+        let unanswerable = outcomes
+            .get("no DuckDB answer for the data read")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            unanswerable, 0,
+            "FLOAT groups holding -0.0 and 0.0 now stop {unanswerable} compositions"
+        );
+        for (refusal, _, expected) in KNOWN_REFUSALS {
+            let found = outcomes
+                .get(&format!("refused: {refusal}"))
+                .copied()
+                .unwrap_or(0);
+            assert_eq!(
+                found, expected,
+                "the known refusal now hits {found} compositions, not {expected}: {refusal}"
+            );
+        }
         for (_, defect, expected) in KNOWN_REJECTIONS {
             let found = outcomes
                 .get(&format!("known defect: {defect}"))
@@ -482,7 +587,11 @@ fn export_batch() {
     let mut queries = Vec::new();
     for seed in SEEDS {
         for query in generator::corpus(seed, start, count) {
-            let candidate = admit(&query, &catalog, &allowlist).unwrap_or_else(|e| panic!("{e}"));
+            let candidate = match admit(&query, &catalog, &allowlist) {
+                Ok(Admission::Served(c)) => c,
+                Ok(Admission::Refused(_)) => continue,
+                Err(e) => panic!("{e}"),
+            };
             queries.push(ExportQuery {
                 id: query.id.clone(),
                 seed,
@@ -532,6 +641,8 @@ struct Recorded {
 
 struct Comparison {
     compared: usize,
+    refused: usize,
+    unanswerable: usize,
     mismatches: Vec<String>,
     per_construct: BTreeMap<String, (usize, Vec<String>)>,
 }
@@ -544,6 +655,8 @@ fn compare_lines(text: &str, batch: &BTreeSet<String>) -> Result<Comparison, Str
     let conn = duckdb("nulls_last");
     let mut comparison = Comparison {
         compared: 0,
+        refused: 0,
+        unanswerable: 0,
         mismatches: Vec::new(),
         per_construct: BTreeMap::new(),
     };
@@ -566,18 +679,25 @@ fn compare_lines(text: &str, batch: &BTreeSet<String>) -> Result<Comparison, Str
             recorded.id
         );
         assert_eq!(query.id, recorded.id);
-        let candidate = admit(&query, &catalog, &allowlist).unwrap_or_else(|e| panic!("{e}"));
+        let candidate = match admit(&query, &catalog, &allowlist) {
+            Ok(Admission::Served(c)) => c,
+            Ok(Admission::Refused(_)) => {
+                comparison.refused += 1;
+                continue;
+            }
+            Err(e) => panic!("{e}"),
+        };
         let expected = Expected {
             columns: recorded.columns,
             rows: recorded.rows,
             error: recorded.error,
         };
-        let verdict = oracle::compare(
-            &query.id,
-            &expected,
-            query.ordered,
-            run_engine(&conn, candidate.unproven_sql()),
-        );
+        let result = run_engine(&conn, candidate.unproven_sql());
+        if result.as_ref().is_err_and(|e| unanswerable(e)) {
+            comparison.unanswerable += 1;
+            continue;
+        }
+        let verdict = oracle::compare(&query.id, &expected, query.ordered, result);
         comparison.compared += 1;
         for construct in candidate.constructs() {
             let entry = comparison
@@ -631,11 +751,13 @@ fn compare_with_snowflake() {
     assert!(!ids.is_empty(), "{}: an empty batch", batch_path.display());
     let Comparison {
         compared,
+        refused,
+        unanswerable,
         mismatches,
         per_construct,
     } = compare_lines(&text, &ids).unwrap_or_else(|e| panic!("{e}"));
     eprintln!(
-        "{compared} statements compared, {} mismatch",
+        "{compared} statements compared, {} mismatch; answered by Snowflake: {refused} refused, {unanswerable} with no DuckDB answer for the data",
         mismatches.len()
     );
     let mut ranked: Vec<(&String, &(usize, Vec<String>))> = per_construct
@@ -696,6 +818,63 @@ fn the_sweep_comparison_reports_a_wrong_answer_against_its_constructs() {
     assert_eq!(
         comparison.per_construct["sort(NUMBER(*,0))"],
         (1, Vec::new())
+    );
+}
+
+/// Snowflake's recorded answers to the corpus statements DuckDB once answered differently:
+/// FLOAT -0.0 from ROUND, FLOOR and CEIL and in sorts, ranks and groups; NUMBER literals with
+/// trailing zeros, which set the scale of a division; GROUP BY ALL over constants on empty
+/// input; and ORDER BY -(n), which Snowflake reads as a position.
+const REGRESSIONS: &str = include_str!("sweep-regressions.jsonl");
+
+#[test]
+fn statements_that_once_differed_from_snowflake_now_match_or_go_to_snowflake() {
+    let batch: BTreeSet<String> = REGRESSIONS
+        .lines()
+        .map(|l| serde_json::from_str::<Recorded>(l).expect("result line").id)
+        .collect();
+    let comparison = compare_lines(REGRESSIONS, &batch).expect("complete answers");
+    assert!(
+        comparison.mismatches.is_empty(),
+        "{} differ from Snowflake:\n{}",
+        comparison.mismatches.len(),
+        comparison.mismatches.join("\n")
+    );
+    assert_eq!(
+        (
+            comparison.compared,
+            comparison.refused,
+            comparison.unanswerable
+        ),
+        (156, 115, 0)
+    );
+}
+
+#[test]
+fn a_decimal_literal_has_the_type_snowflake_records() {
+    let catalog = generator::catalog();
+    let session = VARIANTS[0].session();
+    let t = translate(
+        "SELECT 1 AS one, 1.50 AS dec, 10.00 AS ten, 0.05 AS small, 12345678901234567890 AS big",
+        &session,
+        &catalog,
+    );
+    let types: Vec<String> = t
+        .outcome
+        .expect("translates")
+        .output()
+        .iter()
+        .map(|c| c.ty.expect("typed").to_string())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "NUMBER(1,0)",
+            "NUMBER(2,1)",
+            "NUMBER(2,0)",
+            "NUMBER(3,2)",
+            "NUMBER(20,0)"
+        ]
     );
 }
 
