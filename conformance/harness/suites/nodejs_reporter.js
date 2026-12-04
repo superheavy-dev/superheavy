@@ -4,6 +4,8 @@ const path = require('path');
 const Mocha = require(require.resolve('mocha', { paths: [process.cwd()] }));
 
 const { EVENT_RUN_END, EVENT_TEST_FAIL, EVENT_TEST_PASS, EVENT_TEST_PENDING } = Mocha.Runner.constants;
+const { HOOK_TYPE_BEFORE_ALL, HOOK_TYPE_BEFORE_EACH, HOOK_TYPE_AFTER_EACH, HOOK_TYPE_AFTER_ALL } = Mocha.Suite.constants;
+const HOOK_PHASES = [HOOK_TYPE_BEFORE_ALL, HOOK_TYPE_BEFORE_EACH, HOOK_TYPE_AFTER_EACH, HOOK_TYPE_AFTER_ALL];
 
 class ConformanceReporter extends Mocha.reporters.Spec {
   constructor(runner, options) {
@@ -16,6 +18,7 @@ class ConformanceReporter extends Mocha.reporters.Spec {
       write({
         outcome,
         hook,
+        phase: hook ? HOOK_PHASES.find((phase) => owner.getHooks(phase).includes(runnable)) || null : null,
         file: path.relative(process.cwd(), owner.file || runnable.file || ''),
         titlePath: owner.titlePath(),
       });

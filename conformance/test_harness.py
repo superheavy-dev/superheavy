@@ -451,8 +451,8 @@ class GoShardTest(unittest.TestCase):
         ])
 
 
-def on_host(name, binary, directory, variables, args):
-    return [str(binary), *args]
+def on_host(name, binary, directory, variables, args, **popen):
+    return subprocess.run([str(binary), *args], **popen)
 
 
 class DbtTrustTest(unittest.TestCase):
@@ -619,6 +619,68 @@ with mock.patch.object(account, "from_env", return_value=account.Account("a", "u
 """
 
 
+TERMINATED_GO_SHARD_START = """
+import contextlib, pathlib, sys, types
+from unittest import mock
+from harness import account, cli
+from harness.suites import gosnowflake
+root = pathlib.Path(sys.argv[1])
+
+def record(event):
+    with open(root / "events", "a") as events:
+        events.write(event + "\\n")
+
+class Cursor:
+    def execute(self, statement, *args):
+        record("sql " + statement.split()[0])
+
+@contextlib.contextmanager
+def connect(_):
+    yield types.SimpleNamespace(cursor=Cursor)
+
+with mock.patch.object(account, "from_env", return_value=account.Account("a", "u", "/dev/null", "R", "W", "D")), \\
+        mock.patch.object(account, "redactor", return_value=lambda text: text), \\
+        mock.patch.object(account, "connect", side_effect=connect), \\
+        mock.patch.object(gosnowflake, "checkout", return_value=root / "source"), \\
+        mock.patch.object(gosnowflake, "build", return_value={gosnowflake.MODULE: root / "bin" / "gosnowflake.test"}), \\
+        mock.patch.object(cli, "suspend", side_effect=lambda _: record("suspend")):
+    cli.main(["suite", "gosnowflake", "--out", str(root / "out")])
+"""
+
+STARTING_DOCKER = """#!/bin/sh
+root="$ROOT"
+if [ "$1" = rm ]; then
+    shift 2
+    echo "rm $*" >> "$root/events"
+    for name in "$@"; do rm -f "$root/containers/$name"; done
+    exit 0
+fi
+previous=
+for arg in "$@"; do
+    [ "$previous" = --name ] && name="$arg"
+    previous="$arg"
+done
+case "$name" in
+*-list-root) echo TestPing; echo TestOther; exit 0 ;;
+*-preflight) printf '=== RUN   TestPing\\n--- PASS: TestPing (0.00s)\\nPASS\\n'; exit 0 ;;
+esac
+touch "$root/starting"
+sleep 1
+echo "create $name" >> "$root/events"
+touch "$root/containers/$name"
+i=0
+while [ -e "$root/containers/$name" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+exit 137
+"""
+
+FRAMED_PING = """#!/bin/sh
+cat > /dev/null
+echo '{"Action":"run","Test":"TestPing"}'
+echo '{"Action":"pass","Test":"TestPing"}'
+echo '{"Action":"pass"}'
+"""
+
+
 class RunnerSignalTest(unittest.TestCase):
     def test_sigterm_while_the_dotnet_container_starts_removes_it_before_suspending(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -639,6 +701,36 @@ class RunnerSignalTest(unittest.TestCase):
             run.wait(timeout=10)
             run.stdout.close()
             self.assertEqual((pathlib.Path(tmp) / "suspended").read_text(), "True")
+
+    def test_sigterm_while_go_shards_start_removes_every_container_before_suspending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            tools = root / "tools"
+            for directory in (tools, root / "containers", root / "source", root / "bin"):
+                directory.mkdir()
+            for name, text in (("docker", STARTING_DOCKER), ("go", FRAMED_PING)):
+                (tools / name).write_text(text)
+                (tools / name).chmod(0o755)
+            env = dict(
+                os.environ, ROOT=tmp, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+                PYTHONPATH=str(pathlib.Path(__file__).resolve().parent), SUPERHEAVY_CONFORMANCE_CACHE=tmp,
+            )
+            run = subprocess.Popen([sys.executable, "-c", TERMINATED_GO_SHARD_START, tmp], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 30
+            while not (root / "starting").exists() and run.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((root / "starting").exists())
+            run.terminate()
+            run.wait(timeout=60)
+            events = (root / "events").read_text().splitlines()
+            left = sorted(path.name for path in (root / "containers").iterdir())
+        suspended = events.index("suspend")
+        self.assertEqual(events[suspended:], ["suspend"])
+        created = [(i, event.split()[1]) for i, event in enumerate(events) if event.startswith("create ")]
+        self.assertTrue(created)
+        for i, name in created:
+            self.assertTrue(any(event.startswith("rm ") and name in event.split()[1:] for event in events[i:suspended]), f"{name} was created after its last removal: {events}")
+        self.assertEqual(left, [])
 
     def test_sigterm_removes_the_workers_and_then_suspends_the_warehouse(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -733,14 +825,26 @@ class NodejsRunTest(unittest.TestCase):
             self.run_stub([passed("S", "a"), passed("S", "b"), passed("S", "c"), {"end": True, "failures": 0}], 0)
 
     def test_tests_under_a_failed_hook_are_errors(self):
-        hook = {"outcome": "failed", "hook": True, "file": "test/integration/testX.js", "titlePath": ["S"]}
+        hook = {"outcome": "failed", "hook": True, "phase": "beforeAll", "file": "test/integration/testX.js", "titlePath": ["S"]}
         outcomes = self.run_stub([hook, hook, {"end": True, "failures": 2}], 2)
         self.assertEqual(outcomes, {"testX.js::S > a": "error", "testX.js::S > b": "error"})
 
     def test_a_hook_that_fails_after_every_test_reported_fails_the_run(self):
-        hook = {"outcome": "failed", "hook": True, "file": "test/integration/testX.js", "titlePath": ["S"]}
+        hook = {"outcome": "failed", "hook": True, "phase": "afterAll", "file": "test/integration/testX.js", "titlePath": ["S"]}
         with self.assertRaises(RuntimeError):
             self.run_stub([passed("S", "a"), passed("S", "b"), hook, {"end": True, "failures": 1}], 1)
+
+    def test_a_teardown_failure_beside_known_setup_errors_fails_the_run(self):
+        setup = {"outcome": "failed", "hook": True, "phase": "beforeEach", "file": "test/integration/testX.js", "titlePath": ["S"]}
+        teardown = {"outcome": "failed", "hook": True, "phase": "afterAll", "file": "test/integration/testX.js", "titlePath": ["S"]}
+        with self.assertRaises(RuntimeError):
+            self.run_stub([setup, teardown, {"end": True, "failures": 2}], 2)
+
+    def test_each_teardown_phase_and_an_unknown_phase_fail_the_run(self):
+        for phase in ("afterEach", "afterAll", None):
+            hook = {"outcome": "failed", "hook": True, "phase": phase, "file": "test/integration/testX.js", "titlePath": ["S"]}
+            with self.subTest(phase), self.assertRaises(RuntimeError):
+                self.run_stub([hook, {"end": True, "failures": 1}], 1)
 
     def test_a_child_left_by_an_exited_runner_is_killed_before_returning(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -833,9 +937,13 @@ class DotnetRunnerTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(RuntimeError):
                 self.execute(f"exit {code}", trx(("A", "A", "Passed"), errors=errors), {"N.C.A"})
 
-    def test_errors_counted_for_failed_tests_are_explained_by_them(self):
-        outcomes, _ = self.execute("exit 1", trx(("A", "A", "Failed"), errors=1), {"N.C.A"})
-        self.assertEqual(outcomes, {"N.C::A": "failed"})
+    def test_a_cleanup_error_beside_a_failed_test_fails_the_run(self):
+        with self.assertRaises(RuntimeError):
+            self.execute("exit 1", trx(("A", "A", "Passed"), ("B", "B", "Failed"), errors=1), {"N.C.A", "N.C.B"})
+
+    def test_failed_tests_without_a_cleanup_error_are_results(self):
+        outcomes, _ = self.execute("exit 1", trx(("A", "A", "Passed"), ("B", "B", "Failed"), errors=0), {"N.C.A", "N.C.B"})
+        self.assertEqual(outcomes, {"N.C::A": "passed", "N.C::B": "failed"})
 
     def test_two_results_with_one_id_fail_the_run(self):
         with self.assertRaises(RuntimeError):

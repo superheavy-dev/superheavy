@@ -40,6 +40,7 @@ WORKERS = 6
 DEADLINE_SECONDS = 12 * 60
 HANG_SERVER_PORT = 12345
 PREFLIGHT = "testConnection.js::Connection test > Simple Connect"
+SETUP_HOOKS = ("beforeAll", "beforeEach")
 
 EXCLUDED = {
     "testInbandTelemetry.ts": "only talks to a local WireMock server",
@@ -222,8 +223,12 @@ def outcomes(file: str, tests: dict[str, list[str]], events: pathlib.Path, code:
     by_path = {tuple(title_path): test for test, title_path in tests.items()}
     found: dict[str, str] = {}
     broken = []
+    teardown = []
     for r in records:
         if r.get("end"):
+            continue
+        if r["hook"] and r.get("phase") not in SETUP_HOOKS:
+            teardown.append(" > ".join(r["titlePath"]) or "the root suite")
             continue
         if r["hook"]:
             broken.append(tuple(r["titlePath"]))
@@ -232,6 +237,8 @@ def outcomes(file: str, tests: dict[str, list[str]], events: pathlib.Path, code:
         if test is None:
             raise RuntimeError(f"{file} reported {' > '.join(r['titlePath'])}, which was not selected; see {log}")
         found[test] = results.worse(found.get(test), r["outcome"])
+    if teardown:
+        raise RuntimeError(f"{file}: a teardown hook failed in {', '.join(teardown)}, which no test result accounts for; see {log}")
     reported = set(found)
     unexplained = []
     for suite in broken:
