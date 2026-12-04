@@ -258,6 +258,16 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 }
             }
         }
+        let owned: Vec<[Ident; 3]> = paths.iter().map(|p| p.map(Clone::clone)).collect();
+        let census = self.sibling_census(&owned).await?;
+        for (mapping, path) in tests.mapping_tables.iter().zip(&owned) {
+            if crate::siblings::shares_created_on(&census, path) {
+                return Err(refused(format!(
+                    "mapping table {:?} shares its created_on with another table, so its version cannot be told apart",
+                    mapping.table
+                )));
+            }
+        }
         let at = server_now(&self.client).await?;
         let (_, tokens) = read_tokens(&self.client, at, &paths).await?;
         for (mapping, token) in tests.mapping_tables.iter().zip(tokens) {

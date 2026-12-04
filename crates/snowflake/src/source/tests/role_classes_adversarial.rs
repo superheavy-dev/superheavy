@@ -80,6 +80,34 @@ async fn an_unpolled_mapping_change_never_stages_one_copy_for_roles_that_read_di
 }
 
 #[tokio::test]
+async fn an_ambiguous_mapping_version_never_stages_a_shared_copy_for_different_rows() {
+    let t = table("M2_ADAPTER", "A");
+    let (source, _) =
+        class_source_with_mapping_sibling(live_hierarchy, class_state(&t, false, "7", "h1"), true)
+            .await;
+    assert_eq!(oracle_rows("BI_NORTH"), BTreeSet::from(["NORTH"]));
+    assert!(oracle_rows("BI_PLAIN").is_empty());
+    let copies = source
+        .class_copies(&t, &roles(&["BI_NORTH", "BI_PLAIN"]), staging)
+        .await;
+    if let Ok(copies) = copies {
+        assert!(
+            copies.iter().all(|class| {
+                class.roles.len() <= 1
+                    || !matches!(
+                        class.copy,
+                        Ok(crate::ClassCopy {
+                            outcome: CopyOutcome::Staged(_),
+                            ..
+                        })
+                    )
+            }),
+            "the shared mapping metadata did not identify its row set: {copies:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_role_change_after_one_class_copied_fails_only_the_later_class() {
     fn east_gains_west(current: &str, tested: &str, after_copy: bool) -> bool {
         live_hierarchy(current, tested, after_copy)

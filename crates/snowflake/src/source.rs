@@ -2980,6 +2980,17 @@ mod tests {
         SnowflakeSource<superheavy_store::MemoryStore>,
         crate::fake::Requests,
     ) {
+        class_source_with_mapping_sibling(in_session, state, false).await
+    }
+
+    async fn class_source_with_mapping_sibling(
+        in_session: fn(&str, &str, bool) -> bool,
+        state: superheavy_core::policy::PolicyState,
+        mapping_sibling: bool,
+    ) -> (
+        SnowflakeSource<superheavy_store::MemoryStore>,
+        crate::fake::Requests,
+    ) {
         let mut account = created_at(one_table_account("A", false), "0.000000100");
         let tables = account.schema_tables.as_mut().unwrap();
         let column = |name: &str| tables.columns.iter().position(|c| c == name).unwrap();
@@ -2987,6 +2998,11 @@ mod tests {
         let mut mapping = tables.rows[0].clone();
         mapping[name] = Some("REGION_ROLES".into());
         mapping[created_on] = Some("0.000000001".into());
+        if mapping_sibling {
+            let mut sibling = mapping.clone();
+            sibling[name] = Some("OTHER_REGION_ROLES".into());
+            tables.rows.push(sibling);
+        }
         tables.rows.push(mapping);
         account.account_tables = with_dropped_on(tables.clone());
         let (source, requests) = source(Account {
