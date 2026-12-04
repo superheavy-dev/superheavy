@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, InTarget, JoinConstraint, JoinOperator, Query, Select, SelectItem,
-    SetExpr, Statement, TableAlias, TableFactor, UnaryOperator, Visit, Visitor,
+    BinaryOperator, ExcludeSelectItem, Expr, InTarget, JoinConstraint, JoinOperator, ObjectName,
+    Query, RenameSelectItem, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
+    UnaryOperator, Visit, Visitor,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -136,10 +137,43 @@ impl Walk<'_> {
                 SelectItem::ExprWithAlias { expr, alias } => {
                     output.insert(normalize(alias), self.resolve(expr, &scope));
                 }
-                SelectItem::Wildcard(_) => {
-                    for relation in &scope {
-                        output.extend(self.columns(relation));
+                SelectItem::Wildcard(options) => {
+                    let mut columns: Output = scope.iter().flat_map(|r| self.columns(r)).collect();
+                    let excluded: Option<Vec<String>> = match &options.opt_exclude {
+                        None => Some(Vec::new()),
+                        Some(ExcludeSelectItem::Single(name)) => last_name(name).map(|n| vec![n]),
+                        Some(ExcludeSelectItem::Multiple(names)) => {
+                            names.iter().map(last_name).collect()
+                        }
+                    };
+                    let Some(excluded) = excluded
+                        .filter(|_| options.opt_ilike.is_none() && options.opt_alias.is_none())
+                    else {
+                        output.extend(columns.into_keys().map(|column| (column, None)));
+                        continue;
+                    };
+                    let excepted = options.opt_except.iter().flat_map(|except| {
+                        std::iter::once(&except.first_element).chain(&except.additional_elements)
+                    });
+                    for column in excluded.into_iter().chain(excepted.map(normalize)) {
+                        columns.remove(&column);
                     }
+                    for replace in options.opt_replace.iter().flat_map(|r| &r.items) {
+                        if let Some(slot) = columns.get_mut(&normalize(&replace.column_name)) {
+                            *slot = self.resolve(&replace.expr, &scope);
+                        }
+                    }
+                    let renames = match &options.opt_rename {
+                        None => &[][..],
+                        Some(RenameSelectItem::Single(rename)) => std::slice::from_ref(rename),
+                        Some(RenameSelectItem::Multiple(renames)) => renames.as_slice(),
+                    };
+                    for rename in renames {
+                        if let Some(lineage) = columns.remove(&normalize(&rename.ident)) {
+                            columns.insert(normalize(&rename.alias), lineage);
+                        }
+                    }
+                    output.extend(columns);
                 }
                 _ => {}
             }
@@ -436,6 +470,10 @@ fn alias_name(alias: &Option<TableAlias>) -> Option<String> {
     alias.as_ref().map(|a| normalize(&a.name))
 }
 
+fn last_name(name: &ObjectName) -> Option<String> {
+    name.0.last()?.as_ident().map(normalize)
+}
+
 /// Snowflake stores unquoted identifiers in upper case and quoted ones exactly as written.
 fn normalize(ident: &sqlparser::ast::Ident) -> String {
     if ident.quote_style.is_some() {
@@ -619,6 +657,47 @@ mod tests {
         assert_eq!(
             found("select k as id from t where id = 3", &base),
             expect(&[("T", "ID", false), ("T", "ID", true)])
+        );
+    }
+
+    #[test]
+    fn wildcard_replace_exclude_and_rename_carry_only_the_lineage_they_keep() {
+        let base = tables(&[("DB.S.T", &["ID", "K"]), ("DB.S.U", &["K"])]);
+        assert_eq!(
+            found(
+                "SELECT D.ID FROM (SELECT * REPLACE (0 AS ID) FROM DB.S.T WHERE ID > 4) D \
+                 WHERE D.ID = 0",
+                &base
+            ),
+            expect(&[("T", "ID", false)])
+        );
+        assert_eq!(
+            found(
+                "select 1 from (select * replace (k as id) from t) d where d.id = 1",
+                &base
+            ),
+            expect(&[("T", "K", false), ("T", "K", true)])
+        );
+        assert_eq!(
+            found(
+                "select 1 from (select * rename (k as key) from t) d where d.key = 2 and d.k = 3",
+                &base
+            ),
+            expect(&[("T", "K", false), ("T", "K", true)])
+        );
+        assert_eq!(
+            found(
+                "select 1 from (select * exclude k from t) d, u where k = 4",
+                &base
+            ),
+            expect(&[("U", "K", false), ("U", "K", true)])
+        );
+        assert_eq!(
+            found(
+                "select 1 from (select * ilike 'I%' from t) d where d.id = 5",
+                &base
+            ),
+            expect(&[])
         );
     }
 
