@@ -173,3 +173,79 @@ fn a_limit_that_cuts_rows_inside_a_subquery_has_its_own_construct() {
         keys(arbitrary)
     );
 }
+
+#[test]
+fn column_reads_inside_untranslated_expressions_are_not_reported_complete() {
+    let email = column(CUSTOMERS, "EMAIL");
+    let failures: Vec<String> = [
+        "select 1 from customers where ($2, id) in (('a', 1))",
+        "select 1 from customers where (hash(*), id) in ((0, 1))",
+        "select 1 from customers where (identifier('EMAIL'), id) in (('a', 1))",
+        "select [hash(*)] from customers",
+        "select [$2] from customers",
+    ]
+    .into_iter()
+    .filter_map(|sql| {
+        let t = run(sql);
+        let policy =
+            matches!(&t.outcome, Err(r) if r.contains(&Refusal::PolicyColumn(email.clone())));
+        match &t.columns {
+            ColumnSet::Incomplete(_) => None,
+            ColumnSet::Complete(cols) if cols.contains(&email) && policy => None,
+            other => Some(format!(
+                "{sql}\n    columns={other:?}\n    outcome={:?}",
+                t.outcome.err()
+            )),
+        }
+    })
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn orders_in(insert_order: &str) -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE sales_public_orders (\"ID\" DECIMAL(38,0), \"CUSTOMER_ID\" DECIMAL(38,0), \"AMOUNT\" DECIMAL(10,2), \"ORDERED_ON\" DATE);
+         INSERT INTO sales_public_orders SELECT i, i, CASE WHEN i <= 3 THEN 100 ELSE i * 100 END, DATE '2024-01-01' FROM range(1, 6) t(i) ORDER BY i {insert_order};"
+    ))
+    .unwrap();
+    conn
+}
+
+fn ids(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM ({sql}) AS q"
+        ))
+        .unwrap();
+    let mut rows: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn an_offset_under_fewer_rows_than_the_limit_is_still_a_fixed_multiset() {
+    let failures: Vec<String> = [
+        "select id from orders limit 10 offset 2",
+        "select id from orders order by amount limit 10 offset 2",
+    ]
+    .into_iter()
+    .filter_map(|sql| {
+        let candidate = translate(sql, &session(), &retail()).outcome.ok()?;
+        let duck = candidate.unproven_sql();
+        let (asc, desc) = (ids(&orders_in("ASC"), duck), ids(&orders_in("DESC"), duck));
+        (asc != desc).then(|| {
+            format!(
+                "{sql}\n    -> {duck}\n    constructs={:?}\n    same table contents, {} < LIMIT 10 rows, two insert orders: {asc:?} vs {desc:?}",
+                candidate.constructs(),
+                asc.len()
+            )
+        })
+    })
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

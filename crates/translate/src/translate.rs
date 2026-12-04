@@ -518,16 +518,10 @@ fn variant_name(expr: &Expr) -> String {
 
 struct Names {
     paths: Vec<Vec<ast::Ident>>,
-    has_query: bool,
 }
 
 impl Visitor for Names {
     type Break = ();
-
-    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
-        self.has_query = true;
-        ControlFlow::Continue(())
-    }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         match expr {
@@ -694,16 +688,10 @@ impl Binder<'_> {
             }
         }
         if let Some(offset) = offset {
-            match integer_literal(&offset.value) {
-                Some(n) if n >= 0 => {
-                    self.construct("clause:OFFSET");
-                    sql.push_str(&format!(" OFFSET {n}"));
-                }
-                _ => {
-                    self.refuse("OFFSET expression");
-                    self.complete = false;
-                }
+            if integer_literal(&offset.value).is_none() {
+                self.complete = false;
             }
+            self.refuse("OFFSET");
         }
         sql
     }
@@ -2138,14 +2126,9 @@ impl Binder<'_> {
     }
 
     fn fallback(&mut self, expr: &Expr) -> E {
-        let mut names = Names {
-            paths: Vec::new(),
-            has_query: false,
-        };
+        let mut names = Names { paths: Vec::new() };
         let _ = expr.visit(&mut names);
-        if names.has_query {
-            self.complete = false;
-        }
+        self.complete = false;
         let quiet = std::mem::replace(&mut self.quiet, true);
         for path in &names.paths {
             self.column(path);
