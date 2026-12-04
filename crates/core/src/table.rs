@@ -14,8 +14,10 @@ pub struct TableRef {
 }
 
 impl TableRef {
-    /// A stable object-store key for the table: the source and each identifier,
-    /// percent-encoded and joined with `/`.
+    /// A stable object-store key for the table: the source and each identifier joined with
+    /// `/`, with every byte other than a lowercase letter, digit or `-` written as `_` and two
+    /// lowercase hex digits. Identifiers that differ only in case get different keys on
+    /// case-insensitive file systems, and every key is a valid S3 and object_store path.
     pub fn key(&self) -> String {
         std::iter::once(self.source.0.as_str())
             .chain(self.path.iter().map(|ident| ident.0.as_str()))
@@ -28,10 +30,10 @@ impl TableRef {
 fn percent_encode(part: &str) -> String {
     let mut out = String::with_capacity(part.len());
     for byte in part.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' {
             out.push(char::from(byte));
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            out.push_str(&format!("_{byte:02x}"));
         }
     }
     out
@@ -60,6 +62,9 @@ pub struct SourceInstant(pub i64);
 /// A source-defined token for a table's content and shape.
 ///
 /// Two equal versions mean the source reports no change to the table between the two reads.
+/// A source's change signal can miss a change that is undone between two reads, such as a
+/// table swapped with another and swapped back; coverage built from versions is only as
+/// strong as that signal.
 /// The core only compares versions for equality; it never orders them or reads time from them.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SourceVersion(Vec<u8>);
@@ -90,10 +95,12 @@ mod tests {
             source: SourceId("acct".into()),
             path: parts.iter().map(|p| Ident((*p).into())).collect(),
         };
-        assert_eq!(table(&["DB", "S", "T_1"]).key(), "acct/DB/S/T_1");
-        assert_eq!(table(&["a/b", "c"]).key(), "acct/a%2Fb/c");
+        assert_eq!(table(&["db", "s", "t-1"]).key(), "acct/db/s/t-1");
+        assert_eq!(table(&["DB", "T_1"]).key(), "acct/_44_42/_54_5f1");
+        assert_ne!(table(&["ORDERS"]).key(), table(&["orders"]).key());
+        assert_eq!(table(&["a/b", "c"]).key(), "acct/a_2fb/c");
         assert_ne!(table(&["a/b", "c"]).key(), table(&["a", "b", "c"]).key());
-        assert_eq!(table(&["..", "x y"]).key(), "acct/%2E%2E/x%20y");
+        assert_eq!(table(&["..", "x y"]).key(), "acct/_2e_2e/x_20y");
     }
 
     #[test]

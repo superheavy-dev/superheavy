@@ -1,14 +1,17 @@
+use std::sync::Arc;
+
 use futures_util::TryStreamExt;
-use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::aws::AmazonS3Builder;
 use object_store::{ObjectStore as _, ObjectStoreExt as _, PutOptions, UpdateVersion};
 use superheavy_core::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
 
 /// An S3 bucket, or a prefix in one, using S3's conditional writes.
 ///
 /// Credentials and region come from the standard AWS environment variables, web identity or
-/// the instance metadata service.
+/// the instance metadata service. Keys are used exactly as given: a path or prefix that S3 or
+/// the client would re-encode is refused, so a key listed is always the key written.
 pub struct S3Store {
-    bucket: AmazonS3,
+    bucket: Arc<dyn object_store::ObjectStore>,
     prefix: String,
 }
 
@@ -18,20 +21,40 @@ impl S3Store {
             .with_bucket_name(bucket)
             .build()
             .map_err(convert)?;
-        let prefix = prefix.trim_matches('/');
-        Ok(Self {
-            bucket,
-            prefix: if prefix.is_empty() {
-                String::new()
-            } else {
-                format!("{prefix}/")
-            },
-        })
+        Self::with_client(Arc::new(bucket), prefix)
     }
 
-    fn key(&self, path: &ObjectPath) -> object_store::path::Path {
-        object_store::path::Path::from(format!("{}{}", self.prefix, path.0))
+    fn with_client(
+        bucket: Arc<dyn object_store::ObjectStore>,
+        prefix: &str,
+    ) -> Result<Self, StoreError> {
+        let prefix = prefix.trim_matches('/');
+        let prefix = if prefix.is_empty() {
+            String::new()
+        } else {
+            exact(prefix)?;
+            format!("{prefix}/")
+        };
+        Ok(Self { bucket, prefix })
     }
+
+    fn key(&self, path: &ObjectPath) -> Result<object_store::path::Path, StoreError> {
+        exact(&format!("{}{}", self.prefix, path.0))
+    }
+}
+
+fn exact(key: &str) -> Result<object_store::path::Path, StoreError> {
+    let parsed = object_store::path::Path::from(key);
+    if parsed.as_ref() != key {
+        return Err(StoreError::Other(
+            format!(
+                "object key {key:?} would be stored as {:?}",
+                parsed.as_ref()
+            )
+            .into(),
+        ));
+    }
+    Ok(parsed)
 }
 
 fn convert(e: object_store::Error) -> StoreError {
@@ -40,7 +63,7 @@ fn convert(e: object_store::Error) -> StoreError {
 
 impl ObjectStore for S3Store {
     async fn get(&self, path: &ObjectPath) -> Result<Object, StoreError> {
-        let result = match self.bucket.get(&self.key(path)).await {
+        let result = match self.bucket.get(&self.key(path)?).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => {
                 return Err(StoreError::NotFound(path.clone()));
@@ -78,7 +101,7 @@ impl ObjectStore for S3Store {
         };
         match self
             .bucket
-            .put_opts(&self.key(path), bytes.into(), options)
+            .put_opts(&self.key(path)?, bytes.into(), options)
             .await
         {
             Ok(result) => result
@@ -94,11 +117,13 @@ impl ObjectStore for S3Store {
     }
 
     async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
-        let listing_prefix = self.key(&ObjectPath(String::new()));
+        let root = (!self.prefix.is_empty())
+            .then(|| exact(self.prefix.trim_end_matches('/')))
+            .transpose()?;
         let mut found: Vec<ObjectPath> = self
             .bucket
-            .list(Some(&listing_prefix))
-            .map_ok(|meta| meta.location.to_string())
+            .list(root.as_ref())
+            .map_ok(|meta| meta.location.as_ref().to_string())
             .try_collect::<Vec<_>>()
             .await
             .map_err(convert)?
@@ -112,9 +137,78 @@ impl ObjectStore for S3Store {
     }
 
     async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
-        match self.bucket.delete(&self.key(path)).await {
+        match self.bucket.delete(&self.key(path)?).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(convert(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use superheavy_core::{Ident, SourceId, TableRef};
+
+    use super::*;
+
+    fn store(prefix: &str) -> S3Store {
+        S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), prefix).unwrap()
+    }
+
+    #[tokio::test]
+    async fn table_keys_round_trip_through_put_list_and_get() {
+        let store = store("mirror/dev");
+        let table = TableRef {
+            source: SourceId("acct".into()),
+            path: ["DB", "a/b", "x y%", "ORDERS"]
+                .iter()
+                .map(|p| Ident((*p).into()))
+                .collect(),
+        };
+        let path = ObjectPath(format!("_superheavy/tables/{}/state.json", table.key()));
+        store
+            .put(&path, b"1".to_vec(), PutMode::Create)
+            .await
+            .unwrap();
+        let listed = store
+            .list(&ObjectPath("_superheavy/tables/".into()))
+            .await
+            .unwrap();
+        assert_eq!(listed, vec![path.clone()]);
+        assert_eq!(store.get(&listed[0]).await.unwrap().bytes, b"1".to_vec());
+    }
+
+    #[tokio::test]
+    async fn keys_the_client_would_re_encode_are_refused() {
+        let store = store("");
+        for bad in ["a%2Fb", "a//b", "a/", "x\\y"] {
+            assert!(
+                store
+                    .put(&ObjectPath(bad.into()), Vec::new(), PutMode::Overwrite)
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), "p%x").is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_stays_inside_the_prefix() {
+        let backend: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let a = S3Store::with_client(backend.clone(), "a").unwrap();
+        let ab = S3Store::with_client(backend, "ab").unwrap();
+        a.put(&ObjectPath("x".into()), Vec::new(), PutMode::Overwrite)
+            .await
+            .unwrap();
+        ab.put(&ObjectPath("y".into()), Vec::new(), PutMode::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(
+            a.list(&ObjectPath(String::new())).await.unwrap(),
+            vec![ObjectPath("x".into())]
+        );
     }
 }

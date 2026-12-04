@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use superheavy_core::{
-    IcebergLocation, Ident, MirrorTable, ObjectPath, Observation, Observed, Poll, PollRecord,
-    SnapshotId, SourceId, SourceInstant, SourceVersion, StagedCopy, TableRef, TableState,
-    Watermark,
+    CommitToken, ETag, IcebergLocation, Ident, MirrorTable, ObjectPath, Observation, Observed,
+    Poll, PollRecord, PolledTable, SnapshotId, SourceId, SourceInstant, SourceVersion, StagedCopy,
+    TableRef, TableState, Watermark,
 };
 
 struct Rng(u64);
@@ -51,6 +51,10 @@ impl Source {
     }
 }
 
+fn view_content(view: &TableState, copies: &BTreeMap<i64, u64>) -> u64 {
+    copies[&view.copy.as_ref().expect("covered").mirror.snapshot.0]
+}
+
 fn table() -> TableRef {
     TableRef {
         source: SourceId("sim".into()),
@@ -69,9 +73,12 @@ fn run(seed: u64) {
     };
     let (mut next_content, mut next_version) = (1, 1);
     let mut state = TableState::new(table(), SourceInstant(0));
-    let mut copy_content: Option<u64> = None;
+    let mut copies: BTreeMap<i64, u64> = BTreeMap::new();
     let mut latest: Option<PollRecord> = None;
     let mut checks = 0;
+    let mut writes = 0u64;
+    let stored = |writes: u64| CommitToken(ETag(writes.to_string()));
+    let mut reader_view: Option<(TableState, CommitToken)> = None;
     let mut seen_since_change = false;
     let mut now = 0i64;
     while now < 3_000 {
@@ -111,7 +118,10 @@ fn run(seed: u64) {
                         rows: 0,
                     },
                 };
-                let outcome = state.observe(&poll, latest.as_ref());
+                let outcome = state.observe(&poll, &stored(writes), latest.as_ref());
+                if outcome == Observation::FellBehind {
+                    writes += 1;
+                }
                 assert!(matches!(
                     outcome,
                     Observation::Unchanged | Observation::FellBehind | Observation::NotCopied
@@ -119,7 +129,13 @@ fn run(seed: u64) {
                 latest = Some(PollRecord {
                     source: SourceId("sim".into()),
                     requested_at: SourceInstant(requested_at),
-                    tables: BTreeMap::from([(table(), Some(version(v)))]),
+                    tables: BTreeMap::from([(
+                        table(),
+                        PolledTable {
+                            version: Some(version(v)),
+                            state: Some(stored(writes)),
+                        },
+                    )]),
                 });
             }
             6..=7 => {
@@ -154,12 +170,20 @@ fn run(seed: u64) {
                         snapshot: SnapshotId(now),
                     },
                     ObjectPath("sim".into()),
+                    latest.as_ref(),
                 );
-                copy_content = Some(source.at(read_at).0);
+                writes += 1;
+                copies.insert(now, source.at(read_at).0);
                 now = after_read;
             }
+            8 => reader_view = Some((state.clone(), stored(writes))),
             _ => {
-                let Watermark::Covered { from, to, .. } = state.watermark(latest.as_ref()) else {
+                let (view, token) = match reader_view.take() {
+                    Some(stale) if rng.below(2) == 0 => stale,
+                    _ => (state.clone(), stored(writes)),
+                };
+                let Watermark::Covered { from, to, .. } = view.watermark(&token, latest.as_ref())
+                else {
                     continue;
                 };
                 assert!(
@@ -167,7 +191,7 @@ fn run(seed: u64) {
                     "seed {seed}: coverage {to:?} is in the future at {now}"
                 );
                 assert!(
-                    source.content_constant(from.0, to.0, copy_content.unwrap()),
+                    source.content_constant(from.0, to.0, view_content(&view, &copies)),
                     "seed {seed}: claimed [{}, {}] but the source changed",
                     from.0,
                     to.0

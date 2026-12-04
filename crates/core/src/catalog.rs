@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ColumnSpec, CommittedCopy, ETag, IcebergLocation, Ident, MirrorColumn, MirrorTable, MirrorType,
-    ObjectPath, ObjectStore, PollRecord, PutMode, SnapshotId, SourceId, SourceInstant, SourceType,
-    SourceVersion, StoreError, TableRef, TableState,
+    ObjectPath, ObjectStore, PollRecord, PolledTable, PutMode, SnapshotId, SourceId, SourceInstant,
+    SourceType, SourceVersion, StoreError, TableRef, TableState,
 };
 
 /// Identifies the stored state a commit builds on.
@@ -389,6 +389,7 @@ struct StoredPoll {
 struct StoredPolledTable {
     path: Vec<String>,
     version: Option<String>,
+    state: Option<String>,
 }
 
 impl From<&PollRecord> for StoredPoll {
@@ -399,9 +400,10 @@ impl From<&PollRecord> for StoredPoll {
             tables: record
                 .tables
                 .iter()
-                .map(|(table, version)| StoredPolledTable {
+                .map(|(table, polled)| StoredPolledTable {
                     path: table.path.iter().map(|i| i.0.clone()).collect(),
-                    version: version.as_ref().map(|v| hex(v.as_bytes())),
+                    version: polled.version.as_ref().map(|v| hex(v.as_bytes())),
+                    state: polled.state.as_ref().map(|t| t.0.0.clone()),
                 })
                 .collect(),
         }
@@ -422,7 +424,8 @@ impl StoredPoll {
                 .map(|v| unhex(&v))
                 .transpose()?
                 .map(SourceVersion::new);
-            tables.insert(table, version);
+            let state = t.state.map(|tag| CommitToken(ETag(tag)));
+            tables.insert(table, PolledTable { version, state });
         }
         Ok(PollRecord {
             source,

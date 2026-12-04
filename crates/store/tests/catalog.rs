@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use superheavy_core::{
-    Catalog, CatalogError, ColumnSpec, FileCatalog, IcebergLocation, Ident, MirrorColumn,
-    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, SnapshotId, SourceId,
-    SourceInstant, SourceType, SourceVersion, StagedCopy, TableRef, TableState,
+    Catalog, CatalogError, ColumnSpec, CommitToken, ETag, FileCatalog, IcebergLocation, Ident,
+    MirrorColumn, MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PolledTable,
+    PutMode, SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StagedCopy, TableRef,
+    TableState,
 };
 use superheavy_store::DirectoryStore;
 
@@ -57,6 +58,7 @@ fn committed(name: &str) -> TableState {
             snapshot: SnapshotId(-5),
         },
         ObjectPath("mirror/T/metadata/v1.metadata.json".into()),
+        None,
     );
     state.fence(SourceInstant(3));
     state
@@ -97,6 +99,25 @@ async fn states_round_trip_and_commits_are_conditional() {
 }
 
 #[tokio::test]
+async fn tables_differing_only_in_case_keep_separate_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = FileCatalog::new(DirectoryStore::open(dir.path()).unwrap());
+    let upper = committed("ORDERS");
+    let mut lower = committed("orders");
+    lower.fence(SourceInstant(77));
+    catalog.commit(&upper, None).await.unwrap();
+    catalog.commit(&lower, None).await.unwrap();
+    assert_eq!(
+        catalog.load(&table("ORDERS")).await.unwrap().unwrap().0,
+        upper
+    );
+    assert_eq!(
+        catalog.load(&table("orders")).await.unwrap().unwrap().0,
+        lower
+    );
+}
+
+#[tokio::test]
 async fn poll_records_round_trip_per_source() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = FileCatalog::new(DirectoryStore::open(dir.path()).unwrap());
@@ -106,8 +127,20 @@ async fn poll_records_round_trip_per_source() {
         source: source.clone(),
         requested_at: SourceInstant(99),
         tables: BTreeMap::from([
-            (table("T"), Some(SourceVersion::new(vec![1, 2]))),
-            (table("GONE"), None),
+            (
+                table("T"),
+                PolledTable {
+                    version: Some(SourceVersion::new(vec![1, 2])),
+                    state: Some(CommitToken(ETag("\"abc\"".into()))),
+                },
+            ),
+            (
+                table("GONE"),
+                PolledTable {
+                    version: None,
+                    state: None,
+                },
+            ),
         ]),
     };
     catalog.publish_poll(&record).await.unwrap();
