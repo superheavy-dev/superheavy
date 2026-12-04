@@ -148,14 +148,13 @@ impl TableState {
             changed = true;
         }
         if let Some(copy) = &mut self.copy
-            && poll.requested_at > copy.read_at
             && seen != copy.source_version.as_ref()
             && self.behind_since.is_none()
         {
             if let Some(record) = latest.filter(|r| r.confirms(copy, &self.table)) {
                 copy.confirmed_at = Some(record.requested_at);
             }
-            self.behind_since = Some(poll.requested_at);
+            self.behind_since = Some(poll.requested_at.max(copy.read_at));
             changed = true;
         }
         if !changed {
@@ -358,13 +357,20 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_sent_before_the_copy_read_changes_nothing() {
+    fn a_poll_in_flight_across_the_copy_that_sees_another_version_blocks_confirmation() {
         let mut state = committed(10, 1, 1, 20);
         assert_eq!(
-            state.observe(&poll(9, Some(0)), None),
+            state.observe(&poll(9, Some(1)), None),
             Observation::Unchanged
         );
-        assert_eq!(state.behind_since, None);
+        assert_eq!(state.observe(&poll(9, Some(2)), None), Observation::Changed);
+        assert_eq!(state.behind_since, Some(SourceInstant(10)));
+        assert_eq!(
+            state.observe(&poll(30, Some(1)), Some(&record(9, Some(2)))),
+            Observation::Unchanged
+        );
+        assert_eq!(equal_at(&state, Some(&record(30, Some(1)))), vec![10]);
+        assert!(state.needs_copy());
     }
 
     #[test]

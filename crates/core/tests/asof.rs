@@ -1,6 +1,7 @@
 //! Simulated source with a ground-truth commit log, driven through random schedules of
-//! writes, swaps and swaps back, polls (some failing, some answered late), copies that span
-//! several polls, and readers holding stale states. Every instant a watermark names must be
+//! writes, swaps and swaps back, polls whose send and answer are separate events (some failing,
+//! with writes and swaps landing while they are in flight), copies that span several polls, and
+//! readers holding stale states. Every instant a watermark names must be
 //! one at which the source's content equalled the copy's content.
 
 use std::collections::BTreeMap;
@@ -24,9 +25,10 @@ impl Rng {
 
 /// The source's history: at each change time, the content id and the version token. A write
 /// that changes nothing still moves the version, as Snowflake's token does. A swap back (SWAP
-/// WITH twice) returns both the content and the version to an earlier pair, and may happen
-/// between any two polls. It never happens between a copy's opening and closing reads: no
-/// read could tell which content the copy saw, which is the one limit the model keeps.
+/// WITH twice) returns both the content and the version to an earlier pair. It happens only
+/// after a poll read the version it undoes, and never between a copy's opening and closing
+/// reads, so consecutive polls, and a copy's two reads, always disagree across it: a round trip
+/// those reads cannot see is the one limit the model keeps.
 struct Source {
     changes: Vec<(i64, u64, u64)>,
 }
@@ -72,13 +74,18 @@ fn run(seed: u64) -> usize {
     let mut copy: Option<Copy> = None;
     let mut bracket_until = i64::MIN;
     let mut stale_view: Option<TableState> = None;
+    let mut in_flight: Option<i64> = None;
+    let mut last_read = i64::MIN;
     let mut checks = 0;
     let mut now = 0i64;
     while now < 3_000 {
         now += 1 + rng.below(5) as i64;
         let in_bracket = now <= bracket_until;
         match rng.below(12) {
-            0 if !in_bracket && source.changes.len() >= 2 => {
+            0 if !in_bracket
+                && source.changes.len() >= 2
+                && last_read >= source.changes[source.changes.len() - 1].0 =>
+            {
                 let (_, content, v) = source.changes[source.changes.len() - 2];
                 source.changes.push((now, content, v));
             }
@@ -92,14 +99,14 @@ fn run(seed: u64) -> usize {
                 next_version += 1;
                 source.changes.push((now, content, next_version));
             }
+            3..=5 if in_flight.is_none() => in_flight = Some(now),
             3..=5 => {
+                let requested_at = in_flight.take().unwrap();
                 if rng.below(6) == 0 {
                     continue;
                 }
-                let read = now + rng.below(4) as i64;
-                let (_, v) = source.at(read);
-                let requested_at = now;
-                now = read;
+                let (_, v) = source.at(now);
+                last_read = now;
                 let poll = Poll {
                     table: table(),
                     requested_at: SourceInstant(requested_at),
