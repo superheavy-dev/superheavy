@@ -1,0 +1,104 @@
+area = "Functions and clauses that are never answered from the mirror"
+sources = [
+    "https://docs.snowflake.com/en/user-guide/querying-persisted-results",
+    "https://docs.snowflake.com/en/sql-reference/functions/first_value",
+    "https://docs.snowflake.com/en/sql-reference/functions/approx_count_distinct",
+]
+
+[[table]]
+name = "ITEMS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "GRP", type = "NUMBER(38,0)" },
+]
+rows = [["1", "1"], ["2", "1"], ["3", "2"]]
+
+[[case]]
+name = "random"
+sql = "SELECT RANDOM() AS r"
+expect = "live"
+
+[[case]]
+name = "uuid-string"
+sql = "SELECT UUID_STRING() AS u"
+expect = "live"
+
+[[case]]
+name = "randstr"
+sql = "SELECT RANDSTR(5, 1) AS s"
+expect = "live"
+
+[[case]]
+name = "sequence"
+sql = "SELECT SEQ4() AS s FROM items"
+expect = "live"
+
+[[case]]
+name = "udf"
+sql = "SELECT my_db.my_schema.my_udf(id) AS u FROM items"
+expect = "live"
+
+[[case]]
+name = "unqualified-udf"
+sql = "SELECT normalize_id(id) AS u FROM items"
+expect = "live"
+
+[[case]]
+name = "time-travel"
+sql = "SELECT id FROM items AT(OFFSET => -60)"
+expect = "live"
+
+[[case]]
+name = "identifier-function"
+sql = "SELECT id FROM IDENTIFIER('items')"
+expect = "live"
+
+[[case]]
+name = "first-value-over-ties"
+sql = "SELECT FIRST_VALUE(id) OVER (PARTITION BY grp ORDER BY grp) AS f FROM items"
+expect = "live"
+
+[[case]]
+name = "row-number"
+sql = "SELECT ROW_NUMBER() OVER (ORDER BY grp) AS n FROM items"
+expect = "live"
+
+[[case]]
+name = "rows-frame-over-ties"
+sql = "SELECT SUM(id) OVER (ORDER BY grp ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM items"
+expect = "live"
+
+[[case]]
+name = "approx-count-distinct"
+sql = "SELECT APPROX_COUNT_DISTINCT(id) AS n FROM items"
+expect = "live"
+
+[[case]]
+name = "sample"
+sql = "SELECT id FROM items SAMPLE (50)"
+expect = "live"
+
+[[case]]
+name = "bind-variable"
+sql = "SELECT id FROM items WHERE id = ?"
+expect = "live"
+
+[[case]]
+name = "context-function"
+sql = "SELECT CURRENT_ROLE() AS r"
+expect = "live"
+
+[[case]]
+name = "multi-row-scalar-subquery"
+sql = "SELECT (SELECT id FROM items) AS x"
+expect = "live"
+
+[[case]]
+name = "dml"
+sql = "DELETE FROM items"
+expect = "live"
+
+[[case]]
+name = "show"
+sql = "SHOW TABLES"
+expect = "live"

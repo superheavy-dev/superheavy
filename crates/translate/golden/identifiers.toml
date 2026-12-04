@@ -1,0 +1,57 @@
+area = "Identifiers"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/identifiers-syntax",
+    "https://duckdb.org/docs/2.0/sql/dialect/keywords_and_identifiers",
+]
+
+[[table]]
+name = "ACCOUNTS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "Region", type = "VARCHAR" },
+]
+rows = [["1", "us-east"], ["2", "eu-west"]]
+
+[[case]]
+name = "unquoted-alias-folds-to-upper"
+sql = "SELECT id AS account_id FROM accounts"
+expect = "pending"
+documented = "column ACCOUNT_ID"
+
+[[case]]
+name = "quoted-alias-keeps-case"
+sql = "SELECT id AS \"accountId\" FROM accounts"
+expect = "pending"
+documented = "column accountId"
+
+[[case]]
+name = "quoted-mixed-case-column"
+sql = "SELECT \"Region\" FROM accounts ORDER BY id"
+ordered = true
+expect = "pending"
+documented = "column Region"
+
+[[case]]
+name = "unquoted-reference-to-mixed-case-column"
+sql = "SELECT region FROM accounts"
+expect = "pending"
+documented = "error: REGION does not exist"
+
+[[case]]
+name = "quoted-identifiers-ignore-case"
+sql = "SELECT \"id\" AS \"x\" FROM accounts"
+session = { QUOTED_IDENTIFIERS_IGNORE_CASE = "TRUE" }
+expect = "pending"
+documented = "column X"
+
+[[case]]
+name = "select-alias-in-where-and-group-by"
+sql = "SELECT UPPER(\"Region\") AS area, COUNT(*) AS n FROM accounts WHERE area LIKE 'US%' GROUP BY area"
+expect = "pending"
+documented = "aliases are visible in WHERE and GROUP BY: one row, US-EAST"
+
+[[case]]
+name = "aliases-differing-only-in-case"
+sql = "SELECT id AS \"a\", id AS \"A\" FROM accounts"
+expect = "pending"
+documented = "two columns, a and A"

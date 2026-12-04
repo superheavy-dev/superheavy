@@ -1,0 +1,55 @@
+area = "Window functions over ties and LIMIT"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/functions-analytic",
+    "https://docs.snowflake.com/en/sql-reference/constructs/limit",
+]
+
+[[table]]
+name = "SALES"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "REGION", type = "VARCHAR" },
+    { name = "AMOUNT", type = "NUMBER(12,2)" },
+]
+rows = [
+    ["1", "us-west", "100.00"], ["2", "us-west", "100.00"], ["3", "us-east", "50.50"],
+    ["4", "eu-west", "\\N"], ["5", "us-east", "75.25"],
+]
+
+[[case]]
+name = "rank-with-ties"
+sql = "SELECT id, RANK() OVER (ORDER BY amount DESC) AS r, DENSE_RANK() OVER (PARTITION BY region ORDER BY amount) AS d FROM sales"
+expect = "pending"
+
+[[case]]
+name = "running-sum-default-frame"
+sql = "SELECT id, SUM(amount) OVER (ORDER BY amount) AS s FROM sales"
+expect = "pending"
+documented = "the default frame with ORDER BY includes peers"
+
+[[case]]
+name = "qualify-rank"
+sql = "SELECT region, id FROM sales QUALIFY RANK() OVER (PARTITION BY region ORDER BY amount DESC) = 1"
+expect = "pending"
+
+[[case]]
+name = "limit-that-cuts-ties"
+sql = "SELECT id FROM sales ORDER BY amount DESC LIMIT 1"
+expect = "pending"
+documented = "either 1 or 2; the router serves it only when fewer rows than the LIMIT come back"
+
+[[case]]
+name = "limit-larger-than-result"
+sql = "SELECT id FROM sales ORDER BY id LIMIT 10"
+ordered = true
+expect = "pending"
+
+[[case]]
+name = "group-by-all-and-having"
+sql = "SELECT region, SUM(amount) AS total FROM sales GROUP BY ALL HAVING COUNT(*) > 1"
+expect = "pending"
+
+[[case]]
+name = "set-operations"
+sql = "SELECT region FROM sales WHERE amount > 60 INTERSECT SELECT region FROM sales WHERE amount < 80 UNION ALL SELECT 'none' MINUS SELECT 'other'"
+expect = "pending"

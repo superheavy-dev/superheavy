@@ -1,0 +1,71 @@
+area = "SPLIT_PART, SUBSTR, LIKE and string functions"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/functions/split_part",
+    "https://docs.snowflake.com/en/sql-reference/functions/substr",
+    "https://docs.snowflake.com/en/sql-reference/functions/like",
+]
+
+[[table]]
+name = "WORDS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "W", type = "VARCHAR" },
+]
+rows = [
+    ["1", "a,b,c"], ["2", "100%_done"], ["3", "back\\slash"], ["4", "e\u0301"], ["5", "straße"],
+    ["6", ""], ["7", "trailing  "], ["8", "\\N"],
+]
+
+[[case]]
+name = "split-part-indexes"
+sql = "SELECT SPLIT_PART('a,b,c', ',', 1) AS a, SPLIT_PART('a,b,c', ',', -1) AS b, SPLIT_PART('a,b,c', ',', 0) AS c, SPLIT_PART('a,b,c', ',', 5) AS d"
+expect = "pending"
+documented = "a, c, a (0 is treated as 1), empty string"
+
+[[case]]
+name = "substr-start-zero-and-negative"
+sql = "SELECT SUBSTR('abc', 0, 2) AS a, SUBSTR('abc', -2) AS b, SUBSTRING('abc', 2, 10) AS c"
+expect = "pending"
+
+[[case]]
+name = "like-with-escape"
+sql = "SELECT id FROM words WHERE w LIKE '100!%%' ESCAPE '!'"
+expect = "pending"
+documented = "id 2"
+
+[[case]]
+name = "like-backslash"
+sql = "SELECT id FROM words WHERE w LIKE 'back\\\\%'"
+expect = "pending"
+
+[[case]]
+name = "like-underscore"
+sql = "SELECT id FROM words WHERE w LIKE '_,_,_'"
+expect = "pending"
+
+[[case]]
+name = "ilike"
+sql = "SELECT id FROM words WHERE w ILIKE 'STRASSE' OR w ILIKE 'A,B,C'"
+expect = "pending"
+
+[[case]]
+name = "length-combining-character"
+sql = "SELECT id, LENGTH(w) AS n FROM words"
+expect = "pending"
+documented = "id 4 has length 2 (code points)"
+
+[[case]]
+name = "upper-sharp-s"
+sql = "SELECT UPPER(w) AS u FROM words WHERE id = 5"
+expect = "pending"
+
+[[case]]
+name = "concat-with-null"
+sql = "SELECT CONCAT(w, 'x') AS a, w || 'x' AS b FROM words WHERE id IN (6, 8)"
+expect = "pending"
+documented = "NULL input gives NULL"
+
+[[case]]
+name = "trim-spaces-only"
+sql = "SELECT TRIM(w) AS t, RTRIM(w) AS r FROM words WHERE id = 7"
+expect = "pending"

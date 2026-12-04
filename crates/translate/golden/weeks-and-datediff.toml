@@ -1,0 +1,55 @@
+area = "Weeks and DATEDIFF"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/functions/datediff",
+    "https://docs.snowflake.com/en/sql-reference/parameters#week-start",
+    "https://duckdb.org/docs/2.0/sql/functions/date",
+]
+
+[[table]]
+name = "SPANS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "D1", type = "DATE" },
+    { name = "D2", type = "DATE" },
+    { name = "T1", type = "TIMESTAMP_NTZ(6)" },
+    { name = "T2", type = "TIMESTAMP_NTZ(6)" },
+]
+rows = [
+    ["1", "2024-12-31", "2025-01-01", "2024-12-31 23:59:59", "2025-01-01 00:00:01"],
+    ["2", "2024-01-01", "2024-03-01", "2024-03-10 01:00:00", "2024-03-10 03:00:00"],
+    ["3", "2025-01-01", "2024-12-31", "2024-01-01 00:00:00", "2024-01-01 00:00:00"],
+]
+
+[[case]]
+name = "datediff-counts-boundaries"
+sql = "SELECT id, DATEDIFF(year, d1, d2) AS y, DATEDIFF(month, d1, d2) AS m, DATEDIFF(day, d1, d2) AS d FROM spans"
+expect = "pending"
+documented = "row 1: 1, 1, 1"
+
+[[case]]
+name = "datediff-time-parts"
+sql = "SELECT id, DATEDIFF(hour, t1, t2) AS h, DATEDIFF('second', t1, t2) AS s FROM spans"
+expect = "pending"
+
+[[case]]
+name = "datediff-week"
+sql = "SELECT DATEDIFF(week, d1, d2) AS w FROM spans"
+session = { WEEK_START = "1" }
+expect = "live"
+
+[[case]]
+name = "week-of-year"
+sql = "SELECT WEEK(d1) AS w FROM spans"
+session = { WEEK_OF_YEAR_POLICY = "1" }
+expect = "live"
+
+[[case]]
+name = "truncate-to-week"
+sql = "SELECT DATE_TRUNC('week', d1) AS w FROM spans"
+session = { WEEK_START = "7" }
+expect = "live"
+
+[[case]]
+name = "dayofweek"
+sql = "SELECT DAYOFWEEK(d1) AS w FROM spans"
+expect = "live"

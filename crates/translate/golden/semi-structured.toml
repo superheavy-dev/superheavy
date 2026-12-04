@@ -1,0 +1,28 @@
+area = "Semi-structured data"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/data-types-semistructured",
+    "https://duckdb.org/docs/2.0/data/json/json_functions",
+]
+
+[[table]]
+name = "DOCS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "V", type = "VARIANT" },
+]
+rows = [["1", "{\"a\": {\"b\": [1, 2]}}"]]
+
+[[case]]
+name = "colon-path"
+sql = "SELECT v:a.b[0]::NUMBER AS x FROM docs"
+expect = "live"
+
+[[case]]
+name = "variant-projection"
+sql = "SELECT v FROM docs"
+expect = "live"
+
+[[case]]
+name = "flatten"
+sql = "SELECT f.value FROM docs, LATERAL FLATTEN(input => v:a.b) f"
+expect = "live"

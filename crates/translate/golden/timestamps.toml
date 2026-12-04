@@ -1,0 +1,67 @@
+area = "Timestamps and dates"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/data-types-datetime",
+    "https://duckdb.org/docs/2.0/sql/data_types/timestamp",
+]
+
+[[table]]
+name = "EVENTS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "AT_NTZ", type = "TIMESTAMP_NTZ(6)" },
+    { name = "ON_DAY", type = "DATE" },
+    { name = "AT_LTZ", type = "TIMESTAMP_LTZ(9)" },
+    { name = "AT_TZ", type = "TIMESTAMP_TZ(9)" },
+]
+rows = [
+    ["1", "2024-02-29 23:59:59.999999", "2024-02-29", "2024-02-29 23:59:59", "2024-02-29 23:59:59 +14:00"],
+    ["2", "1969-12-31 00:00:00.000001", "1900-01-01", "1969-12-31 00:00:00", "1969-12-31 00:00:00 -12:00"],
+    ["3", "2038-01-19 03:14:08", "2038-01-19", "2038-01-19 03:14:08", "2038-01-19 03:14:08 +05:45"],
+]
+
+[[case]]
+name = "ntz-projection"
+sql = "SELECT id, at_ntz FROM events"
+expect = "pending"
+
+[[case]]
+name = "ntz-truncate-month"
+sql = "SELECT id, DATE_TRUNC('month', at_ntz) AS m, DATE_TRUNC(month, on_day) AS d FROM events"
+expect = "pending"
+
+[[case]]
+name = "date-parts"
+sql = "SELECT id, YEAR(on_day) AS y, MONTH(at_ntz) AS m, DAY(on_day) AS d FROM events"
+expect = "pending"
+
+[[case]]
+name = "date-add-month-end"
+sql = "SELECT DATEADD(month, 1, '2024-01-31'::DATE) AS a, DATEADD(year, 1, on_day) AS b FROM events WHERE id = 1"
+expect = "pending"
+documented = "2024-02-29 and 2025-02-28"
+
+[[case]]
+name = "varchar-to-ntz"
+sql = "SELECT '2024-03-10 02:30:00'::TIMESTAMP_NTZ AS t"
+expect = "pending"
+
+[[case]]
+name = "ltz-depends-on-session-zone"
+sql = "SELECT at_ltz FROM events"
+session = { TIMEZONE = "America/Los_Angeles" }
+expect = "live"
+
+[[case]]
+name = "tz-keeps-offset"
+sql = "SELECT at_tz FROM events"
+expect = "live"
+
+[[case]]
+name = "current-date"
+sql = "SELECT CURRENT_DATE() AS d"
+expect = "live"
+
+[[case]]
+name = "current-timestamp-without-parentheses"
+sql = "SELECT CURRENT_TIMESTAMP AS t"
+expect = "live"

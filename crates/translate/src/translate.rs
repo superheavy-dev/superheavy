@@ -1,0 +1,2869 @@
+use std::collections::BTreeSet;
+use std::fmt;
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{
+    self, BinaryOperator, CastKind, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, OrderByKind,
+    OrderBySort, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
+    Statement, TableFactor, UnaryOperator, Value, Visit, Visitor, WildcardAdditionalOptions,
+    WindowFrameBound, WindowFrameUnits, WindowType,
+};
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::parser::Parser;
+use superheavy_core::{Ident, TableRef};
+
+use crate::catalog::{Catalog, Lookup, NullOrdering, Session, TableDef, ViewDef};
+use crate::types::{Arith, INTEGER, SqlType, number_result};
+
+/// One column of one mirrored table.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ColumnRef {
+    pub table: TableRef,
+    pub column: Ident,
+}
+
+impl fmt::Display for ColumnRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for part in &self.table.path {
+            write!(f, "{}.", part.0)?;
+        }
+        f.write_str(&self.column.0)
+    }
+}
+
+/// Every base-table column a statement reads, in any clause, after view and \`*\` expansion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColumnSet {
+    Complete(BTreeSet<ColumnRef>),
+    /// Part of the statement could not be resolved, so it may read columns beyond these.
+    Incomplete(BTreeSet<ColumnRef>),
+}
+
+impl ColumnSet {
+    pub fn known(&self) -> &BTreeSet<ColumnRef> {
+        match self {
+            ColumnSet::Complete(columns) | ColumnSet::Incomplete(columns) => columns,
+        }
+    }
+}
+
+/// A construct in its binding context, such as \`op:/(NUMBER(*,0),NUMBER(*,2))\`. The allowlist
+/// is a set of these.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Construct(pub String);
+
+impl fmt::Display for Construct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a statement cannot be answered from the mirror.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Refusal {
+    /// The translator has no translation for a construct, or never serves it.
+    Unsupported(String),
+    /// The statement reads a column a masking or projection policy protects.
+    PolicyColumn(ColumnRef),
+    /// The translator can translate the construct, but no differential evidence has admitted
+    /// it to the allowlist.
+    NotAllowlisted(Construct),
+}
+
+impl Refusal {
+    /// The reason class a router reports: \`unsupported\`, \`policy:column\` or
+    /// \`not-allowlisted\`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Refusal::Unsupported(_) => "unsupported",
+            Refusal::PolicyColumn(_) => "policy:column",
+            Refusal::NotAllowlisted(_) => "not-allowlisted",
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::Unsupported(what) => write!(f, "unsupported:{what}"),
+            Refusal::PolicyColumn(column) => write!(f, "policy:column:{column}"),
+            Refusal::NotAllowlisted(construct) => write!(f, "not-allowlisted:{construct}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputColumn {
+    /// Snowflake's name for the column, when the translator knows it.
+    pub name: Option<Ident>,
+    /// \`None\` for a column that is NULL in every row by construction.
+    pub ty: Option<SqlType>,
+}
+
+/// A DuckDB translation of a statement that has not yet been checked against the allowlist.
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub(crate) sql: String,
+    pub(crate) constructs: BTreeSet<Construct>,
+    pub(crate) output: Vec<OutputColumn>,
+}
+
+impl Candidate {
+    /// The DuckDB statement. It is unproven until every construct is allowlisted, so only a
+    /// differential test may run it; serving goes through [crate::Allowlist::admit].
+    pub fn unproven_sql(&self) -> &str {
+        &self.sql
+    }
+
+    pub fn constructs(&self) -> &BTreeSet<Construct> {
+        &self.constructs
+    }
+
+    pub fn output(&self) -> &[OutputColumn] {
+        &self.output
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Translation {
+    pub columns: ColumnSet,
+    pub outcome: Result<Candidate, Vec<Refusal>>,
+}
+
+/// Parses \`sql\` as Snowflake SQL, binds every name against \`catalog\` in \`session\`, and
+/// translates it to DuckDB SQL. The column set is computed even when translation is refused.
+pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Translation {
+    let refused = |what: &str| Translation {
+        columns: ColumnSet::Incomplete(BTreeSet::new()),
+        outcome: Err(vec![Refusal::Unsupported(what.into())]),
+    };
+    let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, sql) else {
+        return refused("parse");
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return refused("statement");
+    };
+    let mut binder = Binder {
+        catalog,
+        session,
+        ctx: Ctx {
+            database: session.database.clone(),
+            search_path: session.search_path.clone(),
+            ..Ctx::default()
+        },
+        columns: BTreeSet::new(),
+        protected: BTreeSet::new(),
+        complete: true,
+        quiet: false,
+        unsupported: BTreeSet::new(),
+        constructs: BTreeSet::new(),
+        next: 0,
+        views: Vec::new(),
+    };
+    let bound = binder.query(query, Naming::Output);
+    let columns = if binder.complete {
+        ColumnSet::Complete(binder.columns)
+    } else {
+        ColumnSet::Incomplete(binder.columns)
+    };
+    let mut refusals: Vec<Refusal> = binder
+        .unsupported
+        .into_iter()
+        .map(Refusal::Unsupported)
+        .collect();
+    refusals.extend(binder.protected.into_iter().map(Refusal::PolicyColumn));
+    let outcome = if refusals.is_empty() {
+        Ok(Candidate {
+            sql: bound.sql,
+            constructs: binder.constructs.into_iter().map(Construct).collect(),
+            output: bound
+                .cols
+                .into_iter()
+                .map(|c| OutputColumn {
+                    name: c.name,
+                    ty: match c.ty {
+                        Ty::Of(ty) => Some(ty),
+                        Ty::Null | Ty::Refused => None,
+                    },
+                })
+                .collect(),
+        })
+    } else {
+        Err(refusals)
+    };
+    Translation { columns, outcome }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ty {
+    Null,
+    Of(SqlType),
+    Refused,
+}
+
+#[derive(Clone, Debug)]
+struct E {
+    sql: String,
+    ty: Ty,
+}
+
+impl E {
+    fn refused() -> E {
+        E {
+            sql: "NULL".into(),
+            ty: Ty::Refused,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OutCol {
+    name: Option<Ident>,
+    ty: Ty,
+}
+
+struct Bound {
+    sql: String,
+    cols: Vec<OutCol>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    Output,
+    Positional,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clause {
+    Projection,
+    Filter,
+    Order,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct RelCol {
+    name: Option<Ident>,
+    ty: Ty,
+    bad_type: Option<String>,
+    sql: String,
+    base: Option<ColumnRef>,
+    protected: bool,
+    collation: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Rel {
+    sql: String,
+    alias: Ident,
+    path: Option<[Ident; 3]>,
+    cols: Vec<RelCol>,
+}
+
+#[derive(Clone, Debug)]
+struct UsingCol {
+    name: Ident,
+    start: usize,
+    e: E,
+}
+
+#[derive(Default)]
+struct Frame {
+    rels: Vec<Rel>,
+    using: Vec<UsingCol>,
+    aliases: Vec<(Ident, E, usize)>,
+    clause: Option<Clause>,
+}
+
+struct CteDef {
+    name: Ident,
+    sql: String,
+    cols: Vec<OutCol>,
+}
+
+#[derive(Default)]
+struct Ctx {
+    frames: Vec<Frame>,
+    ctes: Vec<Vec<CteDef>>,
+    database: Option<Ident>,
+    search_path: Vec<[Ident; 2]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Call<'a> {
+    part: Option<&'a str>,
+    star: bool,
+    distinct: bool,
+    over: Option<&'a str>,
+}
+
+enum Hit {
+    Col(usize, usize),
+    Using(usize),
+}
+
+struct Binder<'a> {
+    catalog: &'a dyn Catalog,
+    session: &'a Session,
+    ctx: Ctx,
+    columns: BTreeSet<ColumnRef>,
+    protected: BTreeSet<ColumnRef>,
+    complete: bool,
+    quiet: bool,
+    unsupported: BTreeSet<String>,
+    constructs: BTreeSet<String>,
+    next: usize,
+    views: Vec<TableRef>,
+}
+
+const MAX_VIEW_DEPTH: usize = 16;
+const MAX_DIVISION_OPERAND: usize = 4096;
+const TIES_PICKING: [&str; 8] = [
+    "ROW_NUMBER",
+    "FIRST_VALUE",
+    "LAST_VALUE",
+    "NTH_VALUE",
+    "LAG",
+    "LEAD",
+    "NTILE",
+    "ANY_VALUE",
+];
+
+fn quote(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn string_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn ten_to(power: u8) -> String {
+    format!("1{}", "0".repeat(power as usize))
+}
+
+fn ty_class(ty: Ty) -> String {
+    match ty {
+        Ty::Of(ty) => ty.class(),
+        Ty::Null | Ty::Refused => "NULL".into(),
+    }
+}
+
+fn number(ty: Ty) -> Option<(u8, u8)> {
+    match ty {
+        Ty::Of(SqlType::Number { precision, scale }) => Some((precision, scale)),
+        _ => None,
+    }
+}
+
+fn comparable(a: Ty, b: Ty) -> bool {
+    match (a, b) {
+        (Ty::Null, _) | (_, Ty::Null) => true,
+        (Ty::Of(a), Ty::Of(b)) => {
+            let numeric = |t: SqlType| matches!(t, SqlType::Number { .. } | SqlType::Float);
+            (numeric(a) && numeric(b)) || std::mem::discriminant(&a) == std::mem::discriminant(&b)
+        }
+        _ => false,
+    }
+}
+
+fn unify(a: Ty, b: Ty) -> Option<Ty> {
+    match (a, b) {
+        (Ty::Null, other) | (other, Ty::Null) => Some(other),
+        (Ty::Of(x), Ty::Of(y)) if x == y => Some(a),
+        (Ty::Of(SqlType::Number { .. }), Ty::Of(SqlType::Number { .. })) => {
+            let ((p1, s1), (p2, s2)) = (number(a)?, number(b)?);
+            let scale = s1.max(s2);
+            let lead = (p1 - s1).max(p2 - s2);
+            Some(Ty::Of(SqlType::Number {
+                precision: (lead + scale).min(38),
+                scale,
+            }))
+        }
+        (Ty::Of(SqlType::Number { .. } | SqlType::Float), Ty::Of(SqlType::Float))
+        | (Ty::Of(SqlType::Float), Ty::Of(SqlType::Number { .. })) => Some(Ty::Of(SqlType::Float)),
+        (Ty::Of(SqlType::TimestampNtz { .. }), Ty::Of(SqlType::TimestampNtz { .. })) => {
+            Some(Ty::Of(SqlType::TimestampNtz { precision: 9 }))
+        }
+        _ => None,
+    }
+}
+
+fn integer_literal(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            Value::Number(text, _) => text.parse().ok(),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => integer_literal(expr).map(|n| -n),
+        _ => None,
+    }
+}
+
+fn string_value(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn variant_name(expr: &Expr) -> String {
+    let debug = format!("{expr:?}");
+    debug
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+struct Names {
+    paths: Vec<Vec<ast::Ident>>,
+    has_query: bool,
+}
+
+impl Visitor for Names {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.has_query = true;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Identifier(ident) => self.paths.push(vec![ident.clone()]),
+            Expr::CompoundIdentifier(parts) => self.paths.push(parts.clone()),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl Binder<'_> {
+    fn refuse(&mut self, what: impl Into<String>) {
+        self.unsupported.insert(what.into());
+    }
+
+    fn construct(&mut self, key: impl Into<String>) {
+        self.constructs.insert(key.into());
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}{}", self.next)
+    }
+
+    fn fold(&self, ident: &ast::Ident) -> Ident {
+        if ident.quote_style.is_some() && !self.session.quoted_identifiers_ignore_case {
+            Ident(ident.value.clone())
+        } else if ident.quote_style.is_some() {
+            Ident(ident.value.to_uppercase())
+        } else {
+            Ident(ident.value.to_ascii_uppercase())
+        }
+    }
+
+    fn frame(&mut self) -> &mut Frame {
+        self.ctx
+            .frames
+            .last_mut()
+            .expect("a frame is pushed for every SELECT")
+    }
+
+    fn query(&mut self, query: &ast::Query, naming: Naming) -> Bound {
+        if query.fetch.is_some() {
+            self.refuse("FETCH");
+        }
+        if !query.locks.is_empty()
+            || query.for_clause.is_some()
+            || query.settings.is_some()
+            || query.format_clause.is_some()
+            || !query.pipe_operators.is_empty()
+        {
+            self.refuse("query clause");
+            self.complete = false;
+        }
+        self.ctx.ctes.push(Vec::new());
+        let mut with = Vec::new();
+        if let Some(w) = &query.with {
+            if w.recursive {
+                self.refuse("WITH RECURSIVE");
+            }
+            for cte in &w.cte_tables {
+                if cte.from.is_some() || cte.materialized.is_some() {
+                    self.refuse("CTE modifier");
+                }
+                let body = self.query(&cte.query, Naming::Positional);
+                let cols = self.rename(body.cols, &cte.alias.columns);
+                let sql = self.fresh("c");
+                with.push(format!("{sql} AS ({})", body.sql));
+                let name = self.fold(&cte.alias.name);
+                self.ctx
+                    .ctes
+                    .last_mut()
+                    .expect("pushed above")
+                    .push(CteDef { name, sql, cols });
+            }
+        }
+        let mut limit = self.limit(query);
+        let order = match &query.order_by {
+            None => None,
+            Some(order) => match &order.kind {
+                OrderByKind::Expressions(items) if order.interpolate.is_none() => Some(items),
+                _ => {
+                    self.refuse("ORDER BY form");
+                    None
+                }
+            },
+        };
+        let (mut sql, cols) = match query.body.as_ref() {
+            SetExpr::Select(select) => {
+                let (sql, cols, top) = self.select(select, naming, order.map(|v| v.as_slice()));
+                if let Some(top) = top {
+                    if limit.is_empty() {
+                        limit = top;
+                    } else {
+                        self.refuse("TOP with LIMIT");
+                    }
+                }
+                (sql, cols)
+            }
+            body => {
+                let bound = self.set_expr(body, naming);
+                let mut sql = bound.sql;
+                if let Some(items) = order {
+                    let keys: Vec<String> = items
+                        .iter()
+                        .map(|item| self.set_order_item(item, &bound.cols))
+                        .collect();
+                    sql = format!("{sql} ORDER BY {}", keys.join(", "));
+                }
+                (sql, bound.cols)
+            }
+        };
+        sql.push_str(&limit);
+        self.ctx.ctes.pop();
+        if !with.is_empty() {
+            sql = format!("WITH {} {sql}", with.join(", "));
+        }
+        Bound { sql, cols }
+    }
+
+    fn limit(&mut self, query: &ast::Query) -> String {
+        let Some(clause) = &query.limit_clause else {
+            return String::new();
+        };
+        let ast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        } = clause
+        else {
+            self.refuse("LIMIT form");
+            return String::new();
+        };
+        if !limit_by.is_empty() {
+            self.refuse("LIMIT BY");
+        }
+        let mut sql = String::new();
+        if let Some(limit) = limit {
+            match integer_literal(limit) {
+                Some(n) if n >= 0 => {
+                    self.construct("clause:LIMIT");
+                    sql.push_str(&format!(" LIMIT {n}"));
+                }
+                _ => {
+                    self.refuse("LIMIT expression");
+                    self.complete = false;
+                }
+            }
+        }
+        if let Some(offset) = offset {
+            match integer_literal(&offset.value) {
+                Some(n) if n >= 0 => {
+                    self.construct("clause:OFFSET");
+                    sql.push_str(&format!(" OFFSET {n}"));
+                }
+                _ => {
+                    self.refuse("OFFSET expression");
+                    self.complete = false;
+                }
+            }
+        }
+        sql
+    }
+
+    fn rename(&mut self, mut cols: Vec<OutCol>, names: &[ast::TableAliasColumnDef]) -> Vec<OutCol> {
+        if names.is_empty() {
+            return cols;
+        }
+        if names.len() != cols.len() || names.iter().any(|n| n.data_type.is_some()) {
+            self.refuse("column alias list");
+            return cols;
+        }
+        for (col, name) in cols.iter_mut().zip(names) {
+            col.name = Some(self.fold(&name.name));
+        }
+        cols
+    }
+
+    fn set_expr(&mut self, body: &SetExpr, naming: Naming) -> Bound {
+        match body {
+            SetExpr::Select(select) => {
+                let (sql, cols, top) = self.select(select, naming, None);
+                if top.is_some() {
+                    self.refuse("TOP in a set operation");
+                }
+                Bound { sql, cols }
+            }
+            SetExpr::Query(query) => {
+                let bound = self.query(query, naming);
+                Bound {
+                    sql: format!("({})", bound.sql),
+                    cols: bound.cols,
+                }
+            }
+            SetExpr::SetOperation {
+                left,
+                op,
+                set_quantifier,
+                right,
+            } => {
+                let keyword = match (op, set_quantifier) {
+                    (SetOperator::Union, SetQuantifier::All) => Some("UNION ALL"),
+                    (SetOperator::Union, SetQuantifier::None | SetQuantifier::Distinct) => {
+                        Some("UNION")
+                    }
+                    (SetOperator::Intersect, SetQuantifier::None | SetQuantifier::Distinct) => {
+                        Some("INTERSECT")
+                    }
+                    (
+                        SetOperator::Except | SetOperator::Minus,
+                        SetQuantifier::None | SetQuantifier::Distinct,
+                    ) => Some("EXCEPT"),
+                    _ => None,
+                };
+                let left = self.set_expr(left, naming);
+                let right = self.set_expr(right, naming);
+                let Some(keyword) = keyword else {
+                    self.refuse(format!("set operation {op} {set_quantifier}"));
+                    return left;
+                };
+                let mut cols = Vec::new();
+                if left.cols.len() != right.cols.len() {
+                    self.refuse("set operation arity");
+                } else {
+                    for (l, r) in left.cols.iter().zip(&right.cols) {
+                        let same = match (l.ty, r.ty) {
+                            (Ty::Refused, _) | (_, Ty::Refused) => Some(Ty::Refused),
+                            (Ty::Null, t) | (t, Ty::Null) => Some(t),
+                            (a, b) if a == b => Some(a),
+                            _ => None,
+                        };
+                        let ty = same.unwrap_or_else(|| {
+                            self.refuse("set operation over different column types");
+                            Ty::Refused
+                        });
+                        self.construct(format!("set:{keyword}({})", ty_class(ty)));
+                        cols.push(OutCol {
+                            name: l.name.clone(),
+                            ty,
+                        });
+                    }
+                }
+                Bound {
+                    sql: format!("{} {keyword} {}", left.sql, right.sql),
+                    cols,
+                }
+            }
+            other => {
+                self.refuse(format!(
+                    "query body {}",
+                    other
+                        .to_string()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                ));
+                Bound {
+                    sql: String::new(),
+                    cols: Vec::new(),
+                }
+            }
+        }
+    }
+
+    fn set_order_item(&mut self, item: &ast::OrderByExpr, cols: &[OutCol]) -> String {
+        let position = match &item.expr {
+            Expr::Identifier(ident) => {
+                let name = self.fold(ident);
+                let matches: Vec<usize> = cols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.name.as_ref() == Some(&name))
+                    .map(|(i, _)| i + 1)
+                    .collect();
+                match matches.as_slice() {
+                    [one] => Some(*one),
+                    _ => None,
+                }
+            }
+            other => integer_literal(other)
+                .filter(|n| *n >= 1 && (*n as usize) <= cols.len())
+                .map(|n| n as usize),
+        };
+        let Some(position) = position else {
+            self.refuse("ORDER BY over a set operation by expression");
+            self.complete = false;
+            return String::new();
+        };
+        let ty = cols[position - 1].ty;
+        format!("{position}{}", self.direction(item, ty))
+    }
+
+    fn direction(&mut self, item: &ast::OrderByExpr, ty: Ty) -> String {
+        if item.with_fill.is_some() {
+            self.refuse("WITH FILL");
+        }
+        let descending = match &item.options.sort {
+            None | Some(OrderBySort::Asc) => false,
+            Some(OrderBySort::Desc) => true,
+            Some(OrderBySort::Using(_)) => {
+                self.refuse("ORDER BY USING");
+                false
+            }
+        };
+        let nulls_first = item
+            .options
+            .nulls_first
+            .unwrap_or(match self.session.null_ordering {
+                NullOrdering::Last => descending,
+                NullOrdering::First => !descending,
+            });
+        self.construct(format!("sort({})", ty_class(ty)));
+        format!(
+            " {} NULLS {}",
+            if descending { "DESC" } else { "ASC" },
+            if nulls_first { "FIRST" } else { "LAST" }
+        )
+    }
+
+    fn select(
+        &mut self,
+        select: &ast::Select,
+        naming: Naming,
+        order: Option<&[ast::OrderByExpr]>,
+    ) -> (String, Vec<OutCol>, Option<String>) {
+        if select.into.is_some()
+            || !select.lateral_views.is_empty()
+            || select.prewhere.is_some()
+            || !select.connect_by.is_empty()
+            || !select.cluster_by.is_empty()
+            || !select.distribute_by.is_empty()
+            || !select.sort_by.is_empty()
+            || !select.named_window.is_empty()
+            || select.value_table_mode.is_some()
+            || select.select_modifiers.is_some()
+            || select.exclude.is_some()
+            || !select.optimizer_hints.is_empty()
+            || !matches!(select.flavor, ast::SelectFlavor::Standard)
+        {
+            self.refuse("SELECT clause");
+            self.complete = false;
+        }
+        self.ctx.frames.push(Frame::default());
+        let mut from = Vec::new();
+        for item in &select.from {
+            let start = self.frame().rels.len();
+            from.push(self.table_with_joins(item, start));
+        }
+        if !select.from.is_empty() {
+            self.construct(format!("from:{}", select.from.len().min(2)));
+        }
+
+        self.frame().clause = Some(Clause::Projection);
+        let mut items: Vec<(E, Option<Ident>)> = Vec::new();
+        for item in &select.projection {
+            match item {
+                SelectItem::UnnamedExpr(expr) => {
+                    let e = self.expr(expr);
+                    let name = match expr {
+                        Expr::Identifier(ident) => Some(self.fold(ident)),
+                        Expr::CompoundIdentifier(parts) => parts.last().map(|p| self.fold(p)),
+                        _ => None,
+                    };
+                    self.push_alias(&name, &e, items.len());
+                    items.push((e, name));
+                }
+                SelectItem::ExprWithAlias { expr, alias } => {
+                    let e = self.expr(expr);
+                    let name = Some(self.fold(alias));
+                    self.push_alias(&name, &e, items.len());
+                    items.push((e, name));
+                }
+                SelectItem::Wildcard(options) => {
+                    let rels: Vec<usize> = (0..self.frame().rels.len()).collect();
+                    let expanded = self.wildcard(&rels, options);
+                    items.extend(expanded);
+                }
+                SelectItem::QualifiedWildcard(kind, options) => {
+                    let rels = match kind {
+                        SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                            let parts: Vec<Ident> = name
+                                .0
+                                .iter()
+                                .filter_map(|p| p.as_ident().map(|i| self.fold(i)))
+                                .collect();
+                            let frame = self.ctx.frames.last().expect("pushed above");
+                            frame
+                                .rels
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, rel)| qualifies(rel, &parts))
+                                .map(|(i, _)| i)
+                                .collect::<Vec<_>>()
+                        }
+                        SelectItemQualifiedWildcardKind::Expr(_) => Vec::new(),
+                    };
+                    if rels.len() != 1 {
+                        self.refuse("qualified wildcard");
+                        self.complete = false;
+                    }
+                    let expanded = self.wildcard(&rels, options);
+                    items.extend(expanded);
+                }
+                SelectItem::ExprWithAliases { expr, .. } => {
+                    self.expr(expr);
+                    self.refuse("multiple aliases");
+                }
+            }
+        }
+
+        let mut sql = String::from("SELECT ");
+        match &select.distinct {
+            None | Some(ast::Distinct::All) => {}
+            Some(ast::Distinct::Distinct) => {
+                self.construct("clause:DISTINCT");
+                for (e, _) in &items {
+                    let key = format!("distinct({})", ty_class(e.ty));
+                    self.construct(key);
+                }
+                sql.push_str("DISTINCT ");
+            }
+            Some(ast::Distinct::On(exprs)) => {
+                for e in exprs {
+                    self.expr(e);
+                }
+                self.refuse("DISTINCT ON");
+            }
+        }
+        let mut cols = Vec::new();
+        let mut list = Vec::new();
+        for (i, (e, name)) in items.iter().enumerate() {
+            let alias = match (naming, name) {
+                (Naming::Output, Some(name)) => format!(" AS {}", quote(&name.0)),
+                (Naming::Output, None) => String::new(),
+                (Naming::Positional, _) => format!(" AS k{}", i + 1),
+            };
+            list.push(format!("{}{alias}", e.sql));
+            cols.push(OutCol {
+                name: name.clone(),
+                ty: e.ty,
+            });
+        }
+        if list.is_empty() {
+            self.refuse("empty projection");
+        }
+        sql.push_str(&list.join(", "));
+        if !from.is_empty() {
+            sql.push_str(" FROM ");
+            sql.push_str(&from.join(", "));
+        }
+
+        if let Some(selection) = &select.selection {
+            self.frame().clause = Some(Clause::Filter);
+            let e = self.expr(selection);
+            self.require_boolean(&e, "WHERE");
+            self.construct("clause:WHERE");
+            sql.push_str(&format!(" WHERE {}", e.sql));
+        }
+
+        self.frame().clause = Some(Clause::Filter);
+        match &select.group_by {
+            GroupByExpr::Expressions(exprs, modifiers) => {
+                if !modifiers.is_empty() {
+                    self.refuse("GROUP BY modifier");
+                }
+                if !exprs.is_empty() {
+                    let keys: Vec<String> = exprs
+                        .iter()
+                        .map(|expr| {
+                            let (sql, ty) = self.positional_or_expr(expr, &items);
+                            self.construct(format!("group({})", ty_class(ty)));
+                            sql
+                        })
+                        .collect();
+                    sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
+                }
+            }
+            GroupByExpr::All(modifiers) => {
+                if !modifiers.is_empty() {
+                    self.refuse("GROUP BY modifier");
+                }
+                self.construct("clause:GROUP BY ALL");
+                sql.push_str(" GROUP BY ALL");
+            }
+        }
+
+        if let Some(having) = &select.having {
+            let e = self.expr(having);
+            self.require_boolean(&e, "HAVING");
+            self.construct("clause:HAVING");
+            sql.push_str(&format!(" HAVING {}", e.sql));
+        }
+        if let Some(qualify) = &select.qualify {
+            let e = self.expr(qualify);
+            self.require_boolean(&e, "QUALIFY");
+            self.construct("clause:QUALIFY");
+            sql.push_str(&format!(" QUALIFY {}", e.sql));
+        }
+
+        if let Some(order) = order {
+            self.frame().clause = Some(Clause::Order);
+            let keys: Vec<String> = order
+                .iter()
+                .map(|item| {
+                    let (key, ty) = self.positional_or_expr(&item.expr, &items);
+                    format!("{key}{}", self.direction(item, ty))
+                })
+                .collect();
+            sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+        }
+
+        let top = select.top.as_ref().map(|top| {
+            let n = match &top.quantity {
+                Some(ast::TopQuantity::Constant(n)) => Some(*n as i64),
+                Some(ast::TopQuantity::Expr(e)) => integer_literal(e),
+                None => None,
+            };
+            match n {
+                Some(n) if !top.percent && !top.with_ties && n >= 0 => {
+                    self.construct("clause:LIMIT");
+                    format!(" LIMIT {n}")
+                }
+                _ => {
+                    self.refuse("TOP form");
+                    self.complete = false;
+                    String::new()
+                }
+            }
+        });
+        self.ctx.frames.pop();
+        (sql, cols, top)
+    }
+
+    fn push_alias(&mut self, name: &Option<Ident>, e: &E, index: usize) {
+        if let Some(name) = name {
+            self.frame().aliases.push((name.clone(), e.clone(), index));
+        }
+    }
+
+    fn require_boolean(&mut self, e: &E, clause: &str) {
+        if !matches!(e.ty, Ty::Of(SqlType::Boolean) | Ty::Null | Ty::Refused) {
+            self.refuse(format!("{clause} on {}", ty_class(e.ty)));
+        }
+    }
+
+    fn positional_or_expr(&mut self, expr: &Expr, items: &[(E, Option<Ident>)]) -> (String, Ty) {
+        if let Expr::Value(v) = expr
+            && let Value::Number(text, _) = &v.value
+        {
+            return match text.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= items.len() => (n.to_string(), items[n - 1].0.ty),
+                _ => {
+                    self.refuse("position out of range");
+                    (String::new(), Ty::Refused)
+                }
+            };
+        }
+        let e = self.expr(expr);
+        let ty = e.ty;
+        if let Some(position) = items.iter().position(|(item, _)| item.sql == e.sql) {
+            return ((position + 1).to_string(), ty);
+        }
+        (e.sql, ty)
+    }
+
+    fn wildcard(
+        &mut self,
+        rels: &[usize],
+        options: &WildcardAdditionalOptions,
+    ) -> Vec<(E, Option<Ident>)> {
+        let mut excluded: Vec<(Ident, bool)> = Vec::new();
+        if let Some(exclude) = &options.opt_exclude {
+            let names = match exclude {
+                ast::ExcludeSelectItem::Single(name) => vec![name.clone()],
+                ast::ExcludeSelectItem::Multiple(names) => names.clone(),
+            };
+            for name in names {
+                match name.0.as_slice() {
+                    [ObjectNamePart::Identifier(ident)] => excluded.push((self.fold(ident), false)),
+                    _ => self.refuse("EXCLUDE form"),
+                }
+            }
+            self.construct("clause:* EXCLUDE");
+        }
+        let mut renames: Vec<(Ident, Ident)> = Vec::new();
+        if let Some(rename) = &options.opt_rename {
+            let pairs = match rename {
+                ast::RenameSelectItem::Single(pair) => vec![pair.clone()],
+                ast::RenameSelectItem::Multiple(pairs) => pairs.clone(),
+            };
+            for pair in pairs {
+                renames.push((self.fold(&pair.ident), self.fold(&pair.alias)));
+            }
+            self.construct("clause:* RENAME");
+        }
+        if options.opt_ilike.is_some()
+            || options.opt_except.is_some()
+            || options.opt_replace.is_some()
+            || options.opt_alias.is_some()
+        {
+            self.refuse("wildcard option");
+            excluded.clear();
+        }
+        if !self.frame().using.is_empty() {
+            self.refuse("* over a USING join");
+        }
+        if rels.is_empty() {
+            self.refuse("* without FROM");
+        }
+        self.construct("clause:*");
+        let depth = self.ctx.frames.len() - 1;
+        let mut out = Vec::new();
+        for &rel in rels {
+            for col in 0..self.ctx.frames[depth].rels[rel].cols.len() {
+                let name = self.ctx.frames[depth].rels[rel].cols[col].name.clone();
+                if let Some(name) = &name
+                    && let Some(entry) = excluded.iter_mut().find(|(n, _)| n == name)
+                {
+                    entry.1 = true;
+                    continue;
+                }
+                let e = self.use_col(depth, rel, col);
+                let name = name.map(|n| {
+                    renames
+                        .iter()
+                        .find(|(from, _)| *from == n)
+                        .map(|(_, to)| to.clone())
+                        .unwrap_or(n)
+                });
+                out.push((e, name));
+            }
+        }
+        if excluded.iter().any(|(_, found)| !found) {
+            self.refuse("EXCLUDE of a missing column");
+        }
+        out
+    }
+
+    fn table_with_joins(&mut self, item: &ast::TableWithJoins, start: usize) -> String {
+        let mut sql = self.factor(&item.relation);
+        for join in &item.joins {
+            let (keyword, constraint) = match &join.join_operator {
+                JoinOperator::Join(c) | JoinOperator::Inner(c) => ("JOIN", Some(c)),
+                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ("LEFT JOIN", Some(c)),
+                JoinOperator::Right(c) | JoinOperator::RightOuter(c) => ("RIGHT JOIN", Some(c)),
+                JoinOperator::FullOuter(c) => ("FULL JOIN", Some(c)),
+                JoinOperator::CrossJoin(c) => ("CROSS JOIN", Some(c)),
+                _ => ("", None),
+            };
+            let left_end = self.frame().rels.len();
+            let right = self.factor(&join.relation);
+            let right_end = self.frame().rels.len();
+            if join.global || keyword.is_empty() {
+                self.refuse("join kind");
+                self.record_all(start..right_end);
+                continue;
+            }
+            let condition = match constraint.expect("set with keyword") {
+                JoinConstraint::On(expr) if keyword != "CROSS JOIN" => {
+                    let saved = self.frame().clause.replace(Clause::Other);
+                    let e = self.expr(expr);
+                    self.frame().clause = saved;
+                    self.require_boolean(&e, "ON");
+                    format!(" ON {}", e.sql)
+                }
+                JoinConstraint::Using(names) if keyword != "CROSS JOIN" => {
+                    let mut conditions = Vec::new();
+                    for name in names {
+                        let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
+                            self.refuse("USING form");
+                            continue;
+                        };
+                        let name = self.fold(ident);
+                        let left = self.using_side(&name, start, start..left_end);
+                        let right = self.using_side(&name, left_end, left_end..right_end);
+                        let (Some(left), Some(right)) = (left, right) else {
+                            self.refuse("USING column not on both sides");
+                            self.complete = false;
+                            continue;
+                        };
+                        if left.ty != right.ty {
+                            self.refuse("USING over different column types");
+                        }
+                        self.construct(format!(
+                            "op:=({},{})",
+                            ty_class(left.ty),
+                            ty_class(right.ty)
+                        ));
+                        conditions.push(format!("{} = {}", left.sql, right.sql));
+                        let e = E {
+                            sql: format!("COALESCE({}, {})", left.sql, right.sql),
+                            ty: left.ty,
+                        };
+                        let frame = self.frame();
+                        frame.using.retain(|u| u.name != name || u.start < start);
+                        frame.using.push(UsingCol { name, start, e });
+                    }
+                    self.construct("join:USING");
+                    if conditions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ON {}", conditions.join(" AND "))
+                    }
+                }
+                JoinConstraint::None if keyword == "CROSS JOIN" => String::new(),
+                _ => {
+                    self.refuse("join constraint");
+                    self.record_all(start..right_end);
+                    String::new()
+                }
+            };
+            self.construct(format!("join:{keyword}"));
+            sql = format!("{sql} {keyword} {right}{condition}");
+        }
+        sql
+    }
+
+    fn using_side(
+        &mut self,
+        name: &Ident,
+        start: usize,
+        rels: std::ops::Range<usize>,
+    ) -> Option<E> {
+        let depth = self.ctx.frames.len() - 1;
+        let frame = &self.ctx.frames[depth];
+        if let Some(u) = frame
+            .using
+            .iter()
+            .find(|u| &u.name == name && u.start >= start && rels.contains(&u.start))
+        {
+            return Some(u.e.clone());
+        }
+        let hits: Vec<(usize, usize)> = rels
+            .flat_map(|r| {
+                frame.rels[r]
+                    .cols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.name.as_ref() == Some(name))
+                    .map(move |(c, _)| (r, c))
+            })
+            .collect();
+        match hits.as_slice() {
+            [(rel, col)] => Some(self.use_col(depth, *rel, *col)),
+            _ => {
+                for (rel, col) in hits {
+                    self.use_col(depth, rel, col);
+                }
+                None
+            }
+        }
+    }
+
+    fn record_all(&mut self, rels: std::ops::Range<usize>) {
+        let depth = self.ctx.frames.len() - 1;
+        for rel in rels {
+            for col in 0..self.ctx.frames[depth].rels[rel].cols.len() {
+                self.use_col(depth, rel, col);
+            }
+        }
+    }
+
+    fn factor(&mut self, factor: &TableFactor) -> String {
+        match factor {
+            TableFactor::Table {
+                name,
+                alias,
+                args,
+                with_hints,
+                version,
+                with_ordinality,
+                partitions,
+                json_path,
+                sample,
+                index_directives,
+                inheritance,
+            } => {
+                if args.is_some()
+                    || !with_hints.is_empty()
+                    || *with_ordinality
+                    || !partitions.is_empty()
+                    || json_path.is_some()
+                    || !index_directives.is_empty()
+                    || inheritance.is_some()
+                {
+                    self.refuse("table modifier");
+                }
+                if version.is_some() {
+                    self.refuse("AT or BEFORE");
+                }
+                if sample.is_some() {
+                    self.refuse("SAMPLE");
+                }
+                let mut parts = Vec::new();
+                for part in &name.0 {
+                    match part.as_ident() {
+                        Some(ident) => parts.push(self.fold(ident)),
+                        None => {
+                            self.refuse("IDENTIFIER()");
+                            self.complete = false;
+                            return self.placeholder_rel(alias);
+                        }
+                    }
+                }
+                self.object(&parts, alias)
+            }
+            TableFactor::Derived {
+                lateral,
+                subquery,
+                alias,
+                sample,
+            } => {
+                if *lateral {
+                    self.refuse("LATERAL");
+                }
+                if sample.is_some() {
+                    self.refuse("SAMPLE");
+                }
+                let saved = std::mem::take(&mut self.ctx.frames);
+                let bound = self.query(subquery, Naming::Positional);
+                self.ctx.frames = saved;
+                let cols = match alias {
+                    Some(alias) => self.rename(bound.cols, &alias.columns),
+                    None => bound.cols,
+                };
+                let alias_name = alias.as_ref().map(|a| self.fold(&a.name));
+                self.construct("from:derived");
+                self.push_derived(format!("({})", bound.sql), alias_name, None, cols)
+            }
+            _ => {
+                self.refuse("table function or other FROM item");
+                self.complete = false;
+                self.placeholder_rel(&None)
+            }
+        }
+    }
+
+    fn placeholder_rel(&mut self, alias: &Option<ast::TableAlias>) -> String {
+        let alias = alias
+            .as_ref()
+            .map(|a| self.fold(&a.name))
+            .unwrap_or(Ident(String::new()));
+        let sql = self.fresh("r");
+        self.frame().rels.push(Rel {
+            sql: sql.clone(),
+            alias,
+            path: None,
+            cols: Vec::new(),
+        });
+        sql
+    }
+
+    fn push_derived(
+        &mut self,
+        source: String,
+        alias: Option<Ident>,
+        path: Option<[Ident; 3]>,
+        cols: Vec<OutCol>,
+    ) -> String {
+        let sql = self.fresh("r");
+        let cols = cols
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| RelCol {
+                name: c.name,
+                ty: c.ty,
+                bad_type: None,
+                sql: format!("k{}", i + 1),
+                base: None,
+                protected: false,
+                collation: None,
+            })
+            .collect();
+        let alias = alias
+            .or_else(|| path.as_ref().map(|p| p[2].clone()))
+            .unwrap_or(Ident(String::new()));
+        let path = path.filter(|p| p[2] == alias);
+        self.frame().rels.push(Rel {
+            sql: sql.clone(),
+            alias,
+            path,
+            cols,
+        });
+        format!("{source} AS {sql}")
+    }
+
+    fn object(&mut self, parts: &[Ident], alias: &Option<ast::TableAlias>) -> String {
+        if let [name] = parts {
+            let found = self
+                .ctx
+                .ctes
+                .iter()
+                .rev()
+                .flat_map(|level| level.iter().rev())
+                .find(|cte| &cte.name == name)
+                .map(|cte| (cte.sql.clone(), cte.cols.clone()));
+            if let Some((sql, cols)) = found {
+                let cols = match alias {
+                    Some(alias) => self.rename(cols, &alias.columns),
+                    None => cols,
+                };
+                let alias_name = Some(
+                    alias
+                        .as_ref()
+                        .map(|a| self.fold(&a.name))
+                        .unwrap_or_else(|| name.clone()),
+                );
+                self.construct("from:cte");
+                return self.push_derived(sql, alias_name, None, cols);
+            }
+        }
+        let candidates: Vec<[Ident; 3]> = match parts {
+            [name] => self
+                .ctx
+                .search_path
+                .iter()
+                .map(|[db, schema]| [db.clone(), schema.clone(), name.clone()])
+                .collect(),
+            [schema, name] => match &self.ctx.database {
+                Some(db) => vec![[db.clone(), schema.clone(), name.clone()]],
+                None => Vec::new(),
+            },
+            [db, schema, name] => vec![[db.clone(), schema.clone(), name.clone()]],
+            _ => Vec::new(),
+        };
+        let display = parts
+            .iter()
+            .map(|p| p.0.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        for path in candidates {
+            match self.catalog.lookup(&path) {
+                Lookup::Absent => continue,
+                Lookup::Unknown | Lookup::Unmirrored => {
+                    self.refuse(format!("object not mirrored:{display}"));
+                    self.complete = false;
+                    return self.placeholder_rel(alias);
+                }
+                Lookup::Table(table) => return self.table(table, path, alias),
+                Lookup::View(view) => return self.view(view, path, alias),
+            }
+        }
+        self.refuse(format!("unresolved object:{display}"));
+        self.complete = false;
+        self.placeholder_rel(alias)
+    }
+
+    fn table(
+        &mut self,
+        table: TableDef,
+        path: [Ident; 3],
+        alias: &Option<ast::TableAlias>,
+    ) -> String {
+        let mut seen = BTreeSet::new();
+        for column in &table.columns {
+            if !seen.insert(column.name.0.to_lowercase()) {
+                self.refuse("column names that differ only in case");
+            }
+        }
+        let mut cols: Vec<RelCol> = table
+            .columns
+            .iter()
+            .map(|c| {
+                let parsed = SqlType::parse(&c.source_type, self.session.timestamp_mapping);
+                let representable = parsed.filter(|t| t.duckdb().is_some());
+                RelCol {
+                    name: Some(c.name.clone()),
+                    ty: representable.map_or(Ty::Refused, Ty::Of),
+                    bad_type: representable.is_none().then(|| c.source_type.clone()),
+                    sql: quote(&c.name.0),
+                    base: Some(ColumnRef {
+                        table: table.table.clone(),
+                        column: c.name.clone(),
+                    }),
+                    protected: c.protected,
+                    collation: c.collation.clone(),
+                }
+            })
+            .collect();
+        let alias_name = match alias {
+            Some(a) => {
+                if !a.columns.is_empty() {
+                    if a.columns.len() == cols.len()
+                        && a.columns.iter().all(|c| c.data_type.is_none())
+                    {
+                        for (col, name) in cols.iter_mut().zip(&a.columns) {
+                            col.name = Some(self.fold(&name.name));
+                        }
+                    } else {
+                        self.refuse("column alias list");
+                    }
+                }
+                self.fold(&a.name)
+            }
+            None => path[2].clone(),
+        };
+        let sql = self.fresh("r");
+        self.frame().rels.push(Rel {
+            sql: sql.clone(),
+            alias: alias_name,
+            path: alias.is_none().then_some(path),
+            cols,
+        });
+        self.construct("from:table");
+        format!("{} AS {sql}", quote(&table.engine_relation))
+    }
+
+    fn view(&mut self, view: ViewDef, path: [Ident; 3], alias: &Option<ast::TableAlias>) -> String {
+        if view.secure {
+            self.refuse("secure view");
+            self.complete = false;
+            return self.placeholder_rel(alias);
+        }
+        if self.views.contains(&view.table) || self.views.len() >= MAX_VIEW_DEPTH {
+            self.refuse("view nesting");
+            self.complete = false;
+            return self.placeholder_rel(alias);
+        }
+        let query = match Parser::parse_sql(&SnowflakeDialect {}, &view.query) {
+            Ok(statements) => match <[Statement; 1]>::try_from(statements) {
+                Ok([Statement::Query(query)]) => query,
+                _ => {
+                    self.refuse("view text");
+                    self.complete = false;
+                    return self.placeholder_rel(alias);
+                }
+            },
+            Err(_) => {
+                self.refuse("view text");
+                self.complete = false;
+                return self.placeholder_rel(alias);
+            }
+        };
+        let saved = std::mem::replace(
+            &mut self.ctx,
+            Ctx {
+                database: Some(path[0].clone()),
+                search_path: vec![[path[0].clone(), path[1].clone()]],
+                ..Ctx::default()
+            },
+        );
+        self.views.push(view.table.clone());
+        let bound = self.query(&query, Naming::Positional);
+        self.views.pop();
+        self.ctx = saved;
+        let mut cols = bound.cols;
+        if let Some(names) = &view.columns {
+            if names.len() == cols.len() {
+                for (col, name) in cols.iter_mut().zip(names) {
+                    col.name = Some(name.clone());
+                }
+            } else {
+                self.refuse("view column list");
+            }
+        }
+        let alias_name = alias.as_ref().map(|a| self.fold(&a.name));
+        let cols = match alias {
+            Some(a) => self.rename(cols, &a.columns),
+            None => cols,
+        };
+        self.construct("from:view");
+        let path = alias.is_none().then_some(path);
+        self.push_derived(format!("({})", bound.sql), alias_name, path, cols)
+    }
+
+    fn use_col(&mut self, depth: usize, rel: usize, col: usize) -> E {
+        let rel = &self.ctx.frames[depth].rels[rel];
+        let c = rel.cols[col].clone();
+        let sql = format!("{}.{}", rel.sql, c.sql);
+        if let Some(base) = &c.base {
+            self.columns.insert(base.clone());
+            if c.protected {
+                self.protected.insert(base.clone());
+            }
+        }
+        if let Some(collation) = &c.collation {
+            self.refuse(format!("collation:{collation}"));
+            return E::refused();
+        }
+        if let Some(text) = &c.bad_type {
+            self.refuse(format!("type:{text}"));
+            return E::refused();
+        }
+        E { sql, ty: c.ty }
+    }
+
+    fn unresolved(&mut self, display: &str) -> E {
+        if !self.quiet {
+            self.refuse(format!("unresolved column:{display}"));
+            self.complete = false;
+        }
+        E::refused()
+    }
+
+    fn column(&mut self, parts: &[ast::Ident]) -> E {
+        let names: Vec<Ident> = parts.iter().map(|p| self.fold(p)).collect();
+        let display = names
+            .iter()
+            .map(|n| n.0.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        let (qualifier, name) = names.split_at(names.len() - 1);
+        let name = &name[0];
+        let top = self.ctx.frames.len();
+        for depth in (0..top).rev() {
+            let frame = &self.ctx.frames[depth];
+            let mut hits = Vec::new();
+            if qualifier.is_empty() {
+                if let Some(u) = frame.using.iter().rposition(|u| &u.name == name) {
+                    hits.push(Hit::Using(u));
+                } else {
+                    for (r, rel) in frame.rels.iter().enumerate() {
+                        for (c, col) in rel.cols.iter().enumerate() {
+                            if col.name.as_ref() == Some(name) {
+                                hits.push(Hit::Col(r, c));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (r, rel) in frame.rels.iter().enumerate() {
+                    if qualifies(rel, qualifier) {
+                        for (c, col) in rel.cols.iter().enumerate() {
+                            if col.name.as_ref() == Some(name) {
+                                hits.push(Hit::Col(r, c));
+                            }
+                        }
+                    }
+                }
+            }
+            let alias = if qualifier.is_empty() && depth == top - 1 {
+                match frame.clause {
+                    Some(Clause::Projection | Clause::Filter | Clause::Order) => frame
+                        .aliases
+                        .iter()
+                        .rev()
+                        .find(|(alias, _, _)| alias == name)
+                        .map(|(_, e, _)| e.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let found = match hits.as_slice() {
+                [] => None,
+                [Hit::Using(u)] => Some(frame.using[*u].e.clone()),
+                [Hit::Col(r, c)] => Some(self.use_col(depth, *r, *c)),
+                _ => {
+                    let cols: Vec<(usize, usize)> = hits
+                        .iter()
+                        .filter_map(|h| match h {
+                            Hit::Col(r, c) => Some((*r, *c)),
+                            Hit::Using(_) => None,
+                        })
+                        .collect();
+                    for (r, c) in cols {
+                        self.use_col(depth, r, c);
+                    }
+                    self.refuse(format!("ambiguous column:{display}"));
+                    return E::refused();
+                }
+            };
+            match (found, alias) {
+                (None, None) => continue,
+                (None, Some(alias)) => {
+                    self.construct("name:select alias");
+                    return alias;
+                }
+                (Some(e), None) => return e,
+                (Some(e), Some(alias)) => {
+                    if alias.sql != e.sql {
+                        self.refuse(format!("name is both a column and an alias:{display}"));
+                        return E::refused();
+                    }
+                    return e;
+                }
+            }
+        }
+        self.unresolved(&display)
+    }
+
+    fn expr(&mut self, expr: &Expr) -> E {
+        match expr {
+            Expr::Identifier(ident) => self.column(std::slice::from_ref(ident)),
+            Expr::CompoundIdentifier(parts) => self.column(parts),
+            Expr::Nested(inner) => {
+                let e = self.expr(inner);
+                E {
+                    sql: format!("({})", e.sql),
+                    ty: e.ty,
+                }
+            }
+            Expr::Value(v) => self.literal(&v.value),
+            Expr::TypedString(typed) => {
+                let text = match &typed.value.value {
+                    Value::SingleQuotedString(s) => Some(s.clone()),
+                    _ => None,
+                };
+                let ty =
+                    SqlType::parse(&typed.data_type.to_string(), self.session.timestamp_mapping);
+                match (text, ty) {
+                    (Some(text), Some(ty @ (SqlType::Date | SqlType::TimestampNtz { .. }))) => {
+                        self.construct(format!("literal:{}", ty.class()));
+                        E {
+                            sql: format!(
+                                "CAST({} AS {})",
+                                string_literal(&text),
+                                ty.duckdb().expect("DATE and NTZ map")
+                            ),
+                            ty: Ty::Of(ty),
+                        }
+                    }
+                    _ => {
+                        self.refuse(format!("typed literal:{}", typed.data_type));
+                        E::refused()
+                    }
+                }
+            }
+            Expr::UnaryOp { op, expr } => {
+                let e = self.expr(expr);
+                match (op, e.ty) {
+                    (_, Ty::Refused) => E::refused(),
+                    (UnaryOperator::Not, Ty::Of(SqlType::Boolean) | Ty::Null) => {
+                        self.construct("op:NOT");
+                        E {
+                            sql: format!("(NOT {})", e.sql),
+                            ty: Ty::Of(SqlType::Boolean),
+                        }
+                    }
+                    (UnaryOperator::Minus, Ty::Of(SqlType::Number { .. } | SqlType::Float)) => {
+                        self.construct(format!("op:neg({})", ty_class(e.ty)));
+                        E {
+                            sql: format!("(-{})", e.sql),
+                            ty: e.ty,
+                        }
+                    }
+                    (UnaryOperator::Plus, Ty::Of(SqlType::Number { .. } | SqlType::Float)) => e,
+                    _ => {
+                        self.refuse(format!("op:{op}({})", ty_class(e.ty)));
+                        E::refused()
+                    }
+                }
+            }
+            Expr::BinaryOp { left, op, right } => {
+                let l = self.expr(left);
+                let r = self.expr(right);
+                self.binary(l, op, r)
+            }
+            Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
+                let e = self.expr(inner);
+                let not = if matches!(expr, Expr::IsNotNull(_)) {
+                    " NOT"
+                } else {
+                    ""
+                };
+                self.construct("op:IS NULL");
+                E {
+                    sql: format!("({} IS{not} NULL)", e.sql),
+                    ty: Ty::Of(SqlType::Boolean),
+                }
+            }
+            Expr::IsTrue(inner)
+            | Expr::IsFalse(inner)
+            | Expr::IsNotTrue(inner)
+            | Expr::IsNotFalse(inner) => {
+                let e = self.expr(inner);
+                if !matches!(e.ty, Ty::Of(SqlType::Boolean) | Ty::Null | Ty::Refused) {
+                    self.refuse(format!("IS TRUE on {}", ty_class(e.ty)));
+                }
+                let test = match expr {
+                    Expr::IsTrue(_) => "IS TRUE",
+                    Expr::IsFalse(_) => "IS FALSE",
+                    Expr::IsNotTrue(_) => "IS NOT TRUE",
+                    _ => "IS NOT FALSE",
+                };
+                self.construct(format!("op:{test}"));
+                E {
+                    sql: format!("({} {test})", e.sql),
+                    ty: Ty::Of(SqlType::Boolean),
+                }
+            }
+            Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
+                let (a, b) = (self.expr(a), self.expr(b));
+                let not = if matches!(expr, Expr::IsNotDistinctFrom(..)) {
+                    " NOT"
+                } else {
+                    ""
+                };
+                self.compare_check(&a, &b, &format!("IS{not} DISTINCT FROM"));
+                E {
+                    sql: format!("({} IS{not} DISTINCT FROM {})", a.sql, b.sql),
+                    ty: Ty::Of(SqlType::Boolean),
+                }
+            }
+            Expr::In {
+                expr: inner,
+                target,
+                negated,
+                global,
+            } => {
+                let e = self.expr(inner);
+                let not = if *negated { "NOT " } else { "" };
+                if *global {
+                    self.refuse("GLOBAL IN");
+                }
+                match target {
+                    ast::InTarget::List(list) => {
+                        let items: Vec<E> = list.iter().map(|i| self.expr(i)).collect();
+                        for item in &items {
+                            self.compare_check(&e, item, "IN");
+                        }
+                        let list: Vec<String> = items.into_iter().map(|i| i.sql).collect();
+                        E {
+                            sql: format!("({} {not}IN ({}))", e.sql, list.join(", ")),
+                            ty: Ty::Of(SqlType::Boolean),
+                        }
+                    }
+                    ast::InTarget::Subquery(query) => {
+                        let bound = self.subquery(query);
+                        match bound.cols.as_slice() {
+                            [col] => {
+                                let item = E {
+                                    sql: String::new(),
+                                    ty: col.ty,
+                                };
+                                self.compare_check(&e, &item, "IN subquery");
+                            }
+                            _ => self.refuse("IN subquery arity"),
+                        }
+                        E {
+                            sql: format!("({} {not}IN ({}))", e.sql, bound.sql),
+                            ty: Ty::Of(SqlType::Boolean),
+                        }
+                    }
+                    _ => {
+                        self.refuse("IN target");
+                        self.complete = false;
+                        E::refused()
+                    }
+                }
+            }
+            Expr::Between {
+                expr: inner,
+                negated,
+                low,
+                high,
+            } => {
+                let (e, lo, hi) = (self.expr(inner), self.expr(low), self.expr(high));
+                self.compare_check(&e, &lo, "BETWEEN");
+                self.compare_check(&e, &hi, "BETWEEN");
+                let not = if *negated { "NOT " } else { "" };
+                E {
+                    sql: format!("({} {not}BETWEEN {} AND {})", e.sql, lo.sql, hi.sql),
+                    ty: Ty::Of(SqlType::Boolean),
+                }
+            }
+            Expr::Like {
+                negated,
+                any,
+                expr: inner,
+                pattern,
+                escape_char,
+            }
+            | Expr::ILike {
+                negated,
+                any,
+                expr: inner,
+                pattern,
+                escape_char,
+            } => {
+                let keyword = if matches!(expr, Expr::Like { .. }) {
+                    "LIKE"
+                } else {
+                    "ILIKE"
+                };
+                let (e, p) = (self.expr(inner), self.expr(pattern));
+                let escape = escape_char.as_ref().map(|c| self.expr(c));
+                if *any {
+                    self.refuse(format!("{keyword} ANY"));
+                }
+                for operand in [&e, &p].into_iter().chain(escape.as_ref()) {
+                    if !matches!(
+                        operand.ty,
+                        Ty::Of(SqlType::Varchar) | Ty::Null | Ty::Refused
+                    ) {
+                        self.refuse(format!("{keyword} on {}", ty_class(operand.ty)));
+                    }
+                }
+                let not = if *negated { "NOT " } else { "" };
+                let escape_sql = match &escape {
+                    Some(c) => {
+                        self.construct(format!("op:{keyword} ESCAPE"));
+                        format!(" ESCAPE {}", c.sql)
+                    }
+                    None => {
+                        self.construct(format!("op:{keyword}"));
+                        String::new()
+                    }
+                };
+                E {
+                    sql: format!("({} {not}{keyword} {}{escape_sql})", e.sql, p.sql),
+                    ty: Ty::Of(SqlType::Boolean),
+                }
+            }
+            Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                let operand = operand.as_ref().map(|o| self.expr(o));
+                let mut ty = Ty::Null;
+                let mut sql = String::from("CASE");
+                if let Some(o) = &operand {
+                    sql.push_str(&format!(" {}", o.sql));
+                }
+                let mut branches = Vec::new();
+                for when in conditions {
+                    let c = self.expr(&when.condition);
+                    match &operand {
+                        Some(o) => self.compare_check(o, &c, "CASE"),
+                        None => self.require_boolean(&c, "CASE WHEN"),
+                    }
+                    let r = self.expr(&when.result);
+                    branches.push(r.ty);
+                    sql.push_str(&format!(" WHEN {} THEN {}", c.sql, r.sql));
+                }
+                if let Some(other) = else_result {
+                    let r = self.expr(other);
+                    branches.push(r.ty);
+                    sql.push_str(&format!(" ELSE {}", r.sql));
+                }
+                sql.push_str(" END");
+                for branch in branches {
+                    ty = self.unify_or_refuse(ty, branch, "CASE");
+                }
+                self.construct(format!("op:CASE({})", ty_class(ty)));
+                E { sql, ty }
+            }
+            Expr::Cast {
+                kind,
+                expr: inner,
+                data_type,
+                format,
+            } => {
+                let e = self.expr(inner);
+                if format.is_some() {
+                    self.refuse("CAST FORMAT");
+                }
+                let lenient = match kind {
+                    CastKind::Cast | CastKind::DoubleColon => false,
+                    CastKind::TryCast => true,
+                    CastKind::SafeCast => {
+                        self.refuse("SAFE_CAST");
+                        return E::refused();
+                    }
+                };
+                self.cast(e, &data_type.to_string(), lenient)
+            }
+            Expr::Function(function) => self.function(function),
+            Expr::Exists { subquery, negated } => {
+                let bound = self.subquery(subquery);
+                let not = if *negated { "NOT " } else { "" };
+                self.construct("op:EXISTS");
+                E {
+                    sql: format!("({not}EXISTS ({}))", bound.sql),
+                    ty: Ty::Of(SqlType::Boolean),
+                }
+            }
+            Expr::Subquery(query) => {
+                let single_row = single_row_aggregate(query);
+                let bound = self.subquery(query);
+                if !single_row {
+                    self.refuse("scalar subquery that may return several rows");
+                }
+                let ty = match bound.cols.as_slice() {
+                    [col] => col.ty,
+                    _ => {
+                        self.refuse("scalar subquery arity");
+                        Ty::Refused
+                    }
+                };
+                self.construct("op:scalar subquery");
+                E {
+                    sql: format!("({})", bound.sql),
+                    ty,
+                }
+            }
+            Expr::Ceil { expr: inner, field } | Expr::Floor { expr: inner, field } => {
+                let name = if matches!(expr, Expr::Ceil { .. }) {
+                    "CEIL"
+                } else {
+                    "FLOOR"
+                };
+                let e = self.expr(inner);
+                if !matches!(
+                    field,
+                    ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime)
+                ) {
+                    self.refuse(format!("function:{name} with scale"));
+                    return E::refused();
+                }
+                self.rounding(name, e)
+            }
+            Expr::Substring {
+                expr: inner,
+                substring_from: Some(from),
+                substring_for,
+                ..
+            } => {
+                let mut args = vec![self.expr(inner), self.expr(from)];
+                if let Some(length) = substring_for {
+                    args.push(self.expr(length));
+                }
+                self.builtin("SUBSTR", args)
+            }
+            Expr::Trim {
+                expr: inner,
+                trim_where: None,
+                trim_what: None,
+                trim_characters: None,
+            } => {
+                let args = vec![self.expr(inner)];
+                self.builtin("TRIM", args)
+            }
+            Expr::Collate { expr: inner, .. } => {
+                self.expr(inner);
+                self.refuse("COLLATE");
+                E::refused()
+            }
+            Expr::JsonAccess { value, .. } => {
+                self.expr(value);
+                self.refuse("semi-structured path");
+                E::refused()
+            }
+            other => self.fallback(other),
+        }
+    }
+
+    fn builtin(&mut self, name: &str, args: Vec<E>) -> E {
+        if args.iter().any(|e| e.ty == Ty::Refused) {
+            return E::refused();
+        }
+        let types: Vec<String> = args.iter().map(|e| ty_class(e.ty)).collect();
+        let key = format!("fn:{name}({})", types.join(","));
+        match self.known_function(name, &args, &[], Call::default()) {
+            Some(e) => {
+                self.construct(key);
+                e
+            }
+            None => {
+                self.refuse(format!("function:{name}({})", types.join(",")));
+                E::refused()
+            }
+        }
+    }
+
+    fn fallback(&mut self, expr: &Expr) -> E {
+        let mut names = Names {
+            paths: Vec::new(),
+            has_query: false,
+        };
+        let _ = expr.visit(&mut names);
+        if names.has_query {
+            self.complete = false;
+        }
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        for path in &names.paths {
+            self.column(path);
+        }
+        self.quiet = quiet;
+        self.refuse(format!("expression:{}", variant_name(expr)));
+        E::refused()
+    }
+
+    fn subquery(&mut self, query: &ast::Query) -> Bound {
+        self.query(query, Naming::Positional)
+    }
+
+    fn literal(&mut self, value: &Value) -> E {
+        match value {
+            Value::Number(text, _) => {
+                if text.contains(['e', 'E']) {
+                    self.construct("literal:FLOAT");
+                    return E {
+                        sql: format!("CAST({} AS DOUBLE)", string_literal(text)),
+                        ty: Ty::Of(SqlType::Float),
+                    };
+                }
+                let (int, frac) = text.split_once('.').unwrap_or((text, ""));
+                let int = int.trim_start_matches('0');
+                let scale = frac.len();
+                let precision = (int.len() + scale).max(1);
+                if precision > 38 {
+                    self.refuse("numeric literal over 38 digits");
+                    return E::refused();
+                }
+                let ty = SqlType::Number {
+                    precision: precision as u8,
+                    scale: scale as u8,
+                };
+                self.construct(format!("literal:{}", ty.class()));
+                E {
+                    sql: format!(
+                        "CAST({} AS {})",
+                        string_literal(text),
+                        ty.duckdb().expect("NUMBER maps")
+                    ),
+                    ty: Ty::Of(ty),
+                }
+            }
+            Value::SingleQuotedString(text)
+            | Value::DollarQuotedString(ast::DollarQuotedString { value: text, .. }) => {
+                self.construct("literal:VARCHAR");
+                E {
+                    sql: string_literal(text),
+                    ty: Ty::Of(SqlType::Varchar),
+                }
+            }
+            Value::Boolean(b) => {
+                self.construct("literal:BOOLEAN");
+                E {
+                    sql: if *b { "TRUE" } else { "FALSE" }.into(),
+                    ty: Ty::Of(SqlType::Boolean),
+                }
+            }
+            Value::Null => E {
+                sql: "NULL".into(),
+                ty: Ty::Null,
+            },
+            Value::Placeholder(_) => {
+                self.refuse("bind variable");
+                E::refused()
+            }
+            other => {
+                let kind = format!("{other:?}");
+                let kind = kind
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap_or_default();
+                self.refuse(format!("literal:{kind}"));
+                E::refused()
+            }
+        }
+    }
+
+    fn compare_check(&mut self, a: &E, b: &E, what: &str) {
+        if a.ty == Ty::Refused || b.ty == Ty::Refused {
+            return;
+        }
+        if comparable(a.ty, b.ty) {
+            self.construct(format!("op:{what}({},{})", ty_class(a.ty), ty_class(b.ty)));
+        } else {
+            self.refuse(format!("op:{what}({},{})", ty_class(a.ty), ty_class(b.ty)));
+        }
+    }
+
+    fn unify_or_refuse(&mut self, a: Ty, b: Ty, what: &str) -> Ty {
+        if a == Ty::Refused || b == Ty::Refused {
+            return Ty::Refused;
+        }
+        match unify(a, b) {
+            Some(ty) => ty,
+            None => {
+                self.refuse(format!("{what} over {} and {}", ty_class(a), ty_class(b)));
+                Ty::Refused
+            }
+        }
+    }
+
+    fn binary(&mut self, l: E, op: &BinaryOperator, r: E) -> E {
+        let boolean = Ty::Of(SqlType::Boolean);
+        if l.ty == Ty::Refused || r.ty == Ty::Refused {
+            return E::refused();
+        }
+        match op {
+            BinaryOperator::And | BinaryOperator::Or => {
+                for side in [&l, &r] {
+                    if !matches!(side.ty, Ty::Of(SqlType::Boolean) | Ty::Null) {
+                        self.refuse(format!("op:{op} on {}", ty_class(side.ty)));
+                    }
+                }
+                self.construct(format!("op:{op}"));
+                E {
+                    sql: format!("({} {op} {})", l.sql, r.sql),
+                    ty: boolean,
+                }
+            }
+            BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq => {
+                self.compare_check(&l, &r, &op.to_string());
+                E {
+                    sql: format!("({} {op} {})", l.sql, r.sql),
+                    ty: boolean,
+                }
+            }
+            BinaryOperator::StringConcat => {
+                for side in [&l, &r] {
+                    if !matches!(side.ty, Ty::Of(SqlType::Varchar) | Ty::Null) {
+                        self.refuse(format!("op:|| on {}", ty_class(side.ty)));
+                    }
+                }
+                self.construct("op:||(VARCHAR,VARCHAR)");
+                E {
+                    sql: format!("({} || {})", l.sql, r.sql),
+                    ty: Ty::Of(SqlType::Varchar),
+                }
+            }
+            BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo => self.arithmetic(l, op, r),
+            _ => {
+                self.refuse(format!("op:{op}"));
+                E::refused()
+            }
+        }
+    }
+
+    fn arithmetic(&mut self, l: E, op: &BinaryOperator, r: E) -> E {
+        let key = format!("op:{op}({},{})", ty_class(l.ty), ty_class(r.ty));
+        let arith = match op {
+            BinaryOperator::Plus | BinaryOperator::Minus => Arith::Add,
+            BinaryOperator::Multiply => Arith::Multiply,
+            BinaryOperator::Divide => Arith::Divide,
+            _ => Arith::Modulo,
+        };
+        let numeric = |t: Ty| {
+            matches!(
+                t,
+                Ty::Of(SqlType::Number { .. } | SqlType::Float) | Ty::Null
+            )
+        };
+        if !numeric(l.ty) || !numeric(r.ty) {
+            self.refuse(key);
+            return E::refused();
+        }
+        if l.ty == Ty::Null || r.ty == Ty::Null {
+            self.construct(key);
+            return E {
+                sql: "NULL".into(),
+                ty: Ty::Null,
+            };
+        }
+        match (number(l.ty), number(r.ty)) {
+            (Some(a), Some(b)) => {
+                let (precision, scale) = number_result(arith, a, b);
+                let ty = Ty::Of(SqlType::Number { precision, scale });
+                let sql = match arith {
+                    Arith::Add => format!("({} {op} {})", l.sql, r.sql),
+                    Arith::Multiply => {
+                        let product = format!(
+                            "(CAST({} AS DECIMAL(38,{})) * CAST({} AS DECIMAL(38,{})))",
+                            l.sql, a.1, r.sql, b.1
+                        );
+                        if a.1 + b.1 == scale {
+                            product
+                        } else {
+                            format!("CAST({product} AS DECIMAL(38,{scale}))")
+                        }
+                    }
+                    Arith::Modulo => format!(
+                        "(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} % {r} END)",
+                        l = l.sql,
+                        r = r.sql
+                    ),
+                    Arith::Divide => {
+                        if l.sql.len() + r.sql.len() > MAX_DIVISION_OPERAND {
+                            self.refuse("nested division");
+                            return E::refused();
+                        }
+                        exact_divide(&l.sql, a.1, &r.sql, b.1, scale)
+                    }
+                };
+                self.construct(key);
+                E { sql, ty }
+            }
+            _ if arith == Arith::Modulo => {
+                self.refuse(key);
+                E::refused()
+            }
+            _ => {
+                self.construct(key);
+                let (l, r) = (
+                    format!("CAST({} AS DOUBLE)", l.sql),
+                    format!("CAST({} AS DOUBLE)", r.sql),
+                );
+                let sql = if arith == Arith::Divide {
+                    format!("(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} / {r} END)")
+                } else {
+                    format!("({l} {op} {r})")
+                };
+                E {
+                    sql,
+                    ty: Ty::Of(SqlType::Float),
+                }
+            }
+        }
+    }
+
+    fn cast(&mut self, e: E, target: &str, lenient: bool) -> E {
+        if e.ty == Ty::Refused {
+            return E::refused();
+        }
+        let upper = target.to_ascii_uppercase();
+        let to = SqlType::parse(target, self.session.timestamp_mapping);
+        let sized_text = to == Some(SqlType::Varchar) && upper.contains('(');
+        let cast = if lenient { "TRY_CAST" } else { "CAST" };
+        let key = format!(
+            "{}({}->{})",
+            cast.to_ascii_lowercase(),
+            ty_class(e.ty),
+            to.map(|t| t.class()).unwrap_or(upper.clone())
+        );
+        let Some(to) = to.filter(|t| t.duckdb().is_some() && !sized_text) else {
+            self.refuse(key);
+            return E::refused();
+        };
+        let from = match e.ty {
+            Ty::Of(from) => from,
+            _ => {
+                self.construct(key);
+                return E {
+                    sql: format!("CAST(NULL AS {})", to.duckdb().expect("checked")),
+                    ty: Ty::Of(to),
+                };
+            }
+        };
+        use SqlType::*;
+        let allowed = matches!(
+            (from, to),
+            (Number { .. } | Float | Varchar, Number { .. } | Float)
+                | (Number { .. } | Varchar | Boolean | Date, Varchar)
+                | (Varchar | TimestampNtz { .. }, Date)
+                | (Varchar | Date | TimestampNtz { .. }, TimestampNtz { .. })
+                | (Varchar | Number { .. }, Boolean)
+                | (Boolean, Boolean)
+                | (Date, Date)
+        );
+        if !allowed || (lenient && from != Varchar) {
+            self.refuse(key);
+            return E::refused();
+        }
+        self.construct(key);
+        let sql = if from == Varchar && to == Boolean {
+            let fallback = if lenient {
+                "NULL"
+            } else {
+                "error('Boolean value is not recognized')"
+            };
+            format!(
+                "(CASE WHEN {v} IS NULL THEN NULL WHEN lower({v}) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower({v}) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END)",
+                v = e.sql
+            )
+        } else {
+            format!("{cast}({} AS {})", e.sql, to.duckdb().expect("checked"))
+        };
+        E {
+            sql,
+            ty: Ty::Of(to),
+        }
+    }
+
+    fn rounding(&mut self, name: &str, e: E) -> E {
+        let key = format!("fn:{name}({})", ty_class(e.ty));
+        let ty = match e.ty {
+            Ty::Refused => return E::refused(),
+            Ty::Null => Ty::Null,
+            Ty::Of(SqlType::Number { precision, scale }) => Ty::Of(SqlType::Number {
+                precision: (precision - scale).max(1),
+                scale: 0,
+            }),
+            Ty::Of(SqlType::Float) => e.ty,
+            _ => {
+                self.refuse(key);
+                return E::refused();
+            }
+        };
+        self.construct(key);
+        E {
+            sql: format!("{}({})", name.to_ascii_lowercase(), e.sql),
+            ty,
+        }
+    }
+
+    fn function(&mut self, function: &ast::Function) -> E {
+        let name = match function.name.0.as_slice() {
+            [ObjectNamePart::Identifier(ident)] if ident.quote_style.is_none() => {
+                Some(ident.value.to_ascii_uppercase())
+            }
+            _ => None,
+        };
+        let display = name.clone().unwrap_or_else(|| function.name.to_string());
+        let mut args: Vec<&Expr> = Vec::new();
+        let mut star = false;
+        let mut distinct = false;
+        let mut well_formed = !function.uses_odbc_syntax
+            && matches!(function.parameters, FunctionArguments::None)
+            && function.within_group.is_empty()
+            && function.filter.is_none()
+            && function.null_treatment.is_none();
+        if !matches!(function.parameters, FunctionArguments::None) {
+            self.complete = false;
+        }
+        if let Some(filter) = &function.filter {
+            self.expr(filter);
+        }
+        for item in &function.within_group {
+            self.expr(&item.expr);
+        }
+        match &function.args {
+            FunctionArguments::None => {}
+            FunctionArguments::Subquery(query) => {
+                self.subquery(query);
+                well_formed = false;
+            }
+            FunctionArguments::List(list) => {
+                distinct = matches!(list.duplicate_treatment, Some(DuplicateTreatment::Distinct));
+                if !list.clauses.is_empty() {
+                    well_formed = false;
+                    self.complete = false;
+                }
+                for arg in &list.args {
+                    match arg {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => args.push(e),
+                        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => star = true,
+                        FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        }
+                        | FunctionArg::ExprNamed {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        } => {
+                            args.push(e);
+                            well_formed = false;
+                        }
+                        _ => {
+                            well_formed = false;
+                            self.complete = false;
+                        }
+                    }
+                }
+            }
+        }
+        let part_arg = matches!(
+            name.as_deref(),
+            Some("DATEADD" | "TIMESTAMPADD" | "DATEDIFF" | "TIMESTAMPDIFF" | "DATE_TRUNC")
+        );
+        let part = if part_arg && !args.is_empty() {
+            let first = args.remove(0);
+            match first {
+                Expr::Identifier(ident) if ident.quote_style.is_none() => {
+                    Some(ident.value.to_ascii_lowercase())
+                }
+                other => string_value(other).map(|s| s.to_ascii_lowercase()),
+            }
+        } else {
+            None
+        };
+        let bound: Vec<E> = args.iter().map(|a| self.expr(a)).collect();
+        let over = match &function.over {
+            None => None,
+            Some(WindowType::WindowSpec(spec)) => Some(self.window(spec)),
+            Some(WindowType::NamedWindow(_)) => {
+                self.refuse("named window");
+                Some((String::new(), false))
+            }
+        };
+        let Some(name) = name.filter(|_| well_formed) else {
+            self.refuse(format!("function:{display}"));
+            return E::refused();
+        };
+        if bound.iter().any(|e| e.ty == Ty::Refused) {
+            return E::refused();
+        }
+        let types: Vec<String> = bound.iter().map(|e| ty_class(e.ty)).collect();
+        let part_key = part.as_ref().map(|p| format!("[{p}]")).unwrap_or_default();
+        let distinct_key = if distinct { "DISTINCT " } else { "" };
+        let mut key = format!("fn:{name}{part_key}({distinct_key}{})", types.join(","));
+        let over_sql = over.as_ref().map(|(sql, _)| format!(" OVER ({sql})"));
+        if let Some((_, ordered_rows)) = &over {
+            key.push_str(" OVER");
+            if TIES_PICKING.contains(&name.as_str()) || *ordered_rows {
+                self.refuse(format!("window that picks among ties:{name}"));
+                return E::refused();
+            }
+        }
+        let call = Call {
+            part: part.as_deref(),
+            star,
+            distinct,
+            over: over_sql.as_deref(),
+        };
+        let result = self.known_function(&name, &bound, &args, call);
+        match result {
+            Some(e) => {
+                self.construct(key);
+                e
+            }
+            None => {
+                self.refuse(match &part {
+                    Some(part) => format!("function:{name}({part},{})", types.join(",")),
+                    None => format!("function:{name}({})", types.join(",")),
+                });
+                E::refused()
+            }
+        }
+    }
+
+    fn window(&mut self, spec: &ast::WindowSpec) -> (String, bool) {
+        if spec.window_name.is_some() {
+            self.refuse("named window");
+        }
+        let mut parts = Vec::new();
+        if !spec.partition_by.is_empty() {
+            let keys: Vec<String> = spec
+                .partition_by
+                .iter()
+                .map(|p| {
+                    let e = self.expr(p);
+                    self.construct(format!("group({})", ty_class(e.ty)));
+                    e.sql
+                })
+                .collect();
+            parts.push(format!("PARTITION BY {}", keys.join(", ")));
+        }
+        if !spec.order_by.is_empty() {
+            let keys: Vec<String> = spec
+                .order_by
+                .iter()
+                .map(|item| {
+                    let e = self.expr(&item.expr);
+                    format!("{}{}", e.sql, self.direction(item, e.ty))
+                })
+                .collect();
+            parts.push(format!("ORDER BY {}", keys.join(", ")));
+        }
+        let mut ordered_rows = false;
+        if let Some(frame) = &spec.window_frame {
+            let units = match frame.units {
+                WindowFrameUnits::Rows => "ROWS",
+                WindowFrameUnits::Range => "RANGE",
+                WindowFrameUnits::Groups => {
+                    self.refuse("GROUPS frame");
+                    "GROUPS"
+                }
+            };
+            ordered_rows = units == "ROWS" && !spec.order_by.is_empty();
+            let mut bound = |b: &WindowFrameBound| -> String {
+                match b {
+                    WindowFrameBound::CurrentRow => "CURRENT ROW".into(),
+                    WindowFrameBound::Preceding(None) => "UNBOUNDED PRECEDING".into(),
+                    WindowFrameBound::Following(None) => "UNBOUNDED FOLLOWING".into(),
+                    WindowFrameBound::Preceding(Some(n)) | WindowFrameBound::Following(Some(n)) => {
+                        let dir = if matches!(b, WindowFrameBound::Preceding(_)) {
+                            "PRECEDING"
+                        } else {
+                            "FOLLOWING"
+                        };
+                        match integer_literal(n) {
+                            Some(n) if n >= 0 && units == "ROWS" => format!("{n} {dir}"),
+                            _ => {
+                                self.refuse("window frame offset");
+                                String::new()
+                            }
+                        }
+                    }
+                }
+            };
+            let start = bound(&frame.start_bound);
+            let sql = match &frame.end_bound {
+                Some(end) => format!("{units} BETWEEN {start} AND {}", bound(end)),
+                None => format!("{units} {start}"),
+            };
+            self.construct(format!("window frame:{units}"));
+            parts.push(sql);
+        }
+        (parts.join(" "), ordered_rows)
+    }
+
+    fn known_function(
+        &mut self,
+        name: &str,
+        args: &[E],
+        raw: &[&Expr],
+        call: Call<'_>,
+    ) -> Option<E> {
+        use SqlType::*;
+        let Call {
+            part,
+            star,
+            distinct,
+            over,
+        } = call;
+        let over_sql = over.unwrap_or("");
+        let distinct_sql = if distinct { "DISTINCT " } else { "" };
+        let ty = |i: usize| args.get(i).map(|e| e.ty);
+        let sql = |i: usize| args[i].sql.as_str();
+        let integer = |t: Option<Ty>| matches!(t, Some(Ty::Of(Number { scale: 0, .. })));
+        let text = |t: Option<Ty>| matches!(t, Some(Ty::Of(Varchar) | Ty::Null));
+        let numeric = |t: Option<Ty>| matches!(t, Some(Ty::Of(Number { .. } | Float)));
+        let temporal = |t: Option<Ty>| matches!(t, Some(Ty::Of(Date | TimestampNtz { .. })));
+        let aggregate = matches!(name, "COUNT" | "SUM" | "MIN" | "MAX" | "AVG");
+        if distinct && (!aggregate || over.is_some()) {
+            return None;
+        }
+        if over.is_some() && !aggregate && !matches!(name, "RANK" | "DENSE_RANK") {
+            return None;
+        }
+        if star && name != "COUNT" {
+            return None;
+        }
+        let e = |sql: String, ty: Ty| Some(E { sql, ty });
+        match (name, args.len()) {
+            ("COUNT", 0) if star && !distinct => e(
+                format!("count(*){over_sql}"),
+                Ty::Of(Number {
+                    precision: 18,
+                    scale: 0,
+                }),
+            ),
+            ("COUNT", 1) if !star => e(
+                format!("count({distinct_sql}{}){over_sql}", sql(0)),
+                Ty::Of(Number {
+                    precision: 18,
+                    scale: 0,
+                }),
+            ),
+            ("SUM", 1) => match ty(0)? {
+                Ty::Of(Number { scale, .. }) => e(
+                    format!("sum({distinct_sql}{}){over_sql}", sql(0)),
+                    Ty::Of(Number {
+                        precision: 38,
+                        scale,
+                    }),
+                ),
+                Ty::Of(Float) => e(
+                    format!("sum({distinct_sql}{}){over_sql}", sql(0)),
+                    Ty::Of(Float),
+                ),
+                _ => None,
+            },
+            ("MIN" | "MAX", 1) if !matches!(ty(0)?, Ty::Null) => e(
+                format!(
+                    "{}({distinct_sql}{}){over_sql}",
+                    name.to_ascii_lowercase(),
+                    sql(0)
+                ),
+                ty(0)?,
+            ),
+            ("AVG", 1) => match ty(0)? {
+                Ty::Of(Number { scale, .. }) => {
+                    let sum = format!("sum({distinct_sql}{}){over_sql}", sql(0));
+                    let count = format!(
+                        "CAST(count({distinct_sql}{}){over_sql} AS DECIMAL(38,0))",
+                        sql(0)
+                    );
+                    let (precision, result_scale) =
+                        number_result(Arith::Divide, (38, scale), (18, 0));
+                    e(
+                        exact_divide(&sum, scale, &count, 0, result_scale),
+                        Ty::Of(Number {
+                            precision,
+                            scale: result_scale,
+                        }),
+                    )
+                }
+                Ty::Of(Float) => e(
+                    format!("avg({distinct_sql}{}){over_sql}", sql(0)),
+                    Ty::Of(Float),
+                ),
+                _ => None,
+            },
+            ("RANK" | "DENSE_RANK", 0) if over.is_some_and(|o| o.contains("ORDER BY")) => e(
+                format!("{}(){over_sql}", name.to_ascii_lowercase()),
+                Ty::Of(Number {
+                    precision: 18,
+                    scale: 0,
+                }),
+            ),
+            ("ABS", 1) if numeric(ty(0)) => e(format!("abs({})", sql(0)), ty(0)?),
+            ("UPPER" | "LOWER", 1) if text(ty(0)) => e(
+                format!("{}({})", name.to_ascii_lowercase(), sql(0)),
+                Ty::Of(Varchar),
+            ),
+            ("LENGTH" | "LEN", 1) if text(ty(0)) => {
+                e(format!("length({})", sql(0)), Ty::Of(INTEGER))
+            }
+            ("TRIM" | "LTRIM" | "RTRIM", 1) if text(ty(0)) => e(
+                format!("{}({})", name.to_ascii_lowercase(), sql(0)),
+                Ty::Of(Varchar),
+            ),
+            ("COALESCE" | "NVL", n) if n >= 2 && (name == "COALESCE" || n == 2) => {
+                let mut ty = Ty::Null;
+                for arg in args {
+                    ty = unify(ty, arg.ty)?;
+                }
+                let list: Vec<&str> = args.iter().map(|a| a.sql.as_str()).collect();
+                e(format!("coalesce({})", list.join(", ")), ty)
+            }
+            ("IFF", 3) if matches!(ty(0)?, Ty::Of(Boolean) | Ty::Null) => {
+                let ty = unify(ty(1)?, ty(2)?)?;
+                e(
+                    format!("(CASE WHEN {} THEN {} ELSE {} END)", sql(0), sql(1), sql(2)),
+                    ty,
+                )
+            }
+            ("NULLIF", 2) if comparable(ty(0)?, ty(1)?) => {
+                e(format!("nullif({}, {})", sql(0), sql(1)), ty(0)?)
+            }
+            ("CONCAT", n) if n >= 1 && args.iter().all(|a| text(Some(a.ty))) => {
+                let list: Vec<&str> = args.iter().map(|a| a.sql.as_str()).collect();
+                e(format!("({})", list.join(" || ")), Ty::Of(Varchar))
+            }
+            ("ROUND", 1..=3) => round(args, raw),
+            ("CEIL" | "CEILING" | "FLOOR", 1) => {
+                let e = self.rounding(
+                    if name == "FLOOR" { "FLOOR" } else { "CEIL" },
+                    args[0].clone(),
+                );
+                (e.ty != Ty::Refused).then_some(e)
+            }
+            ("SUBSTR" | "SUBSTRING", 2 | 3)
+                if text(ty(0)) && integer(ty(1)) && (args.len() == 2 || integer(ty(2))) =>
+            {
+                let length = if args.len() == 3 {
+                    format!(", CAST({} AS BIGINT)", sql(2))
+                } else {
+                    String::new()
+                };
+                e(
+                    format!("substring({}, CAST({} AS BIGINT){length})", sql(0), sql(1)),
+                    Ty::Of(Varchar),
+                )
+            }
+            ("SPLIT_PART", 3) if text(ty(0)) && text(ty(1)) && integer(ty(2)) => e(
+                format!(
+                    "split_part({}, {}, CAST({} AS BIGINT))",
+                    sql(0),
+                    sql(1),
+                    sql(2)
+                ),
+                Ty::Of(Varchar),
+            ),
+            ("YEAR" | "MONTH" | "DAY" | "QUARTER", 1) if temporal(ty(0)) => e(
+                format!("extract({} FROM {})", name.to_ascii_lowercase(), sql(0)),
+                Ty::Of(INTEGER),
+            ),
+            ("DATE_TRUNC", 1) if temporal(ty(0)) => {
+                let part = part?;
+                let date = ty(0)? == Ty::Of(Date);
+                let allowed = ["year", "quarter", "month", "day"].contains(&part)
+                    || (!date && ["hour", "minute", "second"].contains(&part));
+                if !allowed {
+                    return None;
+                }
+                let inner = format!("date_trunc('{part}', {})", sql(0));
+                e(
+                    if date {
+                        format!("CAST({inner} AS DATE)")
+                    } else {
+                        format!("CAST({inner} AS TIMESTAMP)")
+                    },
+                    ty(0)?,
+                )
+            }
+            ("DATEADD" | "TIMESTAMPADD", 2) if integer(ty(0)) && temporal(ty(1)) => {
+                let part = part?;
+                let date = ty(1)? == Ty::Of(Date);
+                let unit = match part {
+                    "year" | "years" | "y" | "yy" | "yyyy" => "to_years",
+                    "month" | "months" | "mm" | "mon" => "to_months",
+                    "day" | "days" | "d" | "dd" => "to_days",
+                    "hour" | "hours" | "h" | "hh" if !date => "to_hours",
+                    "minute" | "minutes" | "mi" if !date => "to_minutes",
+                    "second" | "seconds" | "s" | "ss" if !date => "to_seconds",
+                    _ => return None,
+                };
+                let inner = format!("({} + {unit}(CAST({} AS INTEGER)))", sql(1), sql(0));
+                e(
+                    if date {
+                        format!("CAST({inner} AS DATE)")
+                    } else {
+                        format!("CAST({inner} AS TIMESTAMP)")
+                    },
+                    ty(1)?,
+                )
+            }
+            ("DATEDIFF" | "TIMESTAMPDIFF", 2) if temporal(ty(0)) && ty(0) == ty(1) => {
+                let part = match part? {
+                    "year" | "years" | "y" | "yy" | "yyyy" => "year",
+                    "quarter" | "quarters" | "q" => "quarter",
+                    "month" | "months" | "mm" | "mon" => "month",
+                    "day" | "days" | "d" | "dd" => "day",
+                    "hour" | "hours" | "h" | "hh" => "hour",
+                    "minute" | "minutes" | "mi" => "minute",
+                    "second" | "seconds" | "s" | "ss" => "second",
+                    _ => return None,
+                };
+                e(
+                    format!("date_diff('{part}', {}, {})", sql(0), sql(1)),
+                    Ty::Of(Number {
+                        precision: 18,
+                        scale: 0,
+                    }),
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
+fn round(args: &[E], raw: &[&Expr]) -> Option<E> {
+    let digits = match raw.get(1) {
+        None => 0,
+        Some(arg) => integer_literal(arg)?,
+    };
+    let function = match raw.get(2) {
+        None => "round",
+        Some(mode) => match string_value(mode)?.to_ascii_uppercase().as_str() {
+            "HALF_AWAY_FROM_ZERO" => "round",
+            "HALF_TO_EVEN" => "round_even",
+            _ => return None,
+        },
+    };
+    let ty = match args[0].ty {
+        Ty::Of(SqlType::Number { precision, scale }) => {
+            let scale = (scale as i64).min(digits.max(0)) as u8;
+            Ty::Of(SqlType::Number { precision, scale })
+        }
+        Ty::Of(SqlType::Float) => Ty::Of(SqlType::Float),
+        _ => return None,
+    };
+    Some(E {
+        sql: format!("{function}({}, {digits})", args[0].sql),
+        ty,
+    })
+}
+
+fn qualifies(rel: &Rel, qualifier: &[Ident]) -> bool {
+    match qualifier {
+        [name] => &rel.alias == name,
+        [schema, name] => rel
+            .path
+            .as_ref()
+            .is_some_and(|p| &p[1] == schema && &p[2] == name),
+        [db, schema, name] => rel
+            .path
+            .as_ref()
+            .is_some_and(|p| &p[0] == db && &p[1] == schema && &p[2] == name),
+        _ => false,
+    }
+}
+
+fn single_row_aggregate(query: &ast::Query) -> bool {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    let no_grouping =
+        matches!(&select.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty());
+    let aggregate_only = match select.projection.as_slice() {
+        [
+            SelectItem::UnnamedExpr(Expr::Function(f))
+            | SelectItem::ExprWithAlias {
+                expr: Expr::Function(f),
+                ..
+            },
+        ] => {
+            f.over.is_none()
+                && matches!(
+                    f.name.to_string().to_ascii_uppercase().as_str(),
+                    "COUNT" | "SUM" | "MIN" | "MAX" | "AVG"
+                )
+        }
+        _ => false,
+    };
+    no_grouping
+        && aggregate_only
+        && select.having.is_none()
+        && select.qualify.is_none()
+        && query.with.is_none()
+        && query.limit_clause.is_none()
+        && select.distinct.is_none()
+}
+
+/// Snowflake NUMBER division: the exact quotient rounded half away from zero to the result
+/// scale. DuckDB divides DECIMAL through DOUBLE, so the quotient is computed on the unscaled
+/// 128-bit integers instead; a value that does not fit makes DuckDB raise an error rather than
+/// return a wrong answer.
+fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8) -> String {
+    let unscaled = |sql: &str, s: u8| {
+        if s == 0 {
+            format!("CAST({sql} AS HUGEINT)")
+        } else {
+            format!(
+                "CAST(CAST({sql} AS DECIMAL(38,{s})) * CAST('{}' AS DECIMAL(38,0)) AS HUGEINT)",
+                ten_to(s)
+            )
+        }
+    };
+    let shift = scale + r_scale - l_scale;
+    let n = if shift == 0 {
+        unscaled(l, l_scale)
+    } else {
+        format!(
+            "({} * CAST('{}' AS HUGEINT))",
+            unscaled(l, l_scale),
+            ten_to(shift)
+        )
+    };
+    let d = unscaled(r, r_scale);
+    let quotient = format!(
+        "sign({n}) * sign({d}) * ((abs({n}) // abs({d})) + CASE WHEN (abs({n}) % abs({d})) >= abs({d}) - (abs({n}) % abs({d})) THEN 1 ELSE 0 END)"
+    );
+    let value = if scale == 0 {
+        format!("CAST({quotient} AS DECIMAL(38,0))")
+    } else {
+        format!(
+            "CAST(CAST({quotient} AS DECIMAL(38,0)) * CAST('0.{}1' AS DECIMAL(38,{scale})) AS DECIMAL(38,{scale}))",
+            "0".repeat(scale as usize - 1)
+        )
+    };
+    format!(
+        "(CASE WHEN {l} IS NULL OR {r} IS NULL THEN NULL WHEN {d} = 0 THEN error('Division by zero') ELSE {value} END)"
+    )
+}
