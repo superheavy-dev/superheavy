@@ -98,7 +98,7 @@ fn sighted(
             confirms,
             observed: Observed::Present {
                 version: v.clone(),
-                rows: 0,
+                rows: Some(0),
             },
         },
         latest,

@@ -42,7 +42,7 @@ impl SourceAdapter for LostFromThirdPoll {
                 confirms: true,
                 observed: Observed::Present {
                     version: SourceVersion::new(vec![1]),
-                    rows: 3,
+                    rows: Some(3),
                 },
             })
             .collect())
@@ -173,7 +173,7 @@ impl SourceAdapter for LossInCopy {
                 confirms: true,
                 observed: Observed::Present {
                     version: SourceVersion::new(vec![u8::from(tick >= 2) + 1]),
-                    rows: 3,
+                    rows: Some(3),
                 },
             })
             .collect())

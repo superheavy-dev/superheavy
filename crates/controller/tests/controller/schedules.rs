@@ -187,6 +187,38 @@ async fn the_guard_withdraws_a_copy_when_a_later_poll_counts_other_rows_at_its_v
     env.assert_converged().await;
 }
 
+/// The faults that fire the poll and staged guards above stay silent when the polls carry no
+/// row count: an unknown count is no expectation.
+#[tokio::test]
+async fn a_poll_without_a_row_count_never_fires_the_guard() {
+    let mut log = CommitLog::default();
+    log.create(0, "A", vec![1, 2], true);
+    log.write(100, "A", vec![1, 2, 3]);
+    let env = Env::new(
+        log,
+        vec!["A".into()],
+        7,
+        Faults {
+            stale_read: 80,
+            miscount: true,
+            uncounted: true,
+            ..Faults::default()
+        },
+    );
+    let ctl = env.controller(&env.store).await;
+    while env.sim.now() < 400 {
+        ctl.cycle().await.unwrap();
+    }
+    assert_eq!(ctl.guard_events(), 0);
+    assert!(guard_events(&env, "A").await.is_empty());
+    assert!(
+        copy_records(&env, "A")
+            .await
+            .iter()
+            .any(|r| r.result != CopyResult::Guard)
+    );
+}
+
 #[tokio::test]
 async fn an_ineligible_table_is_skipped_until_its_version_changes() {
     let mut log = CommitLog::default();

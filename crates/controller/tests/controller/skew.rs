@@ -55,7 +55,7 @@ impl SourceAdapter for SkewedSource {
                 observed: match self.sim.log.at(name_of(t), at) {
                     Some(snap) => Observed::Present {
                         version: version(snap),
-                        rows: snap.rows.len() as u64,
+                        rows: Some(snap.rows.len() as u64),
                     },
                     None => Observed::Missing,
                 },

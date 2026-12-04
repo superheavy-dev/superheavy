@@ -177,6 +177,8 @@ pub struct Faults {
     pub misjudge: bool,
     pub miscount: bool,
     pub unconfirmed: bool,
+    /// Polls report no row count, as a source that could not pin one to the read version would.
+    pub uncounted: bool,
 }
 
 struct Clock {
@@ -259,7 +261,8 @@ impl SourceAdapter for SimAdapter {
                 observed: match self.sim.log.at(name_of(t), at) {
                     Some(snap) => Observed::Present {
                         version: version(snap),
-                        rows: snap.rows.len() as u64 + u64::from(faults.miscount),
+                        rows: (!faults.uncounted)
+                            .then(|| snap.rows.len() as u64 + u64::from(faults.miscount)),
                     },
                     None => Observed::Missing,
                 },

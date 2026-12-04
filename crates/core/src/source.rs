@@ -26,8 +26,9 @@ pub struct Poll {
 pub enum Observed {
     Present {
         version: SourceVersion,
-        /// The row count the source keeps in its metadata, read without scanning the table.
-        rows: u64,
+        /// The row count the source keeps in its metadata, read without scanning the table, or
+        /// `None` when the source could not read it while the table held `version`.
+        rows: Option<u64>,
     },
     /// The source has no table at this path, or the poll's role cannot see it.
     Missing,

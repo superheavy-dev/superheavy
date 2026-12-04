@@ -69,7 +69,7 @@ fn poll(at: i64, version: u8) -> Poll {
         confirms: true,
         observed: Observed::Present {
             version: v(version),
-            rows: 0,
+            rows: Some(0),
         },
     }
 }

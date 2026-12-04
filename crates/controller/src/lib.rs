@@ -246,7 +246,7 @@ struct Hold {
 #[derive(Clone)]
 struct Polled {
     version: SourceVersion,
-    rows: u64,
+    rows: Option<u64>,
     at: SourceInstant,
 }
 
@@ -640,7 +640,11 @@ where
     }
 
     fn poll_guard(&self, state: &mut TableState, poll: &Poll) -> Option<GuardEvent> {
-        let Observed::Present { version, rows } = &poll.observed else {
+        let Observed::Present {
+            version,
+            rows: Some(rows),
+        } = &poll.observed
+        else {
             return None;
         };
         let copy = state.copy.as_ref()?;
@@ -823,16 +827,17 @@ where
         record.read_at = Some(staged.read_at.0);
         record.staged_rows = Some(staged.rows);
         record.staged_bytes = Some(staged.bytes);
-        if staged.before == attempt.polled.version
+        if let Some(polled_rows) = attempt.polled.rows
+            && staged.before == attempt.polled.version
             && staged.after == attempt.polled.version
-            && staged.rows != attempt.polled.rows
+            && staged.rows != polled_rows
         {
             record.result = CopyResult::Guard;
             let event = guard_event(
                 table,
                 GuardCheck::Staged,
                 staged.read_at,
-                attempt.polled.rows,
+                polled_rows,
                 staged.rows,
             );
             return self.record_guard(table, &event).await;

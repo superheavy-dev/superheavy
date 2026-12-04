@@ -90,6 +90,46 @@ pub struct SnowflakeSource<S> {
     pub(crate) http: reqwest::Client,
     pub(crate) sibling_check_every: Duration,
     pub(crate) census: Mutex<Option<Census>>,
+    counts: Mutex<Counts>,
+}
+
+/// Row counts polls read after their token reads, each waiting for the next poll of its table.
+/// A count read between two token reads that give the same version, of the same table by its
+/// created_on and shape, is the table's count at that version: a write in between moves the
+/// token, and a swap with a table of another created_on changes the created_on the later read
+/// sees. A swap away and back between the two polls with a table sharing the created_on, a clone
+/// sibling, can pair that table's count; the row-count guard then fires against a correct copy
+/// and the table is copied again. Only a poll that started after the earlier one finished can
+/// close the pair, as its token read must follow the count. A table may hold other data from the
+/// moment a check raises its loss, so a poll that runs while the census holds a loss for the
+/// table, raised, claimed by a copy or settled since the poll started, reads no count, and a
+/// count pairs only under the loss generation it was stored at.
+#[derive(Default)]
+struct Counts {
+    /// Polls finished so far.
+    finished: u64,
+    pending: HashMap<[Ident; 3], Pending>,
+    /// Per table, how many times a check raised its loss or a copy settled it.
+    losses: HashMap<[Ident; 3], u64>,
+}
+
+impl Counts {
+    fn losses(&self, path: &[Ident; 3]) -> u64 {
+        self.losses.get(path).copied().unwrap_or_default()
+    }
+
+    fn lose(&mut self, path: [Ident; 3]) {
+        *self.losses.entry(path).or_default() += 1;
+    }
+}
+
+struct Pending {
+    version: SourceVersion,
+    rows: u64,
+    /// The value of `finished` once the poll that read the count finished.
+    after: u64,
+    /// The table's loss generation when the count was stored.
+    losses: u64,
 }
 
 pub(crate) struct Observation {
@@ -97,6 +137,7 @@ pub(crate) struct Observation {
     pub token: String,
     pub at: SourceInstant,
     pub version: SourceVersion,
+    pub counted: Option<u64>,
     pub confirms: bool,
 }
 
@@ -118,6 +159,7 @@ impl<S> SnowflakeSource<S> {
             http: reqwest::Client::new(),
             sibling_check_every: Duration::from_secs(60),
             census: Mutex::new(None),
+            counts: Mutex::default(),
         }
     }
 
@@ -169,12 +211,34 @@ impl<S> SnowflakeSource<S> {
             let [database, schema, name] = self.path(table)?;
             schemas.entry((database, schema)).or_default().insert(name);
         }
-        let facts = self.read_facts(&schemas).await?;
+        let mut facts = self.read_facts(&schemas).await?;
         let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
         let mut tokens: HashMap<[&Ident; 3], (SourceInstant, String)> = HashMap::new();
         for batch in present.chunks(TOKENS_PER_SELECT) {
-            let (at, read) = read_tokens(&self.client, requested_at, batch).await?;
-            tokens.extend(batch.iter().copied().zip(read.into_iter().map(|t| (at, t))));
+            let (batch, (at, read)) = match read_tokens(&self.client, requested_at, batch).await {
+                Err(SourceError::Snowflake(crate::Error::Statement { code, .. }))
+                    if DOES_NOT_EXIST.contains(&code.as_str()) =>
+                {
+                    let mut again: BTreeMap<(&Ident, &Ident), BTreeSet<&Ident>> = BTreeMap::new();
+                    for [database, schema, name] in batch {
+                        again.entry((*database, *schema)).or_default().insert(*name);
+                    }
+                    let listed = self.read_facts(&again).await?;
+                    facts.retain(|path, _| !batch.contains(path) || listed.contains_key(path));
+                    let remaining: Vec<[&Ident; 3]> = batch
+                        .iter()
+                        .copied()
+                        .filter(|path| listed.contains_key(path))
+                        .collect();
+                    if remaining.is_empty() {
+                        continue;
+                    }
+                    let read = read_tokens(&self.client, requested_at, &remaining).await?;
+                    (remaining, read)
+                }
+                read => (batch.to_vec(), read?),
+            };
+            tokens.extend(batch.into_iter().zip(read.into_iter().map(|t| (at, t))));
         }
         let facts_again = self.read_facts(&schemas).await?;
         let observed = {
@@ -199,9 +263,11 @@ impl<S> SnowflakeSource<S> {
                             }
                             Standing::Clean | Standing::Unchecked => facts.version(&token),
                         };
-                        let held = facts_again
+                        let counted = facts_again
                             .get(&path)
-                            .is_some_and(|again| again.version(&token) == facts.version(&token));
+                            .filter(|again| again.version(&token) == facts.version(&token))
+                            .map(|again| again.table.rows);
+                        let held = counted.is_some();
                         let confirms = held
                             && standing == Standing::Clean
                             && census.as_ref().is_some_and(|census| {
@@ -213,6 +279,7 @@ impl<S> SnowflakeSource<S> {
                             token,
                             at,
                             version,
+                            counted,
                             confirms,
                         }
                     })
@@ -266,9 +333,22 @@ impl<S> SnowflakeSource<S> {
             .collect::<Result<_, _>>()?;
         let mut census = self.sibling_census(&paths).await?;
         census.containers = account_containers(self.census_client()).await.ok();
-        let mut stored = self.census.lock().expect("census lock");
-        siblings::follow(stored.take(), &mut census);
-        *stored = Some(census);
+        let raised: Vec<[Ident; 3]> = {
+            let mut stored = self.census.lock().expect("census lock");
+            siblings::follow(stored.take(), &mut census);
+            let raised = census
+                .lost
+                .iter()
+                .filter(|(_, lost)| lost.raised == census.generation)
+                .map(|(path, _)| path.clone())
+                .collect();
+            *stored = Some(census);
+            raised
+        };
+        let mut counts = self.counts.lock().expect("counts lock");
+        for path in raised {
+            counts.lose(path);
+        }
         Ok(())
     }
 
@@ -755,38 +835,97 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     type Error = SourceError;
 
     async fn poll(&self, tables: &[TableRef]) -> Result<Vec<Poll>, SourceError> {
+        let paths: Vec<[Ident; 3]> = tables
+            .iter()
+            .map(|table| self.path(table).map(|path| path.map(Clone::clone)))
+            .collect::<Result<_, _>>()?;
+        let (started, losses): (u64, Vec<u64>) = {
+            let counts = self.counts.lock().expect("counts lock");
+            (
+                counts.finished,
+                paths.iter().map(|path| counts.losses(path)).collect(),
+            )
+        };
         let (requested_at, observed) = self.observe(tables).await?;
-        let census = self.census.lock().expect("census lock");
+        let (lost, outstanding): (Vec<Option<SourceInstant>>, Vec<bool>) = {
+            let census = self.census.lock().expect("census lock");
+            paths
+                .iter()
+                .map(|path| match census.as_ref() {
+                    Some(census) => (
+                        siblings::lost_since(census, path),
+                        census.lost.contains_key(path),
+                    ),
+                    None => (None, false),
+                })
+                .unzip()
+        };
+        let mut counts = self.counts.lock().expect("counts lock");
+        let held: Vec<Option<u64>> = paths
+            .iter()
+            .zip(losses.into_iter().zip(outstanding))
+            .map(|(path, (losses, outstanding))| {
+                let now = counts.losses(path);
+                (!outstanding && losses == now).then_some(now)
+            })
+            .collect();
+        let rows: Vec<Option<u64>> = paths
+            .iter()
+            .zip(&observed)
+            .zip(&held)
+            .map(|((path, observation), held)| {
+                let losses = (*held)?;
+                let o = observation.as_ref().filter(|o| o.counted.is_some())?;
+                let earlier = counts.pending.get(path)?;
+                (earlier.after <= started
+                    && earlier.version == o.version
+                    && earlier.losses == losses)
+                    .then_some(earlier.rows)
+            })
+            .collect();
+        counts.finished += 1;
+        let finished = counts.finished;
         Ok(tables
             .iter()
-            .zip(observed)
-            .map(|(table, observation)| {
-                let lost_since = census.as_ref().and_then(|census| {
-                    let path = self.path(table).expect("observed above").map(Clone::clone);
-                    siblings::lost_since(census, &path)
-                });
-                match observation {
-                    Some(o) => Poll {
+            .zip(paths)
+            .zip(observed.into_iter().zip(rows).zip(lost).zip(held))
+            .map(
+                |((table, path), (((observation, rows), lost_since), held))| {
+                    counts.pending.remove(&path);
+                    let Some(o) = observation else {
+                        return Poll {
+                            table: table.clone(),
+                            requested_at,
+                            observed_at: requested_at,
+                            confirms: false,
+                            observed: Observed::Missing,
+                            lost_since,
+                        };
+                    };
+                    if let (Some(rows), Some(losses)) = (o.counted, held) {
+                        counts.pending.insert(
+                            path,
+                            Pending {
+                                version: o.version.clone(),
+                                rows,
+                                after: finished,
+                                losses,
+                            },
+                        );
+                    }
+                    Poll {
                         table: table.clone(),
                         requested_at,
                         observed_at: o.at,
                         confirms: o.confirms,
                         observed: Observed::Present {
                             version: o.version,
-                            rows: o.facts.table.rows,
+                            rows,
                         },
                         lost_since,
-                    },
-                    None => Poll {
-                        table: table.clone(),
-                        requested_at,
-                        observed_at: requested_at,
-                        confirms: false,
-                        observed: Observed::Missing,
-                        lost_since,
-                    },
-                }
-            })
+                    }
+                },
+            )
             .collect())
     }
 
@@ -804,8 +943,17 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         let Ok(path) = self.path(table) else {
             return;
         };
-        if let Some(census) = self.census.lock().expect("census lock").as_mut() {
-            siblings::settle(census, &path.map(Clone::clone), committed);
+        let path = path.map(Clone::clone);
+        let settled = match self.census.lock().expect("census lock").as_mut() {
+            Some(census) => {
+                let settled = census.lost.contains_key(&path);
+                siblings::settle(census, &path, committed);
+                settled
+            }
+            None => false,
+        };
+        if settled {
+            self.counts.lock().expect("counts lock").lose(path);
         }
     }
 }
@@ -896,6 +1044,10 @@ mod tests {
         token: fn(&str) -> &'static str,
         recreated_after_first_read: bool,
         column_added_after_first_read: bool,
+        /// The row count SHOW TABLES reports from its second read on.
+        rows_after_first_read: Option<&'static str>,
+        /// The change token every token read reports from the second on.
+        token_after_first_read: Option<&'static str>,
         containers: Containers,
     }
 
@@ -984,6 +1136,8 @@ mod tests {
                         None,
                     )])),
                 ))),
+                rows_after_first_read: None,
+                token_after_first_read: None,
             }
         }
     }
@@ -1001,6 +1155,7 @@ mod tests {
         let ignore_case = std::sync::Mutex::new(account.ignore_case);
         let schema_reads = std::sync::atomic::AtomicUsize::new(0);
         let column_reads = std::sync::atomic::AtomicUsize::new(0);
+        let token_reads = std::sync::atomic::AtomicUsize::new(0);
         let (client, requests) = crate::fake::fake_account(move |sql| {
             Ok(if sql == CLOCK {
                 let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1023,6 +1178,12 @@ mod tests {
                     let created_on = tables.columns.iter().position(|c| c == "created_on");
                     for row in &mut tables.rows {
                         row[created_on.unwrap()] = Some("1.000".into());
+                    }
+                }
+                if let Some(count) = account.rows_after_first_read.filter(|_| reads > 0) {
+                    let column = tables.columns.iter().position(|c| c == "rows").unwrap();
+                    for row in &mut tables.rows {
+                        row[column] = Some(count.into());
                     }
                 }
                 tables
@@ -1064,12 +1225,15 @@ mod tests {
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
                 let read_at =
                     (account.token_clock)(clock.load(std::sync::atomic::Ordering::SeqCst));
+                let reads = token_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut row = vec![read_at.to_string()];
-                row.extend(
-                    calls
-                        .split(", ")
-                        .map(|call| (account.token)(call).to_string()),
-                );
+                row.extend(calls.split(", ").map(|call| {
+                    account
+                        .token_after_first_read
+                        .filter(|_| reads > 0)
+                        .unwrap_or_else(|| (account.token)(call))
+                        .to_string()
+                }));
                 let row: Vec<&str> = row.iter().map(String::as_str).collect();
                 rows(&["NOW"], &[&row])
             } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
@@ -1729,6 +1893,453 @@ mod tests {
             recreated_after_first_read,
             ..Account::default()
         }
+    }
+
+    fn present_rows(poll: &Poll) -> Option<u64> {
+        match poll.observed {
+            Observed::Present { rows, .. } => rows,
+            Observed::Missing => panic!("{poll:?}"),
+        }
+    }
+
+    /// A commit lands between a poll's first SHOW TABLES and its token read: the token is the
+    /// commit's, and only the read after it has the commit's row count. The next poll's token
+    /// read closes the pair.
+    #[tokio::test]
+    async fn a_row_count_is_reported_once_the_next_poll_reads_the_same_version() {
+        let account = Account {
+            rows_after_first_read: Some("4"),
+            ..one_table_account("A", false)
+        };
+        let (source, _) = source(account).await;
+        let a = [table("M2_ADAPTER", "A")];
+        let first = source.poll(&a).await.unwrap();
+        assert_eq!(present_rows(&first[0]), None, "{first:?}");
+        let second = source.poll(&a).await.unwrap();
+        assert_eq!(present_rows(&second[0]), Some(4), "{second:?}");
+    }
+
+    /// The token moves between two polls, so the count the first read after its token belongs
+    /// to neither version; the poll after the second closes a pair at the new version.
+    #[tokio::test]
+    async fn a_count_is_never_paired_across_a_change_of_token() {
+        let account = Account {
+            token_after_first_read: Some("8"),
+            ..one_table_account("A", false)
+        };
+        let (source, _) = source(account).await;
+        let a = [table("M2_ADAPTER", "A")];
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(present_rows(&source.poll(&a).await.unwrap()[0]));
+        }
+        assert_eq!(seen, [None, None, Some(0)]);
+    }
+
+    /// Two polls run at once, so neither's token read is known to follow the other's count.
+    #[tokio::test]
+    async fn polls_that_overlap_never_pair_their_counts() {
+        let (source, _) = source(one_table_account("A", false)).await;
+        let a = [table("M2_ADAPTER", "A")];
+        let (x, y) = tokio::join!(source.poll(&a), source.poll(&a));
+        assert_eq!(present_rows(&x.unwrap()[0]), None);
+        assert_eq!(present_rows(&y.unwrap()[0]), None);
+        assert_eq!(present_rows(&source.poll(&a).await.unwrap()[0]), Some(0));
+    }
+
+    #[tokio::test]
+    async fn swap_in_the_gap_before_second_facts_start() {
+        let (source, _) = world(
+            vec![empty("A", "1000"), empty("B", "2000")],
+            |show, tables| match show {
+                2 => {
+                    tables[0].rows = 1;
+                    tables[0].token = 1;
+                }
+                3 => {
+                    tables[0].name = "B";
+                    tables[1].name = "A";
+                }
+                _ => {}
+            },
+            |_, _| {},
+        )
+        .await;
+        let a = [in_d("A")];
+        let first = source.poll(&a).await.unwrap();
+        let second = source.poll(&a).await.unwrap();
+        let third = source.poll(&a).await.unwrap();
+        assert_eq!(present_rows(&first[0]), None);
+        assert_eq!(present_rows(&second[0]), None);
+        assert_eq!(present_rows(&third[0]), Some(0));
+        match (&first[0].observed, &second[0].observed, &third[0].observed) {
+            (
+                Observed::Present { version: old, .. },
+                Observed::Present { version: new, .. },
+                Observed::Present {
+                    version: paired, ..
+                },
+            ) => {
+                assert_ne!(old, new);
+                assert_eq!(new, paired);
+            }
+            observations => panic!("{observations:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_after_token_keeps_unaffected_observations() {
+        let (source, requests) = world(
+            vec![empty("A", "1000"), empty("B", "2000")],
+            |show, tables| {
+                if show == 2 {
+                    tables.remove(0);
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        let tables = [in_d("A"), in_d("B")];
+        let first = source.poll(&tables).await.unwrap();
+        assert!(matches!(
+            first[0].observed,
+            Observed::Present { rows: None, .. }
+        ));
+        assert!(!first[0].confirms);
+        assert!(matches!(
+            first[1].observed,
+            Observed::Present { rows: None, .. }
+        ));
+        let second = source.poll(&tables).await.unwrap();
+        assert_eq!(second[0].observed, Observed::Missing);
+        assert_eq!(present_rows(&second[1]), Some(0));
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.starts_with(&format!("{CLOCK}, ")))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reported_loss_cannot_pair_a_pre_loss_count() {
+        let a = in_d("A");
+        let b = in_d("B");
+        let (source, _) = world(
+            vec![
+                Tab {
+                    rows: 1,
+                    ..empty("A", "1000")
+                },
+                Tab {
+                    rows: 9,
+                    ..empty("B", "2000")
+                },
+            ],
+            |show, tables| {
+                if show == 3 {
+                    tables[0].rows = 2;
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        let first = source.poll(&[a.clone(), b.clone()]).await.unwrap();
+        let prior_version = match &first[0].observed {
+            Observed::Present {
+                version,
+                rows: None,
+            } => version,
+            other => panic!("{other:?}"),
+        };
+        *source.census.lock().unwrap() = Some(Census {
+            at: SourceInstant(1000),
+            tables: HashMap::new(),
+            containers: None,
+            generation: 1,
+            lost: HashMap::from([(
+                a.path.clone().try_into().unwrap(),
+                siblings::Lost {
+                    since: SourceInstant(999),
+                    raised: 1,
+                    copying: None,
+                },
+            )]),
+        });
+
+        let second = source.poll(&[b.clone(), a.clone()]).await.unwrap();
+        assert_eq!(second[0].table, b);
+        assert_eq!(second[0].lost_since, None);
+        assert_eq!(present_rows(&second[0]), Some(9));
+        assert_eq!(second[1].table, a);
+        assert_eq!(second[1].lost_since, Some(SourceInstant(999)));
+        let Observed::Present { version, .. } = &second[1].observed else {
+            panic!("{second:?}");
+        };
+        assert_eq!(version, prior_version);
+        assert_eq!(
+            present_rows(&second[1]),
+            None,
+            "A now has 2 rows; {second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_loss_cannot_pair_a_pre_loss_count() {
+        assert_no_pre_loss_count_when_a_copy_claims_loss(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_loss_settled_between_polls_cannot_pair_a_pre_loss_count() {
+        assert_no_pre_loss_count_when_a_copy_claims_loss(true).await;
+    }
+
+    async fn assert_no_pre_loss_count_when_a_copy_claims_loss(committed: bool) {
+        let a = in_d("A");
+        let tables = std::slice::from_ref(&a);
+        let (source, _) = world(
+            vec![Tab {
+                rows: 1,
+                ..empty("A", "1000")
+            }],
+            |show, tables| {
+                if show == 3 {
+                    tables[0].rows = 2;
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+        let first = source.poll(tables).await.unwrap();
+        let Observed::Present {
+            version: first_version,
+            rows: None,
+        } = &first[0].observed
+        else {
+            panic!("{first:?}");
+        };
+        let path: [Ident; 3] = a.path.clone().try_into().unwrap();
+        let mut census = Census {
+            at: SourceInstant(1000),
+            tables: HashMap::new(),
+            containers: None,
+            generation: 1,
+            lost: HashMap::from([(
+                path.clone(),
+                siblings::Lost {
+                    since: SourceInstant(999),
+                    raised: 1,
+                    copying: None,
+                },
+            )]),
+        };
+        assert_eq!(
+            siblings::claim(&mut census, &path).unwrap().since,
+            SourceInstant(999)
+        );
+        *source.census.lock().unwrap() = Some(census);
+        if committed {
+            source.copy_ended(&a, true);
+        }
+
+        let next = source.poll(tables).await.unwrap();
+        assert_eq!(next[0].lost_since, None);
+        let Observed::Present { version, .. } = &next[0].observed else {
+            panic!("{next:?}");
+        };
+        assert_eq!(version, first_version);
+        assert_eq!(present_rows(&next[0]), None, "A now has 2 rows: {next:?}");
+    }
+
+    #[derive(Clone)]
+    struct Tab {
+        name: &'static str,
+        created_on: &'static str,
+        rows: u64,
+        token: u64,
+    }
+
+    /// A fake account of tables A and B in schema D.S. `before_show` and `before_tokens` change
+    /// the tables before the n-th SHOW TABLES or token statement answers, counting from 1.
+    async fn world(
+        tables: Vec<Tab>,
+        before_show: fn(usize, &mut Vec<Tab>),
+        before_tokens: fn(usize, &mut Vec<Tab>),
+    ) -> (
+        SnowflakeSource<superheavy_store::MemoryStore>,
+        crate::fake::Requests,
+    ) {
+        let tables = std::sync::Mutex::new(tables);
+        let shows = std::sync::atomic::AtomicUsize::new(0);
+        let token_reads = std::sync::atomic::AtomicUsize::new(0);
+        let (client, requests) = crate::fake::fake_account(move |sql| {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut tables = tables.lock().unwrap();
+            if sql == CLOCK {
+                return Ok(rows(&["NOW"], &[&["1000"]]));
+            }
+            if sql == CASE {
+                return Ok(rows(
+                    &["key", "value"],
+                    &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", "false"]],
+                ));
+            }
+            if sql.starts_with("SHOW TABLES IN SCHEMA") {
+                before_show(shows.fetch_add(1, SeqCst) + 1, &mut tables);
+                let listed: Vec<Vec<String>> = tables
+                    .iter()
+                    .map(|t| {
+                        [
+                            t.name,
+                            t.created_on,
+                            &t.rows.to_string(),
+                            "1",
+                            "OFF",
+                            "TABLE",
+                        ]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .chain(std::iter::repeat_n("N".to_owned(), 6))
+                        .collect()
+                    })
+                    .collect();
+                let listed: Vec<Vec<&str>> = listed
+                    .iter()
+                    .map(|r| r.iter().map(String::as_str).collect())
+                    .collect();
+                let listed: Vec<&[&str]> = listed.iter().map(Vec::as_slice).collect();
+                return Ok(rows(
+                    &[
+                        "name",
+                        "created_on",
+                        "rows",
+                        "retention_time",
+                        "change_tracking",
+                        "kind",
+                        "is_external",
+                        "is_event",
+                        "is_hybrid",
+                        "is_iceberg",
+                        "is_dynamic",
+                        "is_interactive",
+                    ],
+                    &listed,
+                ));
+            }
+            if sql.starts_with("SHOW COLUMNS") {
+                let fixed = r#"{"type":"FIXED","precision":10,"scale":0,"nullable":true}"#;
+                let listed: Vec<[&str; 3]> = tables.iter().map(|t| [t.name, "X", fixed]).collect();
+                let listed: Vec<&[&str]> = listed.iter().map(|r| &r[..]).collect();
+                return Ok(rows(&["table_name", "column_name", "data_type"], &listed));
+            }
+            if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
+                before_tokens(token_reads.fetch_add(1, SeqCst) + 1, &mut tables);
+                let mut row = vec!["1001".to_string()];
+                for call in calls.split(", ") {
+                    match tables
+                        .iter()
+                        .find(|t| call.contains(&format!("\"{}\"", t.name)))
+                    {
+                        Some(t) => row.push(t.token.to_string()),
+                        None => return Err("002003".into()),
+                    }
+                }
+                let row: Vec<&str> = row.iter().map(String::as_str).collect();
+                return Ok(rows(&["NOW"], &[&row]));
+            }
+            panic!("unexpected statement {sql}");
+        })
+        .await;
+        let source = SnowflakeSource::new(
+            client,
+            SourceId("s".into()),
+            superheavy_store::MemoryStore::default(),
+            Stage {
+                database: Ident("D".into()),
+                schema: Ident("S".into()),
+                name: Ident("STAGE".into()),
+                kind: crate::StageKind::Internal,
+            },
+        );
+        (source, requests)
+    }
+
+    fn in_d(name: &str) -> TableRef {
+        TableRef {
+            source: SourceId("s".into()),
+            path: ["D", "S", name].map(|p| Ident(p.into())).to_vec(),
+        }
+    }
+
+    fn empty(name: &'static str, created_on: &'static str) -> Tab {
+        Tab {
+            name,
+            created_on,
+            rows: 0,
+            token: 0,
+        }
+    }
+
+    /// Empty A and B have the same token, as the token counts writes. A row lands in A after
+    /// the first poll's token read, and A is swapped with B after its second facts read, so the
+    /// next token read of A gives the first one's token again, now B's.
+    #[tokio::test]
+    async fn a_swap_with_a_table_of_the_same_token_never_supplies_a_count() {
+        let (source, _) = world(
+            vec![empty("A", "1000"), empty("B", "2000")],
+            |show, tables| {
+                if show == 2 {
+                    tables[0].rows = 1;
+                    tables[0].token = 1;
+                }
+            },
+            |read, tables| {
+                if read == 2 {
+                    tables[0].name = "B";
+                    tables[1].name = "A";
+                }
+            },
+        )
+        .await;
+        let a = [in_d("A")];
+        for poll in 1..=3 {
+            let polls = source.poll(&a).await.unwrap();
+            assert_eq!(present_rows(&polls[0]), None, "poll {poll}: {polls:?}");
+        }
+        let polls = source.poll(&a).await.unwrap();
+        assert_eq!(present_rows(&polls[0]), Some(0), "{polls:?}");
+    }
+
+    /// A is dropped after the facts read and before the token read, which fails the token
+    /// statement that names A.
+    #[tokio::test]
+    async fn a_table_dropped_before_its_token_read_is_missing_and_the_others_still_poll() {
+        let (source, requests) = world(
+            vec![empty("A", "1000"), empty("B", "2000")],
+            |_, _| {},
+            |read, tables| {
+                if read == 1 {
+                    tables.remove(0);
+                }
+            },
+        )
+        .await;
+        let polls = source.poll(&[in_d("A"), in_d("B")]).await.unwrap();
+        assert_eq!(polls[0].observed, Observed::Missing, "{polls:?}");
+        assert!(
+            matches!(polls[1].observed, Observed::Present { .. }),
+            "{polls:?}"
+        );
+        let token_reads = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with(&format!("{CLOCK}, ")))
+            .count();
+        assert_eq!(token_reads, 2);
     }
 
     #[tokio::test]
