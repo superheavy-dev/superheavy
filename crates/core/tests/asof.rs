@@ -1,13 +1,14 @@
 //! Simulated source with a ground-truth commit log, driven through random schedules of
-//! writes, polls (some failing, some slow), copies and reads. Every watermark a reader can
-//! compute must name an interval over which the source's content equalled the copy's content.
+//! writes, swaps and swaps back, polls (some failing, some answered late), copies that span
+//! several polls, and readers holding stale states. Every instant a watermark names must be
+//! one at which the source's content equalled the copy's content.
 
 use std::collections::BTreeMap;
 
 use superheavy_core::{
-    CommitToken, ETag, IcebergLocation, Ident, MirrorTable, ObjectPath, Observation, Observed,
-    Poll, PollRecord, PolledTable, SnapshotId, SourceId, SourceInstant, SourceVersion, StagedCopy,
-    TableRef, TableState, Watermark,
+    IcebergLocation, Ident, MirrorTable, ObjectPath, Observation, Observed, Poll, PollRecord,
+    SnapshotId, SourceId, SourceInstant, SourceVersion, StagedCopy, TableRef, TableState,
+    Watermark,
 };
 
 struct Rng(u64);
@@ -21,11 +22,11 @@ impl Rng {
     }
 }
 
-/// The source's history: at each change time, the content id and the version token.
-/// A write that changes nothing still moves the version, as Snowflake's token does. A swap
-/// back (SWAP WITH twice) returns both the content and the version to an earlier pair; the
-/// simulation only swaps back after a completed poll has seen the swapped-in version, since a
-/// round trip between two polls cannot be seen by polling at all.
+/// The source's history: at each change time, the content id and the version token. A write
+/// that changes nothing still moves the version, as Snowflake's token does. A swap back (SWAP
+/// WITH twice) returns both the content and the version to an earlier pair, and may happen
+/// between any two polls. It never happens between a copy's opening and closing reads: no
+/// read could tell which content the copy saw, which is the one limit the model keeps.
 struct Source {
     changes: Vec<(i64, u64, u64)>,
 }
@@ -40,19 +41,6 @@ impl Source {
             .expect("history starts at 0");
         (*content, *version)
     }
-
-    fn content_constant(&self, from: i64, to: i64, content: u64) -> bool {
-        self.at(from).0 == content
-            && self
-                .changes
-                .iter()
-                .filter(|(at, _, _)| *at > from && *at <= to)
-                .all(|(_, c, _)| *c == content)
-    }
-}
-
-fn view_content(view: &TableState, copies: &BTreeMap<i64, u64>) -> u64 {
-    copies[&view.copy.as_ref().expect("covered").mirror.snapshot.0]
 }
 
 fn table() -> TableRef {
@@ -66,31 +54,35 @@ fn version(n: u64) -> SourceVersion {
     SourceVersion::new(n.to_be_bytes().to_vec())
 }
 
-fn run(seed: u64) {
+struct Copy {
+    revision: u64,
+    staged: StagedCopy,
+    content: u64,
+}
+
+fn run(seed: u64) -> usize {
     let mut rng = Rng(seed | 1);
     let mut source = Source {
         changes: vec![(0, 0, 0)],
     };
     let (mut next_content, mut next_version) = (1, 1);
-    let mut state = TableState::new(table(), SourceInstant(0));
-    let mut copies: BTreeMap<i64, u64> = BTreeMap::new();
+    let mut stored = TableState::new(table(), SourceInstant(0));
     let mut latest: Option<PollRecord> = None;
+    let mut contents: BTreeMap<i64, u64> = BTreeMap::new();
+    let mut copy: Option<Copy> = None;
+    let mut bracket_until = i64::MIN;
+    let mut stale_view: Option<TableState> = None;
     let mut checks = 0;
-    let mut writes = 0u64;
-    let stored = |writes: u64| CommitToken(ETag(writes.to_string()));
-    let mut reader_view: Option<(TableState, CommitToken)> = None;
-    let mut seen_since_change = false;
     let mut now = 0i64;
     while now < 3_000 {
         now += 1 + rng.below(5) as i64;
-        match rng.below(10) {
-            0 if seen_since_change && source.changes.len() >= 2 => {
+        let in_bracket = now <= bracket_until;
+        match rng.below(12) {
+            0 if !in_bracket && source.changes.len() >= 2 => {
                 let (_, content, v) = source.changes[source.changes.len() - 2];
                 source.changes.push((now, content, v));
-                seen_since_change = false;
             }
             0..=2 => {
-                seen_since_change = false;
                 let content = if rng.below(3) == 0 {
                     source.at(now).0
                 } else {
@@ -101,15 +93,13 @@ fn run(seed: u64) {
                 source.changes.push((now, content, next_version));
             }
             3..=5 => {
-                let requested_at = now;
-                let read_at = now + rng.below(4) as i64;
                 if rng.below(6) == 0 {
                     continue;
                 }
-                let (_, v) = source.at(read_at);
-                if read_at >= source.changes.last().unwrap().0 {
-                    seen_since_change = true;
-                }
+                let read = now + rng.below(4) as i64;
+                let (_, v) = source.at(read);
+                let requested_at = now;
+                now = read;
                 let poll = Poll {
                     table: table(),
                     requested_at: SourceInstant(requested_at),
@@ -118,94 +108,96 @@ fn run(seed: u64) {
                         rows: 0,
                     },
                 };
-                let outcome = state.observe(&poll, &stored(writes), latest.as_ref());
-                if outcome == Observation::FellBehind {
-                    writes += 1;
+                let mut next = stored.clone();
+                if next.observe(&poll, latest.as_ref()) == Observation::Changed {
+                    stored = next;
                 }
-                assert!(matches!(
-                    outcome,
-                    Observation::Unchanged | Observation::FellBehind | Observation::NotCopied
-                ));
                 latest = Some(PollRecord {
                     source: SourceId("sim".into()),
                     requested_at: SourceInstant(requested_at),
-                    tables: BTreeMap::from([(
-                        table(),
-                        PolledTable {
-                            version: Some(version(v)),
-                            state: Some(stored(writes)),
-                        },
-                    )]),
+                    tables: BTreeMap::from([(table(), Some(version(v)))]),
                 });
             }
-            6..=7 => {
+            6 if copy.is_none() => {
+                let expected = latest
+                    .as_ref()
+                    .and_then(|r| r.tables.get(&table()).cloned().flatten());
+                stored.begin_copy(expected);
                 let before_at = now;
                 let read_at = before_at + 1 + rng.below(3) as i64;
-                let after_requested_at = read_at + 1 + rng.below(20) as i64;
+                let after_requested_at = read_at + 1 + rng.below(10) as i64;
                 let after_read = after_requested_at + rng.below(4) as i64;
-                let maybe_write = rng.below(3) == 0;
-                if maybe_write {
-                    let at = before_at + rng.below((after_read - before_at + 1) as u64) as i64;
-                    if at > source.changes.last().unwrap().0 {
-                        seen_since_change = false;
-                        next_content += 1;
-                        next_version += 1;
-                        source.changes.push((at, next_content, next_version));
-                    }
-                }
-                let staged = StagedCopy {
-                    read_at: SourceInstant(read_at),
-                    before: version(source.at(before_at).1),
-                    after: version(source.at(after_read).1),
-                    after_requested_at: SourceInstant(after_requested_at),
-                    columns: Vec::new(),
-                    rows: 0,
-                    files: Vec::new(),
-                };
-                state.commit(
-                    &staged,
-                    MirrorTable {
-                        table: table(),
-                        iceberg: IcebergLocation("sim".into()),
-                        snapshot: SnapshotId(now),
+                bracket_until = after_read;
+                copy = Some(Copy {
+                    revision: stored.revision,
+                    staged: StagedCopy {
+                        read_at: SourceInstant(read_at),
+                        before: version(source.at(before_at).1),
+                        after: version(0),
+                        after_requested_at: SourceInstant(after_requested_at),
+                        columns: Vec::new(),
+                        rows: 0,
+                        files: Vec::new(),
                     },
-                    ObjectPath("sim".into()),
-                    latest.as_ref(),
-                );
-                writes += 1;
-                copies.insert(now, source.at(read_at).0);
-                now = after_read;
+                    content: 0,
+                });
             }
-            8 => reader_view = Some((state.clone(), stored(writes))),
+            7 if copy.is_some() && !in_bracket => {
+                let mut c = copy.take().unwrap();
+                c.staged.after = version(source.at(bracket_until).1);
+                c.content = source.at(c.staged.read_at.0).0;
+                if stored.revision != c.revision {
+                    continue;
+                }
+                let mut next = stored.clone();
+                let snapshot = now;
+                if next
+                    .commit(
+                        &c.staged,
+                        MirrorTable {
+                            table: table(),
+                            iceberg: IcebergLocation("sim".into()),
+                            snapshot: SnapshotId(snapshot),
+                        },
+                        ObjectPath("sim".into()),
+                    )
+                    .is_ok()
+                {
+                    contents.insert(snapshot, c.content);
+                    stored = next;
+                }
+            }
+            8 => stale_view = Some(stored.clone()),
             _ => {
-                let (view, token) = match reader_view.take() {
+                let view = match stale_view.take() {
                     Some(stale) if rng.below(2) == 0 => stale,
-                    _ => (state.clone(), stored(writes)),
+                    _ => stored.clone(),
                 };
-                let Watermark::Covered { from, to, .. } = view.watermark(&token, latest.as_ref())
-                else {
+                let Watermark::Copied { equal_at, .. } = view.watermark(latest.as_ref()) else {
                     continue;
                 };
-                assert!(
-                    to.0 <= now,
-                    "seed {seed}: coverage {to:?} is in the future at {now}"
-                );
-                assert!(
-                    source.content_constant(from.0, to.0, view_content(&view, &copies)),
-                    "seed {seed}: claimed [{}, {}] but the source changed",
-                    from.0,
-                    to.0
-                );
-                checks += 1;
+                let snapshot = view.copy.as_ref().unwrap().mirror.snapshot.0;
+                for instant in equal_at {
+                    assert!(
+                        instant.0 <= now,
+                        "seed {seed}: {instant:?} is in the future"
+                    );
+                    assert_eq!(
+                        source.at(instant.0).0,
+                        contents[&snapshot],
+                        "seed {seed}: claimed equality at {} but the source held other content",
+                        instant.0
+                    );
+                    checks += 1;
+                }
             }
         }
     }
-    assert!(checks > 0);
+    checks
 }
 
 #[test]
-fn every_watermark_names_an_interval_where_the_copy_equals_the_source() {
-    for seed in 1..=2_000 {
-        run(seed);
-    }
+fn every_claimed_instant_holds_the_copy_s_content() {
+    let checks: usize = (1..=2_000).map(run).sum();
+    assert!(checks > 10_000, "only {checks} checks");
 }

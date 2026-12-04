@@ -1,27 +1,32 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    CommitToken, MirrorColumn, MirrorTable, ObjectPath, Observed, Poll, SourceId, SourceInstant,
-    SourceVersion, StagedCopy, TableRef, Watermark,
+    MirrorColumn, MirrorTable, ObjectPath, Observed, Poll, SourceId, SourceInstant, SourceVersion,
+    StagedCopy, TableRef, Watermark,
 };
 
-/// What the mirror holds for one source table, and over which source times it is known to
-/// equal the source.
+/// What the mirror holds for one source table and the source instants it is known to equal.
+///
+/// Every mutation increases `revision`, so a stored state never returns to bytes it held
+/// before and a conditional write against an old version of it always fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableState {
     pub table: TableRef,
     /// When the mirror started tracking the table.
     pub tracked_since: SourceInstant,
+    pub revision: u64,
     pub copy: Option<CommittedCopy>,
+    /// A copy in progress, and the version the copier expects it to read.
+    pub copying: Option<CopyInProgress>,
     /// The send time of the first poll, or the copy's closing read, that saw the source differ
-    /// from `copy`. Coverage never extends past it.
+    /// from `copy`.
     pub behind_since: Option<SourceInstant>,
     /// The latest time a write to the table passed through Superheavy and returned. A copy
     /// that read the source before it is never served.
     pub write_fence: Option<SourceInstant>,
 }
 
-/// A committed mirror snapshot and the source interval it equals.
+/// A committed mirror snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedCopy {
     pub mirror: MirrorTable,
@@ -29,11 +34,22 @@ pub struct CommittedCopy {
     pub metadata: ObjectPath,
     pub columns: Vec<MirrorColumn>,
     pub rows: u64,
-    pub source_version: SourceVersion,
-    pub covered_from: SourceInstant,
-    /// Coverage proven by the copy itself and by polls recorded in this state. Polls
-    /// published later extend it through [`TableState::watermark`].
-    pub covered_to: SourceInstant,
+    /// The version the source reported both before and after the copy read it, or `None`
+    /// when the two differed, so the version at the read is unknown and no poll can confirm
+    /// the copy.
+    pub source_version: Option<SourceVersion>,
+    /// The instant the copy read.
+    pub read_at: SourceInstant,
+    /// The send time of the latest poll recorded in this state that saw `source_version`.
+    /// Polls published later are added by [`TableState::watermark`].
+    pub confirmed_at: Option<SourceInstant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyInProgress {
+    /// The version the latest poll record held for the table when the copy began, or `None`
+    /// if it held none. A poll that sees another version cancels the copy.
+    pub expected: Option<SourceVersion>,
 }
 
 /// The latest complete poll of one source.
@@ -41,43 +57,34 @@ pub struct CommittedCopy {
 pub struct PollRecord {
     pub source: SourceId,
     pub requested_at: SourceInstant,
-    pub tables: BTreeMap<TableRef, PolledTable>,
-}
-
-/// One table in a poll record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PolledTable {
-    /// `None` when the poll found the table missing.
-    pub version: Option<SourceVersion>,
-    /// The stored state the poll was applied to, `None` if the table had none.
-    pub state: Option<CommitToken>,
+    /// Every polled table's version, or `None` for a table the poll found missing.
+    pub tables: BTreeMap<TableRef, Option<SourceVersion>>,
 }
 
 impl PollRecord {
-    /// Whether this record vouches that the source still held `copy`'s version. It must have
-    /// been applied to exactly the stored state `token` names: every poll applied to that state
-    /// saw the same version, because a poll that saw another one changed the state (and so its
-    /// token) before its record was published.
-    fn confirms(&self, copy: &CommittedCopy, table: &TableRef, token: &CommitToken) -> bool {
-        self.requested_at > copy.covered_to
-            && matches!(
-                self.tables.get(table),
-                Some(PolledTable { version: Some(v), state: Some(t) })
-                    if *v == copy.source_version && t == token
-            )
+    fn confirms(&self, copy: &CommittedCopy, table: &TableRef) -> bool {
+        self.requested_at > copy.read_at
+            && copy.source_version.is_some()
+            && matches!(self.tables.get(table), Some(Some(v)) if Some(v) == copy.source_version.as_ref())
     }
 }
 
 /// What a poll changed in a table's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Observation {
-    /// Nothing to persist: the table is unchanged or was already behind.
+    /// Nothing to store.
     Unchanged,
-    /// The table fell behind. The new state must be stored before any poll record that saw
-    /// the change is published, so no reader extends coverage across the change.
-    FellBehind,
-    /// The table has no committed copy yet.
-    NotCopied,
+    /// The state changed and must be stored before the poll's record is published.
+    Changed,
+}
+
+/// Why a copy could not be committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CommitRefused {
+    #[error("no copy was begun on this state")]
+    NotBegun,
+    #[error("the copy read a version other than the one it was begun against")]
+    UnexpectedVersion,
 }
 
 impl TableState {
@@ -85,32 +92,30 @@ impl TableState {
         Self {
             table,
             tracked_since,
+            revision: 0,
             copy: None,
+            copying: None,
             behind_since: None,
             write_fence: None,
         }
     }
 
-    /// The interval over which the mirror equals the source, given this state's commit token
-    /// and the latest published poll record of the table's source.
-    pub fn watermark(&self, token: &CommitToken, latest: Option<&PollRecord>) -> Watermark {
+    /// The source instants at which the mirror equals the source, given the latest published
+    /// poll record of the table's source.
+    pub fn watermark(&self, latest: Option<&PollRecord>) -> Watermark {
         let Some(copy) = &self.copy else {
             return Watermark::Unknown {
                 since: self.tracked_since,
             };
         };
-        let to = match latest {
-            Some(record)
-                if self.behind_since.is_none() && record.confirms(copy, &self.table, token) =>
-            {
-                record.requested_at
-            }
-            _ => copy.covered_to,
-        };
-        Watermark::Covered {
+        let mut equal_at = BTreeSet::from([copy.read_at]);
+        equal_at.extend(copy.confirmed_at);
+        if let Some(record) = latest.filter(|r| r.confirms(copy, &self.table)) {
+            equal_at.insert(record.requested_at);
+        }
+        Watermark::Copied {
             source_version: copy.source_version.clone(),
-            from: copy.covered_from,
-            to,
+            equal_at,
         }
     }
 
@@ -119,72 +124,93 @@ impl TableState {
         match (&self.copy, self.write_fence) {
             (_, None) => false,
             (None, Some(_)) => true,
-            (Some(copy), Some(fence)) => copy.covered_from < fence,
+            (Some(copy), Some(fence)) => copy.read_at < fence,
         }
     }
 
-    /// Applies one poll to this state, stored under `token`. `latest` is the source's last
-    /// published poll record, which this poll's record will replace.
-    pub fn observe(
-        &mut self,
-        poll: &Poll,
-        token: &CommitToken,
-        latest: Option<&PollRecord>,
-    ) -> Observation {
+    /// Applies one poll of this table. `latest` is the source's last published poll record,
+    /// which this poll's record will replace.
+    pub fn observe(&mut self, poll: &Poll, latest: Option<&PollRecord>) -> Observation {
         debug_assert_eq!(poll.table, self.table);
-        let Some(copy) = &mut self.copy else {
-            return Observation::NotCopied;
+        let seen = match &poll.observed {
+            Observed::Present { version, .. } => Some(version),
+            Observed::Missing => None,
         };
-        if self.behind_since.is_some() {
-            return Observation::Unchanged;
-        }
-        if matches!(&poll.observed, Observed::Present { version, .. } if *version == copy.source_version)
+        let mut changed = false;
+        if let Some(copying) = &self.copying
+            && copying.expected.as_ref() != seen
         {
+            self.copying = None;
+            changed = true;
+        }
+        if let Some(copy) = &mut self.copy
+            && poll.requested_at > copy.read_at
+            && seen != copy.source_version.as_ref()
+            && self.behind_since.is_none()
+        {
+            if let Some(record) = latest.filter(|r| r.confirms(copy, &self.table)) {
+                copy.confirmed_at = Some(record.requested_at);
+            }
+            self.behind_since = Some(poll.requested_at);
+            changed = true;
+        }
+        if !changed {
             return Observation::Unchanged;
         }
-        if let Some(record) = latest.filter(|r| r.confirms(copy, &self.table, token)) {
-            copy.covered_to = record.requested_at;
-        }
-        self.behind_since = Some(poll.requested_at);
-        Observation::FellBehind
+        self.revision += 1;
+        Observation::Changed
     }
 
-    /// Replaces the committed copy with a new snapshot of `staged`. `latest` is the source's
-    /// last published poll record.
+    /// Marks a copy as begun. `expected` is the table's version in the latest published poll
+    /// record. The copier stores this state and commits against it, so a poll that sees a
+    /// different version before the commit changes the state and the commit's conditional
+    /// write fails.
+    pub fn begin_copy(&mut self, expected: Option<SourceVersion>) {
+        self.copying = Some(CopyInProgress { expected });
+        self.revision += 1;
+    }
+
+    /// Replaces the committed copy with a new snapshot of `staged`.
     ///
-    /// When the source's version moved during the copy, the snapshot still equals the source
-    /// at its read time, so coverage is that instant alone and the table is behind from the
-    /// closing read. The same holds when a poll was published after the closing read: that
-    /// poll was not applied to this copy, so the time between is not vouched for.
+    /// The snapshot equals the source at its read time. When the source's version moved
+    /// during the copy, the table is behind from the closing read; a change a poll recorded
+    /// after the read stays recorded.
     pub fn commit(
         &mut self,
         staged: &StagedCopy,
         mirror: MirrorTable,
         metadata: ObjectPath,
-        latest: Option<&PollRecord>,
-    ) {
+    ) -> Result<(), CommitRefused> {
         debug_assert_eq!(mirror.table, self.table);
-        let unchanged = staged.before == staged.after
-            && latest.is_none_or(|r| r.requested_at <= staged.after_requested_at);
+        let copying = self.copying.take().ok_or(CommitRefused::NotBegun)?;
+        if copying
+            .expected
+            .as_ref()
+            .is_some_and(|expected| *expected != staged.before)
+        {
+            self.copying = Some(copying);
+            return Err(CommitRefused::UnexpectedVersion);
+        }
+        let unchanged = staged.before == staged.after;
+        let behind_after_read = self.behind_since.filter(|b| *b > staged.read_at);
         self.copy = Some(CommittedCopy {
             mirror,
             metadata,
             columns: staged.columns.clone(),
             rows: staged.rows,
-            source_version: staged.before.clone(),
-            covered_from: staged.read_at,
-            covered_to: if unchanged {
-                staged.after_requested_at.max(staged.read_at)
-            } else {
-                staged.read_at
-            },
+            source_version: unchanged.then(|| staged.before.clone()),
+            read_at: staged.read_at,
+            confirmed_at: None,
         });
-        self.behind_since = (!unchanged).then_some(staged.after_requested_at);
+        self.behind_since = behind_after_read.or((!unchanged).then_some(staged.after_requested_at));
+        self.revision += 1;
+        Ok(())
     }
 
     /// Records a write to the table that passed through Superheavy and returned at `at`.
     pub fn fence(&mut self, at: SourceInstant) {
         self.write_fence = Some(self.write_fence.map_or(at, |f| f.max(at)));
+        self.revision += 1;
     }
 
     /// Whether the table needs a new copy.
@@ -196,11 +222,7 @@ impl TableState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ETag, IcebergLocation, Ident, SnapshotId};
-
-    fn token() -> CommitToken {
-        CommitToken(ETag("e1".into()))
-    }
+    use crate::{IcebergLocation, Ident, SnapshotId};
 
     fn table() -> TableRef {
         TableRef {
@@ -225,18 +247,24 @@ mod tests {
         }
     }
 
+    fn mirror() -> MirrorTable {
+        MirrorTable {
+            table: table(),
+            iceberg: IcebergLocation("s3://b/t".into()),
+            snapshot: SnapshotId(1),
+        }
+    }
+
     fn committed(read_at: i64, before: u8, after: u8, after_at: i64) -> TableState {
         let mut state = TableState::new(table(), SourceInstant(0));
-        state.commit(
-            &staged(read_at, before, after, after_at),
-            MirrorTable {
-                table: table(),
-                iceberg: IcebergLocation("s3://b/t".into()),
-                snapshot: SnapshotId(1),
-            },
-            ObjectPath("t/metadata/v1.json".into()),
-            None,
-        );
+        state.begin_copy(Some(v(before)));
+        state
+            .commit(
+                &staged(read_at, before, after, after_at),
+                mirror(),
+                ObjectPath("m".into()),
+            )
+            .unwrap();
         state
     }
 
@@ -255,20 +283,14 @@ mod tests {
         PollRecord {
             source: SourceId("acct".into()),
             requested_at: SourceInstant(at),
-            tables: BTreeMap::from([(
-                table(),
-                PolledTable {
-                    version: version.map(v),
-                    state: Some(token()),
-                },
-            )]),
+            tables: BTreeMap::from([(table(), version.map(v))]),
         }
     }
 
-    fn covered(state: &TableState, latest: Option<&PollRecord>) -> (i64, i64) {
-        match state.watermark(&token(), latest) {
-            Watermark::Covered { from, to, .. } => (from.0, to.0),
-            Watermark::Unknown { .. } => panic!("not covered"),
+    fn equal_at(state: &TableState, latest: Option<&PollRecord>) -> Vec<i64> {
+        match state.watermark(latest) {
+            Watermark::Copied { equal_at, .. } => equal_at.iter().map(|t| t.0).collect(),
+            Watermark::Unknown { .. } => panic!("not copied"),
         }
     }
 
@@ -276,7 +298,7 @@ mod tests {
     fn an_uncopied_table_is_unknown() {
         let state = TableState::new(table(), SourceInstant(5));
         assert_eq!(
-            state.watermark(&token(), None),
+            state.watermark(None),
             Watermark::Unknown {
                 since: SourceInstant(5)
             }
@@ -285,101 +307,121 @@ mod tests {
     }
 
     #[test]
-    fn an_unchanged_copy_covers_through_its_closing_read() {
+    fn a_copy_equals_the_source_only_at_its_read() {
         let state = committed(10, 1, 1, 20);
-        assert_eq!(covered(&state, None), (10, 20));
+        assert_eq!(equal_at(&state, None), vec![10]);
         assert!(!state.needs_copy());
+        let moved = committed(10, 1, 2, 20);
+        assert_eq!(equal_at(&moved, Some(&record(30, Some(1)))), vec![10]);
+        assert_eq!(equal_at(&moved, Some(&record(30, Some(2)))), vec![10]);
+        assert_eq!(moved.behind_since, Some(SourceInstant(20)));
+        assert!(moved.needs_copy());
     }
 
     #[test]
-    fn a_copy_whose_source_moved_covers_only_its_read_time() {
-        let state = committed(10, 1, 2, 20);
-        assert_eq!(covered(&state, None), (10, 10));
-        assert_eq!(covered(&state, Some(&record(30, Some(1)))), (10, 10));
-        assert_eq!(state.behind_since, Some(SourceInstant(20)));
-        assert!(state.needs_copy());
-    }
-
-    #[test]
-    fn a_published_poll_that_saw_the_same_version_extends_coverage() {
-        let mut state = committed(10, 1, 1, 20);
-        assert_eq!(
-            state.observe(&poll(30, Some(1)), &token(), None),
-            Observation::Unchanged
-        );
-        assert_eq!(covered(&state, Some(&record(30, Some(1)))), (10, 30));
-        assert_eq!(covered(&state, Some(&record(30, Some(2)))), (10, 20));
-        assert_eq!(covered(&state, Some(&record(30, None))), (10, 20));
-        assert_eq!(covered(&state, Some(&record(15, Some(1)))), (10, 20));
-    }
-
-    #[test]
-    fn a_change_stops_coverage_at_the_last_confirming_poll() {
-        let mut state = committed(10, 1, 1, 20);
-        let last_good = record(30, Some(1));
-        assert_eq!(
-            state.observe(&poll(40, Some(2)), &token(), Some(&last_good)),
-            Observation::FellBehind
-        );
-        assert_eq!(state.behind_since, Some(SourceInstant(40)));
-        assert_eq!(covered(&state, None), (10, 30));
-        assert_eq!(covered(&state, Some(&record(50, Some(1)))), (10, 30));
-        assert_eq!(
-            state.observe(&poll(50, Some(1)), &token(), Some(&record(40, Some(2)))),
-            Observation::Unchanged
-        );
-        assert_eq!(covered(&state, Some(&record(50, Some(1)))), (10, 30));
-    }
-
-    #[test]
-    fn a_poll_applied_to_another_stored_state_vouches_for_nothing() {
+    fn a_published_poll_that_saw_the_same_version_adds_its_instant() {
         let state = committed(10, 1, 1, 20);
-        let mut other = record(30, Some(1));
-        other.tables.get_mut(&table()).unwrap().state = Some(CommitToken(ETag("e0".into())));
-        assert_eq!(covered(&state, Some(&other)), (10, 20));
-        other.tables.get_mut(&table()).unwrap().state = None;
-        assert_eq!(covered(&state, Some(&other)), (10, 20));
+        assert_eq!(equal_at(&state, Some(&record(30, Some(1)))), vec![10, 30]);
+        assert_eq!(equal_at(&state, Some(&record(30, Some(2)))), vec![10]);
+        assert_eq!(equal_at(&state, Some(&record(30, None))), vec![10]);
+        assert_eq!(equal_at(&state, Some(&record(10, Some(1)))), vec![10]);
     }
 
     #[test]
-    fn a_poll_published_after_the_closing_read_leaves_the_copy_unproven_past_its_read() {
-        let mut state = TableState::new(table(), SourceInstant(0));
-        state.commit(
-            &staged(10, 1, 1, 20),
-            MirrorTable {
-                table: table(),
-                iceberg: IcebergLocation("s3://b/t".into()),
-                snapshot: SnapshotId(1),
-            },
-            ObjectPath("m".into()),
-            Some(&record(25, Some(2))),
+    fn a_change_keeps_the_last_confirming_poll() {
+        let mut state = committed(10, 1, 1, 20);
+        assert_eq!(
+            state.observe(&poll(30, Some(1)), None),
+            Observation::Unchanged
         );
-        assert_eq!(covered(&state, None), (10, 10));
-        assert!(state.needs_copy());
+        let revision = state.revision;
+        assert_eq!(
+            state.observe(&poll(40, Some(2)), Some(&record(30, Some(1)))),
+            Observation::Changed
+        );
+        assert!(state.revision > revision);
+        assert_eq!(state.behind_since, Some(SourceInstant(40)));
+        assert_eq!(equal_at(&state, Some(&record(40, Some(2)))), vec![10, 30]);
+        assert_eq!(
+            state.observe(&poll(50, Some(2)), Some(&record(40, Some(2)))),
+            Observation::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_poll_sent_before_the_copy_read_changes_nothing() {
+        let mut state = committed(10, 1, 1, 20);
+        assert_eq!(
+            state.observe(&poll(9, Some(0)), None),
+            Observation::Unchanged
+        );
+        assert_eq!(state.behind_since, None);
     }
 
     #[test]
     fn a_missing_table_falls_behind() {
         let mut state = committed(10, 1, 1, 20);
+        assert_eq!(state.observe(&poll(30, None), None), Observation::Changed);
+        assert!(state.needs_copy());
+    }
+
+    #[test]
+    fn a_poll_that_sees_another_version_cancels_a_copy_in_progress() {
+        let mut state = committed(10, 1, 1, 20);
+        state.begin_copy(Some(v(1)));
         assert_eq!(
-            state.observe(&poll(30, None), &token(), None),
-            Observation::FellBehind
+            state.observe(&poll(30, Some(1)), None),
+            Observation::Unchanged
         );
-        assert_eq!(covered(&state, None), (10, 20));
+        assert_eq!(
+            state.observe(&poll(35, Some(2)), None),
+            Observation::Changed
+        );
+        assert_eq!(
+            state.commit(&staged(31, 1, 1, 33), mirror(), ObjectPath("m2".into())),
+            Err(CommitRefused::NotBegun)
+        );
+    }
+
+    #[test]
+    fn a_copy_that_read_an_unexpected_version_is_refused() {
+        let mut state = TableState::new(table(), SourceInstant(0));
+        state.begin_copy(Some(v(1)));
+        assert_eq!(
+            state.commit(&staged(10, 2, 2, 12), mirror(), ObjectPath("m".into())),
+            Err(CommitRefused::UnexpectedVersion)
+        );
+        assert!(state.copy.is_none());
+        let mut fresh = TableState::new(table(), SourceInstant(0));
+        fresh.begin_copy(None);
+        fresh
+            .commit(&staged(10, 2, 2, 12), mirror(), ObjectPath("m".into()))
+            .unwrap();
+        assert_eq!(equal_at(&fresh, None), vec![10]);
+    }
+
+    #[test]
+    fn a_copy_never_clears_a_change_seen_after_its_read() {
+        let mut state = committed(10, 1, 1, 20);
+        state.observe(&poll(40, Some(2)), None);
+        state.begin_copy(Some(v(1)));
+        state
+            .commit(&staged(31, 1, 1, 32), mirror(), ObjectPath("m2".into()))
+            .unwrap();
+        assert_eq!(state.behind_since, Some(SourceInstant(40)));
+        assert!(state.needs_copy());
     }
 
     #[test]
     fn a_new_copy_clears_behind() {
         let mut state = committed(10, 1, 1, 20);
-        state.observe(&poll(30, Some(2)), &token(), None);
-        state.commit(
-            &staged(40, 2, 2, 45),
-            state.copy.as_ref().unwrap().mirror.clone(),
-            ObjectPath("t/metadata/v2.json".into()),
-            None,
-        );
+        state.observe(&poll(30, Some(2)), None);
+        state.begin_copy(Some(v(2)));
+        state
+            .commit(&staged(40, 2, 2, 45), mirror(), ObjectPath("m2".into()))
+            .unwrap();
         assert_eq!(state.behind_since, None);
-        assert_eq!(covered(&state, None), (40, 45));
+        assert_eq!(equal_at(&state, None), vec![40]);
     }
 
     #[test]
@@ -390,12 +432,10 @@ mod tests {
         assert_eq!(state.write_fence, Some(SourceInstant(15)));
         assert!(state.fenced());
         assert!(state.needs_copy());
-        state.commit(
-            &staged(15, 1, 1, 25),
-            state.copy.as_ref().unwrap().mirror.clone(),
-            ObjectPath("m".into()),
-            None,
-        );
+        state.begin_copy(Some(v(1)));
+        state
+            .commit(&staged(15, 1, 1, 25), mirror(), ObjectPath("m".into()))
+            .unwrap();
         assert!(!state.fenced());
         let mut uncopied = TableState::new(table(), SourceInstant(0));
         uncopied.fence(SourceInstant(1));

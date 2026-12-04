@@ -4,19 +4,22 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ColumnSpec, CommittedCopy, ETag, IcebergLocation, Ident, MirrorColumn, MirrorTable, MirrorType,
-    ObjectPath, ObjectStore, PollRecord, PolledTable, PutMode, SnapshotId, SourceId, SourceInstant,
-    SourceType, SourceVersion, StoreError, TableRef, TableState,
+    ColumnSpec, CommittedCopy, CopyInProgress, ETag, IcebergLocation, Ident, MirrorColumn,
+    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, SnapshotId, SourceId,
+    SourceInstant, SourceType, SourceVersion, StoreError, TableRef, TableState,
 };
 
-/// Identifies the stored state a commit builds on.
+/// Identifies the stored object a conditional write builds on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitToken(pub ETag);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
-    #[error("another commit changed {0:?} first")]
-    Conflict(TableRef),
+    /// The stored object changed since it was read. When a store retries a write whose
+    /// response was lost, the caller's own write may be what changed it, so reload before
+    /// acting on this.
+    #[error("another writer changed {0:?} first")]
+    Conflict(ObjectPath),
     #[error("stored state at {path:?} is unreadable: {message}")]
     Corrupt { path: ObjectPath, message: String },
     #[error(transparent)]
@@ -43,16 +46,24 @@ pub trait Catalog {
     /// Lists every table with stored state.
     fn tables(&self) -> impl Future<Output = Result<Vec<TableRef>, CatalogError>> + Send;
 
+    /// The source's latest poll record and the token a poller publishes the next one against.
     fn latest_poll(
         &self,
         source: &SourceId,
-    ) -> impl Future<Output = Result<Option<PollRecord>, CatalogError>> + Send;
+    ) -> impl Future<Output = Result<Option<(PollRecord, CommitToken)>, CatalogError>> + Send;
 
-    /// Replaces the source's latest poll record.
+    /// Replaces the source's latest poll record if it is still the one `expected` names
+    /// (`None`: there is none yet), and returns the token for the next publish.
+    ///
+    /// This makes one poller per source a checked rule: a poller holds the token of the
+    /// record it last published, so after another poller publishes, the first one's next
+    /// publish fails with [`CatalogError::Conflict`] and it must reload the table states and
+    /// the record before polling again.
     fn publish_poll(
         &self,
         record: &PollRecord,
-    ) -> impl Future<Output = Result<(), CatalogError>> + Send;
+        expected: Option<&CommitToken>,
+    ) -> impl Future<Output = Result<CommitToken, CatalogError>> + Send;
 }
 
 /// A catalog kept as JSON objects in an [`ObjectStore`], updated with conditional writes, so
@@ -74,18 +85,16 @@ impl<S: ObjectStore + Sync> FileCatalog<S> {
     }
 
     fn state_path(table: &TableRef) -> ObjectPath {
-        ObjectPath(format!("{TABLES}{}/state.json", table.key()))
+        ObjectPath(format!("{TABLES}{}.json", table.key()))
     }
 
     fn poll_path(source: &SourceId) -> ObjectPath {
-        ObjectPath(format!(
-            "{POLLS}{}.json",
-            TableRef {
-                source: source.clone(),
-                path: Vec::new()
-            }
-            .key()
-        ))
+        let key = TableRef {
+            source: source.clone(),
+            path: Vec::new(),
+        }
+        .key();
+        ObjectPath(format!("{POLLS}{key}.json"))
     }
 
     async fn read<T: for<'de> Deserialize<'de>>(
@@ -100,6 +109,20 @@ impl<S: ObjectStore + Sync> FileCatalog<S> {
                     message: e.to_string(),
                 }),
             Err(StoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn write(
+        &self,
+        path: ObjectPath,
+        bytes: Vec<u8>,
+        expected: Option<&CommitToken>,
+    ) -> Result<CommitToken, CatalogError> {
+        let mode = expected.map_or(PutMode::Create, |t| PutMode::Update(t.0.clone()));
+        match self.store.put(&path, bytes, mode).await {
+            Ok(etag) => Ok(CommitToken(etag)),
+            Err(StoreError::PreconditionFailed(_)) => Err(CatalogError::Conflict(path)),
             Err(e) => Err(e.into()),
         }
     }
@@ -136,26 +159,13 @@ impl<S: ObjectStore + Sync> Catalog for FileCatalog<S> {
     ) -> Result<CommitToken, CatalogError> {
         let bytes =
             serde_json::to_vec_pretty(&StoredState::from(state)).expect("state always serializes");
-        let mode = expected.map_or(PutMode::Create, |t| PutMode::Update(t.0.clone()));
-        match self
-            .store
-            .put(&Self::state_path(&state.table), bytes, mode)
+        self.write(Self::state_path(&state.table), bytes, expected)
             .await
-        {
-            Ok(etag) => Ok(CommitToken(etag)),
-            Err(StoreError::PreconditionFailed(_)) => {
-                Err(CatalogError::Conflict(state.table.clone()))
-            }
-            Err(e) => Err(e.into()),
-        }
     }
 
     async fn tables(&self) -> Result<Vec<TableRef>, CatalogError> {
         let mut tables = Vec::new();
         for path in self.store.list(&ObjectPath(TABLES.into())).await? {
-            if !path.0.ends_with("/state.json") {
-                continue;
-            }
             if let Some((stored, _)) = self.read::<StoredState>(&path).await? {
                 tables.push(stored.table.into_table());
             }
@@ -163,9 +173,12 @@ impl<S: ObjectStore + Sync> Catalog for FileCatalog<S> {
         Ok(tables)
     }
 
-    async fn latest_poll(&self, source: &SourceId) -> Result<Option<PollRecord>, CatalogError> {
+    async fn latest_poll(
+        &self,
+        source: &SourceId,
+    ) -> Result<Option<(PollRecord, CommitToken)>, CatalogError> {
         let path = Self::poll_path(source);
-        let Some((stored, _)) = self.read::<StoredPoll>(&path).await? else {
+        let Some((stored, etag)) = self.read::<StoredPoll>(&path).await? else {
             return Ok(None);
         };
         let record = stored
@@ -180,15 +193,17 @@ impl<S: ObjectStore + Sync> Catalog for FileCatalog<S> {
                 message: "poll record names a different source".into(),
             });
         }
-        Ok(Some(record))
+        Ok(Some((record, CommitToken(etag))))
     }
 
-    async fn publish_poll(&self, record: &PollRecord) -> Result<(), CatalogError> {
+    async fn publish_poll(
+        &self,
+        record: &PollRecord,
+        expected: Option<&CommitToken>,
+    ) -> Result<CommitToken, CatalogError> {
         let bytes = serde_json::to_vec(&StoredPoll::from(record)).expect("poll always serializes");
-        self.store
-            .put(&Self::poll_path(&record.source), bytes, PutMode::Overwrite)
-            .await?;
-        Ok(())
+        self.write(Self::poll_path(&record.source), bytes, expected)
+            .await
     }
 }
 
@@ -218,7 +233,9 @@ impl StoredTable {
 struct StoredState {
     table: StoredTable,
     tracked_since: i64,
+    revision: u64,
     copy: Option<StoredCopy>,
+    copying: Option<StoredCopying>,
     behind_since: Option<i64>,
     write_fence: Option<i64>,
 }
@@ -230,9 +247,14 @@ struct StoredCopy {
     metadata: String,
     columns: Vec<StoredColumn>,
     rows: u64,
-    source_version: String,
-    covered_from: i64,
-    covered_to: i64,
+    source_version: Option<String>,
+    read_at: i64,
+    confirmed_at: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCopying {
+    expected: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -309,6 +331,7 @@ impl From<&TableState> for StoredState {
         Self {
             table: StoredTable::from(&state.table),
             tracked_since: state.tracked_since.0,
+            revision: state.revision,
             copy: state.copy.as_ref().map(|c| StoredCopy {
                 iceberg: c.mirror.iceberg.0.clone(),
                 snapshot: c.mirror.snapshot.0,
@@ -327,9 +350,12 @@ impl From<&TableState> for StoredState {
                     })
                     .collect(),
                 rows: c.rows,
-                source_version: hex(c.source_version.as_bytes()),
-                covered_from: c.covered_from.0,
-                covered_to: c.covered_to.0,
+                source_version: c.source_version.as_ref().map(|v| hex(v.as_bytes())),
+                read_at: c.read_at.0,
+                confirmed_at: c.confirmed_at.map(|t| t.0),
+            }),
+            copying: state.copying.as_ref().map(|c| StoredCopying {
+                expected: c.expected.as_ref().map(|v| hex(v.as_bytes())),
             }),
             behind_since: state.behind_since.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
@@ -363,15 +389,31 @@ impl StoredState {
                     })
                     .collect(),
                 rows: c.rows,
-                source_version: SourceVersion::new(unhex(&c.source_version)?),
-                covered_from: SourceInstant(c.covered_from),
-                covered_to: SourceInstant(c.covered_to),
+                source_version: c
+                    .source_version
+                    .map(|v| unhex(&v))
+                    .transpose()?
+                    .map(SourceVersion::new),
+                read_at: SourceInstant(c.read_at),
+                confirmed_at: c.confirmed_at.map(SourceInstant),
+            }),
+        };
+        let copying = match self.copying {
+            None => None,
+            Some(c) => Some(CopyInProgress {
+                expected: c
+                    .expected
+                    .map(|v| unhex(&v))
+                    .transpose()?
+                    .map(SourceVersion::new),
             }),
         };
         Ok(TableState {
             table,
             tracked_since: SourceInstant(self.tracked_since),
+            revision: self.revision,
             copy,
+            copying,
             behind_since: self.behind_since.map(SourceInstant),
             write_fence: self.write_fence.map(SourceInstant),
         })
@@ -389,7 +431,6 @@ struct StoredPoll {
 struct StoredPolledTable {
     path: Vec<String>,
     version: Option<String>,
-    state: Option<String>,
 }
 
 impl From<&PollRecord> for StoredPoll {
@@ -400,10 +441,9 @@ impl From<&PollRecord> for StoredPoll {
             tables: record
                 .tables
                 .iter()
-                .map(|(table, polled)| StoredPolledTable {
+                .map(|(table, version)| StoredPolledTable {
                     path: table.path.iter().map(|i| i.0.clone()).collect(),
-                    version: polled.version.as_ref().map(|v| hex(v.as_bytes())),
-                    state: polled.state.as_ref().map(|t| t.0.0.clone()),
+                    version: version.as_ref().map(|v| hex(v.as_bytes())),
                 })
                 .collect(),
         }
@@ -424,8 +464,7 @@ impl StoredPoll {
                 .map(|v| unhex(&v))
                 .transpose()?
                 .map(SourceVersion::new);
-            let state = t.state.map(|tag| CommitToken(ETag(tag)));
-            tables.insert(table, PolledTable { version, state });
+            tables.insert(table, version);
         }
         Ok(PollRecord {
             source,

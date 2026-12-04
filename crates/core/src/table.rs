@@ -1,3 +1,7 @@
+use std::collections::BTreeSet;
+
+use sha2::{Digest, Sha256};
+
 /// Names one configured source, such as one Snowflake account.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceId(pub String);
@@ -14,29 +18,21 @@ pub struct TableRef {
 }
 
 impl TableRef {
-    /// A stable object-store key for the table: the source and each identifier joined with
-    /// `/`, with every byte other than a lowercase letter, digit or `-` written as `_` and two
-    /// lowercase hex digits. Identifiers that differ only in case get different keys on
-    /// case-insensitive file systems, and every key is a valid S3 and object_store path.
+    /// A stable object-store key for the table: 32 lowercase hex digits of the SHA-256 of the
+    /// source and each identifier, each framed by its length. Keys never collide for tables
+    /// that differ only in case, fit any file-name limit, and are valid S3 and object_store
+    /// paths. Whoever reads an object by key checks the table recorded inside it.
     pub fn key(&self) -> String {
-        std::iter::once(self.source.0.as_str())
-            .chain(self.path.iter().map(|ident| ident.0.as_str()))
-            .map(percent_encode)
-            .collect::<Vec<_>>()
-            .join("/")
-    }
-}
-
-fn percent_encode(part: &str) -> String {
-    let mut out = String::with_capacity(part.len());
-    for byte in part.bytes() {
-        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("_{byte:02x}"));
+        let mut hasher = Sha256::new();
+        for part in std::iter::once(&self.source.0).chain(self.path.iter().map(|i| &i.0)) {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
         }
+        hasher.finalize()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
-    out
 }
 
 /// An Iceberg snapshot id.
@@ -56,6 +52,9 @@ pub struct MirrorTable {
 }
 
 /// A point in time on the source's clock, in nanoseconds since the Unix epoch, UTC.
+///
+/// A poll's send time and a copy's read time are taken so they are not later than the source
+/// evaluated them; a write fence is taken so it is not earlier than the write committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceInstant(pub i64);
 
@@ -95,22 +94,26 @@ mod tests {
             source: SourceId("acct".into()),
             path: parts.iter().map(|p| Ident((*p).into())).collect(),
         };
-        assert_eq!(table(&["db", "s", "t-1"]).key(), "acct/db/s/t-1");
-        assert_eq!(table(&["DB", "T_1"]).key(), "acct/_44_42/_54_5f1");
+        let key = table(&["DB", "S", "T"]).key();
+        assert_eq!(key.len(), 32);
+        assert!(
+            key.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(key, table(&["DB", "S", "T"]).key());
         assert_ne!(table(&["ORDERS"]).key(), table(&["orders"]).key());
-        assert_eq!(table(&["a/b", "c"]).key(), "acct/a_2fb/c");
         assert_ne!(table(&["a/b", "c"]).key(), table(&["a", "b", "c"]).key());
-        assert_eq!(table(&["..", "x y"]).key(), "acct/_2e_2e/x_20y");
+        assert_ne!(table(&["ab", "c"]).key(), table(&["a", "bc"]).key());
+        assert_eq!(table(&[&"X".repeat(255)]).key().len(), 32);
     }
 
     #[test]
     fn debug_output_hides_the_source_version_token() {
         let version = SourceVersion::new(vec![7, 42]);
         assert_eq!(format!("{version:?}"), "SourceVersion(..)");
-        let watermark = Watermark::Covered {
-            source_version: version,
-            from: SourceInstant(1),
-            to: SourceInstant(2),
+        let watermark = Watermark::Copied {
+            source_version: Some(version),
+            equal_at: BTreeSet::from([SourceInstant(1)]),
         };
         assert!(!format!("{watermark:?}").contains("42"));
     }
@@ -119,12 +122,14 @@ mod tests {
 /// What the mirror knows about a table's equality with its source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Watermark {
-    /// The mirror equals the source at every instant in `[from, to]`, during which the source
-    /// reported `source_version`.
-    Covered {
-        source_version: SourceVersion,
-        from: SourceInstant,
-        to: SourceInstant,
+    Copied {
+        /// The version the source reported before and after the copy's read, if they agreed.
+        source_version: Option<SourceVersion>,
+        /// The source instants at which the mirror equals the source: the copy's read, and
+        /// the send times of polls that saw `source_version`. Nothing is claimed between them,
+        /// because a change undone between two reads, such as a swap and a swap back, is not
+        /// seen by any read.
+        equal_at: BTreeSet<SourceInstant>,
     },
     /// Equality is not established. Never treated as current.
     Unknown { since: SourceInstant },

@@ -15,7 +15,9 @@ mod table;
 pub use catalog::{Catalog, CatalogError, CommitToken, FileCatalog};
 pub use engine::Engine;
 pub use source::{CopyOutcome, Ineligible, Observed, Poll, SourceAdapter, StagedCopy};
-pub use state::{CommittedCopy, Observation, PollRecord, PolledTable, TableState};
+pub use state::{
+    CommitRefused, CommittedCopy, CopyInProgress, Observation, PollRecord, TableState,
+};
 pub use store::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
 pub use table::{
     ColumnSpec, IcebergLocation, Ident, MirrorColumn, MirrorTable, MirrorType, SnapshotId,

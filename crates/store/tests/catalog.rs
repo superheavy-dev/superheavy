@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 
 use superheavy_core::{
-    Catalog, CatalogError, ColumnSpec, CommitToken, ETag, FileCatalog, IcebergLocation, Ident,
-    MirrorColumn, MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PolledTable,
-    PutMode, SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StagedCopy, TableRef,
-    TableState,
+    Catalog, CatalogError, ColumnSpec, FileCatalog, IcebergLocation, Ident, MirrorColumn,
+    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, SnapshotId, SourceId,
+    SourceInstant, SourceType, SourceVersion, StagedCopy, TableRef, TableState,
 };
-use superheavy_store::DirectoryStore;
+use superheavy_store::{DirectoryStore, MemoryStore};
 
 fn table(name: &str) -> TableRef {
     TableRef {
@@ -17,50 +16,53 @@ fn table(name: &str) -> TableRef {
 
 fn committed(name: &str) -> TableState {
     let mut state = TableState::new(table(name), SourceInstant(1));
-    state.commit(
-        &StagedCopy {
-            read_at: SourceInstant(10),
-            before: SourceVersion::new(vec![0, 255, 7]),
-            after: SourceVersion::new(vec![0, 255, 7]),
-            after_requested_at: SourceInstant(20),
-            columns: vec![
-                MirrorColumn {
-                    name: Ident("TS".into()),
-                    mirror_type: MirrorType::TimestampUtc,
-                    source: Some(ColumnSpec {
+    state.begin_copy(None);
+    state
+        .commit(
+            &StagedCopy {
+                read_at: SourceInstant(10),
+                before: SourceVersion::new(vec![0, 255, 7]),
+                after: SourceVersion::new(vec![0, 255, 7]),
+                after_requested_at: SourceInstant(20),
+                columns: vec![
+                    MirrorColumn {
                         name: Ident("TS".into()),
-                        source_type: SourceType("TIMESTAMP_TZ(9)".into()),
-                        nullable: true,
-                    }),
-                },
-                MirrorColumn {
-                    name: Ident("TS$offset".into()),
-                    mirror_type: MirrorType::OffsetMinutes {
-                        of: Ident("TS".into()),
+                        mirror_type: MirrorType::TimestampUtc,
+                        source: Some(ColumnSpec {
+                            name: Ident("TS".into()),
+                            source_type: SourceType("TIMESTAMP_TZ(9)".into()),
+                            nullable: true,
+                        }),
                     },
-                    source: None,
-                },
-                MirrorColumn {
-                    name: Ident("N".into()),
-                    mirror_type: MirrorType::Decimal {
-                        precision: 38,
-                        scale: 2,
+                    MirrorColumn {
+                        name: Ident("TS$offset".into()),
+                        mirror_type: MirrorType::OffsetMinutes {
+                            of: Ident("TS".into()),
+                        },
+                        source: None,
                     },
-                    source: None,
-                },
-            ],
-            rows: 42,
-            files: vec![ObjectPath("staging/a.parquet".into())],
-        },
-        MirrorTable {
-            table: table(name),
-            iceberg: IcebergLocation("s3://bucket/mirror/T".into()),
-            snapshot: SnapshotId(-5),
-        },
-        ObjectPath("mirror/T/metadata/v1.metadata.json".into()),
-        None,
-    );
+                    MirrorColumn {
+                        name: Ident("N".into()),
+                        mirror_type: MirrorType::Decimal {
+                            precision: 38,
+                            scale: 2,
+                        },
+                        source: None,
+                    },
+                ],
+                rows: 42,
+                files: vec![ObjectPath("staging/a.parquet".into())],
+            },
+            MirrorTable {
+                table: table(name),
+                iceberg: IcebergLocation("s3://bucket/mirror/T".into()),
+                snapshot: SnapshotId(-5),
+            },
+            ObjectPath("mirror/T/metadata/v1.metadata.json".into()),
+        )
+        .unwrap();
     state.fence(SourceInstant(3));
+    state.begin_copy(Some(SourceVersion::new(vec![9])));
     state
 }
 
@@ -95,7 +97,9 @@ async fn states_round_trip_and_commits_are_conditional() {
     catalog.commit(&committed("a/b"), None).await.unwrap();
     let mut tables = catalog.tables().await.unwrap();
     tables.sort();
-    assert_eq!(tables, vec![table("T"), table("a/b")]);
+    let mut expected = vec![table("T"), table("a/b")];
+    expected.sort();
+    assert_eq!(tables, expected);
 }
 
 #[tokio::test]
@@ -118,33 +122,52 @@ async fn tables_differing_only_in_case_keep_separate_state() {
 }
 
 #[tokio::test]
-async fn poll_records_round_trip_per_source() {
+async fn identifiers_at_the_source_s_maximum_length_fit_the_file_system() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = FileCatalog::new(DirectoryStore::open(dir.path()).unwrap());
+    let long = |c: &str| TableRef {
+        source: SourceId("acct".into()),
+        path: vec![Ident(c.repeat(255)); 3],
+    };
+    for t in [long("X"), long("x"), long("é")] {
+        let mut state = TableState::new(t.clone(), SourceInstant(0));
+        state.fence(SourceInstant(1));
+        catalog.commit(&state, None).await.unwrap();
+        assert_eq!(catalog.load(&t).await.unwrap().unwrap().0, state);
+    }
+}
+
+#[tokio::test]
+async fn poll_records_round_trip_per_source_and_publish_conditionally() {
+    let catalog = FileCatalog::new(MemoryStore::default());
     let source = SourceId("acct".into());
     assert!(catalog.latest_poll(&source).await.unwrap().is_none());
     let record = PollRecord {
         source: source.clone(),
         requested_at: SourceInstant(99),
         tables: BTreeMap::from([
-            (
-                table("T"),
-                PolledTable {
-                    version: Some(SourceVersion::new(vec![1, 2])),
-                    state: Some(CommitToken(ETag("\"abc\"".into()))),
-                },
-            ),
-            (
-                table("GONE"),
-                PolledTable {
-                    version: None,
-                    state: None,
-                },
-            ),
+            (table("T"), Some(SourceVersion::new(vec![1, 2]))),
+            (table("GONE"), None),
         ]),
     };
-    catalog.publish_poll(&record).await.unwrap();
-    assert_eq!(catalog.latest_poll(&source).await.unwrap(), Some(record));
+    let token = catalog.publish_poll(&record, None).await.unwrap();
+    assert!(matches!(
+        catalog.publish_poll(&record, None).await,
+        Err(CatalogError::Conflict(_))
+    ));
+    assert_eq!(
+        catalog.latest_poll(&source).await.unwrap(),
+        Some((record.clone(), token.clone()))
+    );
+    let next = PollRecord {
+        requested_at: SourceInstant(100),
+        ..record
+    };
+    catalog.publish_poll(&next, Some(&token)).await.unwrap();
+    assert!(matches!(
+        catalog.publish_poll(&next, Some(&token)).await,
+        Err(CatalogError::Conflict(_))
+    ));
     assert!(
         catalog
             .latest_poll(&SourceId("other".into()))
@@ -156,14 +179,10 @@ async fn poll_records_round_trip_per_source() {
 
 #[tokio::test]
 async fn a_corrupt_state_is_an_error_not_an_empty_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirectoryStore::open(dir.path()).unwrap();
+    let store = MemoryStore::default();
     store
         .put(
-            &ObjectPath(format!(
-                "_superheavy/tables/{}/state.json",
-                table("T").key()
-            )),
+            &ObjectPath(format!("_superheavy/tables/{}.json", table("T").key())),
             b"{".to_vec(),
             PutMode::Create,
         )

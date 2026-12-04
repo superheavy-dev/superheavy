@@ -117,8 +117,10 @@ impl ObjectStore for S3Store {
     }
 
     async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
-        let root = (!self.prefix.is_empty())
-            .then(|| exact(self.prefix.trim_end_matches('/')))
+        let listed = format!("{}{}", self.prefix, prefix.0);
+        let directory = listed.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let root = (!directory.is_empty())
+            .then(|| exact(directory))
             .transpose()?;
         let mut found: Vec<ObjectPath> = self
             .bucket

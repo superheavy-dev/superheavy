@@ -158,6 +158,9 @@ impl ObjectStore for DirectoryStore {
             out.write_all(&bytes).map_err(other)?;
             out.sync_data().map_err(other)?;
             std::fs::rename(&temporary, &file).map_err(other)?;
+            File::open(parent)
+                .and_then(|d| d.sync_all())
+                .map_err(other)?;
             Ok(etag(&bytes))
         })
     }
