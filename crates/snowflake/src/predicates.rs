@@ -287,13 +287,27 @@ impl Walk<'_> {
                 (relation, column)
             }
             Expr::CompoundIdentifier(parts) => {
-                let [.., qualifier, column] = parts.as_slice() else {
+                let [qualifiers @ .., column] = parts.as_slice() else {
                     return None;
                 };
-                let qualifier = normalize(qualifier);
-                let mut named = scope
-                    .iter()
-                    .filter(|r| r.name.as_deref() == Some(qualifier.as_str()));
+                let qualifiers: Vec<String> = qualifiers.iter().map(normalize).collect();
+                let [.., qualifier] = qualifiers.as_slice() else {
+                    return None;
+                };
+                let mut named = scope.iter().filter(|r| {
+                    r.name.as_deref() == Some(qualifier.as_str())
+                        && match &r.source {
+                            _ if qualifiers.len() == 1 => true,
+                            Source::Base(table) => {
+                                table.path.len() >= qualifiers.len()
+                                    && table.path[table.path.len() - qualifiers.len()..]
+                                        .iter()
+                                        .zip(&qualifiers)
+                                        .all(|(ident, part)| ident.0 == *part)
+                            }
+                            Source::Derived(_) => false,
+                        }
+                });
                 let (Some(relation), None) = (named.next(), named.next()) else {
                     return None;
                 };
