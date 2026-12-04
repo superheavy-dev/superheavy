@@ -137,9 +137,8 @@ async fn run(write_every: i64, copy_takes: i64) -> Outcome {
                 }
             }
         }
-        let (s, _) = catalog.load(&table()).await.unwrap().unwrap();
-        let latest = catalog.latest_poll(&source).await.unwrap();
-        if let Watermark::Copied { equal_at, .. } = s.watermark(latest.as_ref().map(|(r, _)| r)) {
+        let reading = catalog.reading(&table()).await.unwrap().unwrap();
+        if let Watermark::Copied { equal_at, .. } = reading.watermark() {
             for at in &equal_at {
                 assert!(at.0 <= now);
             }

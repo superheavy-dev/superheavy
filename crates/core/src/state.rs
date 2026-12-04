@@ -88,6 +88,30 @@ pub enum CommitRefused {
     NotBegun,
 }
 
+/// A table's state together with its source's latest poll record, loaded record first. Every
+/// change a poll up to that record saw is already in the state, so the pair can name instants;
+/// a state loaded before the record cannot be paired with it. Only a catalog creates one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reading {
+    pub(crate) latest: Option<PollRecord>,
+    pub(crate) state: TableState,
+}
+
+impl Reading {
+    pub fn state(&self) -> &TableState {
+        &self.state
+    }
+
+    pub fn latest(&self) -> Option<&PollRecord> {
+        self.latest.as_ref()
+    }
+
+    /// The source instants at which the mirror equals the source.
+    pub fn watermark(&self) -> Watermark {
+        self.state.watermark(self.latest.as_ref())
+    }
+}
+
 impl TableState {
     pub fn new(table: TableRef, tracked_since: SourceInstant) -> Self {
         Self {
@@ -101,11 +125,7 @@ impl TableState {
         }
     }
 
-    /// The source instants at which the mirror equals the source, given the latest published
-    /// poll record of the table's source. A reader loads that record first and this state after
-    /// it, so every change a poll up to the record saw is already in the state; a state loaded
-    /// before the record is never paired with it.
-    pub fn watermark(&self, latest: Option<&PollRecord>) -> Watermark {
+    fn watermark(&self, latest: Option<&PollRecord>) -> Watermark {
         let Some(copy) = &self.copy else {
             return Watermark::Unknown {
                 since: self.tracked_since,
@@ -298,7 +318,11 @@ mod tests {
     }
 
     fn equal_at(state: &TableState, latest: Option<&PollRecord>) -> Vec<i64> {
-        match state.watermark(latest) {
+        let reading = Reading {
+            latest: latest.cloned(),
+            state: state.clone(),
+        };
+        match reading.watermark() {
             Watermark::Copied { equal_at, .. } => equal_at.iter().map(|t| t.0).collect(),
             Watermark::Unknown { .. } => panic!("not copied"),
         }

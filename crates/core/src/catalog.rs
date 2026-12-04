@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ColumnSpec, CommittedCopy, CopyInProgress, ETag, IcebergLocation, Ident, MirrorColumn,
-    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, SnapshotId, SourceId,
-    SourceInstant, SourceType, SourceVersion, StoreError, TableRef, TableState,
+    MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading, SnapshotId,
+    SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef, TableState,
 };
 
 /// Identifies the stored object a conditional write builds on.
@@ -47,11 +47,31 @@ pub trait Catalog {
     fn tables(&self) -> impl Future<Output = Result<Vec<TableRef>, CatalogError>> + Send;
 
     /// The source's latest poll record and the token a poller publishes the next one against.
-    /// A reader loads it before the table states it pairs it with (`TableState::watermark`).
     fn latest_poll(
         &self,
         source: &SourceId,
     ) -> impl Future<Output = Result<Option<(PollRecord, CommitToken)>, CatalogError>> + Send;
+
+    /// Loads the source's latest poll record and then the table's state, the only order in
+    /// which the two can be paired to name instants, or `None` if the table has no state.
+    fn reading(
+        &self,
+        table: &TableRef,
+    ) -> impl Future<Output = Result<Option<Reading>, CatalogError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let latest = self
+                .latest_poll(&table.source)
+                .await?
+                .map(|(record, _)| record);
+            Ok(self
+                .load(table)
+                .await?
+                .map(|(state, _)| Reading { latest, state }))
+        }
+    }
 
     /// Replaces the source's latest poll record if it is still the one `expected` names
     /// (`None`: there is none yet), and returns the token for the next publish.

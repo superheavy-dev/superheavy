@@ -1,16 +1,17 @@
 //! Simulated source with a ground-truth commit log, driven through random schedules of
 //! writes, swaps and swaps back, polls whose send and answer are separate events (some failing,
 //! with writes and swaps landing while they are in flight), copies that span several polls, and
-//! readers holding stale states, each read as its poll record followed by its state. Every instant a watermark names must be
+//! readers holding stale readings taken from a catalog. Every instant a watermark names must be
 //! one at which the source's content equalled the copy's content.
 
 use std::collections::BTreeMap;
 
 use superheavy_core::{
-    IcebergLocation, Ident, MirrorTable, ObjectPath, Observation, Observed, Poll, PollRecord,
-    SnapshotId, SourceId, SourceInstant, SourceVersion, StagedCopy, TableRef, TableState,
-    Watermark,
+    Catalog, CommitToken, FileCatalog, IcebergLocation, Ident, MirrorTable, ObjectPath,
+    Observation, Observed, Poll, PollRecord, Reading, SnapshotId, SourceId, SourceInstant,
+    SourceVersion, StagedCopy, TableRef, TableState, Watermark,
 };
+use superheavy_store::MemoryStore;
 
 struct Rng(u64);
 
@@ -56,13 +57,45 @@ fn version(n: u64) -> SourceVersion {
     SourceVersion::new(n.to_be_bytes().to_vec())
 }
 
+/// The catalog readers go through: the simulation's current state and poll record are
+/// written to it, and every reader takes a `Reading` from it.
+struct Published {
+    catalog: FileCatalog<MemoryStore>,
+    state: Option<CommitToken>,
+    poll: Option<CommitToken>,
+    record: Option<SourceInstant>,
+}
+
+impl Published {
+    async fn read(&mut self, stored: &TableState, latest: Option<&PollRecord>) -> Reading {
+        if let Some(record) = latest
+            && self.record != Some(record.requested_at)
+        {
+            self.poll = Some(
+                self.catalog
+                    .publish_poll(record, self.poll.as_ref())
+                    .await
+                    .unwrap(),
+            );
+            self.record = Some(record.requested_at);
+        }
+        self.state = Some(
+            self.catalog
+                .commit(stored, self.state.as_ref())
+                .await
+                .unwrap(),
+        );
+        self.catalog.reading(&table()).await.unwrap().unwrap()
+    }
+}
+
 struct Copy {
     revision: u64,
     staged: StagedCopy,
     content: u64,
 }
 
-fn run(seed: u64) -> usize {
+async fn run(seed: u64) -> usize {
     let mut rng = Rng(seed | 1);
     let mut source = Source {
         changes: vec![(0, 0, 0)],
@@ -73,7 +106,13 @@ fn run(seed: u64) -> usize {
     let mut contents: BTreeMap<i64, u64> = BTreeMap::new();
     let mut copy: Option<Copy> = None;
     let mut bracket_until = i64::MIN;
-    let mut stale_view: Option<(Option<PollRecord>, TableState)> = None;
+    let mut published = Published {
+        catalog: FileCatalog::new(MemoryStore::default()),
+        state: None,
+        poll: None,
+        record: None,
+    };
+    let mut stale_view: Option<Reading> = None;
     let mut in_flight: Option<i64> = None;
     let mut last_read = i64::MIN;
     let mut checks = 0;
@@ -175,16 +214,16 @@ fn run(seed: u64) -> usize {
                     stored = next;
                 }
             }
-            8 => stale_view = Some((latest.clone(), stored.clone())),
+            8 => stale_view = Some(published.read(&stored, latest.as_ref()).await),
             _ => {
-                let (record, view) = match stale_view.take() {
+                let view = match stale_view.take() {
                     Some(stale) if rng.below(2) == 0 => stale,
-                    _ => (latest.clone(), stored.clone()),
+                    _ => published.read(&stored, latest.as_ref()).await,
                 };
-                let Watermark::Copied { equal_at, .. } = view.watermark(record.as_ref()) else {
+                let Watermark::Copied { equal_at, .. } = view.watermark() else {
                     continue;
                 };
-                let snapshot = view.copy.as_ref().unwrap().mirror.snapshot.0;
+                let snapshot = view.state().copy.as_ref().unwrap().mirror.snapshot.0;
                 for instant in equal_at {
                     assert!(
                         instant.0 <= now,
@@ -204,8 +243,11 @@ fn run(seed: u64) -> usize {
     checks
 }
 
-#[test]
-fn every_claimed_instant_holds_the_copy_s_content() {
-    let checks: usize = (1..=2_000).map(run).sum();
+#[tokio::test]
+async fn every_claimed_instant_holds_the_copy_s_content() {
+    let mut checks = 0;
+    for seed in 1..=2_000 {
+        checks += run(seed).await;
+    }
     assert!(checks > 10_000, "only {checks} checks");
 }
