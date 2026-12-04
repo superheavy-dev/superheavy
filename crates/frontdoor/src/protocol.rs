@@ -132,6 +132,15 @@ pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> 
     (!token.is_empty()).then_some(token)
 }
 
+/// Whether an `Authorization` header uses the `Snowflake` scheme, whether or not a session
+/// token can be read from it.
+pub fn snowflake_scheme(authorization: Option<&http::HeaderValue>) -> bool {
+    authorization
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim_start().get(.."snowflake".len()))
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("snowflake"))
+}
+
 /// The largest request body the front door reads, and the most JSON it decodes from one gzip
 /// body.
 pub const MAX_BODY_BYTES: usize = 256 << 20;

@@ -2259,3 +2259,29 @@ async fn headers_snowflake_reads_no_token_from_are_refused_without_a_statement_r
         assert_eq!(refused[0]["path"], "/queries/v1/query-request");
     }
 }
+
+#[tokio::test]
+async fn rest_api_requests_whose_snowflake_token_cannot_be_read_are_refused() {
+    for header in ["Snowflake x=\"y\", Token=\"t1\"", "Snowflake\tToken=\"t1\""] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        login(&door, &upstream, 7, "t1").await;
+        let (status, _) = raw(
+            &door,
+            "POST",
+            "/api/v2/databases",
+            &[("authorization", header), JSON_TYPE],
+            br#"{"name":"DB2"}"#,
+        )
+        .await;
+        assert_eq!(status, 401, "{header}");
+        assert_eq!(upstream.received().len(), 1, "{header}");
+        let records = audit(&door);
+        assert!(records.iter().all(|r| r["event"] != "rest_api"), "{header}");
+        let refused: Vec<_> = records.iter().filter(|r| r["event"] == "refused").collect();
+        assert_eq!(refused.len(), 1, "{header}");
+        assert_eq!(refused[0]["reason"], "session token cannot be read");
+        assert_eq!(session(dir.path(), "7").unwrap()["pins"], json!([]));
+    }
+}

@@ -622,7 +622,12 @@ impl Shared {
                     None => Sent::Plain,
                 }
             }
-            (Endpoint::Query | Endpoint::Poll { .. } | Endpoint::Close, None) => {
+            (
+                Endpoint::Query | Endpoint::Poll { .. } | Endpoint::Close | Endpoint::RestApi,
+                None,
+            ) if !matches!(endpoint, Endpoint::RestApi)
+                || protocol::snowflake_scheme(headers.get(AUTHORIZATION)) =>
+            {
                 self.audit
                     .write(&Event::Refused {
                         client_ip: client,
