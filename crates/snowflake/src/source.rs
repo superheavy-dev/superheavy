@@ -146,7 +146,10 @@ impl<S> SnowflakeSource<S> {
 
     /// Reads every table in `tables`, in order, with a server instant taken before the first
     /// read. `None` is a table that SHOW TABLES does not list; that instant is the latest one
-    /// known to precede its read.
+    /// known to precede its read. The facts are read again after the change tokens, and a
+    /// reading confirms only if both facts reads give it the same version: the token does not
+    /// move on a change of columns or change tracking, so only the second read shows the facts
+    /// still held at the token's instant.
     pub(crate) async fn observe(
         &self,
         tables: &[TableRef],
@@ -158,21 +161,14 @@ impl<S> SnowflakeSource<S> {
             let [database, schema, name] = self.path(table)?;
             schemas.entry((database, schema)).or_default().insert(name);
         }
-        let mut facts: HashMap<[&Ident; 3], TableFacts> = HashMap::new();
-        for ((database, schema), names) in schemas {
-            for table in self.read_schema(database, schema, &names).await? {
-                let name = names
-                    .get(&table.table.name)
-                    .expect("read_schema returns only requested tables");
-                facts.insert([database, schema, name], table);
-            }
-        }
+        let facts = self.read_facts(&schemas).await?;
         let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
         let mut tokens: HashMap<[&Ident; 3], (SourceInstant, String)> = HashMap::new();
         for batch in present.chunks(TOKENS_PER_SELECT) {
             let (at, read) = self.read_tokens(requested_at, batch).await?;
             tokens.extend(batch.iter().copied().zip(read.into_iter().map(|t| (at, t))));
         }
+        let facts_again = self.read_facts(&schemas).await?;
         let observed = {
             let census = self.census.lock().expect("census lock");
             tables
@@ -195,7 +191,11 @@ impl<S> SnowflakeSource<S> {
                             }
                             Standing::Clean | Standing::Unchecked => facts.version(&token),
                         };
-                        let confirms = standing == Standing::Clean
+                        let held = facts_again
+                            .get(&path)
+                            .is_some_and(|again| again.version(&token) == facts.version(&token));
+                        let confirms = held
+                            && standing == Standing::Clean
                             && census.as_ref().is_some_and(|census| {
                                 siblings::in_cycle(census, self.sibling_check_every, requested_at)
                                     && siblings::in_cycle(census, self.sibling_check_every, at)
@@ -289,6 +289,22 @@ impl<S> SnowflakeSource<S> {
             [database, schema, name] if table.source == self.source => Ok([database, schema, name]),
             _ => Err(SourceError::Path(table.clone())),
         }
+    }
+
+    async fn read_facts<'a>(
+        &self,
+        schemas: &BTreeMap<(&'a Ident, &'a Ident), BTreeSet<&'a Ident>>,
+    ) -> Result<HashMap<[&'a Ident; 3], TableFacts>, SourceError> {
+        let mut facts = HashMap::new();
+        for ((database, schema), names) in schemas {
+            for table in self.read_schema(database, schema, names).await? {
+                let name = names
+                    .get(&table.table.name)
+                    .expect("read_schema returns only requested tables");
+                facts.insert([*database, *schema, *name], table);
+            }
+        }
+        Ok(facts)
     }
 
     async fn read_schema(
@@ -667,6 +683,7 @@ mod tests {
         token_clock: fn(i64) -> i64,
         token: fn(&str) -> &'static str,
         recreated_after_first_read: bool,
+        column_added_after_first_read: bool,
     }
 
     fn with_dropped_on(mut rows: Rows) -> Rows {
@@ -690,6 +707,7 @@ mod tests {
                 token_clock: |now| now,
                 token: |_| "7",
                 recreated_after_first_read: false,
+                column_added_after_first_read: false,
             }
         }
     }
@@ -706,6 +724,7 @@ mod tests {
         let clock = std::sync::atomic::AtomicI64::new(1_000);
         let ignore_case = std::sync::Mutex::new(account.ignore_case);
         let schema_reads = std::sync::atomic::AtomicUsize::new(0);
+        let column_reads = std::sync::atomic::AtomicUsize::new(0);
         let (client, requests) = crate::fake::fake_account(move |sql| {
             Ok(if sql == CLOCK {
                 let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -743,7 +762,12 @@ mod tests {
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
                 let mut columns =
                     recorded(include_str!("../tests/recorded/show_columns_kinds.json"));
-                for (table, column) in [("A", "X"), ("B", "X"), ("CASE_T", "a"), ("CASE_T", "A")] {
+                let reads = column_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let added = account.column_added_after_first_read && reads > 0;
+                for (table, column) in [("A", "X"), ("B", "X"), ("CASE_T", "a"), ("CASE_T", "A")]
+                    .into_iter()
+                    .chain(added.then_some(("A", "Y")))
+                {
                     let mut row = columns.rows[0].clone();
                     row[0] = Some(table.into());
                     row[2] = Some(column.into());
@@ -811,9 +835,17 @@ mod tests {
                 .iter()
                 .any(|r| r.starts_with("SHOW TABLES IN SCHEMA"))
         );
-        let tokens = requests.len() - 2;
-        assert!(requests[tokens].starts_with(&format!("{CLOCK}, SYSTEM$LAST_CHANGE_COMMIT_TIME(")));
-        assert_eq!(requests[tokens + 1..], [CASE]);
+        let tokens = requests
+            .iter()
+            .position(|r| r.starts_with(&format!("{CLOCK}, SYSTEM$LAST_CHANGE_COMMIT_TIME(")))
+            .unwrap();
+        assert!(
+            requests[tokens + 1..]
+                .iter()
+                .any(|r| r.starts_with("SHOW TABLES IN SCHEMA")),
+            "the facts are read again after the tokens"
+        );
+        assert_eq!(requests.last().map(String::as_str), Some(CASE));
     }
 
     #[tokio::test]
@@ -864,6 +896,25 @@ mod tests {
         let checked = source.poll(std::slice::from_ref(&t)).await.unwrap();
         assert!(checked[0].confirms);
         assert_eq!(confirmed(&checked[0]), Some(checked[0].observed_at));
+    }
+
+    #[tokio::test]
+    async fn a_column_added_between_the_facts_reads_confirms_nothing() {
+        for added in [false, true] {
+            let (source, _) = source(Account {
+                column_added_after_first_read: added,
+                ..one_table_account("A", false)
+            })
+            .await;
+            let t = table("M2_ADAPTER", "A");
+            source
+                .check_siblings(std::slice::from_ref(&t))
+                .await
+                .unwrap();
+            let polls = source.poll(std::slice::from_ref(&t)).await.unwrap();
+            assert!(matches!(polls[0].observed, Observed::Present { .. }));
+            assert_eq!(polls[0].confirms, !added, "column added: {added}");
+        }
     }
 
     #[tokio::test]

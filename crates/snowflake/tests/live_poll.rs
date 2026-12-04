@@ -48,25 +48,25 @@ async fn live() -> Option<Live> {
     let client = connect()?;
     let database = std::env::var("SNOWFLAKE_DATABASE").unwrap();
     let schema = std::env::var("SNOWFLAKE_SCHEMA").expect("SNOWFLAKE_SCHEMA is not set");
-    client
-        .query(
-            &format!("CREATE SCHEMA IF NOT EXISTS {database}.{schema}"),
-            &[],
-        )
-        .await
-        .expect("create schema");
+    let stage = Stage {
+        database: Ident(database.clone()),
+        schema: Ident(schema.clone()),
+        name: Ident("SYNC_STAGE".into()),
+        kind: StageKind::Internal,
+    };
+    for sql in [
+        format!("CREATE SCHEMA IF NOT EXISTS {database}.{schema}"),
+        stage.create_statement(),
+    ] {
+        client.query(&sql, &[]).await.expect(&sql);
+    }
     Some(Live {
         client,
         source: SnowflakeSource::new(
             connect()?,
             SourceId("live".into()),
             MemoryStore::default(),
-            Stage {
-                database: Ident(database.clone()),
-                schema: Ident(schema.clone()),
-                name: Ident("SYNC_STAGE".into()),
-                kind: StageKind::Internal,
-            },
+            stage,
         ),
         database,
         schema,
@@ -455,5 +455,193 @@ async fn tables_cloned_together_confirm_nothing_until_their_data_moves_apart() {
     {
         Ok(CopyOutcome::Staged(staged)) => assert_eq!(staged.before, staged.after),
         other => panic!("{other:?}"),
+    }
+}
+
+/// A column added while a poll reads leaves the change token as it was, so a poll that read
+/// the columns before the ALTER and the token after it must not confirm the old version.
+#[tokio::test]
+async fn a_column_added_during_a_poll_never_confirms_the_old_version() {
+    let Some(live) = live().await else { return };
+    let mut false_claims = 0;
+    let mut changed_inside = 0;
+    for round in 0..26u64 {
+        let name = format!("POLL_ALTER_RACE_{round}");
+        let qualified = format!("{}.{}.{name}", live.database, live.schema);
+        live.client
+            .query(&format!("CREATE OR REPLACE TABLE {qualified} (X INT)"), &[])
+            .await
+            .unwrap();
+        let t = live.table(&name);
+        live.source
+            .check_siblings(std::slice::from_ref(&t))
+            .await
+            .unwrap();
+        let Observed::Present { version: old, .. } = live.observed(&name).await else {
+            panic!("{name} is missing")
+        };
+        let alter = async {
+            tokio::time::sleep(std::time::Duration::from_millis(80 + 12 * round)).await;
+            let results = live
+                .client
+                .query_session(&[
+                    &format!("ALTER TABLE {qualified} ADD COLUMN Y INT"),
+                    "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())",
+                ])
+                .await
+                .unwrap();
+            results[1].rows[0][0]
+                .as_deref()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        };
+        let (polls, altered) = tokio::join!(live.source.poll(std::slice::from_ref(&t)), alter);
+        let poll = &polls.unwrap()[0];
+        let unchanged =
+            matches!(&poll.observed, Observed::Present { version, .. } if *version == old);
+        if unchanged && poll.observed_at.0 > altered {
+            changed_inside += 1;
+            if poll.confirms {
+                false_claims += 1;
+            }
+        }
+        live.client
+            .query(&format!("DROP TABLE {qualified}"), &[])
+            .await
+            .unwrap();
+    }
+    println!("{changed_inside} of 26 polls read the old columns and a token after the ALTER");
+    assert_eq!(
+        false_claims, 0,
+        "polls confirmed the old columns at an instant after a column was added"
+    );
+}
+
+/// A copy of a one-column table is committed, then a poll of that table and tables in six other
+/// schemas races an ADD COLUMN. Through the core's reading, the one-column mirror is never equal
+/// to the source at an instant after the ALTER returned.
+#[tokio::test]
+async fn a_column_added_during_a_poll_of_many_schemas_is_never_equal_after_it() {
+    use superheavy_core::{
+        Catalog, FileCatalog, IcebergLocation, MirrorTable, PollRecord, Sighting, SnapshotId,
+        TableState, Watermark,
+    };
+    let Some(live) = live().await else { return };
+    let mut tables = vec![live.table("POLL_DDL")];
+    for i in 0..6 {
+        let schema = format!("{}.{}_Z{i}", live.database, live.schema);
+        for sql in [
+            format!("CREATE SCHEMA IF NOT EXISTS {schema}"),
+            format!("CREATE TABLE IF NOT EXISTS {schema}.T (X INT)"),
+        ] {
+            live.client.query(&sql, &[]).await.expect(&sql);
+        }
+        tables.push(TableRef {
+            source: SourceId("live".into()),
+            path: [&live.database, &format!("{}_Z{i}", live.schema), "T"]
+                .map(|p| Ident(p.to_string()))
+                .to_vec(),
+        });
+    }
+    let ddl = format!("{}.{}.POLL_DDL", live.database, live.schema);
+    let t = tables[0].clone();
+    let sighting = |poll: &Poll| Sighting {
+        at: poll.observed_at,
+        version: match &poll.observed {
+            Observed::Present { version, .. } => Some(version.clone()),
+            Observed::Missing => None,
+        },
+        confirms: poll.confirms,
+    };
+    for fifths in 1..=3u64 {
+        live.client
+            .query(
+                &format!("CREATE OR REPLACE TABLE {ddl} (C0 INT) AS SELECT 1"),
+                &[],
+            )
+            .await
+            .unwrap();
+        let staged = match live
+            .source
+            .full_copy(&t, &ObjectPath(format!("ddl/{fifths}")))
+            .await
+            .unwrap()
+        {
+            CopyOutcome::Staged(staged) => staged,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(staged.before, staged.after);
+        let mut state = TableState::new(t.clone(), staged.read_at);
+        state.begin_copy(staged.before_at);
+        state
+            .open_copy(Sighting {
+                at: staged.before_at,
+                version: Some(staged.before.clone()),
+                confirms: false,
+            })
+            .unwrap();
+        state
+            .commit(
+                &staged,
+                MirrorTable {
+                    table: t.clone(),
+                    iceberg: IcebergLocation("s3://mirror/ddl".into()),
+                    snapshot: SnapshotId(1),
+                },
+                ObjectPath("manifest".into()),
+            )
+            .unwrap();
+        live.source.check_siblings(&tables).await.unwrap();
+        let started = Instant::now();
+        live.source.poll(&tables).await.unwrap();
+        let poll_ms = started.elapsed().as_millis() as u64;
+        let alter = async {
+            tokio::time::sleep(std::time::Duration::from_millis(poll_ms * fifths / 5)).await;
+            let results = live
+                .client
+                .query_session(&[
+                    &format!("ALTER TABLE {ddl} ADD COLUMN C1 INT"),
+                    "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())",
+                ])
+                .await
+                .unwrap();
+            results[1].rows[0][0]
+                .as_deref()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        };
+        let (altered, raced) = tokio::join!(alter, live.source.poll(&tables));
+        let raced = raced.unwrap().remove(0);
+        state.observe(&raced, None);
+        let record = PollRecord::new(
+            t.source.clone(),
+            raced.requested_at,
+            None,
+            std::collections::BTreeMap::from([(t.clone(), sighting(&raced))]),
+            None,
+        );
+        let catalog = FileCatalog::new(MemoryStore::default());
+        catalog.publish_poll(&record, None).await.unwrap();
+        catalog.commit(&state, None).await.unwrap();
+        let Watermark::Copied { equal_at, .. } =
+            catalog.reading(&t).await.unwrap().unwrap().watermark()
+        else {
+            panic!("the copy was committed")
+        };
+        println!(
+            "ALTER at {fifths}/5 of the poll: observed_at - altered = {} ms, confirms {}",
+            (raced.observed_at.0 - altered) / 1_000_000,
+            raced.confirms
+        );
+        assert!(
+            equal_at.iter().all(|at| at.0 <= altered),
+            "the one-column mirror is equal at {equal_at:?}, after ADD COLUMN returned at {altered}"
+        );
+    }
+    for i in 0..6 {
+        let sql = format!("DROP SCHEMA {}.{}_Z{i}", live.database, live.schema);
+        live.client.query(&sql, &[]).await.expect(&sql);
     }
 }

@@ -52,7 +52,17 @@ async fn clones(suffix: &str, tables: &[&str]) -> Option<Live> {
     let schema = std::env::var("SNOWFLAKE_SCHEMA").expect("SNOWFLAKE_SCHEMA is not set");
     let origin = format!("{database}.{schema}_{suffix}_SRC");
     let clones = format!("{schema}_{suffix}");
-    let mut statements = vec![format!("CREATE OR REPLACE SCHEMA {origin}")];
+    let stage = Stage {
+        database: Ident(database.clone()),
+        schema: Ident(schema.clone()),
+        name: Ident("SYNC_STAGE".into()),
+        kind: StageKind::Internal,
+    };
+    let mut statements = vec![
+        format!("CREATE SCHEMA IF NOT EXISTS {database}.{schema}"),
+        stage.create_statement(),
+        format!("CREATE OR REPLACE SCHEMA {origin}"),
+    ];
     statements.extend(tables.iter().map(|t| t.replace("{s}", &origin)));
     statements.push(format!(
         "CREATE OR REPLACE SCHEMA {database}.{clones} CLONE {origin}"
@@ -63,12 +73,6 @@ async fn clones(suffix: &str, tables: &[&str]) -> Option<Live> {
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
-    let stage = Stage {
-        database: Ident(database.clone()),
-        schema: Ident(schema),
-        name: Ident("SYNC_STAGE".into()),
-        kind: StageKind::Internal,
-    };
     Some(Live {
         source: SnowflakeSource::new(
             connect()?,
