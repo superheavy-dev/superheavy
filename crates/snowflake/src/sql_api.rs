@@ -193,7 +193,7 @@ impl Client {
     }
 
     /// Runs `statements` in order as one request, so they share one session, and returns each
-    /// statement's result. Statements must not contain `;`.
+    /// statement's result.
     pub async fn query_session(&self, statements: &[&str]) -> Result<Vec<Rows>, Error> {
         let results = self
             .run(&statements.join(";\n"), &[], Some(statements.len()))

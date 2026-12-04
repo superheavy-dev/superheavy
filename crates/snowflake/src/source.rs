@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use superheavy_core::{
-    CopyOutcome, Ident, Ineligible, ObjectPath, Observed, Poll, SourceAdapter, SourceId,
-    SourceInstant, SourceVersion, TableRef,
+    CopyOutcome, Ident, Ineligible, ObjectPath, ObjectStore, Observed, Poll, SourceAdapter,
+    SourceId, SourceInstant, SourceVersion, StoreError, TableRef,
 };
 
 use crate::metadata::{self, ShowColumn, TableFacts};
-use crate::{Client, Rows};
+use crate::{Client, Rows, Stage};
 
 const TOKENS_PER_SELECT: usize = 100;
 const SHOW_LIMIT: usize = 10_000;
@@ -25,14 +25,20 @@ pub enum SourceError {
     NotATable { table: TableRef, kind: String },
     #[error("{0:?} changed during the copy in a way the copy cannot cover; copy it again")]
     ChangedDuringCopy(TableRef),
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 /// Mirrors tables of one Snowflake account.
 ///
-/// Polls run only metadata statements, which Snowflake answers without a warehouse.
-pub struct SnowflakeSource {
-    client: Client,
+/// Polls run only metadata statements, which Snowflake answers without a warehouse. A full
+/// copy unloads the table as Parquet to `stage` and moves the files into `store`.
+pub struct SnowflakeSource<S> {
+    pub(crate) client: Client,
     source: SourceId,
+    pub(crate) store: S,
+    pub(crate) stage: Stage,
+    pub(crate) http: reqwest::Client,
 }
 
 /// A table as one read saw it: its facts and its change token.
@@ -41,10 +47,21 @@ pub(crate) struct Observation {
     pub token: String,
 }
 
-impl SnowflakeSource {
+impl<S> SnowflakeSource<S> {
     /// Reads the tables of `source`, whose paths are database, schema and table names.
-    pub fn new(client: Client, source: SourceId) -> Self {
-        Self { client, source }
+    pub fn new(client: Client, source: SourceId, store: S, stage: Stage) -> Self {
+        Self {
+            client,
+            source,
+            store,
+            stage,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// The store full copies land their files in.
+    pub fn store(&self) -> &S {
+        &self.store
     }
 
     /// Reads every table in `tables`, in order, with the instant before the first request.
@@ -102,7 +119,7 @@ impl SnowflakeSource {
         ineligible_verdict(table, before, after.as_ref(), reasons)
     }
 
-    fn path<'a>(&self, table: &'a TableRef) -> Result<[&'a Ident; 3], SourceError> {
+    pub(crate) fn path<'a>(&self, table: &'a TableRef) -> Result<[&'a Ident; 3], SourceError> {
         match table.path.as_slice() {
             [database, schema, name] if table.source == self.source => Ok([database, schema, name]),
             _ => Err(SourceError::Path(table.clone())),
@@ -178,7 +195,7 @@ impl SnowflakeSource {
             .collect()
     }
 
-    async fn view_kind(
+    pub(crate) async fn view_kind(
         &self,
         [database, schema, name]: [&Ident; 3],
     ) -> Result<Option<String>, SourceError> {
@@ -242,7 +259,7 @@ impl SnowflakeSource {
     }
 }
 
-impl SourceAdapter for SnowflakeSource {
+impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     type Error = SourceError;
 
     async fn poll(&self, tables: &[TableRef]) -> Result<Vec<Poll>, SourceError> {
@@ -267,25 +284,9 @@ impl SourceAdapter for SnowflakeSource {
     async fn full_copy(
         &self,
         table: &TableRef,
-        _staging: &ObjectPath,
+        staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
-        let (_, observed) = self.observe(std::slice::from_ref(table)).await?;
-        let Some(Some(before)) = observed.into_iter().next() else {
-            return match self.view_kind(self.path(table)?).await? {
-                Some(kind) => Err(SourceError::NotATable {
-                    table: table.clone(),
-                    kind,
-                }),
-                None => Err(SourceError::Unexpected(format!("{table:?} does not exist"))),
-            };
-        };
-        match before.facts.mirror_columns() {
-            Err(reasons) => {
-                self.verdict(table, before.facts.version(&before.token), reasons)
-                    .await
-            }
-            Ok(_) => unimplemented!("staged full copy"),
-        }
+        self.copy(table, staging).await
     }
 }
 

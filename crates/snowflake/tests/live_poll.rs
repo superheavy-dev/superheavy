@@ -10,11 +10,14 @@ use std::time::Instant;
 use superheavy_core::{
     CopyOutcome, Ident, Ineligible, ObjectPath, Observed, SourceAdapter, SourceId, TableRef,
 };
-use superheavy_snowflake::{Client, Connection, KeyPair, SnowflakeSource, SourceError};
+use superheavy_snowflake::{
+    Client, Connection, KeyPair, SnowflakeSource, SourceError, Stage, StageKind,
+};
+use superheavy_store::MemoryStore;
 
 struct Live {
     client: Client,
-    source: SnowflakeSource,
+    source: SnowflakeSource<MemoryStore>,
     database: String,
     schema: String,
 }
@@ -54,7 +57,17 @@ async fn live() -> Option<Live> {
         .expect("create schema");
     Some(Live {
         client,
-        source: SnowflakeSource::new(connect()?, SourceId("live".into())),
+        source: SnowflakeSource::new(
+            connect()?,
+            SourceId("live".into()),
+            MemoryStore::default(),
+            Stage {
+                database: Ident(database.clone()),
+                schema: Ident(schema.clone()),
+                name: Ident("SYNC_STAGE".into()),
+                kind: StageKind::Internal,
+            },
+        ),
         database,
         schema,
     })
