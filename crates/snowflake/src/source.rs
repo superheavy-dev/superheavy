@@ -189,8 +189,8 @@ impl<S> SnowflakeSource<S> {
     }
 
     /// Lists the account for sibling checks through `client` instead of the connection that
-    /// reads the tables. Each check fails while QUOTED_IDENTIFIERS_IGNORE_CASE is TRUE for
-    /// either connection.
+    /// reads the tables. A check that names a table with a lowercase letter fails while
+    /// QUOTED_IDENTIFIERS_IGNORE_CASE is TRUE for `client`.
     pub fn with_census_client(mut self, client: Client) -> Self {
         self.census_client = Some(client);
         self
@@ -209,10 +209,20 @@ impl<S> SnowflakeSource<S> {
         &self,
         tables: &[TableRef],
     ) -> Result<(SourceInstant, Vec<Option<Observation>>), SourceError> {
-        let (requested_at, ()) = tokio::try_join!(
-            server_now(&self.client),
-            self.require_case_sensitive_identifiers()
-        )?;
+        let paths = tables
+            .iter()
+            .map(|table| self.path(table))
+            .collect::<Result<Vec<_>, _>>()?;
+        let check_case = !self.resolve_in_any_case(paths.iter().flatten().copied());
+        let requested_at = if check_case {
+            tokio::try_join!(
+                server_now(&self.client),
+                self.require_case_sensitive_identifiers()
+            )?
+            .0
+        } else {
+            server_now(&self.client).await?
+        };
         let mut schemas: BTreeMap<(&Ident, &Ident), BTreeSet<&Ident>> = BTreeMap::new();
         for table in tables {
             let [database, schema, name] = self.path(table)?;
@@ -293,7 +303,9 @@ impl<S> SnowflakeSource<S> {
                 })
                 .collect::<Vec<_>>()
         };
-        self.require_case_sensitive_identifiers().await?;
+        if check_case {
+            self.require_case_sensitive_identifiers().await?;
+        }
         Ok((requested_at, observed))
     }
 
@@ -360,16 +372,27 @@ impl<S> SnowflakeSource<S> {
     }
 
     pub(crate) async fn sibling_census(&self, paths: &[[Ident; 3]]) -> Result<Census, SourceError> {
-        let (at, (), ()) = tokio::try_join!(
-            server_now(&self.client),
-            self.require_case_sensitive_identifiers(),
-            self.require_case_sensitive_census()
-        )?;
+        let at = server_now(&self.client).await?;
         let census_client = self.census_client();
-        let listed = self
-            .on_census_client("list the account's tables", account_tables(census_client))
-            .await?;
+        let listing = "list the account's tables";
+        let (listed, mut check_case) = match self
+            .on_census_client(listing, account_listing(census_client))
+            .await?
+        {
+            Some(listed) => (listed, false),
+            None => {
+                self.require_case_sensitive_census().await?;
+                let listed = self
+                    .on_census_client(listing, tables_by_schema(census_client))
+                    .await?;
+                (listed, true)
+            }
+        };
         let wanted = siblings::tokens_to_read(paths, &listed);
+        if !check_case && !case_stable(wanted.iter().flatten()) {
+            self.require_case_sensitive_census().await?;
+            check_case = true;
+        }
         let refs: Vec<[&Ident; 3]> = wanted.iter().map(|p| p.each_ref()).collect();
         let mut tokens = HashMap::new();
         for batch in refs.chunks(TOKENS_PER_SELECT) {
@@ -378,10 +401,9 @@ impl<S> SnowflakeSource<S> {
                 .await?;
             tokens.extend(batch.iter().map(|p| p.map(Clone::clone)).zip(read));
         }
-        tokio::try_join!(
-            self.require_case_sensitive_identifiers(),
-            self.require_case_sensitive_census()
-        )?;
+        if check_case {
+            self.require_case_sensitive_census().await?;
+        }
         Ok(siblings::census(at, paths, &listed, &tokens))
     }
 
@@ -390,12 +412,16 @@ impl<S> SnowflakeSource<S> {
     }
 
     async fn require_case_sensitive_census(&self) -> Result<(), SourceError> {
-        match &self.census_client {
-            Some(client) => case_sensitive_identifiers(client)
-                .await
-                .map_err(|e| withheld("read its session parameters", e)),
-            None => Ok(()),
-        }
+        self.on_census_client(
+            "read its session parameters",
+            case_sensitive_identifiers(self.census_client()),
+        )
+        .await
+    }
+
+    fn resolve_in_any_case<'a>(&'a self, names: impl IntoIterator<Item = &'a Ident>) -> bool {
+        let stage = [&self.stage.database, &self.stage.schema, &self.stage.name];
+        case_stable(names.into_iter().chain(stage))
     }
 
     async fn on_census_client<T>(
@@ -538,6 +564,18 @@ impl<S> SnowflakeSource<S> {
     }
 }
 
+/// Snowflake's QUOTED_IDENTIFIERS_IGNORE_CASE stores and resolves the letters of double-quoted
+/// identifiers as uppercase, so it cannot change what a name without lowercase letters resolves
+/// to (https://docs.snowflake.com/en/sql-reference/identifiers-syntax).
+/// Only ASCII names are judged, since how it uppercases other letters is not documented.
+fn case_stable<'a>(names: impl IntoIterator<Item = &'a Ident>) -> bool {
+    names.into_iter().all(|name| {
+        name.0
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_lowercase())
+    })
+}
+
 fn withheld(operation: &'static str, error: SourceError) -> SourceError {
     let plain =
         |s: &str| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
@@ -641,17 +679,30 @@ pub(crate) async fn read_tokens(
 }
 
 pub(crate) async fn account_tables(client: &Client) -> Result<Vec<ListedTable>, SourceError> {
-    let parse =
-        |rows: &Rows| metadata::parse_show_tables_history(rows).map_err(SourceError::Unexpected);
+    match account_listing(client).await? {
+        Some(listed) => Ok(listed),
+        None => tables_by_schema(client).await,
+    }
+}
+
+async fn account_listing(client: &Client) -> Result<Option<Vec<ListedTable>>, SourceError> {
     let all = client
         .query_rows(
             &format!("SHOW TABLES HISTORY IN ACCOUNT LIMIT {SHOW_LIMIT}"),
             &[],
         )
         .await?;
-    if all.rows.len() < SHOW_LIMIT {
-        return parse(&all);
+    if all.rows.len() >= SHOW_LIMIT {
+        return Ok(None);
     }
+    metadata::parse_show_tables_history(&all)
+        .map(Some)
+        .map_err(SourceError::Unexpected)
+}
+
+async fn tables_by_schema(client: &Client) -> Result<Vec<ListedTable>, SourceError> {
+    let parse =
+        |rows: &Rows| metadata::parse_show_tables_history(rows).map_err(SourceError::Unexpected);
     let schemas = client
         .query_rows(&format!("SHOW SCHEMAS IN ACCOUNT LIMIT {SHOW_LIMIT}"), &[])
         .await?;
@@ -1314,11 +1365,20 @@ mod tests {
         }
     }
 
+    fn in_lowercase_database(name: &str) -> TableRef {
+        TableRef {
+            source: SourceId("s".into()),
+            path: ["superheavy_test", "M2_ADAPTER", name]
+                .map(|p| Ident(p.into()))
+                .to_vec(),
+        }
+    }
+
     #[tokio::test]
     async fn a_poll_reports_the_server_instant_read_before_its_first_read() {
         let (source, requests) = source(Account::default()).await;
         let polls = source
-            .poll(&[table("M2_ADAPTER", "P_KINDS")])
+            .poll(&[in_lowercase_database("P_KINDS")])
             .await
             .unwrap();
         assert_eq!(polls[0].requested_at, SourceInstant(1_000));
@@ -1793,12 +1853,41 @@ mod tests {
             .await;
             assert!(
                 matches!(
-                    source.poll(&[table("M2_ADAPTER", "P_KINDS")]).await,
+                    source.poll(&[in_lowercase_database("P_KINDS")]).await,
                     Err(SourceError::IdentifiersIgnoreCase { user }) if user == "U"
                 ),
                 "{ignore_case:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn uppercase_names_are_read_without_asking_whether_quoted_names_ignore_case() {
+        let (source, requests) = source(Account {
+            ignore_case: vec!["true"; 8],
+            ..Account::default()
+        })
+        .await;
+        let tables = [table("M2_ADAPTER", "P_KINDS")];
+        source.check_siblings(&tables).await.unwrap();
+        let polls = source.poll(&tables).await.unwrap();
+        assert!(matches!(polls[0].observed, Observed::Present { .. }));
+        assert!(!requests.lock().unwrap().iter().any(|r| r == CASE));
+    }
+
+    #[tokio::test]
+    async fn a_lowercase_letter_in_the_stage_name_checks_every_read_a_copy_makes() {
+        let (mut source, requests) = source(Account {
+            ignore_case: vec!["true"],
+            ..Account::default()
+        })
+        .await;
+        source.stage.name = Ident("stage".into());
+        assert!(matches!(
+            source.poll(&[table("M2_ADAPTER", "P_KINDS")]).await,
+            Err(SourceError::IdentifiersIgnoreCase { .. })
+        ));
+        assert!(requests.lock().unwrap().iter().any(|r| r == CASE));
     }
 
     fn siblings_account(token: fn(&str) -> &'static str) -> Account {
@@ -2988,14 +3077,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_census_connection_that_ignores_identifier_case_fails_every_check() {
-        let (source, _) = source(one_table_account("A", false)).await;
-        let (census, _) = crate::fake::fake_account(|sql| {
+    async fn a_census_connection_that_ignores_identifier_case_fails_every_check_naming_a_lowercase_twin()
+     {
+        let account = one_table_account("A", false);
+        let mut listed = account.account_tables.clone();
+        let name = listed.columns.iter().position(|c| c == "name").unwrap();
+        let mut twin = listed.rows[0].clone();
+        twin[name] = Some("a".into());
+        listed.rows.push(twin);
+        let (source, _) = source(account).await;
+        let (census, _) = crate::fake::fake_account(move |sql| {
             if sql == CASE {
                 Ok(rows(
                     &["key", "value"],
                     &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", "true"]],
                 ))
+            } else if sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000" {
+                Ok(listed.clone())
             } else {
                 Err("000606".into())
             }

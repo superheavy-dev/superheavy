@@ -74,7 +74,7 @@ impl Live {
 }
 
 #[tokio::test]
-async fn a_poll_fails_closed_when_the_user_default_ignores_the_case_of_quoted_names() {
+async fn a_poll_fails_closed_only_for_names_the_user_default_ignoring_case_would_change() {
     let Some(live) = live().await else { return };
     let s = |sql: &str| sql.replace("{s}", &format!("{}.{}", live.database, live.schema));
     for sql in [
@@ -103,6 +103,9 @@ async fn a_poll_fails_closed_when_the_user_default_ignores_the_case_of_quoted_na
         .await
         .expect("ALTER USER needs OWNERSHIP or MODIFY on the user");
     let polled = live.source.poll(&tables).await;
+    let upper = std::slice::from_ref(&tables[1]);
+    let first_upper = live.source.poll(upper).await;
+    let upper_polled = live.source.poll(upper).await;
     live.client
         .query(
             &format!("ALTER USER {user} UNSET QUOTED_IDENTIFIERS_IGNORE_CASE"),
@@ -113,5 +116,11 @@ async fn a_poll_fails_closed_when_the_user_default_ignores_the_case_of_quoted_na
     assert!(
         matches!(&polled, Err(SourceError::IdentifiersIgnoreCase { user: u }) if *u == user),
         "{polled:?}"
+    );
+    first_upper.unwrap();
+    let upper_polled = upper_polled.unwrap();
+    assert!(
+        matches!(upper_polled[0].observed, Observed::Present { rows: Some(2), .. }),
+        "{upper_polled:?}"
     );
 }
