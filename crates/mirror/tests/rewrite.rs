@@ -255,7 +255,7 @@ async fn sub_microsecond_values_fail_and_upload_nothing() {
 }
 
 #[tokio::test]
-async fn a_decimal_the_declared_type_cannot_hold_fails() {
+async fn a_decimal_staged_with_another_scale_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let store = DirectoryStore::open(&root.join("store")).unwrap();
@@ -289,12 +289,13 @@ async fn a_decimal_the_declared_type_cannot_hold_fails() {
     let dest = destination(&root.join("store"), "N");
     let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
     assert!(
-        err.contains("column N holds 1.005, which DECIMAL(10,2) cannot hold exactly"),
+        matches!(&err, Error::StagedType { column, found, expected, .. }
+            if column.0 == "N" && found == "DECIMAL(38,3)" && expected == "DECIMAL(10,2)"),
         "{err}"
     );
+    assert!(store.list(&dest.root).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -749,4 +750,56 @@ async fn non_strict_json_from_the_source_round_trips_unchanged() {
         .map(|(i, v)| (i, (*v).to_owned()))
         .collect();
     assert_eq!(read, expected);
+}
+
+#[tokio::test]
+async fn files_staging_one_decimal_column_with_different_scales_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let batch = |value: i128, scale: i8| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "D",
+                DataType::Decimal128(38, scale),
+                true,
+            )])),
+            vec![Arc::new(
+                Decimal128Array::from(vec![Some(value)])
+                    .with_precision_and_scale(38, scale)
+                    .unwrap(),
+            )],
+        )
+        .unwrap()
+    };
+    let fraction = put_staged(&store, &batch(12_345_678_901_234_567_890, 20)).await;
+    let whole = put_staged(&store, &batch(1, 0)).await;
+    let columns = vec![MirrorColumn {
+        name: Ident("D".into()),
+        mirror_type: MirrorType::Decimal {
+            precision: 38,
+            scale: 20,
+        },
+        source: None,
+    }];
+    let copy = copy_of(&store, columns, 2, vec![fraction, whole.clone()]).await;
+    let dest = destination(&root.join("store"), "DECIMAL_UNION");
+    let err = write_snapshot(
+        &store,
+        &copy,
+        &Layout::default(),
+        &dest,
+        &root,
+        None,
+        resources(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "staged file {whole:?} has column Ident(\"D\") as DECIMAL(38,0), not DECIMAL(38,20)"
+        )
+    );
+    assert!(store.list(&dest.root).await.unwrap().is_empty());
 }

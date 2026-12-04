@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
-    Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::{AccessMode, Config, Connection};
@@ -586,7 +586,7 @@ async fn decimal_and_temporal_extremes() {
                         scale: 2,
                     },
                 ),
-                dec(38, 4, &[Some(999_999_999_900), Some(-100), Some(0), None]),
+                dec(10, 2, &[Some(9_999_999_999), Some(-1), Some(0), None]),
             ),
             (col("TS", MirrorType::Timestamp), dec(38, 0, &instants)),
             (col("TZ", MirrorType::TimestampUtc), dec(38, 0, &instants)),
@@ -646,7 +646,7 @@ async fn narrow_physical_types_prune_correctly() {
                     },
                 ),
                 dec(
-                    38,
+                    5,
                     2,
                     &[
                         Some(-99999),
@@ -669,7 +669,7 @@ async fn narrow_physical_types_prune_correctly() {
                     },
                 ),
                 dec(
-                    38,
+                    18,
                     0,
                     &[
                         Some(-999_999_999_999_999_999),
@@ -720,16 +720,20 @@ async fn narrow_physical_types_prune_correctly() {
                         of: Ident("TSZ".into()),
                     },
                 ),
-                Arc::new(Int32Array::from(vec![
-                    Some(-840),
-                    Some(840),
-                    Some(0),
-                    Some(-1),
-                    None,
-                    Some(1),
-                    Some(-60),
-                    Some(60),
-                ])),
+                dec(
+                    38,
+                    0,
+                    &[
+                        Some(-840),
+                        Some(840),
+                        Some(0),
+                        Some(-1),
+                        None,
+                        Some(1),
+                        Some(-60),
+                        Some(60),
+                    ],
+                ),
             ),
         ],
         4,

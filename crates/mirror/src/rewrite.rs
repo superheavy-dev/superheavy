@@ -38,58 +38,48 @@ impl Job {
             .map(|(_, local)| literal(&local.to_string_lossy()))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut found = db
-            .prepare(&format!(
-                "SELECT file_name, list(name ORDER BY column_id) FROM parquet_schema([{files}]) \
-                 WHERE num_children IS NULL GROUP BY file_name"
-            ))?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, duckdb::types::Value>(1)?,
-                ))
-            })?
-            .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
         for (path, local) in &self.staged {
-            let names = match found.remove(local.to_string_lossy().as_ref()) {
-                Some(duckdb::types::Value::List(names)) => names
-                    .into_iter()
-                    .map(|n| match n {
-                        duckdb::types::Value::Text(n) => n,
-                        other => format!("{other:?}"),
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            if !names.iter().eq(self.columns.iter().map(|c| &c.name.0)) {
+            let found = db
+                .prepare(&format!(
+                    "DESCRIBE SELECT * FROM read_parquet({})",
+                    literal(&local.to_string_lossy())
+                ))?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !found
+                .iter()
+                .map(|(name, _)| name)
+                .eq(self.columns.iter().map(|c| &c.name.0))
+            {
                 return Err(Error::StagedColumns {
                     file: path.clone(),
-                    found: names,
+                    found: found.into_iter().map(|(name, _)| name).collect(),
                 });
+            }
+            for (column, (_, found)) in self.columns.iter().zip(found) {
+                let expected = staged_type(&column.mirror_type);
+                if found != expected {
+                    return Err(Error::StagedType {
+                        file: path.clone(),
+                        column: column.name.clone(),
+                        found,
+                        expected,
+                    });
+                }
             }
         }
         let positional = (1..=self.columns.len())
             .map(|i| format!("#{i} AS c{i}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let source =
-            format!("(SELECT {positional} FROM read_parquet([{files}], union_by_name = true))");
-        let staged_types = db
-            .prepare(&format!("DESCRIBE SELECT * FROM {source}"))?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let source = format!("(SELECT {positional} FROM read_parquet([{files}]))");
         let select = self
             .columns
             .iter()
-            .zip(&staged_types)
             .zip(1..)
-            .map(|((c, staged), i)| {
-                format!(
-                    "{} AS {}",
-                    cast(c, &format!("c{i}"), staged),
-                    ident(&c.name)
-                )
-            })
+            .map(|(c, i)| format!("{} AS {}", cast(c, &format!("c{i}")), ident(&c.name)))
             .collect::<Vec<_>>()
             .join(", ");
         let order = if self.sort_by.is_empty() {
@@ -176,7 +166,7 @@ pub(crate) fn connect(
     Ok(connection)
 }
 
-fn cast(column: &MirrorColumn, c: &str, staged: &str) -> String {
+fn cast(column: &MirrorColumn, c: &str) -> String {
     let name = literal(&column.name.0);
     let fail = |what: &str| {
         format!(
@@ -195,12 +185,7 @@ fn cast(column: &MirrorColumn, c: &str, staged: &str) -> String {
     match &column.mirror_type {
         MirrorType::Boolean => format!("CAST({c} AS BOOLEAN)"),
         MirrorType::Decimal { precision, scale } => {
-            let declared = format!("DECIMAL({precision},{scale})");
-            format!(
-                "CASE WHEN {c} IS NULL OR CAST(CAST({c} AS {declared}) AS {staged}) = {c} \
-                 THEN CAST({c} AS {declared}) ELSE {} END",
-                fail(&format!(", which {declared} cannot hold exactly"))
-            )
+            format!("CAST({c} AS DECIMAL({precision},{scale}))")
         }
         MirrorType::Double => format!("CAST({c} AS DOUBLE)"),
         MirrorType::String | MirrorType::Json => format!("CAST({c} AS VARCHAR)"),
@@ -216,6 +201,21 @@ fn cast(column: &MirrorColumn, c: &str, staged: &str) -> String {
             whole_micros(format!("CAST(make_timestamp({micros}) AS TIMESTAMPTZ)"))
         }
         MirrorType::OffsetMinutes { .. } => format!("CAST({c} AS INTEGER)"),
+    }
+}
+
+fn staged_type(ty: &MirrorType) -> String {
+    match ty {
+        MirrorType::Boolean => "BOOLEAN".into(),
+        MirrorType::Decimal { precision, scale } => format!("DECIMAL({precision},{scale})"),
+        MirrorType::Double => "DOUBLE".into(),
+        MirrorType::String | MirrorType::Json => "VARCHAR".into(),
+        MirrorType::Binary => "BLOB".into(),
+        MirrorType::Date => "DATE".into(),
+        MirrorType::Time
+        | MirrorType::Timestamp
+        | MirrorType::TimestampUtc
+        | MirrorType::OffsetMinutes { .. } => "DECIMAL(38,0)".into(),
     }
 }
 

@@ -102,6 +102,15 @@ pub enum Error {
         file: ObjectPath,
         found: Vec<String>,
     },
+    /// The staged files must carry each column in exactly the type the declared type is staged
+    /// as, so that no value is coerced before it is checked.
+    #[error("staged file {file:?} has column {column:?} as {found}, not {expected}")]
+    StagedType {
+        file: ObjectPath,
+        column: Ident,
+        found: String,
+        expected: String,
+    },
     #[error("the source reports {reported} rows but the staged files hold {written}")]
     RowCount { reported: u64, written: u64 },
     #[error("the source reports {reported} bytes but the staged files hold {found}")]
