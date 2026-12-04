@@ -474,6 +474,71 @@ pub async fn live_policies(client: &Client, table: &TableRef) -> Result<Vec<Stri
     Ok(found.into_iter().collect())
 }
 
+/// The account privileges a role needs before an empty POLICY_REFERENCES result shows that a
+/// table carries no policy of each kind that can restrict a table or its columns. Without them
+/// Snowflake returns no rows instead of an error. APPLY MASKING POLICY also reveals masking
+/// policies set through tags.
+pub const POLICY_PRIVILEGES: [&str; 5] = [
+    "APPLY MASKING POLICY",
+    "APPLY ROW ACCESS POLICY",
+    "APPLY AGGREGATION POLICY",
+    "APPLY PROJECTION POLICY",
+    "APPLY JOIN POLICY",
+];
+
+/// The privileges of POLICY_PRIVILEGES that the session's role does not hold on the account,
+/// directly or through the roles granted to it.
+pub async fn missing_policy_privileges(client: &Client) -> Result<Vec<String>, Error> {
+    let role = client.query("select current_role()", &[]).await?;
+    let role = text(
+        &role
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
+            .flatten(),
+        "current_role",
+    )?;
+    missing_privileges(&role, async |role| {
+        let sql = format!(
+            r#"show grants to role {} ->> select "privilege", "granted_on", "name" from $1"#,
+            quote(role)
+        );
+        client.query(&sql, &[]).await
+    })
+    .await
+}
+
+async fn missing_privileges(
+    role: &str,
+    mut grants: impl AsyncFnMut(&str) -> Result<Rows, Error>,
+) -> Result<Vec<String>, Error> {
+    let mut held = BTreeSet::new();
+    let mut seen = BTreeSet::from([role.to_string()]);
+    let mut pending = vec![role.to_string()];
+    while let Some(role) = pending.pop() {
+        for row in grants(&role).await? {
+            let [privilege, granted_on, name] = fixed::<3>(&row, "grants")?;
+            match (privilege.as_deref(), granted_on.as_deref()) {
+                (Some("USAGE"), Some("ROLE")) => {
+                    let name = text(name, "name")?;
+                    if seen.insert(name.clone()) {
+                        pending.push(name);
+                    }
+                }
+                (Some(privilege), Some("ACCOUNT")) => {
+                    held.insert(privilege.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(POLICY_PRIVILEGES
+        .iter()
+        .filter(|privilege| !held.contains(**privilege))
+        .map(|privilege| privilege.to_string())
+        .collect())
+}
+
 fn policy_label(kind: &Option<String>, name: &Option<String>) -> Result<String, Error> {
     Ok(format!(
         "{} {}",
@@ -904,6 +969,58 @@ mod tests {
             expected.sort();
             assert_eq!(listed, expected, "page size {limit}");
         }
+    }
+
+    #[test]
+    fn policy_privileges_count_only_on_the_account_through_any_granted_role() {
+        let grant = |privilege: &str, on: &str, name: &str| {
+            vec![Some(privilege.into()), Some(on.into()), Some(name.into())]
+        };
+        let grants = BTreeMap::from([
+            (
+                "SYNC",
+                vec![
+                    grant("USAGE", "ROLE", "POLICY_READER"),
+                    grant("APPLY MASKING POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY", "ROW_ACCESS_POLICY", "DB.S.RAP"),
+                    grant("USAGE", "DATABASE_ROLE", "SNOWFLAKE.GOVERNANCE_VIEWER"),
+                ],
+            ),
+            (
+                "POLICY_READER",
+                vec![
+                    grant("USAGE", "ROLE", "SYNC"),
+                    grant("APPLY AGGREGATION POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY JOIN POLICY", "ACCOUNT", "ACCT"),
+                ],
+            ),
+            (
+                "FULL",
+                vec![
+                    grant("APPLY MASKING POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY ROW ACCESS POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY AGGREGATION POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY PROJECTION POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY JOIN POLICY", "ACCOUNT", "ACCT"),
+                ],
+            ),
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let missing = |role: &str| {
+            runtime
+                .block_on(missing_privileges(role, async |role| {
+                    Ok(grants.get(role).cloned().unwrap_or_default())
+                }))
+                .unwrap()
+        };
+        assert_eq!(
+            missing("SYNC"),
+            ["APPLY ROW ACCESS POLICY", "APPLY PROJECTION POLICY"]
+        );
+        assert_eq!(missing("FULL"), Vec::<String>::new());
+        assert_eq!(missing("SELECT_ONLY"), POLICY_PRIVILEGES);
     }
 
     #[test]

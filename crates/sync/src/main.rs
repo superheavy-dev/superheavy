@@ -10,8 +10,8 @@ use superheavy_core::selection::{
 };
 use superheavy_core::{Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, list_tables, live_policies, parse_table_name, read_policies,
-    read_usage, table_name, warehouse_credits_per_hour,
+    Client, Connection, KeyPair, list_tables, live_policies, missing_policy_privileges,
+    parse_table_name, read_policies, read_usage, table_name, warehouse_credits_per_hour,
 };
 
 #[cfg(test)]
@@ -33,7 +33,10 @@ records the owner's approval of selected tables; nothing is mirrored until it is
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
-logs needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database roles.
+logs needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database roles. Reading a
+table's policies needs APPLY MASKING POLICY, APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY,
+APPLY PROJECTION POLICY and APPLY JOIN POLICY on the account, held by the role or a role granted
+to it: Snowflake hides policies from a role without them, so without them every table is blocked.
 SNOWFLAKE_QUERY_TAG replaces the default query tag.";
 
 const DEFAULT_PLAN: &str = "superheavy-plan.json";
@@ -162,11 +165,39 @@ fn connect() -> Result<Client, Box<dyn Error>> {
     .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(DEFAULT_QUERY_TAG.into())))
 }
 
-async fn policy_now(client: &Client, table: &TableRef) -> Policy {
-    match live_policies(client, table).await {
-        Ok(policies) if policies.is_empty() => Policy::None,
-        Ok(policies) => Policy::Protected(policies),
-        Err(e) => Policy::Unreadable(e.to_string()),
+/// Why the session's role cannot see every policy on a table, or None when it can.
+async fn policy_blind_spot(client: &Client) -> Option<String> {
+    match missing_policy_privileges(client).await {
+        Ok(missing) if missing.is_empty() => None,
+        Ok(missing) => Some(format!(
+            "the role lacks {} on the account, so Snowflake would hide policies from it",
+            missing.join(", ")
+        )),
+        Err(e) => Some(format!(
+            "the role's account privileges could not be read: {e}"
+        )),
+    }
+}
+
+async fn policy_now(client: &Client, blind_spot: Option<&str>, table: &TableRef) -> Policy {
+    let read = match blind_spot {
+        Some(_) => Ok(Vec::new()),
+        None => live_policies(client, table).await,
+    };
+    policy_seen(blind_spot, read)
+}
+
+/// The policy a live read shows. An empty read proves no policy only when the role has no
+/// BLIND_SPOT.
+fn policy_seen(
+    blind_spot: Option<&str>,
+    read: Result<Vec<String>, superheavy_snowflake::Error>,
+) -> Policy {
+    match (read, blind_spot) {
+        (Ok(policies), _) if !policies.is_empty() => Policy::Protected(policies),
+        (Ok(_), Some(why)) => Policy::Unreadable(why.to_string()),
+        (Ok(_), None) => Policy::None,
+        (Err(e), _) => Policy::Unreadable(e.to_string()),
     }
 }
 
@@ -238,13 +269,14 @@ async fn plan_tables(
         resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
         poll_interval_seconds: POLL_INTERVAL_SECONDS,
     };
+    let blind_spot = policy_blind_spot(&client).await;
     let selection = select_checked(
         &usage.families,
         facts,
         &lists,
         &model,
         f64::from(days),
-        async |table| policy_now(&client, table).await,
+        async |table| policy_now(&client, blind_spot.as_deref(), table).await,
     )
     .await;
     let mut plan = plan::build(
@@ -311,8 +343,9 @@ async fn approve_tables(
     revision: &str,
 ) -> Result<(), Box<dyn Error>> {
     let client = connect()?;
+    let blind_spot = policy_blind_spot(&client).await;
     approve(tables, path, revision, async |table| {
-        policy_now(&client, table).await
+        policy_now(&client, blind_spot.as_deref(), table).await
     })
     .await
 }
@@ -513,6 +546,20 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn an_empty_policy_read_proves_nothing_to_a_role_that_cannot_see_every_policy() {
+        let blind = "the role lacks APPLY JOIN POLICY on the account";
+        assert_eq!(
+            policy_seen(Some(blind), Ok(Vec::new())),
+            Policy::Unreadable(blind.into())
+        );
+        assert_eq!(policy_seen(None, Ok(Vec::new())), Policy::None);
+        assert_eq!(
+            policy_seen(Some(blind), Ok(vec!["masking policy DB.S.MP".into()])),
+            Policy::Protected(vec!["masking policy DB.S.MP".into()])
+        );
     }
 
     #[test]
