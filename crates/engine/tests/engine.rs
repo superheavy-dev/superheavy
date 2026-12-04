@@ -548,3 +548,58 @@ async fn a_query_reads_only_its_pinned_tables() {
         run(&worker, "UTC", &sql, pins).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_warm_pin_requires_the_snapshot_in_the_current_catalog_metadata() {
+    let mirror = Mirror::new();
+    let full = eligible(&table("TYPE_MATRIX"));
+    let half = Table {
+        rows: full.rows[..full.rows.len() / 2].to_vec(),
+        ..full.clone()
+    };
+    let old = mirror.commit(&half).await;
+    let (mut old_state, _) = mirror.catalog.load(&old.pin.table).await.unwrap().unwrap();
+    let new = mirror.commit(&full).await;
+    let (new_state, token) = mirror.catalog.load(&new.pin.table).await.unwrap().unwrap();
+    assert_eq!(old.pin.iceberg, new.pin.iceberg);
+    assert_ne!(old.pin.snapshot, new.pin.snapshot);
+
+    let warm = mirror.worker(1 << 30);
+    assert_eq!(
+        rows(&warm, &full, &new.pin).await,
+        by_id(expected_rows(&full))
+    );
+    old_state.revision = new_state.revision + 1;
+    mirror
+        .catalog
+        .commit(&old_state, Some(&token))
+        .await
+        .unwrap();
+
+    let cold = DuckDbEngine::open(
+        FileCatalog::new(mirror.store.clone()),
+        mirror.store.clone(),
+        &Resources {
+            local_dir: mirror.root.join("cold"),
+            cache_bytes: 1 << 30,
+            memory_limit_bytes: 1 << 30,
+            threads: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&cold, &half, &old.pin).await,
+        by_id(expected_rows(&half))
+    );
+    let sql = format!("SELECT count(*) FROM {}", relation(&new.pin.table));
+    let pins = std::slice::from_ref(&new.pin);
+    assert!(matches!(
+        run(&cold, "UTC", &sql, pins).await,
+        Err(Error::SnapshotNotFound { .. })
+    ));
+    let result = run(&warm, "UTC", &sql, pins).await;
+    assert!(
+        matches!(result, Err(Error::SnapshotNotFound { .. })),
+        "{result:?}"
+    );
+}

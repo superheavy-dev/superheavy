@@ -86,7 +86,7 @@ pub struct DuckDbEngine<C, S> {
     store: S,
     db: Mutex<duckdb::Connection>,
     cache: Arc<FileCache>,
-    resolved: Mutex<HashMap<MirrorTable, Arc<Resolved>>>,
+    resolved: Mutex<HashMap<(MirrorTable, ObjectPath), Arc<Resolved>>>,
 }
 
 impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
@@ -138,15 +138,16 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
                 pinned: pin.iceberg.clone(),
             });
         }
-        if let Some(resolved) = self.resolved.lock().expect("not poisoned").get(pin) {
+        let key = (pin.clone(), copy.metadata);
+        if let Some(resolved) = self.resolved.lock().expect("not poisoned").get(&key) {
             return Ok(resolved.clone());
         }
-        let resolved = Arc::new(snapshot::resolve(&self.store, &copy.metadata, pin).await?);
+        let resolved = Arc::new(snapshot::resolve(&self.store, &key.1, pin).await?);
         let mut memo = self.resolved.lock().expect("not poisoned");
         if memo.len() >= RESOLVED_CAPACITY {
             memo.clear();
         }
-        memo.insert(pin.clone(), resolved.clone());
+        memo.insert(key, resolved.clone());
         Ok(resolved)
     }
 }
