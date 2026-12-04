@@ -196,7 +196,7 @@ impl Client {
         Ok(self)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fake"))]
     pub(crate) fn with_base_url(mut self, base_url: String) -> Self {
         self.base_url = base_url;
         self

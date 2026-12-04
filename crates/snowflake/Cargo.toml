@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 jsonwebtoken.workspace = true
+rand = { version = "0.10", optional = true }
 reqwest.workspace = true
 rsa.workspace = true
 serde.workspace = true
@@ -21,6 +22,9 @@ superheavy-core.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }
 uuid.workspace = true
+
+[features]
+fake = ["dep:rand", "tokio/io-util", "tokio/net"]
 
 [dev-dependencies]
 arrow-array.workspace = true
