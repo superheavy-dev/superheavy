@@ -233,7 +233,7 @@ pub async fn list_tables(
 
     let mut listed = BTreeMap::new();
     for ((source, database), wanted) in databases {
-        let rows = match show_tables(client, database).await {
+        let rows = match show_tables(client, database, SHOW_PAGE).await {
             Ok(rows) => rows,
             Err(Error::Statement { .. }) => continue,
             Err(e) => return Err(e),
@@ -300,33 +300,114 @@ pub async fn list_tables(
     Ok(listed)
 }
 
-/// Every table in DATABASE, in pages. Snowflake errors on SHOW TABLES of more than 10,000 rows
-/// without LIMIT, and a page resumes FROM a name, inclusively, so names repeated across
-/// schemas are read again and deduplicated.
-async fn show_tables(client: &Client, database: &str) -> Result<Vec<Vec<Option<String>>>, Error> {
-    let mut seen = BTreeSet::new();
-    let mut all = Vec::new();
-    let mut from = String::new();
-    loop {
+type Rows = Vec<Vec<Option<String>>>;
+
+/// The SHOW commands that list a database's tables.
+trait Show {
+    /// SHOW TABLES IN DATABASE, or IN SCHEMA when SCHEMA is set, of at most LIMIT tables whose
+    /// names follow FROM.
+    async fn tables(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Rows, Error>;
+
+    /// SHOW SCHEMAS IN DATABASE of at most LIMIT schemas whose names follow FROM.
+    async fn schemas(
+        &self,
+        database: &str,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Rows, Error>;
+}
+
+impl Show for Client {
+    async fn tables(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Rows, Error> {
+        let scope = match schema {
+            Some(schema) => format!("schema {}.{}", quote(database), quote(schema)),
+            None => format!("database {}", quote(database)),
+        };
+        let from = from
+            .map(|f| format!(" from {}", string_literal(f)))
+            .unwrap_or_default();
         let sql = format!(
-            r#"show tables in database {} limit {SHOW_PAGE}{from} ->> select "schema_name", "name", to_varchar(convert_timezone('UTC', "created_on"), 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'), "kind", "rows", "bytes", "retention_time", "is_hybrid", "is_iceberg", "is_dynamic", "is_external", "is_event" from $1"#,
-            quote(database),
+            r#"show tables in {scope} limit {limit}{from} ->> select "schema_name", "name", to_varchar(convert_timezone('UTC', "created_on"), 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'), "kind", "rows", "bytes", "retention_time", "is_hybrid", "is_iceberg", "is_dynamic", "is_external", "is_event" from $1"#
         );
-        let page = client.query(&sql, &[]).await?;
-        let full = page.len() == SHOW_PAGE;
-        let last = page.last().and_then(|row| row.get(1).cloned().flatten());
-        let mut added = false;
-        for row in page {
-            if seen.insert((
-                row.first().cloned().flatten(),
-                row.get(1).cloned().flatten(),
-            )) {
-                added = true;
-                all.push(row);
-            }
-        }
+        self.query(&sql, &[]).await
+    }
+
+    async fn schemas(
+        &self,
+        database: &str,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Rows, Error> {
+        let from = from
+            .map(|f| format!(" from {}", string_literal(f)))
+            .unwrap_or_default();
+        let sql = format!(
+            r#"show schemas in database {} limit {limit}{from} ->> select "name" from $1"#,
+            quote(database)
+        );
+        self.query(&sql, &[]).await
+    }
+}
+
+/// Every table in DATABASE. Snowflake errors on SHOW TABLES of more than 10,000 rows without
+/// LIMIT, and LIMIT ... FROM resumes after a name, exclusively, across every schema of the
+/// database, so a database with more tables than one page is read schema by schema.
+async fn show_tables(show: &impl Show, database: &str, limit: usize) -> Result<Rows, Error> {
+    let all = show.tables(database, None, None, limit).await?;
+    if all.len() < limit {
+        return Ok(all);
+    }
+    let mut all = Vec::new();
+    for schema in pages(
+        async |from| show.schemas(database, from, limit).await,
+        0,
+        limit,
+    )
+    .await?
+    {
+        let schema = text(&schema.into_iter().next().flatten(), "schema name")?;
+        all.extend(
+            pages(
+                async |from| show.tables(database, Some(&schema), from, limit).await,
+                1,
+                limit,
+            )
+            .await?,
+        );
+    }
+    Ok(all)
+}
+
+/// Reads LIST in pages of LIMIT rows, each resuming after the name in column NAME of the
+/// previous page's last row.
+async fn pages(
+    mut list: impl AsyncFnMut(Option<&str>) -> Result<Rows, Error>,
+    name: usize,
+    limit: usize,
+) -> Result<Rows, Error> {
+    let mut all = Vec::new();
+    let mut from: Option<String> = None;
+    loop {
+        let page = list(from.as_deref()).await?;
+        let full = page.len() == limit;
+        let last = page
+            .last()
+            .map(|row| text(&row.get(name).cloned().flatten(), "name"));
+        all.extend(page);
         match last {
-            Some(last) if full && added => from = format!(" from {}", string_literal(&last)),
+            Some(last) if full => from = Some(last?),
             _ => return Ok(all),
         }
     }
@@ -697,6 +778,75 @@ mod tests {
         assert_eq!(credits_per_hour("Medium"), Some(4.0));
         assert_eq!(credits_per_hour("6X-Large"), Some(512.0));
         assert_eq!(credits_per_hour("Huge"), None);
+    }
+
+    struct Recorded(Vec<(String, String)>);
+
+    impl Show for Recorded {
+        async fn tables(
+            &self,
+            _: &str,
+            schema: Option<&str>,
+            from: Option<&str>,
+            limit: usize,
+        ) -> Result<Rows, Error> {
+            let mut rows: Vec<&(String, String)> = self
+                .0
+                .iter()
+                .filter(|(s, n)| {
+                    schema.is_none_or(|schema| s == schema)
+                        && from.is_none_or(|from| n.as_str() > from)
+                })
+                .collect();
+            rows.sort();
+            Ok(rows
+                .into_iter()
+                .take(limit)
+                .map(|(s, n)| vec![Some(s.clone()), Some(n.clone())])
+                .collect())
+        }
+
+        async fn schemas(&self, _: &str, from: Option<&str>, limit: usize) -> Result<Rows, Error> {
+            let schemas: BTreeSet<&String> = self
+                .0
+                .iter()
+                .map(|(s, _)| s)
+                .filter(|s| from.is_none_or(|from| s.as_str() > from))
+                .collect();
+            Ok(schemas
+                .into_iter()
+                .take(limit)
+                .map(|s| vec![Some(s.clone())])
+                .collect())
+        }
+    }
+
+    #[test]
+    fn every_recorded_table_is_listed_at_any_page_size() {
+        let recorded: Vec<(String, String)> = include_str!("testdata/show_tables.tsv")
+            .lines()
+            .map(|line| {
+                let (schema, name) = line.split_once('\t').unwrap();
+                (schema.to_string(), name.to_string())
+            })
+            .collect();
+        assert_eq!(recorded.len(), 148);
+        let show = Recorded(recorded.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for limit in [1, 2, 6, 50, 100, 147, 148, 149, 10_000] {
+            let mut listed: Vec<(String, String)> = runtime
+                .block_on(show_tables(&show, "DB", limit))
+                .unwrap()
+                .into_iter()
+                .map(|row| (row[0].clone().unwrap(), row[1].clone().unwrap()))
+                .collect();
+            listed.sort();
+            let mut expected = recorded.clone();
+            expected.sort();
+            assert_eq!(listed, expected, "page size {limit}");
+        }
     }
 
     #[test]
