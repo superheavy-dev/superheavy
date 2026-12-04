@@ -2559,3 +2559,33 @@ async fn an_unseen_session_is_kept_once_snowflake_accepts_any_of_its_first_reque
         assert_eq!(stored(dir.path()).len(), 2, "{held_back}");
     }
 }
+
+#[tokio::test]
+async fn a_token_whose_session_record_is_gone_still_reaches_snowflake_and_closes_cleanly() {
+    use superheavy_core::{ObjectPath, ObjectStore, PutMode};
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    let store = superheavy_store::DirectoryStore::open(&dir.path().join("sessions")).unwrap();
+    let hash: String = sha2::Sha256::digest(b"t9")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    store
+        .put(
+            &ObjectPath(format!("front-door/tokens/{hash}")),
+            b"42".to_vec(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    for n in 0..3 {
+        upstream.reply(query_reply(&format!("q{n}"), "PUBLIC"));
+        assert_eq!(send_statement(&door, "t9").await.unwrap(), 200);
+    }
+    assert_eq!(upstream.received().len(), 3);
+    close_reply(&upstream);
+    let closed = post(&door, "/session?delete=true", Some("t9"), json!({})).await;
+    assert_eq!(closed["success"], true);
+    assert_eq!(stored(dir.path()), Vec::<String>::new());
+}

@@ -403,6 +403,8 @@ pub struct Sessions<S> {
 
 const PREFIX: &str = "front-door";
 
+const ENTER_ATTEMPTS: usize = 3;
+
 fn session_path(id: &SessionId) -> ObjectPath {
     ObjectPath(format!("{PREFIX}/sessions/{}.json", id.0))
 }
@@ -461,33 +463,44 @@ impl<S: ObjectStore> Sessions<S> {
 
     /// Makes `new` a second way to reach the session `old` reaches, as after a token renewal.
     pub async fn alias(&self, old: &TokenHash, new: TokenHash) -> Result<(), Error> {
-        let id = self.resolve(old).await?;
         let session = self
-            .update(&id, |s| {
+            .enter(old, |s| {
                 s.tokens.insert(new.clone());
                 s.unconfirmed = None;
             })
             .await?;
-        if session.is_some() {
-            self.store
-                .put(
-                    &token_path(&new),
-                    id.0.clone().into_bytes(),
-                    PutMode::Overwrite,
-                )
-                .await?;
-        }
+        self.store
+            .put(
+                &token_path(&new),
+                session.id.0.into_bytes(),
+                PutMode::Overwrite,
+            )
+            .await?;
         Ok(())
     }
 
-    /// Finds the session for `token`, recording one with lost state if no front door saw its login.
-    /// That record lasts only while requests in it are in flight, until an answer accepts the
-    /// token (see [`Session::claim`]).
-    pub async fn resolve(&self, token: &TokenHash) -> Result<SessionId, Error> {
-        match self.find(token).await? {
-            Some(id) => Ok(id),
-            None => self.lost(token.clone()).await,
+    /// Applies `change` to the session `token` reaches and returns the result. A token no front
+    /// door saw log in, or whose session record is gone, reaches a new record with lost state,
+    /// which lasts only while requests in it are in flight until an answer accepts the token
+    /// (see [`Session::claim`]).
+    pub async fn enter(
+        &self,
+        token: &TokenHash,
+        mut change: impl FnMut(&mut Session),
+    ) -> Result<Session, Error> {
+        let mut found = self.find(token).await?;
+        let mut id = None;
+        for _ in 0..ENTER_ATTEMPTS {
+            let current = match found.take() {
+                Some(current) => current,
+                None => self.lost(token.clone()).await?,
+            };
+            if let Some(session) = self.update(&current, &mut change).await? {
+                return Ok(session);
+            }
+            id = Some(current);
         }
+        Err(Error::Vanished(id.expect("at least one attempt")))
     }
 
     async fn lost(&self, token: TokenHash) -> Result<SessionId, Error> {
@@ -564,6 +577,13 @@ impl<S: ObjectStore> Sessions<S> {
             Some(session) if session.unconfirmed == Some(0) => self.remove(id).await,
             _ => Ok(()),
         }
+    }
+
+    /// Forgets a session Snowflake has closed, and the token it was closed with.
+    pub async fn close(&self, id: &SessionId, token: &TokenHash) -> Result<(), Error> {
+        self.remove(id).await?;
+        ignore_missing(self.store.delete(&token_path(token)).await)?;
+        Ok(())
     }
 
     /// Forgets a session Snowflake has closed.

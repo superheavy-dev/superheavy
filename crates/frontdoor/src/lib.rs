@@ -224,6 +224,7 @@ enum Sent {
     },
     Close {
         session: SessionId,
+        token: TokenHash,
     },
 }
 
@@ -649,17 +650,15 @@ impl Shared {
                 } else {
                     statement.kind.clone()
                 };
-                let id = self.sessions.resolve(&token).await.map_err(store_error)?;
                 let mut claimed = false;
                 let session = self
                     .sessions
-                    .update(&id, |s| {
+                    .enter(&token, |s| {
                         s.sent(&statement, request.async_exec);
                         claimed = s.claim();
                     })
                     .await
-                    .map_err(store_error)?
-                    .ok_or_else(|| store_error(session::Error::Vanished(id)))?;
+                    .map_err(store_error)?;
                 let event = Event::statement(
                     client,
                     request_id.as_deref(),
@@ -691,16 +690,15 @@ impl Shared {
                 let mut claimed = false;
                 let session = match token {
                     Some(token) => {
-                        let id = self.sessions.resolve(&token).await.map_err(store_error)?;
-                        self.sessions
-                            .update(&id, |s| {
+                        let session = self
+                            .sessions
+                            .enter(&token, |s| {
                                 s.rest_api_sent(read_only);
                                 claimed = s.claim();
                             })
                             .await
-                            .map_err(store_error)?
-                            .ok_or_else(|| store_error(session::Error::Vanished(id.clone())))?;
-                        Some(id)
+                            .map_err(store_error)?;
+                        Some(session.id)
                     }
                     None => None,
                 };
@@ -735,7 +733,7 @@ impl Shared {
             }
             (Endpoint::Close, Some(token)) => {
                 match self.sessions.find(&token).await.map_err(store_error)? {
-                    Some(session) => Sent::Close { session },
+                    Some(session) => Sent::Close { session, token },
                     None => Sent::Plain,
                 }
             }
@@ -936,9 +934,9 @@ impl Shared {
                 }
                 audited?;
             }
-            Sent::Close { session } => {
+            Sent::Close { session, token } => {
                 if json.is_some_and(|j| j.get("success") == Some(&Json::Bool(true))) {
-                    self.sessions.remove(&session).await?;
+                    self.sessions.close(&session, &token).await?;
                 }
             }
         }
