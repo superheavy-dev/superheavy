@@ -104,6 +104,8 @@ pub enum Error {
     },
     #[error("the source reports {reported} rows but the staged files hold {written}")]
     RowCount { reported: u64, written: u64 },
+    #[error("the source reports {reported} bytes but the staged files hold {found}")]
+    ByteCount { reported: u64, found: u64 },
     #[error("previous metadata {0}")]
     PreviousMetadata(String),
     #[error(transparent)]
@@ -125,8 +127,8 @@ pub enum Error {
 /// UUID is derived from its location, so every snapshot of one table names the same table.
 /// Staged files are downloaded into a fresh directory below `work_dir`, which is removed
 /// afterwards. A staged temporal value that is not a whole microsecond, a decimal the declared
-/// type cannot hold exactly, or a row count other than the one the source reports fails the
-/// call before anything is uploaded.
+/// type cannot hold exactly, or a row or byte count other than the one the source reports fails
+/// the call before anything is uploaded.
 pub async fn write_snapshot<S: ObjectStore + Sync>(
     store: &S,
     copy: &StagedCopy,
@@ -228,10 +230,19 @@ async fn rewrite<S: ObjectStore + Sync>(
     let staged_dir = work.path().join("staged");
     tokio::fs::create_dir_all(&staged_dir).await?;
     let mut staged = Vec::with_capacity(copy.files.len());
+    let mut found = 0u64;
     for (i, file) in copy.files.iter().enumerate() {
         let local = staged_dir.join(format!("{i}.parquet"));
-        tokio::fs::write(&local, store.get(file).await?.bytes).await?;
+        let bytes = store.get(file).await?.bytes;
+        found += u64::try_from(bytes.len()).expect("object size fits in u64");
+        tokio::fs::write(&local, bytes).await?;
         staged.push((file.clone(), local));
+    }
+    if found != copy.bytes {
+        return Err(Error::ByteCount {
+            reported: copy.bytes,
+            found,
+        });
     }
     let job = rewrite::Job {
         columns: copy.columns.clone(),

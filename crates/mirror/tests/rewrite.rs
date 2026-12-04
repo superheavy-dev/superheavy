@@ -323,7 +323,9 @@ async fn empty_copies_write_no_files() {
         .is_empty()
     );
 
-    copy.files = vec![put_staged(&store, &staged_batch(&table, &[])).await];
+    let file = put_staged(&store, &staged_batch(&table, &[])).await;
+    copy.bytes = u64::try_from(store.get(&file).await.unwrap().bytes.len()).unwrap();
+    copy.files = vec![file];
     assert!(
         write_snapshot(
             &store,
@@ -350,7 +352,8 @@ async fn a_row_count_other_than_the_source_reports_fails() {
     let store = DirectoryStore::open(&root.join("store")).unwrap();
     let table = table("SEMI_STRUCTURED");
     let mut copy = stage(&store, &table, 2).await;
-    copy.files.pop();
+    let dropped = copy.files.pop().unwrap();
+    copy.bytes -= u64::try_from(store.get(&dropped).await.unwrap().bytes.len()).unwrap();
     let dest = destination(&root.join("store"), "SHORT");
     let err = write_snapshot(&store, &copy, &layout(&[]), &dest, &root, None, resources())
         .await
