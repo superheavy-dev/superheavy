@@ -77,7 +77,7 @@ pub struct PlanTable {
     pub bytes: Option<u64>,
     pub layout: PlanLayout,
     pub approved: Option<Approval>,
-    /// Seconds the table may lag Snowflake and still be served.
+    /// Seconds the table may lag Snowflake and still be served; 0 serves it from Snowflake only.
     #[serde(default = "default_tolerance")]
     pub tolerance_seconds: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -441,14 +441,17 @@ impl Plan {
     }
 
     /// The interval to poll the approved tables at: `configured`, or a third of the tightest
-    /// approved tolerance when that is shorter, so a table stays servable through one failed
-    /// poll.
+    /// nonzero approved tolerance when that is shorter, so a table stays servable through one
+    /// failed poll.
     pub fn poll_every(&self, configured: Duration) -> Result<Duration, String> {
         let mut every = configured;
         for table in self.tables.iter().filter(|t| t.approved.is_some()) {
+            if table.tolerance_seconds == 0 {
+                continue;
+            }
             if table.tolerance_seconds < TIGHTEST_TOLERANCE_SECONDS {
                 return Err(format!(
-                    "{}: tolerance_seconds is {}, below the tightest tolerance of {TIGHTEST_TOLERANCE_SECONDS}",
+                    "{}: tolerance_seconds is {}; set it to 0 to serve the table from Snowflake, or to at least {TIGHTEST_TOLERANCE_SECONDS}",
                     table.table, table.tolerance_seconds
                 ));
             }
@@ -634,7 +637,7 @@ impl Plan {
         );
         let _ = writeln!(
             out,
-            "A table's tolerance_seconds in the plan file sets how stale it may be and still be served, {DEFAULT_TOLERANCE_SECONDS} by default and at least {TIGHTEST_TOLERANCE_SECONDS}; run shortens the poll interval to a third of the tightest approved tolerance."
+            "A table's tolerance_seconds in the plan file sets how stale it may be and still be served, {DEFAULT_TOLERANCE_SECONDS} by default, at least {TIGHTEST_TOLERANCE_SECONDS}, or 0 to serve it from Snowflake only; run shortens the poll interval to a third of the tightest nonzero approved tolerance."
         );
         out
     }
@@ -962,7 +965,10 @@ mod tests {
         set_tolerance(&mut plan, "DB.S.B", 59);
         assert_eq!(
             plan.poll_every(minute),
-            Err("DB.S.B: tolerance_seconds is 59, below the tightest tolerance of 60".into())
+            Err(
+                "DB.S.B: tolerance_seconds is 59; set it to 0 to serve the table from Snowflake, or to at least 60"
+                    .into()
+            )
         );
     }
 
@@ -984,6 +990,63 @@ mod tests {
         }
         let old: Plan = serde_json::from_value(json).unwrap();
         assert!(old.tables.iter().all(|t| t.tolerance_seconds == 300));
+    }
+
+    #[test]
+    fn a_table_served_from_snowflake_only_leaves_the_others_polling() {
+        let mut plan = plan("a0");
+        plan.approve(&["DB.S.A".into(), "DB.S.B".into()], "t1", "r1")
+            .unwrap();
+        set_tolerance(&mut plan, "DB.S.A", 0);
+        set_tolerance(&mut plan, "DB.S.B", 90);
+        assert_eq!(
+            plan.poll_every(Duration::from_secs(60)),
+            Ok(Duration::from_secs(30))
+        );
+        set_tolerance(&mut plan, "DB.S.B", 0);
+        assert_eq!(
+            plan.poll_every(Duration::from_secs(60)),
+            Ok(Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn tolerances_survive_json_and_replans_and_only_approved_ones_set_the_cadence() {
+        let minute = Duration::from_secs(60);
+        let mut empty = plan("a0");
+        empty.tables.clear();
+        assert_eq!(empty.poll_every(minute), Ok(minute));
+
+        let mut original = plan("a0");
+        original.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+        let mut legacy = serde_json::to_value(&original).unwrap();
+        for entry in legacy["tables"].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("tolerance_seconds");
+        }
+        let decoded: Plan = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded, original);
+        assert_eq!(
+            decoded.poll_every(Duration::from_secs(600)),
+            Ok(Duration::from_secs(100))
+        );
+
+        set_tolerance(&mut original, "DB.S.A", 61);
+        set_tolerance(&mut original, "DB.S.B", 0);
+        let json = serde_json::to_string(&original).unwrap();
+        let round_trip: Plan = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, original);
+        assert_eq!(
+            round_trip.poll_every(minute),
+            Ok(Duration::from_nanos(20_333_333_333))
+        );
+        let mut same = plan("a0");
+        assert!(same.carry_approvals(&round_trip).is_empty());
+        assert_eq!(same.poll_every(minute), round_trip.poll_every(minute));
+        assert_eq!(table(&same, "DB.S.B").tolerance_seconds, 0);
+        let mut recreated = plan("a1");
+        assert_eq!(recreated.carry_approvals(&round_trip), ["DB.S.A"]);
+        assert_eq!(table(&recreated, "DB.S.A").tolerance_seconds, 61);
+        assert_eq!(recreated.poll_every(minute), Ok(minute));
     }
 
     #[test]

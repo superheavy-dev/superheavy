@@ -40,11 +40,13 @@ records the owner's approval of selected tables; nothing is mirrored until it is
 run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
 copy, row-count check and commit to <dir>/events.jsonl. On a stop the poll and copy in flight
 finish first; a run started on the same <dir> resumes from its state. It polls every 60 s, or
-every third of the tightest tolerance_seconds of an approved table in the plan file when that
-is shorter (300 by default, at least 60), and lists the account for cloned siblings every 600 s;
-SUPERHEAVY_POLL_EVERY_SECONDS and SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers of
-seconds from 1 to 86400. Each poll and listing runs metadata statements that count as Snowflake
-cloud-services usage, so these intervals set the fixed cost of keeping the mirror fresh. plan prices copies on the same poll interval.
+every third of the tightest nonzero tolerance_seconds of an approved table in the plan file
+when that is shorter (300 by default, at least 60, or 0 to serve the table from Snowflake
+only), and lists the account for cloned siblings every 600 s; SUPERHEAVY_POLL_EVERY_SECONDS and
+SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers of seconds from 1 to 86400. Each poll
+and listing runs metadata statements that count as Snowflake cloud-services usage, so these
+intervals set the fixed cost of keeping the mirror fresh. plan prices copies on the configured
+poll interval.
 
 Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
 warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
@@ -873,7 +875,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
             error.to_string(),
-            "DB.S.A: tolerance_seconds is 59, below the tightest tolerance of 60"
+            "DB.S.A: tolerance_seconds is 59; set it to 0 to serve the table from Snowflake, or to at least 60"
         );
     }
 
