@@ -12,15 +12,15 @@ use superheavy_controller::{
     Config, Controller, ControllerError, Event, Layout, SnapshotWriter, Written,
 };
 use superheavy_core::{
-    Catalog, CatalogError, FileCatalog, IcebergLocation, ObjectPath, SnapshotId, StagedCopy,
-    TableRef,
+    Catalog, CatalogError, FileCatalog, IcebergLocation, ObjectPath, ObjectStore, SnapshotId,
+    StagedCopy, TableRef,
 };
 use superheavy_mirror::{
     Destination, Resources, Snapshot, build_local_copy, local_copy, lock_local_copies,
     write_snapshot,
 };
 use superheavy_snowflake::SnowflakeSource;
-use superheavy_store::DirectoryStore;
+use superheavy_store::{DirectoryStore, S3Store};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
@@ -40,10 +40,27 @@ impl Default for Timing {
     }
 }
 
+/// A store the daemon can keep its catalog and mirror in, and the URL readers find it at.
+pub(crate) trait MirrorStore: ObjectStore + Clone + Send + Sync + 'static {
+    /// The URL each key is stored under, followed by the key.
+    fn url(&self) -> String;
+}
+
+impl MirrorStore for DirectoryStore {
+    fn url(&self) -> String {
+        DirectoryStore::url(self)
+    }
+}
+
+impl MirrorStore for S3Store {
+    fn url(&self) -> String {
+        S3Store::url(self)
+    }
+}
+
 /// What the daemon keeps under its data root.
 struct Dirs {
     lock: PathBuf,
-    store: PathBuf,
     local: PathBuf,
     work: PathBuf,
     log: PathBuf,
@@ -52,7 +69,6 @@ struct Dirs {
 impl Dirs {
     fn new(root: &Path) -> Self {
         Self {
-            store: root.join("store"),
             local: root.join("local"),
             work: root.join("work"),
             log: root.join("events.jsonl"),
@@ -77,18 +93,19 @@ pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
 
 /// Mirrors the approved tables into ROOT until STOP resolves, another poller takes over the
 /// source, or an event cannot be written. The catalog, the controller's records and the mirror
-/// live in a directory store under ROOT/store, local copies under ROOT/local/<table key>, and
-/// every event is appended to ROOT/events.jsonl. A daemon started on a root another one left
+/// live in STORE, local copies under ROOT/local/<table key>, and every event is appended to
+/// ROOT/events.jsonl. A daemon started on a root another one left
 /// resumes from its state, however the root is spelled. On STOP the poll and the copy round in
 /// flight finish and nothing new starts.
 ///
 /// A table's local copies hold only its committed snapshot: a withdrawn snapshot is removed from
 /// local disk, and never installed again, before its withdrawal is stored, and a copy replaced
 /// by a newer snapshot is removed by the end of the copy round that follows the change.
-pub(crate) async fn run(
+pub(crate) async fn run<S: MirrorStore>(
     root: &Path,
     approved: BTreeMap<TableRef, Layout>,
-    source: impl FnOnce(DirectoryStore) -> SnowflakeSource<DirectoryStore>,
+    store: S,
+    source: impl FnOnce(S) -> SnowflakeSource<S>,
     timing: Timing,
     stop: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn Error>> {
@@ -102,7 +119,7 @@ pub(crate) async fn run(
     let dirs = Dirs::new(&root.canonicalize()?);
     std::fs::create_dir_all(&dirs.local)?;
     std::fs::create_dir_all(&dirs.work)?;
-    let open = || DirectoryStore::open(&dirs.store);
+    let url = store.url();
     let (log, truncated) = Log::open(&dirs.lock, &dirs.log)?;
     let reported = Mutex::new(reported_copies(&dirs.log)?);
     let log = Arc::new(log);
@@ -110,22 +127,21 @@ pub(crate) async fn run(
         log.write(json!({ "event": "log_truncated", "bytes": bytes }));
     }
 
-    let catalog = FileCatalog::new(open()?);
+    let catalog = FileCatalog::new(store.clone());
     for table in approved.keys() {
         let Some(copy) = catalog.load(table).await?.and_then(|(state, _)| state.copy) else {
             continue;
         };
-        if copy.mirror.iceberg != location(&dirs.store, &history(&copy.metadata)) {
+        if copy.mirror.iceberg != location(&url, &history(&copy.metadata)) {
             return Err(format!(
-                "{} is mirrored at {}, not under {}; run on the root it was mirrored to",
+                "{} is mirrored at {}, not under {url}; run on the store it was mirrored to",
                 names(table).join("."),
                 copy.mirror.iceberg.0,
-                dirs.store.display()
             )
             .into());
         }
     }
-    let source = source(open()?);
+    let source = source(store.clone());
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let resumed_from = catalog
         .latest_poll(&source_id)
@@ -142,9 +158,9 @@ pub(crate) async fn run(
     let withdrawn: Arc<Mutex<BTreeSet<i64>>> = Arc::default();
     let committed: Arc<Mutex<Vec<i64>>> = Arc::default();
     let writer = MirrorWriter {
-        store: open()?,
-        catalog: FileCatalog::new(open()?),
-        root: dirs.store.clone(),
+        store: store.clone(),
+        catalog: FileCatalog::new(store.clone()),
+        url,
         work: dirs.work.clone(),
         written: written.clone(),
     };
@@ -156,7 +172,7 @@ pub(crate) async fn run(
         approved,
         &source,
         catalog,
-        open()?,
+        store.clone(),
         writer,
     )
     .await?
@@ -196,8 +212,7 @@ pub(crate) async fn run(
         }
     });
 
-    let local_store = open()?;
-    let local_catalog = Arc::new(FileCatalog::new(open()?));
+    let local_catalog = Arc::new(FileCatalog::new(store.clone()));
     let (stopping, stopped) = watch::channel(false);
     let polling = async {
         let mut stopped = stopped.clone();
@@ -247,7 +262,7 @@ pub(crate) async fn run(
                     }
                 };
                 let built = build_local_copy(
-                    &local_store,
+                    &store,
                     &snapshot,
                     &layout,
                     &dirs.local.join(snapshot.mirror.table.key()),
@@ -395,8 +410,8 @@ fn history(metadata: &ObjectPath) -> ObjectPath {
     )
 }
 
-fn location(store: &Path, history: &ObjectPath) -> IcebergLocation {
-    IcebergLocation(format!("{}/objects/{}", store.display(), history.0))
+fn location(url: &str, history: &ObjectPath) -> IcebergLocation {
+    IcebergLocation(format!("{url}{}", history.0))
 }
 
 /// Sleeps until UNTIL, and returns whether the daemon is stopping, at once if it is.
@@ -541,15 +556,15 @@ enum WriteError {
 /// Iceberg table of its committed copy. A table with no committed copy, never copied or with its
 /// copy withdrawn, starts a new history with an Iceberg table of its own, so no reader of the
 /// old one, the local copy included, can take the new snapshots for a continuation of it.
-struct MirrorWriter {
-    store: DirectoryStore,
-    catalog: FileCatalog<DirectoryStore>,
-    root: PathBuf,
+struct MirrorWriter<S> {
+    store: S,
+    catalog: FileCatalog<S>,
+    url: String,
     work: PathBuf,
     written: Arc<Mutex<BTreeMap<i64, (Snapshot, superheavy_mirror::Layout)>>>,
 }
 
-impl SnapshotWriter for MirrorWriter {
+impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
     type Error = WriteError;
 
     async fn write(
@@ -570,7 +585,7 @@ impl SnapshotWriter for MirrorWriter {
         );
         let destination = Destination {
             table: table.clone(),
-            location: location(&self.root, &root),
+            location: location(&self.url, &root),
             root,
         };
         let layout = superheavy_mirror::Layout {
@@ -1043,6 +1058,7 @@ mod tests {
         let daemon = run(
             root,
             approved,
+            DirectoryStore::open(&root.join("store")).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, stage)
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
@@ -1209,6 +1225,7 @@ mod tests {
         run(
             root,
             approved_table(),
+            DirectoryStore::open(&root.join("store")).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
@@ -1294,6 +1311,7 @@ mod tests {
         let daemon = run(
             root,
             approved_table(),
+            DirectoryStore::open(&root.join("store")).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
@@ -1382,6 +1400,7 @@ mod tests {
         let daemon = run(
             root,
             approved,
+            DirectoryStore::open(&root.join("store")).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
@@ -1648,7 +1667,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("run on the root it was mirrored to"),
+                .contains("run on the store it was mirrored to"),
             "{error}"
         );
         assert_eq!(kind(&events(&moved), "started").len(), 1);
@@ -2259,6 +2278,7 @@ mod tests {
         let daemon = run(
             &root,
             approved,
+            DirectoryStore::open(&root.join("store")).unwrap(),
             |store| SnowflakeSource::new(client(), source, store, stage),
             Timing {
                 poll_every: Duration::from_secs(5),

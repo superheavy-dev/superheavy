@@ -74,6 +74,7 @@ impl ObjectStore for MemoryStore {
 
 /// Objects as files under one directory, safe for several processes on one host: every
 /// operation holds an exclusive lock on the directory's lock file.
+#[derive(Clone)]
 pub struct DirectoryStore {
     root: PathBuf,
 }
@@ -82,8 +83,13 @@ impl DirectoryStore {
     pub fn open(root: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(root)?;
         Ok(Self {
-            root: root.to_owned(),
+            root: root.canonicalize()?,
         })
+    }
+
+    /// The directory each key is stored under, as a path ending in a slash.
+    pub fn url(&self) -> String {
+        format!("{}/objects/", self.root.display())
     }
 
     fn file(&self, path: &ObjectPath) -> Result<PathBuf, StoreError> {

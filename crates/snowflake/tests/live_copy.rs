@@ -59,14 +59,15 @@ async fn live() -> Option<Live> {
             std::env::var("SUPERHEAVY_S3_PREFIX").expect("SUPERHEAVY_S3_PREFIX is not set");
         let integration = std::env::var("SNOWFLAKE_STORAGE_INTEGRATION")
             .expect("SNOWFLAKE_STORAGE_INTEGRATION is not set");
+        let store = S3Store::new(&bucket, &prefix).expect("S3 store");
         let stage = stage(
             "SYNC_S3",
             StageKind::External {
-                url: format!("s3://{bucket}/{}/", prefix.trim_matches('/')),
+                url: store.url(),
                 integration: Ident(integration),
             },
         );
-        (stage, S3Store::new(&bucket, &prefix).expect("S3 store"))
+        (stage, store)
     });
     let mut setup = vec![
         format!("CREATE SCHEMA IF NOT EXISTS {database}.{schema}"),

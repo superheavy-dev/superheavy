@@ -14,6 +14,7 @@ use superheavy_snowflake::{
     created_on_siblings, list_tables, live_policies, missing_policy_privileges, parse_table_name,
     read_policies, read_usage, table_name, warehouse_credits_per_hour,
 };
+use superheavy_store::{DirectoryStore, S3Store};
 
 #[cfg(test)]
 mod adversarial;
@@ -493,29 +494,77 @@ async fn daemon<S: Future<Output = ()>>(
         .into());
     }
     let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
+    let s3 = s3_mirror(&var)?;
+    let kind = s3
+        .as_ref()
+        .map_or(StageKind::Internal, |(_, kind)| kind.clone());
     let stage = Stage {
         database: Ident(required("SNOWFLAKE_DATABASE")?),
         schema: Ident(required("SNOWFLAKE_SCHEMA")?),
-        name: Ident(STAGE.into()),
-        kind: StageKind::Internal,
+        name: Ident(stage_name(&kind)),
+        kind,
     };
     client.query(&stage.create_statement(), &[]).await?;
     let census_client = var("SNOWFLAKE_POLICY_ROLE").map(|_| policy_client);
     let stop = stop()?;
-    run::run(
-        root,
-        approved,
-        |store| {
-            let source = SnowflakeSource::new(client, account, store, stage);
-            match census_client {
-                Some(census_client) => source.with_census_client(census_client),
-                None => source,
-            }
-        },
-        timing,
-        stop,
-    )
-    .await
+    match s3 {
+        Some((store, _)) => {
+            let source = |store| daemon_source(store, client, census_client, account, stage);
+            run::run(root, approved, store, source, timing, stop).await
+        }
+        None => {
+            let store = DirectoryStore::open(&root.join("store"))?;
+            let source = |store| daemon_source(store, client, census_client, account, stage);
+            run::run(root, approved, store, source, timing, stop).await
+        }
+    }
+}
+
+/// The S3 store at SUPERHEAVY_S3_BUCKET and SUPERHEAVY_S3_PREFIX, and an external stage on its
+/// root through SNOWFLAKE_STORAGE_INTEGRATION, when SUPERHEAVY_S3_BUCKET is set.
+fn s3_mirror(
+    var: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<(S3Store, StageKind)>, Box<dyn Error>> {
+    let Some(bucket) = var("SUPERHEAVY_S3_BUCKET") else {
+        return Ok(None);
+    };
+    let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
+    let store = S3Store::new(&bucket, &required("SUPERHEAVY_S3_PREFIX")?)?;
+    let kind = StageKind::External {
+        url: store.url(),
+        integration: Ident(required("SNOWFLAKE_STORAGE_INTEGRATION")?),
+    };
+    Ok(Some((store, kind)))
+}
+
+fn stage_name(kind: &StageKind) -> String {
+    match kind {
+        StageKind::Internal => STAGE.into(),
+        // Snowflake: CREATE STAGE IF NOT EXISTS keeps an existing stage's URL, so each URL gets
+        // a stage of its own.
+        StageKind::External { url, .. } => format!(
+            "{STAGE}_{}",
+            Sha256::digest(url)
+                .iter()
+                .take(6)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ),
+    }
+}
+
+fn daemon_source<S>(
+    store: S,
+    client: Client,
+    census_client: Option<Client>,
+    account: SourceId,
+    stage: Stage,
+) -> SnowflakeSource<S> {
+    let source = SnowflakeSource::new(client, account, store, stage);
+    match census_client {
+        Some(census_client) => source.with_census_client(census_client),
+        None => source,
+    }
 }
 
 fn now() -> String {
@@ -666,6 +715,45 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn an_s3_bucket_puts_the_stage_on_the_store_root() {
+        let vars = std::collections::BTreeMap::from([
+            ("SUPERHEAVY_S3_BUCKET", "bucket"),
+            ("SUPERHEAVY_S3_PREFIX", "/mirrors/sync-run/"),
+            ("SNOWFLAKE_STORAGE_INTEGRATION", "S3_INT"),
+        ]);
+        let var = |name: &str| vars.get(name).map(|v| v.to_string());
+        let (store, kind) = s3_mirror(&var).unwrap().unwrap();
+        let url = "s3://bucket/mirrors/sync-run/";
+        assert_eq!(store.url(), url);
+        assert_eq!(
+            kind,
+            StageKind::External {
+                url: url.into(),
+                integration: Ident("S3_INT".into()),
+            }
+        );
+        let elsewhere = StageKind::External {
+            url: "s3://bucket/mirrors/other/".into(),
+            integration: Ident("S3_INT".into()),
+        };
+        assert!(stage_name(&kind).starts_with("SYNC_STAGE_"));
+        assert_ne!(stage_name(&kind), stage_name(&elsewhere));
+        assert_eq!(stage_name(&StageKind::Internal), "SYNC_STAGE");
+
+        assert!(s3_mirror(&|_: &str| None).unwrap().is_none());
+        let no_integration = |name: &str| {
+            (name != "SNOWFLAKE_STORAGE_INTEGRATION")
+                .then(|| var(name))
+                .flatten()
+        };
+        let error = s3_mirror(&no_integration).err().unwrap().to_string();
+        assert!(
+            error.contains("SNOWFLAKE_STORAGE_INTEGRATION is not set"),
+            "{error}"
+        );
     }
 
     #[test]
