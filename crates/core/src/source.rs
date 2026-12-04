@@ -70,6 +70,8 @@ pub enum CopyOutcome {
     /// The table cannot be mirrored while it is at `version`. The source read the table's
     /// version before and after judging it and saw `version` both times; when the two reads
     /// differ, `full_copy` returns an error instead.
+    /// Like a copy's version, this assumes the table does not leave `version` and return to it
+    /// between the two reads.
     Ineligible {
         version: SourceVersion,
         reasons: Vec<Ineligible>,

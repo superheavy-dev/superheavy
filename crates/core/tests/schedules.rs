@@ -129,6 +129,10 @@ struct Config {
     mode: Mode,
     polls: usize,
     source_events: usize,
+    /// Whether a source event may write to the table, besides swapping it with another.
+    writes: bool,
+    /// Whether every poll is sent before anything else happens.
+    sends_first: bool,
     copier: bool,
     split_load: bool,
 }
@@ -250,8 +254,18 @@ impl World {
 
     fn enabled(&self, cfg: &Config) -> Vec<Act> {
         let mut acts = Vec::new();
+        if cfg.sends_first
+            && let Some(p) = self
+                .pollers
+                .iter()
+                .position(|p| p.started && p.issued < cfg.polls)
+        {
+            return vec![Act::Send(p)];
+        }
         if self.source_left > 0 {
-            acts.push(Act::Write);
+            if cfg.writes {
+                acts.push(Act::Write);
+            }
             acts.push(Act::Swap);
         }
         for (p, poller) in self.pollers.iter().enumerate() {
@@ -548,7 +562,13 @@ impl World {
             let read_at = state.copy.as_ref().unwrap().read_at.0;
             if self.content_at(c.0) != content
                 && !self.excused(c.0, &source_version)
-                && !self.excused(read_at, &source_version)
+                && !(self.excused(read_at, &source_version)
+                    && self
+                        .history
+                        .iter()
+                        .find(|(_, _, v)| Some(ver(*v)) == source_version)
+                        .map(|x| x.1)
+                        == Some(self.content_at(c.0)))
             {
                 return Some(format!(
                     "claimed t{} (record read t{:?}) for a copy read at t{}, but the source held other content",
@@ -647,12 +667,14 @@ fn explore(cfg: &Config) -> Stats {
     st
 }
 
-const CONFIGS: [Config; 6] = [
+const CONFIGS: [Config; 7] = [
     Config {
         name: "sequential poller, 4 polls, 3 source events",
         mode: Mode::Sequential,
         polls: 4,
         source_events: 3,
+        writes: true,
+        sends_first: false,
         copier: false,
         split_load: false,
     },
@@ -661,6 +683,8 @@ const CONFIGS: [Config; 6] = [
         mode: Mode::Sequential,
         polls: 3,
         source_events: 2,
+        writes: true,
+        sends_first: false,
         copier: true,
         split_load: false,
     },
@@ -669,6 +693,8 @@ const CONFIGS: [Config; 6] = [
         mode: Mode::Sequential,
         polls: 2,
         source_events: 2,
+        writes: true,
+        sends_first: false,
         copier: true,
         split_load: true,
     },
@@ -677,6 +703,8 @@ const CONFIGS: [Config; 6] = [
         mode: Mode::Pipelined,
         polls: 3,
         source_events: 2,
+        writes: true,
+        sends_first: false,
         copier: false,
         split_load: false,
     },
@@ -685,6 +713,8 @@ const CONFIGS: [Config; 6] = [
         mode: Mode::TwoPollers,
         polls: 2,
         source_events: 2,
+        writes: true,
+        sends_first: false,
         copier: false,
         split_load: false,
     },
@@ -693,13 +723,25 @@ const CONFIGS: [Config; 6] = [
         mode: Mode::Pipelined,
         polls: 2,
         source_events: 2,
+        writes: true,
+        sends_first: false,
+        copier: true,
+        split_load: false,
+    },
+    Config {
+        name: "pipelined poller with a copy, 2 polls sent first, 2 swaps",
+        mode: Mode::Pipelined,
+        polls: 2,
+        source_events: 2,
+        writes: false,
+        sends_first: true,
         copier: true,
         split_load: false,
     },
 ];
 
 /// Polls per poller in each family when SUPERHEAVY_FULL_SWEEP is unset.
-const CI_POLLS: [usize; 6] = [4, 2, 1, 3, 1, 1];
+const CI_POLLS: [usize; 7] = [4, 2, 1, 3, 1, 1, 2];
 
 #[test]
 fn schedules() {
