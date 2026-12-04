@@ -115,6 +115,8 @@ pub struct Busy {
     /// Standard credits per hour of the largest size that ran in the stretch.
     pub credits_per_hour: f64,
     pub warehouse_type: String,
+    /// Queries of the stretch ran at more than one size.
+    pub resized: bool,
 }
 
 /// A warehouse as SHOW WAREHOUSES lists it to the session's role.
@@ -402,18 +404,42 @@ pub async fn busy(
         .await?;
     let mut busy = Vec::with_capacity(rows.len());
     for row in &rows {
-        let [warehouse, cluster, class, start, end, credits, kind] = fixed::<7>(row, "busy")?;
+        let [
+            warehouse,
+            cluster,
+            class,
+            start,
+            end,
+            credits,
+            kind,
+            smallest,
+        ] = fixed::<8>(row, "busy")?;
+        let credits_per_hour: f64 = number(credits, "credits per hour")?;
         busy.push(Busy {
             warehouse: text(warehouse, "warehouse_name")?,
             cluster: number(cluster, "cluster_number")?,
             served: text(class, "class")? == "1",
             start_ms: number(start, "start")?,
             end_ms: number(end, "end")?,
-            credits_per_hour: number(credits, "credits per hour")?,
+            credits_per_hour,
             warehouse_type: kind.clone().unwrap_or_default(),
+            resized: number::<f64>(smallest, "smallest credits per hour")? != credits_per_hour,
         });
     }
     Ok(busy)
+}
+
+/// The warehouses Snowflake recorded a resize of, in size or in clusters, over the lookback.
+pub async fn resized_warehouses(
+    client: &Client,
+    lookback: &Lookback,
+) -> Result<BTreeSet<String>, Error> {
+    let rows = client
+        .query(RESIZED_WAREHOUSES, &[&lookback.from, &lookback.to])
+        .await?;
+    rows.iter()
+        .map(|row| text(&fixed::<1>(row, "resized warehouses")?[0], "warehouse_name"))
+        .collect()
 }
 
 /// The warehouses SHOW WAREHOUSES lists to the session's role, with their AUTO_SUSPEND.
@@ -487,6 +513,10 @@ pub fn statements() -> Vec<(&'static str, String)> {
         (
             "Busy stretches for the uptime replay; the first placeholder binds a JSON array of served hashes",
             BUSY.trim().into(),
+        ),
+        (
+            "Warehouses resized during the lookback, which the replay does not estimate",
+            RESIZED_WAREHOUSES.trim().into(),
         ),
         (
             "AUTO_SUSPEND of the warehouses the role can see",
@@ -592,6 +622,13 @@ where not m.deleted and m.table_dropped is null
 group by 1, 2, 3
 "#;
 
+const RESIZED_WAREHOUSES: &str = r#"
+select distinct warehouse_name
+from snowflake.account_usage.warehouse_events_history
+where timestamp >= ?::timestamp_tz and timestamp < ?::timestamp_tz
+  and event_name in ('RESIZE_WAREHOUSE', 'RESIZE_CLUSTER') and warehouse_name is not null
+"#;
+
 const BUSY: &str = r#"
 with q as (
     select warehouse_name as w, cluster_number as c,
@@ -615,7 +652,7 @@ with q as (
                                                        rows unbounded preceding) as i
     from m
 )
-select w, c, e, min(s), max(en), max(k), any_value(t)
+select w, c, e, min(s), max(en), max(k), any_value(t), min(k)
 from g
 group by w, c, e, i
 "#;

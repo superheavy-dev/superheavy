@@ -35,3 +35,8 @@ fn the_newest_eight_hours_are_always_left_out() {
 fn unattended_runs_never_wait_for_a_browser() {
     run("unattended.py");
 }
+
+#[test]
+fn a_resize_inside_one_busy_stretch_stays_visible() {
+    run("busy_sql.py");
+}

@@ -4,7 +4,10 @@ use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Wareh
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
 use superheavy_estimate::report::{csv, rows, statements, text};
-use superheavy_estimate::{Commitment, CreditPrice, Inputs, Share, estimate, plan};
+use superheavy_estimate::{
+    Commitment, CreditPrice, Inputs, POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY, Share, estimate,
+    plan,
+};
 use superheavy_snowflake::account_usage::{
     DayCredits, Exclusion, Lookback, Metering, QueryGroup, ReadFamily, WarehouseCredits, Workload,
 };
@@ -228,9 +231,10 @@ fn net_savings_follow_the_documented_formula() {
     approx(e.avoided_compute_range.low, low);
     approx(e.avoided_compute_range.high, high);
     let polls = 0.0023;
-    let worst_day_one = (1.0 + polls - 0.1 * (5.0 - low)).max(0.0) - 0.5;
-    let worst_day_two = (0.2 + polls - 0.1 * (5.0 - low)).max(0.0);
-    let bound = (worst_day_one + worst_day_two).min(0.1 * low + 2.0 * polls);
+    let removed = 160.0 * BI_RATE / 3600.0;
+    let worst_day_one = (1.0 + polls - 0.1 * (5.0 - removed)).max(0.0) - 0.5;
+    let worst_day_two = (0.2 + polls - 0.1 * (5.0 - removed)).max(0.0);
+    let bound = worst_day_one + worst_day_two;
     approx(e.cloud_services_increase_bound, bound);
     let net = e.net_usd_per_month(3.0);
     approx(
@@ -440,4 +444,125 @@ fn the_low_end_takes_the_most_adverse_day_for_the_cloud_services_allowance() {
     approx(bound, all_on_day_two);
     let spread_evenly = ((2.0 + polls) - 0.1 * (10.0 - 2.5)) - 1.0;
     assert!(bound > spread_evenly);
+}
+
+#[test]
+fn compute_added_on_one_day_never_offsets_a_cloud_services_rise_on_another() {
+    let table = t("T");
+    let inputs = Inputs {
+        lookback: Lookback {
+            from: "2026-12-01T00:00:00+00:00".into(),
+            to: "2026-12-03T00:00:00+00:00".into(),
+            days: 2.0,
+        },
+        region: "AWS_US_EAST_1".into(),
+        price: CreditPrice {
+            usd: 3.0,
+            assumed: false,
+        },
+        commitment: None,
+        metering: Metering {
+            warehouses: vec![
+                WarehouseCredits {
+                    warehouse: "BI_WH".into(),
+                    compute: 10.0,
+                    attributed_compute: Some(15.0),
+                    cloud_services: 2.0,
+                },
+                WarehouseCredits {
+                    warehouse: "BRIDGE_WH".into(),
+                    compute: 30.0,
+                    attributed_compute: Some(27.0),
+                    cloud_services: 0.0,
+                },
+            ],
+            days: vec![
+                DayCredits {
+                    day: "2026-12-01".into(),
+                    warehouse_compute: 30.0,
+                    other_compute: 0.0,
+                    cloud_services: 0.0,
+                },
+                DayCredits {
+                    day: "2026-12-02".into(),
+                    warehouse_compute: 10.0,
+                    other_compute: 0.0,
+                    cloud_services: 2.0,
+                },
+            ],
+        },
+        workload: Workload {
+            groups: vec![],
+            attributed_by_warehouse: BTreeMap::new(),
+            warehouse_free_reads: 0,
+            tools_visible: false,
+        },
+        families: vec![ReadFamily {
+            family: Family {
+                id: "abc".into(),
+                tables: BTreeSet::from([table.clone()]),
+                queries: 1,
+                credits: 4.5,
+                predicates: vec![],
+                unsupported: vec![],
+            },
+            cloud_services: 0.0,
+            exclusions: vec![],
+        }],
+        table_bytes: BTreeMap::from([(table, 10_000)]),
+        table_writes: BTreeMap::new(),
+        policies: BTreeMap::new(),
+    };
+    let bi = Warehouse {
+        name: "BI_WH".into(),
+        metered_compute: 10.0,
+        attributed_compute: Some(8.0),
+        auto_suspend: AutoSuspend::Seconds(60),
+        billing: Billing::Uptime,
+        stretches: vec![Stretch {
+            cluster: 1,
+            served: true,
+            start_ms: 86_400_000,
+            end_ms: 86_400_000 + (5 * 3600 - 75) * 1000,
+            credits_per_hour: 1.0,
+        }],
+    };
+    let mut stretches = vec![];
+    for i in 0..60 {
+        let t = i * 52;
+        let q = |served, s: i64, e: i64| Stretch {
+            cluster: 1,
+            served,
+            start_ms: 1000 * s,
+            end_ms: 1000 * e,
+            credits_per_hour: 32.0,
+        };
+        stretches.push(q(false, t, t + 5));
+        stretches.push(q(true, t + 10, t + 42));
+    }
+    let bridge = Warehouse {
+        name: "BRIDGE_WH".into(),
+        metered_compute: 30.0,
+        attributed_compute: Some(27.0),
+        auto_suspend: AutoSuspend::Seconds(10),
+        billing: Billing::Uptime,
+        stretches,
+    };
+    let p = plan(&inputs);
+    assert!(p.served_hashes.contains("abc"));
+    let result = estimate(&inputs, &p, &[bi, bridge]);
+    let sync = p.sync_credits_per_day;
+    let poll = POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY;
+    let day_a = (3120.0 - 3600.0) * 32.0 / 3600.0;
+    let day_b = (5.0 * 3600.0 - 15.0) / 3600.0;
+    let net = day_a + day_b;
+    approx(result.avoided_compute_range.low, net);
+    let actual_increase = (2.0 + poll - 0.1 * (10.0 - day_b + sync)) - 1.0;
+    let oracle_low = result.per_month(net - actual_increase) - 2.0 * result.sync_credits_per_month;
+    assert!(
+        result.cloud_services_increase_bound >= actual_increase,
+        "{} < {actual_increase}",
+        result.cloud_services_increase_bound
+    );
+    assert!(result.snowflake_saved_credits_per_month().low <= oracle_low + 1e-9);
 }

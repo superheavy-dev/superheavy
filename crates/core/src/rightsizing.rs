@@ -48,6 +48,8 @@ pub enum Billing {
     /// Any other billing, such as interactive or adaptive warehouses, which the replay does not
     /// model.
     Other(String),
+    /// Per second of uptime, but the warehouse ran at more than one size during the window.
+    Resized,
 }
 
 /// What is known about one warehouse over a window.
@@ -115,6 +117,10 @@ pub struct Assessment {
     /// check interval.
     pub avoided_compute_low: f64,
     pub avoided_compute_high: f64,
+    /// At least the compute the served reads' removal takes off at any suspend delay, before
+    /// any compute it adds elsewhere: billed uptime with every query that is not billed without
+    /// the served reads.
+    pub removed_compute_bound: f64,
     pub verdict: Verdict,
     /// AUTO_SUSPEND was not readable and the default was assumed.
     pub auto_suspend_assumed: bool,
@@ -174,6 +180,48 @@ pub fn replay<'a>(stretches: impl IntoIterator<Item = &'a Stretch>, suspend_afte
 fn billed(start: i64, end: i64, rate: f64, suspend_after: f64) -> f64 {
     let seconds = ((end - start) as f64 / 1000.0 + suspend_after).max(RESUME_MINIMUM_SECONDS);
     seconds * rate / 3600.0
+}
+
+/// Each cluster's billed time, merged: every run from its first query to its suspend, at least
+/// the resume minimum. It only grows as SUSPEND_AFTER grows.
+fn billed_intervals(stretches: &[&Stretch], suspend_after: f64) -> BTreeMap<u32, Vec<(i64, i64)>> {
+    let tail = (suspend_after * 1000.0) as i64;
+    let minimum = (RESUME_MINIMUM_SECONDS * 1000.0) as i64;
+    let mut clusters: BTreeMap<u32, Vec<(i64, i64)>> = BTreeMap::new();
+    for (cluster, start, end, _) in segments(stretches.iter().copied(), suspend_after) {
+        clusters
+            .entry(cluster)
+            .or_default()
+            .push((start, start + (end - start + tail).max(minimum)));
+    }
+    for intervals in clusters.values_mut() {
+        intervals.sort();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for &(start, end) in intervals.iter() {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        *intervals = merged;
+    }
+    clusters
+}
+
+/// Milliseconds of A that B does not cover, cluster by cluster.
+fn uncovered_ms(a: &BTreeMap<u32, Vec<(i64, i64)>>, b: &BTreeMap<u32, Vec<(i64, i64)>>) -> i64 {
+    let mut total = 0;
+    for (cluster, intervals) in a {
+        let covering = b.get(cluster).map_or(&[][..], Vec::as_slice);
+        for &(start, end) in intervals {
+            let overlap: i64 = covering
+                .iter()
+                .map(|&(s, e)| (end.min(e) - start.max(s)).max(0))
+                .sum();
+            total += end - start - overlap;
+        }
+    }
+    total
 }
 
 /// The most clusters running at once, each staying up SUSPEND_AFTER seconds after its last query.
@@ -260,6 +308,7 @@ pub fn assess(warehouse: &Warehouse) -> Assessment {
         avoided_compute: 0.0,
         avoided_compute_low: 0.0,
         avoided_compute_high: 0.0,
+        removed_compute_bound: 0.0,
         verdict: Verdict::Unchanged,
         auto_suspend_assumed: warehouse.auto_suspend == AutoSuspend::Unknown,
         tune: None,
@@ -269,9 +318,8 @@ pub fn assess(warehouse: &Warehouse) -> Assessment {
         return assessment;
     }
     let mut rates = warehouse.stretches.iter().map(|s| s.credits_per_hour);
-    if let Some(first) = rates.next()
-        && rates.any(|rate| rate != first)
-    {
+    let first = rates.next();
+    if warehouse.billing == Billing::Resized || rates.any(|rate| Some(rate) != first) {
         assessment.verdict = Verdict::NotModelled("resized during the window".into());
         return assessment;
     }
@@ -322,6 +370,14 @@ pub fn assess(warehouse: &Warehouse) -> Assessment {
     }
     assessment.avoided_compute_low = low;
     assessment.avoided_compute_high = high;
+    let rate = first.unwrap_or(0.0);
+    assessment.removed_compute_bound = (rate
+        * uncovered_ms(
+            &billed_intervals(&all, seconds + SUSPEND_CHECK_INTERVAL_SECONDS),
+            &billed_intervals(&rest, seconds),
+        ) as f64
+        / 3_600_000.0)
+        .min(warehouse.metered_compute);
     let peak_all = peak_clusters(all.iter().copied(), expected);
     let peak_rest = peak_clusters(rest.iter().copied(), expected);
     let negligible = warehouse.metered_compute * NEGLIGIBLE_SHARE;
@@ -711,5 +767,50 @@ mod tests {
             "{} vs {high}",
             a.avoided_compute_high
         );
+    }
+
+    #[test]
+    fn a_warehouse_marked_resized_is_not_estimated_even_with_one_rate() {
+        let a = assess(&Warehouse {
+            billing: Billing::Resized,
+            ..warehouse(AutoSuspend::Seconds(60), vec![stretch(1, true, 0, 10)])
+        });
+        assert_eq!(
+            a.verdict,
+            Verdict::NotModelled("resized during the window".into())
+        );
+    }
+
+    #[test]
+    fn the_removed_compute_bound_counts_removals_before_offsets() {
+        let mut stretches = Vec::new();
+        for cycle in 0..60 {
+            let t = cycle * 52;
+            stretches.push(stretch(1, false, t, t + 5));
+            stretches.push(stretch(1, true, t + 25, t + 27));
+        }
+        stretches.push(stretch(1, true, 100_000, 100_010));
+        let a = assess(&Warehouse {
+            metered_compute: 100.0,
+            ..warehouse(AutoSuspend::Seconds(30), stretches.clone())
+        });
+        assert!(a.avoided_compute_low < 0.0);
+        let lone_read = 70.0 / 3600.0;
+        assert!(
+            a.removed_compute_bound >= lone_read,
+            "{}",
+            a.removed_compute_bound
+        );
+        let rest: Vec<&Stretch> = stretches.iter().filter(|s| !s.served).collect();
+        for step in 0..=300 {
+            let suspend_after = 30.0 + step as f64 / 10.0;
+            let all = billed_intervals(&stretches.iter().collect::<Vec<_>>(), suspend_after);
+            let without = billed_intervals(&rest, suspend_after);
+            let removed = uncovered_ms(&all, &without) as f64 / 3_600_000.0;
+            assert!(
+                a.removed_compute_bound >= removed - 1e-12,
+                "{suspend_after}"
+            );
+        }
     }
 }

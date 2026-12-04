@@ -29,7 +29,7 @@ views that describe individual queries belong to the other roles:
 
 | View in `SNOWFLAKE.ACCOUNT_USAGE` | Database role that grants it |
 | --- | --- |
-| `WAREHOUSE_METERING_HISTORY`, `METERING_HISTORY`, `TABLE_STORAGE_METRICS` | `USAGE_VIEWER` |
+| `WAREHOUSE_METERING_HISTORY`, `METERING_HISTORY`, `TABLE_STORAGE_METRICS`, `WAREHOUSE_EVENTS_HISTORY` | `USAGE_VIEWER` |
 | `QUERY_ATTRIBUTION_HISTORY`, `TAG_REFERENCES` | `USAGE_VIEWER` or `GOVERNANCE_VIEWER` |
 | `QUERY_HISTORY`, `ACCESS_HISTORY` | `GOVERNANCE_VIEWER` |
 | `POLICY_REFERENCES` | `GOVERNANCE_VIEWER` or `SECURITY_VIEWER` |
@@ -138,16 +138,20 @@ when `AUTO_SUSPEND` is short, reads that bridged other work can save that work f
 each billed at the 60-second minimum, and the warehouse is then marked as costing more. A warehouse
 whose remaining queries never need as many clusters at once is reported as such, but the replay
 keeps every query on the cluster it ran on, so no cluster-count change is proposed or counted.
-A warehouse resized during the window is marked "not estimated: resized during the window" and
-counts nothing as saved, because uptime across a resize cannot be priced from the query log alone. Snowflake checks for suspension about every 30 seconds, so a warehouse stops
+A warehouse resized during the window, in size or in clusters, is marked "not estimated: resized
+during the window" and counts nothing as saved, because uptime across a resize cannot be priced
+from the query log alone. A resize is taken from `WAREHOUSE_EVENTS_HISTORY` (readable with
+`USAGE_VIEWER`) or from queries that ran at more than one size. Snowflake checks for suspension about every 30 seconds, so a warehouse stops
 somewhere between 0 and 30 seconds after `AUTO_SUSPEND`. The range is the least and the most avoided
 compute over that whole interval, found exactly at the delays where runs merge or reach the resume
 minimum rather than by sampling.
 
 **Net range.** The low end takes the least avoided warehouse time, counts no cloud-services saving,
 and doubles the sync cost. It also subtracts the largest rise in billed cloud services that the
-avoided compute could cause: the 10% daily allowance shrinks with each day's compute, so it takes
-the placement of the avoided compute across UTC days that raises the bill the most. The high end takes the most avoided time, the
+removed compute could cause: the 10% daily allowance shrinks with each day's compute, so each UTC
+day is bounded on its own as if it lost all of the compute the served reads' removal takes off
+(counted before any it adds elsewhere), and the days are summed. Compute added on one day never
+offsets a rise on another. The high end takes the most avoided time, the
 cloud-services saving net of polling and the allowance, and the sync cost once. Infrastructure
 (two instances and a load balancer at AWS us-east-1 on-demand prices, plus S3 for the copies) is
 subtracted from both. A negative result is printed as negative, never rounded to zero.

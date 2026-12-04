@@ -286,7 +286,7 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
         .iter()
         .flat_map(|f| f.family.tables.iter().cloned())
         .collect();
-    let (table_bytes, table_writes, account_policies, region, settings) = ui
+    let (table_bytes, table_writes, account_policies, region, settings, resized) = ui
         .step("Reading table sizes, writes and policies", async {
             Ok::<_, superheavy_snowflake::Error>((
                 account_usage::table_bytes(&client, &tables).await?,
@@ -294,6 +294,7 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
                 read_policies(&client).await?,
                 account_usage::region(&client).await?,
                 account_usage::visible_warehouses(&client).await?,
+                account_usage::resized_warehouses(&client, &lookback).await?,
             ))
         })
         .await?;
@@ -338,7 +339,11 @@ pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
             account_usage::busy(&client, &inputs.lookback, &plan.served_hashes),
         )
         .await?;
-    let estimate = estimate(&inputs, &plan, &warehouses(&inputs, &busy, &settings));
+    let estimate = estimate(
+        &inputs,
+        &plan,
+        &warehouses(&inputs, &busy, &settings, &resized),
+    );
     let rows = report::rows(&inputs, &plan, &estimate);
 
     let out = match (&args.out, args.json) {
@@ -407,7 +412,12 @@ fn open_browser(url: &str) {
 }
 
 /// The warehouses that metered compute over the lookback, with their busy stretches.
-fn warehouses(inputs: &Inputs, busy: &[Busy], settings: &[WarehouseSettings]) -> Vec<Warehouse> {
+fn warehouses(
+    inputs: &Inputs,
+    busy: &[Busy],
+    settings: &[WarehouseSettings],
+    resized: &std::collections::BTreeSet<String>,
+) -> Vec<Warehouse> {
     let settings: BTreeMap<&str, Option<u64>> = settings
         .iter()
         .map(|s| (s.name.as_str(), s.auto_suspend_seconds))
@@ -433,8 +443,11 @@ fn warehouses(inputs: &Inputs, busy: &[Busy], settings: &[WarehouseSettings]) ->
                     None => AutoSuspend::Unknown,
                 },
                 billing: match kind {
-                    None => Billing::Uptime,
                     Some(kind) => Billing::Other(kind.to_string()),
+                    None if resized.contains(&w.warehouse) || mine.iter().any(|b| b.resized) => {
+                        Billing::Resized
+                    }
+                    None => Billing::Uptime,
                 },
                 stretches: mine
                     .iter()

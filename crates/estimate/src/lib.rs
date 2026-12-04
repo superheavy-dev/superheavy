@@ -372,24 +372,21 @@ pub fn partial_day(lookback: &Lookback) -> Option<&str> {
     (time != "00:00:00").then_some(day)
 }
 
-/// The most the billed cloud services of DAYS can rise when AVOIDED compute comes off the
-/// warehouses and POLLS cloud services are added each day, keeping every cloud service the
-/// served reads used. The daily allowance is 10% of each day's compute, so where the avoided
-/// compute falls matters; this is at least the rise of the most adverse placement: no day loses
-/// more than AVOIDED or its own compute, and no day's rise exceeds its polling plus 10% of the
-/// compute it loses.
+/// The most the billed cloud services of DAYS can rise when up to AVOIDED compute comes off the
+/// warehouses, counted before any compute added on other days, and POLLS cloud services are
+/// added each day, keeping every cloud service the served reads used. The daily allowance is 10% of each day's compute, so where the avoided
+/// compute falls matters. Each day is bounded on its own, as if it alone lost min(AVOIDED, its
+/// compute), and the days are summed: compute added on one day never offsets a rise on another.
 pub fn cloud_services_increase_bound(days: &[DayCredits], polls: f64, avoided: f64) -> f64 {
     let avoided = avoided.max(0.0);
-    let each_day: f64 = days
-        .iter()
+    days.iter()
         .map(|d| {
             billed_cloud_services(
                 d.cloud_services + polls,
                 d.warehouse_compute - avoided.min(d.warehouse_compute),
             ) - billed_cloud_services(d.cloud_services, d.warehouse_compute)
         })
-        .sum();
-    each_day.min(CLOUD_SERVICES_ALLOWANCE * avoided + polls * days.len() as f64)
+        .sum()
 }
 
 /// Lookbacks shorter than this get a note that their monthly figures are scaled from little
@@ -441,8 +438,9 @@ pub struct Estimate {
     /// Billed cloud services saved over the lookback; negative when the shrinking allowance
     /// and polling cost more than the served reads saved.
     pub cloud_services_saved: f64,
-    /// The most billed cloud services can rise over the lookback at the low end of the avoided
-    /// compute, over any placement of it across the days: what the low end counts.
+    /// The most billed cloud services can rise over the lookback when the compute the served
+    /// reads' removal takes off (before any it adds on other days) is placed across the days in
+    /// the most adverse way: what the low end counts.
     pub cloud_services_increase_bound: f64,
     pub sync_credits_per_month: f64,
     pub infrastructure_usd_per_month: f64,
@@ -538,6 +536,7 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
     };
 
     let avoided_compute: f64 = warehouses.iter().map(|w| w.avoided_compute).sum();
+    let removed_compute_bound: f64 = warehouses.iter().map(|w| w.removed_compute_bound).sum();
     let avoided_compute_range = Range {
         low: warehouses.iter().map(|w| w.avoided_compute_low).sum(),
         high: warehouses.iter().map(|w| w.avoided_compute_high).sum(),
@@ -580,7 +579,7 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         cloud_services_increase_bound: cloud_services_increase_bound(
             days,
             polls,
-            avoided_compute_range.low,
+            removed_compute_bound,
         ),
         sync_credits_per_month,
         infrastructure_usd_per_month,
