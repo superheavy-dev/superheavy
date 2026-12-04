@@ -33,14 +33,30 @@ pub const SYNC_CREDITS_PER_HOUR: f64 = 1.0;
 pub const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
 /// How often Superheavy polls a mirrored table for changes.
 pub const POLL_INTERVAL_SECONDS: f64 = 60.0;
-/// Cloud-services credits a day that change polling costs per mirrored table at the poll
-/// interval, from SHOW TABLES and change-token calls measured on a trial account.
-pub const POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY: f64 = 0.0023;
+/// How often the sync daemon lists the account's tables to find renamed or replaced ones.
+pub const CENSUS_INTERVAL_SECONDS: f64 = 600.0;
+
+/// Cloud-services credits per statement the sync daemon runs, estimated from the query history
+/// of one 26-minute daemon run on an Enterprise trial account. Snowflake bills cloud services
+/// per statement by the metadata it reads, so these vary with account size.
+///
+/// One poll of the first schema: its SHOW statements and the batched change-token read.
+pub const POLL_CREDITS: f64 = 9.1e-5;
+/// Each further schema a poll lists: four SHOW statements.
+pub const POLL_CREDITS_PER_EXTRA_SCHEMA: f64 = 6.4e-5;
+/// Each mirrored table's change token in a poll.
+pub const POLL_CREDITS_PER_TABLE: f64 = 5.4e-7;
+/// One census: the account's table, schema and database history listings.
+pub const CENSUS_CREDITS: f64 = 4.3e-4;
+/// The metadata reads around one copy: two sibling censuses and two reads that bracket it.
+pub const COPY_METADATA_CREDITS: f64 = 7.4e-4;
 /// Snowflake bills cloud services only above this share of the day's warehouse compute.
 pub const CLOUD_SERVICES_ALLOWANCE: f64 = 0.10;
 
 /// The largest mirror hot set the priced sizing tiers cover.
 pub const MAX_HOT_SET_BYTES: u64 = 500_000_000_000;
+
+const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// AWS us-east-1 on-demand list prices (AWS Price List, read 2026-12-03).
 pub const NLB_USD_PER_HOUR: f64 = 0.0225;
@@ -146,6 +162,9 @@ pub struct Plan {
     pub hot_set_bytes: u64,
     pub tier: Option<Tier>,
     pub sync_credits_per_day: f64,
+    /// Cloud-services credits a day the sync daemon spends polling, taking the census and
+    /// reading metadata around copies.
+    pub daemon_cloud_services_per_day: f64,
 }
 
 pub fn cost_model(price: CreditPrice) -> CostModel {
@@ -232,7 +251,22 @@ pub fn plan(inputs: &Inputs) -> Plan {
         .filter_map(|t| selection.tables.get(t)?.sync)
         .map(|s| s.credits_per_day)
         .sum::<f64>();
+    let copies_per_day = tables
+        .iter()
+        .filter_map(|t| selection.tables.get(t)?.sync)
+        .map(|s| s.copies_per_day)
+        .sum::<f64>();
+    let schemas = tables
+        .iter()
+        .map(|t| (&t.source, t.path.split_last().map(|(_, schema)| schema)))
+        .collect::<BTreeSet<_>>()
+        .len();
     Plan {
+        daemon_cloud_services_per_day: daemon_cloud_services_per_day(
+            tables.len(),
+            schemas,
+            copies_per_day,
+        ),
         shares,
         constructs,
         served_hashes: hash_served
@@ -253,6 +287,22 @@ pub fn plan(inputs: &Inputs) -> Plan {
         hot_set_bytes,
         sync_credits_per_day,
     }
+}
+
+/// Cloud-services credits a day the sync daemon spends mirroring TABLES in SCHEMAS with
+/// COPIES a day between them: a poll every [POLL_INTERVAL_SECONDS], a census every
+/// [CENSUS_INTERVAL_SECONDS], and the metadata reads around each copy. Nothing when nothing
+/// is mirrored.
+pub fn daemon_cloud_services_per_day(tables: usize, schemas: usize, copies: f64) -> f64 {
+    if tables == 0 {
+        return 0.0;
+    }
+    let poll = POLL_CREDITS
+        + schemas.saturating_sub(1) as f64 * POLL_CREDITS_PER_EXTRA_SCHEMA
+        + tables as f64 * POLL_CREDITS_PER_TABLE;
+    poll * SECONDS_PER_DAY / POLL_INTERVAL_SECONDS
+        + CENSUS_CREDITS * SECONDS_PER_DAY / CENSUS_INTERVAL_SECONDS
+        + copies * COPY_METADATA_CREDITS
 }
 
 /// The picked families that fit in [MAX_HOT_SET_BYTES], taken in the order they were picked,
@@ -555,7 +605,7 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         1.0
     };
     let spread = |per_day: f64| per_day * inputs.lookback.days / days.len().max(1) as f64;
-    let polls = spread(plan.tables.len() as f64 * POLL_CLOUD_SERVICES_CREDITS_PER_TABLE_DAY);
+    let polls = spread(plan.daemon_cloud_services_per_day);
     let sync = spread(plan.sync_credits_per_day);
     let after: f64 = days
         .iter()

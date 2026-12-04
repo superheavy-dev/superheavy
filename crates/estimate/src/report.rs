@@ -4,8 +4,10 @@ use std::fmt::Write as _;
 use superheavy_core::rightsizing::{Assessment, Verdict};
 
 use crate::{
-    DAYS_PER_MONTH, Estimate, Inputs, Plan, Range, SHORT_LOOKBACK_DAYS, Share, Tier,
-    billed_cloud_services, partial_day,
+    CENSUS_CREDITS, CENSUS_INTERVAL_SECONDS, COPY_METADATA_CREDITS, DAYS_PER_MONTH, Estimate,
+    Inputs, POLL_CREDITS, POLL_CREDITS_PER_EXTRA_SCHEMA, POLL_CREDITS_PER_TABLE,
+    POLL_INTERVAL_SECONDS, Plan, Range, SHORT_LOOKBACK_DAYS, Share, Tier, billed_cloud_services,
+    partial_day,
 };
 
 const TOP: usize = 10;
@@ -309,6 +311,15 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         "credits/day",
         "sum over tables of copies/day x max(unload seconds, 60) x 1 credit/hour / 3600",
     ));
+    rows.push(row(
+        "plan",
+        "daemon_cloud_services_credits_per_day",
+        plan.daemon_cloud_services_per_day,
+        "credits/day",
+        format!(
+            "0 when no table is mirrored, else polls/day x ({POLL_CREDITS:e} + {POLL_CREDITS_PER_EXTRA_SCHEMA:e} x (schemas - 1) + {POLL_CREDITS_PER_TABLE:e} x tables) + censuses/day x {CENSUS_CREDITS:e} + copies/day x {COPY_METADATA_CREDITS:e}, with a poll every {POLL_INTERVAL_SECONDS} s and a census every {CENSUS_INTERVAL_SECONDS} s; estimated from one short daemon run"
+        ),
+    ));
 
     for a in &estimate.warehouses {
         let name = &a.name;
@@ -364,8 +375,8 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
     rows.extend([
         row("savings", "avoided_compute_low_credits_per_month", estimate.per_month(range.low), "credits/month", "sum of warehouse avoided_compute_low_credits x months_per_lookback"),
         row("savings", "avoided_compute_high_credits_per_month", estimate.per_month(range.high), "credits/month", "sum of warehouse avoided_compute_high_credits x months_per_lookback"),
-        row("savings", "cloud_services_saved_credits_per_month", estimate.per_month(estimate.cloud_services_saved), "credits/month", "(billed cloud services before - after) x months_per_lookback; after = sum over days of max(0, cloud services x (1 - served share) + polling - 0.1 x (warehouse compute x (1 - avoided share) + sync))"),
-        row("savings", "cloud_services_increase_bound_credits_per_month", estimate.per_month(estimate.cloud_services_increase_bound), "credits/month", "sum over UTC days, each bounded on its own, of the cloud-services rise if that day lost min(removed, its compute) and gained the polling, where removed is the metered compute of every modelled warehouse with served reads (a bound on what their removal takes off before any it adds elsewhere), x months_per_lookback"),
+        row("savings", "cloud_services_saved_credits_per_month", estimate.per_month(estimate.cloud_services_saved), "credits/month", "(billed cloud services before - after) x months_per_lookback; after = sum over days of max(0, cloud services x (1 - served share) + daemon cloud services - 0.1 x (warehouse compute x (1 - avoided share) + sync))"),
+        row("savings", "cloud_services_increase_bound_credits_per_month", estimate.per_month(estimate.cloud_services_increase_bound), "credits/month", "sum over UTC days, each bounded on its own, of the cloud-services rise if that day lost min(removed, its compute) and gained the daemon cloud services, where removed is the metered compute of every modelled warehouse with served reads (a bound on what their removal takes off before any it adds elsewhere), x months_per_lookback"),
         row("savings", "sync_credits_per_month", estimate.sync_credits_per_month, "credits/month", format!("sync_credits_per_day x {DAYS_PER_MONTH}")),
         row("savings", "snowflake_saved_low_credits_per_month", saved.low, "credits/month", "avoided_compute_low - cloud_services_increase_bound - 2 x sync"),
         row("savings", "snowflake_saved_high_credits_per_month", saved.high, "credits/month", "avoided_compute_high + cloud_services_saved - sync"),

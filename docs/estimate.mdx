@@ -171,6 +171,13 @@ cloud-services saving net of polling and the allowance, and the sync cost once. 
 (two instances and a load balancer at AWS us-east-1 on-demand prices, plus S3 for the copies) is
 subtracted from both. A negative result is printed as negative, never rounded to zero.
 
+**Sync metadata.** The sync daemon adds cloud services of its own: a poll every 60 seconds (its
+SHOW statements for the first schema, more for each further schema, and a change-token read per
+table), a census of the account's tables every 10 minutes, and metadata reads around each copy.
+With no table mirrored it is zero; for 100 tables in one schema with no copies it is about 0.27 credits a day. The per-statement
+costs are estimated from one short daemon run on a trial account, and the census grows with the
+number of tables in the account.
+
 ## Worked example
 
 An illustration with round numbers, not an account's real figures. Credits cost $3.
