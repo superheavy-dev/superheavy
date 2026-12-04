@@ -11,6 +11,7 @@ opened a connection.
 """
 
 import concurrent.futures
+import itertools
 import json
 import os
 import pathlib
@@ -27,6 +28,8 @@ MODULE = "github.com/snowflakedb/gosnowflake/v2"
 SHARDS = 8
 TIMEOUT = "6m"
 PREFLIGHT = "TestPing"
+CLOSE_ROUNDS = 5
+CLOSE_ROUND_SECONDS = 1
 IMAGE = "golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0"
 SOURCE_MOUNT = "/mnt/gosnowflake"
 BIN_MOUNT = "/mnt/gosnowflake-bin"
@@ -75,7 +78,7 @@ def run(ctx) -> dict[str, str]:
                 directory = source / package.removeprefix(MODULE).lstrip("/")
                 name = package.removeprefix(MODULE + "/").replace("/", "-") if package != MODULE else "root"
                 skip = excluded(directory)
-                tests = [t for t in listed(linux.command, binary, directory, base, f"list-{name}") if t not in skip]
+                tests = [t for t in pool.submit(listed, linux.run, binary, directory, base, f"list-{name}").result() if t not in skip]
                 if package == MODULE:
                     for shard, schema in enumerate(schemas):
                         jobs.append((package, binary, directory, tests[shard::SHARDS], dict(base, SNOWFLAKE_TEST_SCHEMA=schema), f"root-{shard}"))
@@ -83,11 +86,11 @@ def run(ctx) -> dict[str, str]:
                     jobs.append((package, binary, directory, tests, dict(base, SNOWFLAKE_TEST_SCHEMA=schemas[0]), name))
             for schema in schemas:
                 cursor.execute(f'CREATE SCHEMA "{ctx.account.database}"."{schema}"')
-            preflight = execute(ctx, linux.command, MODULE, binaries[MODULE], source, [PREFLIGHT], dict(base, SNOWFLAKE_TEST_SCHEMA=schemas[0]), "preflight", redact, "3m")
+            preflight = pool.submit(execute, ctx, linux.run, MODULE, binaries[MODULE], source, [PREFLIGHT], dict(base, SNOWFLAKE_TEST_SCHEMA=schemas[0]), "preflight", redact, "3m").result()
             if preflight[test_id(MODULE, PREFLIGHT)] != "passed":
                 log = ctx.out / "preflight.log"
                 raise RuntimeError(f"{PREFLIGHT} did not pass through {ctx.endpoint.label}; {log} ends with:\n{tail(log)}")
-            for result in pool.map(lambda job: execute(ctx, linux.command, *job, redact, TIMEOUT), jobs):
+            for result in pool.map(lambda job: execute(ctx, linux.run, *job, redact, TIMEOUT), jobs):
                 outcomes.update(result)
         finally:
             linux.close()
@@ -98,7 +101,11 @@ def run(ctx) -> dict[str, str]:
 
 
 class Containers:
-    """Starts each test binary in its own named Linux container and removes them all on close."""
+    """Starts each test binary in its own named Linux container and removes them all on close.
+
+    Python raises a signal's exception only on the main thread, so containers are started from worker
+    threads: a SIGTERM cannot land between starting a docker client and recording it.
+    """
 
     def __init__(self, ctx, source: pathlib.Path, bin_dir: pathlib.Path):
         self.prefix = f"superheavy-conformance-gosnowflake-{ctx.run_id}"
@@ -116,8 +123,9 @@ class Containers:
         if ctx.endpoint.ca_file:
             self.args += ["-v", f"{pathlib.Path(ctx.endpoint.ca_file).resolve()}:{CA_FILE_IN_CONTAINER}:ro"]
         self.names: list[str] = []
+        self.clients: list[subprocess.Popen] = []
         self.closed = False
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
     def command(self, name: str, binary: pathlib.Path, directory: pathlib.Path, variables: dict[str, str], args: list[str]) -> list[str]:
         container = f"{self.prefix}-{name}"
@@ -132,12 +140,32 @@ class Containers:
         return ["docker", "run", "--rm", "--log-driver", "none", "--name", container, *self.args, *environment, IMAGE,
                 "sh", "-c", COPY_AND_RUN, "sh", str(workdir), f"{BIN_IN_CONTAINER}/{binary.name}", *args]
 
+    def run(self, name: str, binary: pathlib.Path, directory: pathlib.Path, variables: dict[str, str], args: list[str], **popen) -> subprocess.CompletedProcess:
+        with self.lock:
+            command = self.command(name, binary, directory, variables, args)
+            client = subprocess.Popen(command, **popen)
+            self.clients.append(client)
+        stdout, stderr = client.communicate()
+        return subprocess.CompletedProcess(command, client.returncode, stdout, stderr)
+
     def close(self) -> None:
         with self.lock:
             self.closed = True
             names = list(self.names)
-        if names:
-            subprocess.run(["docker", "rm", "-f", *names], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            clients = list(self.clients)
+        for attempt in itertools.count():
+            starting = [client for client in clients if client.poll() is None]
+            if names:
+                subprocess.run(["docker", "rm", "-f", *names], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not starting:
+                return
+            for client in starting:
+                try:
+                    client.wait(timeout=CLOSE_ROUND_SECONDS)
+                except subprocess.TimeoutExpired:
+                    if attempt + 1 >= CLOSE_ROUNDS:
+                        client.kill()
+                        client.wait()
 
 
 def checkout(cache: pathlib.Path) -> pathlib.Path:
@@ -189,8 +217,10 @@ def environment(ctx) -> dict[str, str]:
     return env
 
 
-def listed(launch, binary: pathlib.Path, directory: pathlib.Path, variables: dict[str, str], name: str) -> list[str]:
-    names = subprocess.run(launch(name, binary, directory, variables, ["-test.list", ".*"]), cwd=directory, check=True, capture_output=True, text=True).stdout.split()
+def listed(start, binary: pathlib.Path, directory: pathlib.Path, variables: dict[str, str], name: str) -> list[str]:
+    listing = start(name, binary, directory, variables, ["-test.list", ".*"], cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    listing.check_returncode()
+    names = listing.stdout.split()
     return sorted(test for test in names if test.startswith("Test"))
 
 
@@ -209,10 +239,9 @@ def tail(path: pathlib.Path, lines: int = 15) -> str:
     return "\n".join(path.read_text().splitlines()[-lines:])
 
 
-def execute(ctx, launch, package, binary, directory, tests, variables, name, redact, timeout) -> dict[str, str]:
+def execute(ctx, start, package, binary, directory, tests, variables, name, redact, timeout) -> dict[str, str]:
     args = ["-test.v=test2json", "-test.count=1", f"-test.timeout={timeout}", "-test.run", "^(" + "|".join(tests) + ")$"]
-    command = launch(name, binary, directory, variables, args)
-    binary_run = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    binary_run = start(name, binary, directory, variables, args, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     raw = binary_run.stdout
     # test2json splits long output lines into 1 KiB events, so the key is removed before framing.
     framed = subprocess.run(

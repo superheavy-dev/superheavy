@@ -1,3 +1,4 @@
 /target
 /conformance-runs
 __pycache__/
+node_modules/
