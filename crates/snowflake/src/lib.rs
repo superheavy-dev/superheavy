@@ -5,6 +5,7 @@ mod copy;
 #[cfg(test)]
 mod fake;
 mod metadata;
+mod oauth;
 mod predicates;
 mod row_access;
 mod siblings;
@@ -18,8 +19,9 @@ pub use access_log::{
     warehouse_credits_per_hour,
 };
 pub use constructs::unsupported_constructs;
+pub use oauth::sign_in_with_browser;
 pub use predicates::{BaseColumns, predicate_columns};
 pub use row_access::{MappingColumn, Rejection, RoleOnly, RoleOnlyBody, TableColumns, classify};
 pub use source::{CreatedOnSibling, SnowflakeSource, SourceError, created_on_siblings};
-pub use sql_api::{Client, Connection, Error, KeyPair, Rows};
+pub use sql_api::{Client, Connection, Credential, Error, KeyPair, Rows};
 pub use stage::{Stage, StageKind};

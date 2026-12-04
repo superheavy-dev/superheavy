@@ -13,6 +13,8 @@ use superheavy_core::selection::{
 };
 use superheavy_snowflake::account_usage::{Exclusion, Lookback, Metering, ReadFamily, Workload};
 
+pub mod cli;
+pub mod connection;
 pub mod report;
 
 pub const DAYS_PER_MONTH: f64 = 365.25 / 12.0;

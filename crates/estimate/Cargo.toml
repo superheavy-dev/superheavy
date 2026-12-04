@@ -13,9 +13,14 @@ name = "superheavy-estimate"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+cliclack = "0.5.7"
+console = "0.16.6"
+serde_json.workspace = true
 superheavy-core.workspace = true
 superheavy-snowflake.workspace = true
 tokio.workspace = true
+toml = "1.2.3"
 
 [dev-dependencies]
 rand = "0.10.4"

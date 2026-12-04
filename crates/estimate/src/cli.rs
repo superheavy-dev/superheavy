@@ -1,0 +1,474 @@
+//! The `estimate` command: its arguments, the interactive path and the plain one.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::future::Future;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::json;
+use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Warehouse};
+use superheavy_core::selection::Policy;
+use superheavy_snowflake::account_usage::{self, Busy, WarehouseSettings};
+use superheavy_snowflake::{
+    Client, Connection, Credential, KeyPair, connected_account, read_policies, sign_in_with_browser,
+};
+
+use crate::connection::{self, Auth, Settings};
+use crate::{
+    Commitment, CreditPrice, DAYS_PER_MONTH, Inputs, LIST_CREDIT_PRICE_USD, estimate, plan, report,
+};
+
+const QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"estimate"}"#;
+const DEFAULT_OUT: &str = "superheavy-estimate.csv";
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// One line for --help.
+pub const ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.";
+
+/// The full description for --help.
+pub const LONG_ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.\n\nReads the account's usage logs for the last --days days and prints the savings in dollars a\nmonth as a conservative range, with every figure and its formula in a CSV file. It runs only\nSELECTs on SNOWFLAKE.ACCOUNT_USAGE and SHOW WAREHOUSES, connects to nothing but the account's\nsnowflakecomputing.com host, and writes no SQL text or literal anywhere.\n\nThe connection comes from the Snowflake CLI's connections.toml (--connection, else its\ndefault), with SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE,\nSNOWFLAKE_AUTHENTICATOR and SNOWFLAKE_PRIVATE_KEY_PATH taking precedence. authenticator =\n\"externalbrowser\" signs in through the browser; a key pair or a programmatic access token\nworks too. The role needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database\nroles and USAGE on the warehouse.";
+
+/// The arguments of `estimate`.
+#[derive(clap::Args, Debug)]
+pub struct EstimateArgs {
+    /// Named connection from ~/.snowflake/connections.toml
+    #[arg(short, long)]
+    pub connection: Option<String>,
+    /// Your price per credit in US dollars [default: on-demand Enterprise list price, AWS us-east-1]
+    #[arg(long, value_parser = positive)]
+    pub credit_price: Option<f64>,
+    /// Days of usage logs to read
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=365))]
+    pub days: u32,
+    /// Prepaid capacity commitment in US dollars a year
+    #[arg(long, requires = "commitment_end", value_parser = positive)]
+    pub commitment: Option<f64>,
+    /// End date of the commitment (YYYY-MM-DD)
+    #[arg(long, requires = "commitment", value_parser = civil_date)]
+    pub commitment_end: Option<String>,
+    /// CSV file for every figure and its formula [default: superheavy-estimate.csv; none with --json]
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Print the figures as JSON on stdout instead of the report
+    #[arg(long)]
+    pub json: bool,
+    /// Ask nothing: use the named or default connection and run
+    #[arg(short, long)]
+    pub yes: bool,
+    /// Print every statement the estimate runs, with what it feeds, and exit without connecting
+    #[arg(long)]
+    pub show_sql: bool,
+}
+
+fn positive(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| format!("{value} is not a positive number"))
+}
+
+fn civil_date(value: &str) -> Result<String, String> {
+    days_from_civil(value)
+        .map(|_| value.to_string())
+        .ok_or_else(|| format!("{value} is not a YYYY-MM-DD date"))
+}
+
+/// Days since 1970-01-01 of a YYYY-MM-DD date.
+fn days_from_civil(date: &str) -> Option<i64> {
+    let mut parts = date.get(..10)?.split('-');
+    let (y, m, d): (i64, i64, i64) = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Spinners and prompts on a terminal; nothing but the result otherwise.
+struct Ui {
+    interactive: bool,
+}
+
+impl Ui {
+    async fn step<T, E>(
+        &self,
+        label: &str,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        if !self.interactive {
+            return work.await;
+        }
+        let spinner = cliclack::spinner();
+        spinner.start(label);
+        let result = work.await;
+        match &result {
+            Ok(_) => spinner.stop(label),
+            Err(_) => spinner.error(label),
+        }
+        result
+    }
+
+    fn note(&self, message: &str) {
+        if self.interactive {
+            let _ = cliclack::log::info(message);
+        } else {
+            eprintln!("{message}");
+        }
+    }
+}
+
+/// Runs the estimate. Without a terminal, or with --yes or --json, it asks nothing.
+pub async fn run(args: EstimateArgs) -> Result<(), Box<dyn Error>> {
+    if args.show_sql {
+        for (what, sql) in account_usage::statements() {
+            println!("-- {what}\n{sql};\n");
+        }
+        return Ok(());
+    }
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        console::set_colors_enabled(false);
+        console::set_colors_enabled_stderr(false);
+    }
+    let ui = Ui {
+        interactive: !args.yes
+            && !args.json
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal(),
+    };
+    if ui.interactive {
+        cliclack::intro("Superheavy savings estimate")?;
+    }
+
+    let env = |name: &str| std::env::var(name).ok();
+    let connections = match connection::snowflake_home(env) {
+        Some(home) => connection::load(&home)?,
+        None => connection::Connections::default(),
+    };
+    let name = match args.connection.clone() {
+        Some(name) => Some(name),
+        None if env("SNOWFLAKE_ACCOUNT").is_some() => None,
+        None if ui.interactive && connections.entries.len() > 1 => {
+            let default = connection::default_name(&connections, env);
+            let mut select = cliclack::select("Which Snowflake connection?");
+            for name in connections.names() {
+                select = select.item(name.to_string(), name, "");
+            }
+            if let Some(default) = default {
+                select = select.initial_value(default);
+            }
+            Some(select.interact()?)
+        }
+        None => connection::default_name(&connections, env),
+    };
+    let table = match &name {
+        Some(name) => Some(connections.get(name).ok_or_else(|| {
+            format!(
+                "no connection named {name} in {}",
+                connections
+                    .file
+                    .as_ref()
+                    .map_or("~/.snowflake/connections.toml".into(), |f| f
+                        .display()
+                        .to_string())
+            )
+        })?),
+        None => None,
+    };
+    let Settings {
+        account,
+        user,
+        role,
+        warehouse,
+        auth,
+    } = connection::resolve(table, env)?;
+
+    if ui.interactive
+        && !cliclack::confirm(format!(
+            "Run read-only queries on {account} as role {role}, on warehouse {warehouse}?"
+        ))
+        .initial_value(true)
+        .interact()?
+    {
+        cliclack::outro_cancel("Nothing was run.")?;
+        return Ok(());
+    }
+
+    let credential = match auth {
+        Auth::KeyPair(path) => Credential::KeyPair(KeyPair::from_pkcs8_pem_file(&path)?),
+        Auth::ProgrammaticAccessToken(token) => Credential::ProgrammaticAccessToken(token),
+        Auth::OAuth(token) => Credential::OAuth(token),
+        Auth::Browser => {
+            let open = |url: &str| {
+                ui.note(&format!(
+                    "Sign in to {account} in your browser. If it does not open, visit:\n{url}"
+                ));
+                open_browser(url);
+            };
+            let token = ui
+                .step("Waiting for the browser sign-in", async {
+                    tokio::time::timeout(
+                        SIGN_IN_TIMEOUT,
+                        sign_in_with_browser(&account, &role, open),
+                    )
+                    .await
+                    .map_err(|_| "the browser sign-in took longer than 5 minutes".to_string())?
+                    .map_err(|e| e.to_string())
+                })
+                .await?;
+            Credential::OAuth(token)
+        }
+    };
+    let client = Client::with_credential(
+        Connection {
+            account,
+            user,
+            role,
+            warehouse,
+            database: "SNOWFLAKE".into(),
+            schema: None,
+        },
+        credential,
+    )?
+    .with_query_tag(QUERY_TAG);
+
+    let source = ui.step("Connecting", connected_account(&client)).await?;
+    let lookback = ui
+        .step(
+            "Finding the lookback window",
+            account_usage::lookback(&client, args.days),
+        )
+        .await?;
+    let metering = ui
+        .step(
+            "Reading what each warehouse billed",
+            account_usage::metering(&client, &lookback),
+        )
+        .await?;
+    let workload = ui
+        .step(
+            "Attributing compute to queries",
+            account_usage::workload(&client, &lookback),
+        )
+        .await?;
+    let families = ui
+        .step(
+            "Checking each query shape against the allowlist",
+            account_usage::read_families(&client, &source, &lookback),
+        )
+        .await?;
+    let tables = families
+        .iter()
+        .flat_map(|f| f.family.tables.iter().cloned())
+        .collect();
+    let (table_bytes, table_writes, account_policies, region, settings) = ui
+        .step("Reading table sizes, writes and policies", async {
+            Ok::<_, superheavy_snowflake::Error>((
+                account_usage::table_bytes(&client, &tables).await?,
+                account_usage::table_writes(&client, &source, &lookback).await?,
+                read_policies(&client).await?,
+                account_usage::region(&client).await?,
+                account_usage::visible_warehouses(&client).await?,
+            ))
+        })
+        .await?;
+    let policies = tables
+        .iter()
+        .map(|t| (t.clone(), account_policies.of(t)))
+        .filter(|(_, p)| *p != Policy::None)
+        .collect();
+
+    let commitment = match (args.commitment, args.commitment_end) {
+        (Some(annual_usd), Some(end)) => {
+            let days = days_from_civil(&end)
+                .zip(days_from_civil(&lookback.to))
+                .map(|(e, t)| e - t);
+            Some(Commitment {
+                annual_usd,
+                months_left: days.unwrap_or(0).max(0) as f64 / DAYS_PER_MONTH,
+                end,
+            })
+        }
+        _ => None,
+    };
+    let inputs = Inputs {
+        lookback,
+        region,
+        price: CreditPrice {
+            usd: args.credit_price.unwrap_or(LIST_CREDIT_PRICE_USD),
+            assumed: args.credit_price.is_none(),
+        },
+        metering,
+        workload,
+        families,
+        table_bytes,
+        table_writes,
+        policies,
+        commitment,
+    };
+    let plan = plan(&inputs);
+    let busy = ui
+        .step(
+            "Replaying warehouse uptime with and without the served reads",
+            account_usage::busy(&client, &inputs.lookback, &plan.served_hashes),
+        )
+        .await?;
+    let estimate = estimate(&inputs, &plan, &warehouses(&inputs, &busy, &settings));
+    let rows = report::rows(&inputs, &plan, &estimate);
+
+    let out = match (&args.out, args.json) {
+        (Some(out), _) => Some(out.clone()),
+        (None, false) => Some(PathBuf::from(DEFAULT_OUT)),
+        (None, true) => None,
+    };
+    if let Some(out) = &out {
+        std::fs::write(out, report::csv(&rows))?;
+    }
+    if args.json {
+        let figures: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "section": r.section,
+                    "item": r.item,
+                    "value": r.value,
+                    "unit": r.unit,
+                    "formula": r.formula,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "figures": figures }))?
+        );
+        return Ok(());
+    }
+
+    print!("{}", report::text(&inputs, &plan, &estimate));
+    let out = out
+        .expect("a CSV path without --json")
+        .display()
+        .to_string();
+    if ui.interactive {
+        let value = |item: &str| {
+            rows.iter()
+                .find(|r| r.section == "savings" && r.item == item)
+                .map_or(0.0, |r| r.value)
+        };
+        cliclack::outro(format!(
+            "Net savings {} to {} a month. Every figure and its formula: {out}",
+            report::usd(value("net_low_usd_per_month")),
+            report::usd(value("net_high_usd_per_month")),
+        ))?;
+    } else {
+        println!("\nEvery figure and its formula: {out}");
+    }
+    Ok(())
+}
+
+fn open_browser(url: &str) {
+    let command = if cfg!(target_os = "macos") {
+        ("open", vec![url])
+    } else if cfg!(windows) {
+        ("cmd", vec!["/C", "start", "", url])
+    } else {
+        ("xdg-open", vec![url])
+    };
+    let _ = std::process::Command::new(command.0)
+        .args(command.1)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// The warehouses that metered compute over the lookback, with their busy stretches.
+fn warehouses(inputs: &Inputs, busy: &[Busy], settings: &[WarehouseSettings]) -> Vec<Warehouse> {
+    let settings: BTreeMap<&str, Option<u64>> = settings
+        .iter()
+        .map(|s| (s.name.as_str(), s.auto_suspend_seconds))
+        .collect();
+    inputs
+        .metering
+        .warehouses
+        .iter()
+        .filter(|w| w.compute > 0.0)
+        .map(|w| {
+            let mine: Vec<&Busy> = busy.iter().filter(|b| b.warehouse == w.warehouse).collect();
+            let kind = mine
+                .iter()
+                .map(|b| b.warehouse_type.as_str())
+                .find(|t| *t != "STANDARD");
+            Warehouse {
+                name: w.warehouse.clone(),
+                metered_compute: w.compute,
+                attributed_compute: w.attributed_compute,
+                auto_suspend: match settings.get(w.warehouse.as_str()) {
+                    Some(Some(seconds)) => AutoSuspend::Seconds(*seconds),
+                    Some(None) => AutoSuspend::Never,
+                    None => AutoSuspend::Unknown,
+                },
+                billing: match kind {
+                    None => Billing::Uptime,
+                    Some(kind) => Billing::Other(kind.to_string()),
+                },
+                stretches: mine
+                    .iter()
+                    .map(|b| Stretch {
+                        cluster: b.cluster,
+                        served: b.served,
+                        start_ms: b.start_ms,
+                        end_ms: b.end_ms,
+                        credits_per_hour: b.credits_per_hour,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: EstimateArgs,
+    }
+
+    #[test]
+    fn dates_count_days_from_the_epoch() {
+        assert_eq!(days_from_civil("1970-01-01"), Some(0));
+        assert_eq!(days_from_civil("2026-12-04"), Some(20_791));
+        assert_eq!(days_from_civil("2027-03-01T00:00:00Z"), Some(20_878));
+        assert_eq!(days_from_civil("2026-13-01"), None);
+    }
+
+    #[test]
+    fn a_commitment_needs_both_its_amount_and_its_end_date() {
+        let args = |list: &[&str]| {
+            Cli::try_parse_from(std::iter::once("estimate").chain(list.iter().copied()))
+                .map(|cli| cli.args)
+        };
+        assert!(args(&["--commitment", "1200000"]).is_err());
+        assert!(args(&["--commitment-end", "2027-06-30"]).is_err());
+        let both = args(&["--commitment", "1200000", "--commitment-end", "2027-06-30"]).unwrap();
+        assert_eq!(both.commitment, Some(1_200_000.0));
+        assert_eq!(both.commitment_end.as_deref(), Some("2027-06-30"));
+        assert_eq!(args(&[]).unwrap().days, 30);
+        assert!(args(&["--days", "0"]).is_err());
+        assert!(args(&["--credit-price", "-1"]).is_err());
+        assert!(args(&["--commitment-end", "2027-13-01", "--commitment", "1"]).is_err());
+    }
+}

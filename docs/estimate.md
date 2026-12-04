@@ -42,23 +42,47 @@ for it. The estimate's own queries run on the warehouse you name; an X-Small one
 
 ```sh
 cargo build --release -p superheavy-estimate
-
-export SNOWFLAKE_ACCOUNT=myorg-myaccount
-export SNOWFLAKE_USER=my_user
-export SNOWFLAKE_ROLE=superheavy_estimate
-export SNOWFLAKE_WAREHOUSE=my_xsmall_wh
-export SNOWFLAKE_PRIVATE_KEY_PATH=~/.snowflake/rsa_key.p8   # unencrypted PKCS#8, readable only by you
-
 target/release/superheavy-estimate --credit-price 2.60
 ```
 
+The estimate signs in with a connection from the Snowflake CLI's `~/.snowflake/connections.toml`
+(or `$SNOWFLAKE_HOME/connections.toml`), so a first run needs no new key pair. On a terminal it lets
+you pick a connection, asks before it runs anything, and shows each stage as it goes. Add the role
+above to a connection:
+
+```toml
+[estimate]
+account = "myorg-myaccount"
+user = "alice@example.com"
+role = "superheavy_estimate"
+warehouse = "my_xsmall_wh"
+authenticator = "externalbrowser"
+```
+
+`authenticator = "externalbrowser"` (or `"oauth_authorization_code"`) opens your browser and signs in
+through the account's built-in `SNOWFLAKE$LOCAL_APPLICATION` OAuth integration, which follows your
+single sign-on. The browser returns to a listener on `127.0.0.1`, and every request the estimate
+makes still goes only to your account's host. A key pair (`private_key_file`, an unencrypted PKCS#8
+key only you can read) and a programmatic access token (`authenticator =
+"programmatic_access_token"` with `token` or `token_file_path`) work too. Passwords do not: the
+estimate uses Snowflake's SQL API, which does not accept them.
+
+`SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE`,
+`SNOWFLAKE_AUTHENTICATOR` and `SNOWFLAKE_PRIVATE_KEY_PATH` override the connection's fields, and set
+alone they replace the file.
+
 | Flag | Meaning |
 | --- | --- |
+| `-c, --connection <name>` | Connection to use. Defaults to `SNOWFLAKE_DEFAULT_CONNECTION_NAME`, then `default_connection_name`, then one named `default`, then the only one defined. |
 | `--credit-price <usd>` | Your price per credit. Defaults to the on-demand Enterprise list price in AWS us-east-1 ($3). |
 | `--days <n>` | Lookback, default 30. The newest 8 hours are always left out, because `QUERY_ATTRIBUTION_HISTORY` and the other views lag by up to 8 hours. |
 | `--commitment <usd a year>` and `--commitment-end <YYYY-MM-DD>` | Adds what the savings do inside a prepaid capacity commitment and at renewal. |
 | `--out <file>` | Where to write every figure with its formula, default `superheavy-estimate.csv`. |
+| `--json` | Prints every figure with its formula as JSON on stdout instead of the report, and writes no CSV unless `--out` is given. |
+| `-y, --yes` | Asks nothing. The estimate also asks nothing when stdin or stderr is not a terminal. |
 | `--show-sql` | Prints every statement the estimate runs, with the figure it feeds, and exits without connecting. |
+
+`NO_COLOR` turns colour off.
 
 The estimate tags its session with `QUERY_TAG = '{"app":"superheavy","purpose":"estimate"}'`, so you
 can find its queries in `QUERY_HISTORY`. Any `ALTER WAREHOUSE` statement in the output is a

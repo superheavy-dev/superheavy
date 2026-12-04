@@ -80,6 +80,16 @@ impl KeyPair {
     }
 }
 
+/// How the client proves who it is to the SQL API.
+pub enum Credential {
+    /// Signs a short-lived JWT with the user's registered key.
+    KeyPair(KeyPair),
+    /// An OAuth access token, such as one from a browser sign-in.
+    OAuth(String),
+    /// A programmatic access token the user created.
+    ProgrammaticAccessToken(String),
+}
+
 pub struct Connection {
     /// The account identifier in organization-account form, such as `myorg-myaccount`.
     pub account: String,
@@ -102,7 +112,7 @@ pub struct Client {
     http: reqwest::Client,
     base_url: String,
     connection: Connection,
-    key: KeyPair,
+    credential: Credential,
     query_tag: String,
 }
 
@@ -154,13 +164,17 @@ struct RowType {
 
 impl Client {
     pub fn new(connection: Connection, key: KeyPair) -> Result<Self, Error> {
+        Self::with_credential(connection, Credential::KeyPair(key))
+    }
+
+    pub fn with_credential(connection: Connection, credential: Credential) -> Result<Self, Error> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .user_agent(concat!("superheavy/", env!("CARGO_PKG_VERSION")))
                 .build()?,
             base_url: account_url(&connection.account)?,
             connection,
-            key,
+            credential,
             query_tag: "superheavy".to_string(),
         })
     }
@@ -316,9 +330,10 @@ impl Client {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<StatementResponse, Error> {
+        let (token, kind) = self.token()?;
         let response = request
-            .bearer_auth(self.token()?)
-            .header("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT")
+            .bearer_auth(token)
+            .header("X-Snowflake-Authorization-Token-Type", kind)
             .header("Accept", "application/json")
             .send()
             .await?;
@@ -344,7 +359,14 @@ impl Client {
         }
     }
 
-    fn token(&self) -> Result<String, Error> {
+    fn token(&self) -> Result<(String, &'static str), Error> {
+        let key = match &self.credential {
+            Credential::KeyPair(key) => key,
+            Credential::OAuth(token) => return Ok((token.clone(), "OAUTH")),
+            Credential::ProgrammaticAccessToken(token) => {
+                return Ok((token.clone(), "PROGRAMMATIC_ACCESS_TOKEN"));
+            }
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -352,20 +374,19 @@ impl Client {
         let account = self.connection.account.to_ascii_uppercase();
         let user = self.connection.user.to_ascii_uppercase();
         let claims = json!({
-            "iss": format!("{account}.{user}.{}", self.key.public_key_fingerprint),
+            "iss": format!("{account}.{user}.{}", key.public_key_fingerprint),
             "sub": format!("{account}.{user}"),
             "iat": now,
             "exp": now + TOKEN_LIFETIME_SECS,
         });
-        Ok(jsonwebtoken::encode(
-            &Header::new(Algorithm::RS256),
-            &claims,
-            &self.key.encoding_key,
-        )?)
+        Ok((
+            jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &key.encoding_key)?,
+            "KEYPAIR_JWT",
+        ))
     }
 }
 
-fn account_url(account: &str) -> Result<String, Error> {
+pub(crate) fn account_url(account: &str) -> Result<String, Error> {
     let valid = !account.is_empty()
         && account
             .bytes()
