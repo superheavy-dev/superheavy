@@ -2970,4 +2970,59 @@ mod tests {
             "{copy:?}"
         );
     }
+
+    #[tokio::test]
+    async fn a_poll_spanning_a_settled_loss_neither_reuses_nor_stores_a_count() {
+        use std::future::{Future, poll_fn};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll as TaskPoll;
+
+        let switched = std::sync::Arc::new(AtomicBool::new(false));
+        let mut account = one_table_account("A", false);
+        let mut later = account.account_tables.clone();
+        let name = later.columns.iter().position(|c| c == "name").unwrap();
+        let mut twin = later.rows[0].clone();
+        twin[name] = Some("B".into());
+        later.rows.push(twin);
+        account.later_account_tables = Some((switched.clone(), later));
+        account.token = |call| if call.contains("\"B\"") { "5" } else { "7" };
+
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let tables = std::slice::from_ref(&a);
+        let path: [Ident; 3] = a.path.clone().try_into().unwrap();
+        source.check_siblings(tables).await.unwrap();
+        let first = source.poll(tables).await.unwrap();
+        assert_eq!(present_rows(&first[0]), None);
+        let mut in_flight = std::pin::pin!(source.poll(tables));
+        poll_fn(|cx| {
+            assert!(in_flight.as_mut().poll(cx).is_pending());
+            TaskPoll::Ready(())
+        })
+        .await;
+
+        switched.store(true, Ordering::SeqCst);
+        source.check_siblings(tables).await.unwrap();
+        let loss = siblings::claim(source.census.lock().unwrap().as_mut().unwrap(), &path);
+        assert!(loss.is_some());
+        source.copy_ended(&a, true);
+        assert!(
+            !source
+                .census
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .lost
+                .contains_key(&path)
+        );
+
+        let crossing = in_flight.await.unwrap();
+        assert_eq!(crossing[0].lost_since, None);
+        assert_eq!(present_rows(&crossing[0]), None, "{crossing:?}");
+        let first_after = source.poll(tables).await.unwrap();
+        assert_eq!(present_rows(&first_after[0]), None, "{first_after:?}");
+        let second_after = source.poll(tables).await.unwrap();
+        assert_eq!(present_rows(&second_after[0]), Some(0), "{second_after:?}");
+    }
 }
