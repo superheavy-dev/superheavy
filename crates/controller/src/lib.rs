@@ -173,6 +173,63 @@ pub struct GuardEvent {
     pub actual_rows: u64,
 }
 
+/// Something the controller did, reported as it happens to the sink set with
+/// [`Controller::with_events`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// A poll record was published.
+    Poll {
+        source: String,
+        requested_at: i64,
+        /// Where the record holds back confirmations after a takeover, from this instant on.
+        held_since: Option<i64>,
+        tables: Vec<PolledTable>,
+    },
+    /// Every approved table counts as changed from `since` and is copied again.
+    Lost {
+        source: String,
+        since: i64,
+        reason: LostReason,
+    },
+    /// A row-count check ran.
+    Guard {
+        #[serde(flatten)]
+        check: GuardEvent,
+        fired: bool,
+    },
+    /// A copy attempt ended, or a pending one was settled after a restart.
+    Copy(CopyRecord),
+    /// A copy's snapshot became the table's mirror.
+    Commit {
+        source: String,
+        table: Vec<String>,
+        snapshot: i64,
+        read_at: i64,
+    },
+}
+
+/// What one poll read of one table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PolledTable {
+    pub table: Vec<String>,
+    pub observed_at: i64,
+    /// The source's row count, absent when the table is missing.
+    pub rows: Option<u64>,
+    pub confirms: bool,
+}
+
+/// Why polls were given up on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LostReason {
+    PollFailed,
+    PollTimedOut,
+    UnexpectedPoll,
+    /// The polls of the poller this controller took over from may still have read the source.
+    Takeover,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Verdict {
     source: String,
@@ -227,6 +284,7 @@ pub struct Controller<A, C, S, W> {
     copier: tokio::sync::Mutex<()>,
     published: Mutex<BTreeMap<TableRef, Polled>>,
     guard_events: AtomicU64,
+    events: Box<dyn Fn(&Event) + Send + Sync>,
 }
 
 struct Poller {
@@ -304,7 +362,14 @@ where
             copier: tokio::sync::Mutex::new(()),
             published: Mutex::default(),
             guard_events: AtomicU64::new(0),
+            events: Box::new(|_| {}),
         })
+    }
+
+    /// Reports every [`Event`] to `sink`, on the task that caused it.
+    pub fn with_events(mut self, sink: impl Fn(&Event) + Send + Sync + 'static) -> Self {
+        self.events = Box::new(sink);
+        self
     }
 
     /// The number of guard events this controller recorded. An event detected again after a
@@ -374,11 +439,13 @@ where
         {
             Ok(Ok(polls)) => polls,
             Ok(Err(e)) => {
-                self.lose(sent, latest.as_ref()).await?;
+                self.lose(sent, latest.as_ref(), LostReason::PollFailed)
+                    .await?;
                 return Err(ControllerError::Poll(e.into()));
             }
             Err(_) => {
-                self.lose(sent, latest.as_ref()).await?;
+                self.lose(sent, latest.as_ref(), LostReason::PollTimedOut)
+                    .await?;
                 return Err(ControllerError::PollTimedOut);
             }
         };
@@ -391,7 +458,8 @@ where
                 .zip(&tables)
                 .any(|(p, t)| p.table != *t || p.requested_at != requested_at)
         {
-            self.lose(sent, latest.as_ref()).await?;
+            self.lose(sent, latest.as_ref(), LostReason::UnexpectedPoll)
+                .await?;
             return Err(ControllerError::UnexpectedPoll);
         }
         poller.last_sent = Some(requested_at);
@@ -434,9 +502,27 @@ where
         }) = poller.hold
             && tokio::time::Instant::now() >= until
         {
-            self.lose(mark, latest.as_ref()).await?;
+            self.lose(mark, latest.as_ref(), LostReason::Takeover)
+                .await?;
             poller.hold = None;
         }
+        let polled = Event::Poll {
+            source: self.source.0.clone(),
+            requested_at: requested_at.0,
+            held_since: poller.hold.as_ref().map(|h| h.mark.0),
+            tables: polls
+                .iter()
+                .map(|p| PolledTable {
+                    table: names(&p.table),
+                    observed_at: p.observed_at.0,
+                    rows: match &p.observed {
+                        Observed::Present { rows, .. } => *rows,
+                        Observed::Missing => None,
+                    },
+                    confirms: tables.get(&p.table).is_some_and(|s| s.confirms),
+                })
+                .collect(),
+        };
         let record = PollRecord::new(
             self.source.clone(),
             requested_at,
@@ -464,6 +550,7 @@ where
             }
         };
         poller.record_token = Some(token);
+        (self.events)(&polled);
         if let Some(hold) = &mut poller.hold {
             hold.until
                 .get_or_insert(tokio::time::Instant::now() + self.config.poll_timeout);
@@ -589,15 +676,20 @@ where
             let Some((mut state, token)) = self.catalog.load(&poll.table).await? else {
                 return Ok(());
             };
-            let event = self.poll_guard(&mut state, poll);
-            if state.observe(poll, latest) == Observation::Unchanged && event.is_none() {
+            let checked = self.poll_guard(&mut state, poll);
+            let fired = checked.as_ref().filter(|(_, fired)| *fired);
+            if state.observe(poll, latest) == Observation::Unchanged && fired.is_none() {
+                self.report_check(checked);
                 return Ok(());
             }
-            if let Some(event) = &event {
+            if let Some((event, _)) = fired {
                 self.record_guard(&poll.table, event).await?;
             }
             match self.catalog.commit(&state, Some(&token)).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.report_check(checked);
+                    return Ok(());
+                }
                 Err(CatalogError::Conflict(_)) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -608,7 +700,13 @@ where
         &self,
         sent: SourceInstant,
         latest: Option<&PollRecord>,
+        reason: LostReason,
     ) -> Result<(), ControllerError> {
+        (self.events)(&Event::Lost {
+            source: self.source.0.clone(),
+            since: sent.0,
+            reason,
+        });
         for table in self.approved.keys() {
             self.lose_table(table, sent, latest).await?;
         }
@@ -639,7 +737,9 @@ where
         }
     }
 
-    fn poll_guard(&self, state: &mut TableState, poll: &Poll) -> Option<GuardEvent> {
+    /// The poll check of the table's committed copy, if the poll saw its version, and whether
+    /// it fired. A fired check withdraws the copy from `state`.
+    fn poll_guard(&self, state: &mut TableState, poll: &Poll) -> Option<(GuardEvent, bool)> {
         let Observed::Present {
             version,
             rows: Some(rows),
@@ -648,7 +748,7 @@ where
             return None;
         };
         let copy = state.copy.as_ref()?;
-        if copy.source_version.as_ref() != Some(version) || copy.rows == *rows {
+        if copy.source_version.as_ref() != Some(version) {
             return None;
         }
         let event = guard_event(
@@ -658,9 +758,18 @@ where
             copy.rows,
             *rows,
         );
-        state.copy = None;
-        state.revision += 1;
-        Some(event)
+        let fired = copy.rows != *rows;
+        if fired {
+            state.copy = None;
+            state.revision += 1;
+        }
+        Some((event, fired))
+    }
+
+    fn report_check(&self, checked: Option<(GuardEvent, bool)>) {
+        if let Some((check, fired)) = checked {
+            (self.events)(&Event::Guard { check, fired });
+        }
     }
 
     async fn copy_table(&self, table: &TableRef, polled: &Polled) -> Result<(), ControllerError> {
@@ -737,6 +846,7 @@ where
         let cleaned = self.delete_prefix(&staging).await;
         finished?;
         cleaned?;
+        (self.events)(&Event::Copy(record.clone()));
         if record.result != CopyResult::Committed && !self.holds_epoch().await? {
             return Ok(());
         }
@@ -830,17 +940,23 @@ where
         if let Some(polled_rows) = attempt.polled.rows
             && staged.before == attempt.polled.version
             && staged.after == attempt.polled.version
-            && staged.rows != polled_rows
         {
-            record.result = CopyResult::Guard;
-            let event = guard_event(
+            let check = guard_event(
                 table,
                 GuardCheck::Staged,
                 staged.read_at,
                 polled_rows,
                 staged.rows,
             );
-            return self.record_guard(table, &event).await;
+            let fired = staged.rows != polled_rows;
+            if fired {
+                self.record_guard(table, &check).await?;
+                record.result = CopyResult::Guard;
+            }
+            self.report_check(Some((check, fired)));
+            if fired {
+                return Ok(());
+            }
         }
 
         let started = Instant::now();
@@ -857,16 +973,21 @@ where
                 return Ok(());
             }
         };
-        if written.rows != staged.rows {
+        let check = guard_event(
+            table,
+            GuardCheck::Commit,
+            staged.read_at,
+            staged.rows,
+            written.rows,
+        );
+        let fired = written.rows != staged.rows;
+        if fired {
+            self.record_guard(table, &check).await?;
             record.result = CopyResult::Guard;
-            let event = guard_event(
-                table,
-                GuardCheck::Commit,
-                staged.read_at,
-                staged.rows,
-                written.rows,
-            );
-            return self.record_guard(table, &event).await;
+        }
+        self.report_check(Some((check, fired)));
+        if fired {
+            return Ok(());
         }
         let snapshot = written.mirror.snapshot;
         record.snapshot = Some(snapshot.0);
@@ -887,6 +1008,12 @@ where
             .await?
         {
             Stored::Yes(..) => {
+                (self.events)(&Event::Commit {
+                    source: self.source.0.clone(),
+                    table: names(table),
+                    snapshot: snapshot.0,
+                    read_at: staged.read_at.0,
+                });
                 self.record_verdict(table, &staged.before, attempt.polled.at, &[])
                     .await?;
                 CopyResult::Committed
@@ -981,7 +1108,8 @@ where
             let bytes = serde_json::to_vec(&record).expect("copy records always serialize");
             let settled = record_path(COPIES, &table, read_at, &record.attempt);
             match self.store.put(&settled, bytes, mode).await {
-                Ok(_) | Err(StoreError::PreconditionFailed(_)) => {}
+                Ok(_) => (self.events)(&Event::Copy(record)),
+                Err(StoreError::PreconditionFailed(_)) => {}
                 Err(e) => return Err(e.into()),
             }
             self.delete(&path).await?;
