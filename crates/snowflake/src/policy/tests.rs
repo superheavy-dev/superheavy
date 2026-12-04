@@ -38,6 +38,7 @@ struct World {
     mapping_token_advance: i64,
     mapping_token_refused: bool,
     invalid_attachment_index: bool,
+    invalid_empty_attachment_schema: bool,
     mapping_has_policy: bool,
     describe_refused: bool,
 }
@@ -54,6 +55,7 @@ impl World {
             mapping_token_advance: 0,
             mapping_token_refused: false,
             invalid_attachment_index: false,
+            invalid_empty_attachment_schema: false,
             mapping_has_policy: false,
             describe_refused: false,
         }
@@ -289,6 +291,9 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
             return Ok(rows(&["table_name", "column_name", "data_type"], listed));
         }
         if statement.contains("POLICY_REFERENCES") {
+            if world.invalid_empty_attachment_schema {
+                return Ok(rows(&["UNEXPECTED"], Vec::new()));
+            }
             let mut found = Vec::new();
             for select in statement.split(" UNION ALL ") {
                 let index = select
@@ -448,6 +453,24 @@ async fn an_attachment_response_the_poller_cannot_parse_makes_every_table_unknow
     let states = cycle(
         World {
             invalid_attachment_index: true,
+            ..World::reader()
+        },
+        &["ORD", "REGION_MAP"],
+    )
+    .await;
+    for (name, policies) in &states {
+        assert!(
+            matches!(policies, TablePolicies::Unknown { .. }),
+            "{name}: {policies:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_empty_attachment_response_with_the_wrong_schema_is_unknown() {
+    let states = cycle(
+        World {
+            invalid_empty_attachment_schema: true,
             ..World::reader()
         },
         &["ORD", "REGION_MAP"],

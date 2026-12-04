@@ -13,6 +13,16 @@ use crate::{Client, Rows, missing_policy_privileges};
 
 const SHOW_LIMIT: usize = 10_000;
 const TABLES_PER_REFERENCES_READ: usize = 50;
+
+const REFERENCE_COLUMNS: [&str; 7] = [
+    "T",
+    "POLICY_DB",
+    "POLICY_SCHEMA",
+    "POLICY_NAME",
+    "POLICY_KIND",
+    "REF_COLUMN_NAME",
+    "POLICY_STATUS",
+];
 const ACTIVE: &str = "ACTIVE";
 
 /// Reads the policies on mirrored tables through a role that holds every APPLY privilege on
@@ -330,12 +340,18 @@ impl PolicyPoller {
             })
             .collect();
         let bindings: Vec<&str> = names.iter().map(String::as_str).collect();
-        let rows = self
+        let read = self
             .client
-            .query(&selects.join(" UNION ALL "), &bindings)
+            .query_rows(&selects.join(" UNION ALL "), &bindings)
             .await?;
+        if read.columns != REFERENCE_COLUMNS {
+            return Err(crate::access_log::malformed(
+                "POLICY_REFERENCES columns",
+                &format!("{:?}", read.columns),
+            ));
+        }
         let mut per_table = vec![Vec::new(); paths.len()];
-        for row in rows {
+        for row in read.rows {
             let index = row
                 .first()
                 .and_then(|i| i.as_deref())
