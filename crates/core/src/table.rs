@@ -154,7 +154,8 @@ pub struct SourceType(pub String);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MirrorType {
     Boolean,
-    /// A decimal with exactly this precision and scale. Staged as any exact integer or decimal.
+    /// A decimal with exactly this precision and scale. Staged as a decimal of exactly this
+    /// precision and scale.
     Decimal {
         precision: u8,
         scale: u8,
@@ -163,14 +164,15 @@ pub enum MirrorType {
     String,
     Binary,
     Date,
-    /// A time of day. Staged as nanoseconds since midnight.
+    /// A time of day. Staged as nanoseconds since midnight in a DECIMAL(38,0).
     Time,
-    /// A wall-clock date and time with no zone. Staged as nanoseconds since the Unix epoch.
+    /// A wall-clock date and time with no zone. Staged as nanoseconds since the Unix epoch in a
+    /// DECIMAL(38,0).
     Timestamp,
-    /// An instant. Staged as nanoseconds since the Unix epoch, UTC.
+    /// An instant. Staged as nanoseconds since the Unix epoch, UTC, in a DECIMAL(38,0).
     TimestampUtc,
     /// The per-value offset from UTC in minutes of the instant in column `of`, kept so the
-    /// source's wall-clock value can be rebuilt. Staged as an integer.
+    /// source's wall-clock value can be rebuilt. Staged as a DECIMAL(38,0).
     OffsetMinutes {
         of: Ident,
     },
