@@ -176,7 +176,9 @@ pub enum MirrorType {
     OffsetMinutes {
         of: Ident,
     },
-    /// Semi-structured data as JSON text.
+    /// Semi-structured data as JSON text. Beyond strict JSON, the text can hold `undefined` for a
+    /// missing array element, as in `[1,undefined,3]`, and `NaN`, `Infinity` and `-Infinity` for
+    /// floats that are not finite, at any depth.
     Json,
 }
 
