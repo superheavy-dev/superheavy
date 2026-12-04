@@ -167,6 +167,10 @@ struct Settings {
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+fn process_env(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.into_string().unwrap_or_else(|_| "\u{FFFD}".into()))
+}
+
 fn set(env: Env, name: &str) -> Option<String> {
     env(name).filter(|v| !v.trim().is_empty())
 }
@@ -332,11 +336,7 @@ impl Telemetry {
     /// On the first run it prints the notice to stderr, stores a random install id and sends
     /// nothing.
     pub fn start(product: Product) -> Telemetry {
-        Self::start_in(
-            product,
-            &|name| std::env::var(name).ok(),
-            &mut std::io::stderr(),
-        )
+        Self::start_in(product, &process_env, &mut std::io::stderr())
     }
 
     /// Telemetry that records and sends nothing.
@@ -558,20 +558,21 @@ pub fn serve_sender() {
     let mut body = Vec::new();
     let read = std::io::stdin().take(1 << 20).read_to_end(&mut body);
     if read.is_ok()
-        && let Some(history) = deliverable(&|name| std::env::var(name).ok(), &body)
+        && let Some((history, batch)) = deliverable(&process_env, &body)
         && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-        && runtime.block_on(post(&endpoint, body.clone()))
+        && runtime.block_on(post(&endpoint, batch.clone().into_bytes()))
     {
-        remember(&history, &String::from_utf8_lossy(&body));
+        remember(&history, &batch);
     }
     std::process::exit(0);
 }
 
-/// Where to record BODY once it is sent, when it may be sent now: the environment and the
-/// settings file still leave telemetry on, and BODY matches the schema.
-fn deliverable(env: Env, body: &[u8]) -> Option<PathBuf> {
+/// Where to record BODY once it is sent and the batch to send, written out again from the parsed
+/// BODY so that nothing outside the validated fields goes on the wire, when it may be sent now:
+/// the environment and the settings file still leave telemetry on, and BODY matches the schema.
+fn deliverable(env: Env, body: &[u8]) -> Option<(PathBuf, String)> {
     if environment_off(env).is_some() {
         return None;
     }
@@ -583,8 +584,66 @@ fn deliverable(env: Env, body: &[u8]) -> Option<PathBuf> {
             ..
         })
     );
+    serde_json::from_slice::<UniqueKeys>(body).ok()?;
     let batch: Value = serde_json::from_slice(body).ok()?;
-    (on && validate(&batch).is_ok()).then(|| directory.join(SENT_FILE))
+    (on && validate(&batch).is_ok()).then(|| (directory.join(SENT_FILE), batch.to_string()))
+}
+
+/// JSON in which no object repeats a key.
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueKeys)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeys {
+    type Value = UniqueKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON in which no object repeats a key")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<UniqueKeys>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut keys = std::collections::BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(serde::de::Error::custom("a key is repeated"));
+            }
+            map.next_value::<UniqueKeys>()?;
+        }
+        Ok(self)
+    }
 }
 
 /// The kind of an error from a fixed list, never its message.
@@ -806,12 +865,7 @@ fn check(spec: &Value, value: &Value) -> Result<(), String> {
 
 /// Runs `<binary> telemetry status | enable | disable | show`.
 pub fn command(product: Product, args: &[String]) -> ExitCode {
-    command_in(
-        product,
-        args,
-        &|name| std::env::var(name).ok(),
-        &mut std::io::stdout(),
-    )
+    command_in(product, args, &process_env, &mut std::io::stdout())
 }
 
 fn command_in(product: Product, args: &[String], env: Env, out: &mut dyn Write) -> ExitCode {

@@ -211,8 +211,18 @@ fn a_disable_after_start_stops_what_is_still_to_be_sent() {
     let (_, body) = telemetry.outgoing(&[command_event()]).expect("a batch");
     assert_eq!(
         deliverable(&fixture.env(), body.as_bytes()),
-        Some(fixture.settings().with_file_name(SENT_FILE))
+        Some((fixture.settings().with_file_name(SENT_FILE), body.clone()))
     );
+    let spaced = format!(" {body}\n");
+    assert_eq!(
+        deliverable(&fixture.env(), spaced.as_bytes()).map(|(_, sent)| sent),
+        Some(body.clone())
+    );
+    let doubled = format!("{{\"install_id\":\"/home/someone/secret\",{}", &body[1..]);
+    assert_eq!(deliverable(&fixture.env(), doubled.as_bytes()), None);
+    let nested = body.replacen("\"event\":", "\"event\":\"command\",\"event\":", 1);
+    assert_ne!(nested, body);
+    assert_eq!(deliverable(&fixture.env(), nested.as_bytes()), None);
     assert_eq!(deliverable(&fixture.env(), b"{\"sql\":\"select 1\"}"), None);
     fixture.set("DO_NOT_TRACK", "1");
     assert_eq!(deliverable(&fixture.env(), body.as_bytes()), None);

@@ -223,6 +223,43 @@ fn every_opt_out_sends_nothing() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_opt_out_value_that_is_not_unicode_still_opts_out() {
+    use std::os::unix::ffi::OsStrExt;
+    let (url, bodies) = collector();
+    for (name, value) in [
+        ("DO_NOT_TRACK", &b"\xff"[..]),
+        ("CI", &b"\xff"[..]),
+        ("NO_OPT_OUT", &b"1"[..]),
+    ] {
+        let home = Home::new(&format!("not-unicode-{name}"), false);
+        let output = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"))
+            .env_clear()
+            .env("HOME", &home.0)
+            .env("SUPERHEAVY_TELEMETRY_ENDPOINT", &url)
+            .env(name, std::ffi::OsStr::from_bytes(value))
+            .current_dir(&home.0)
+            .arg("--show-sql")
+            .output()
+            .expect("the estimate runs");
+        assert!(output.status.success(), "{name}");
+        if name == "NO_OPT_OUT" {
+            assert_eq!(
+                wait_for(&bodies, 1).len(),
+                1,
+                "the control run sent nothing"
+            );
+        } else {
+            assert_eq!(
+                quiet_for(&bodies),
+                Vec::<String>::new(),
+                "{name} sent a batch"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_first_run_prints_the_notice_to_stderr_only_and_sends_nothing() {
     let home = Home::new("first", true);
