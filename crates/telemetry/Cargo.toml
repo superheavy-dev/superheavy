@@ -12,7 +12,7 @@ publish.workspace = true
 regex-lite = "0.1.9"
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 superheavy-snowflake.workspace = true
 tokio.workspace = true
 toml = "1.2.3"

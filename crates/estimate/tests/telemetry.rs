@@ -223,6 +223,44 @@ fn every_opt_out_sends_nothing() {
     }
 }
 
+#[test]
+fn the_sender_keeps_every_number_exact_on_the_wire_and_in_history() {
+    let fixture = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collector/test/fixtures/accepted.json"),
+    )
+    .expect("accepted fixture");
+    let literal = "0.9999999999999999";
+    let batch = fixture.replace(
+        "\"savings_high_pct\": 33.3",
+        &format!("\"savings_high_pct\": {literal}"),
+    );
+    assert_ne!(batch, fixture);
+    let (url, bodies) = collector();
+    let home = Home::new("exact-numbers", false);
+    let mut sender = Command::new(env!("CARGO_BIN_EXE_superheavy-estimate"))
+        .env_clear()
+        .env("HOME", &home.0)
+        .env("SUPERHEAVY_TELEMETRY_SEND", &url)
+        .arg("--superheavy-telemetry-send")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("the sender runs");
+    sender
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(batch.as_bytes())
+        .expect("write the batch");
+    assert!(sender.wait().expect("the sender exits").success());
+    let expected = format!("\"savings_high_pct\":{literal},");
+    let sent = wait_for(&bodies, 1);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(&expected), "{}", sent[0]);
+    let history = std::fs::read_to_string(home.0.join(".config/superheavy/telemetry-sent.jsonl"))
+        .expect("history");
+    assert!(history.contains(&expected), "{history}");
+}
+
 #[cfg(unix)]
 #[test]
 fn an_opt_out_value_that_is_not_unicode_still_opts_out() {

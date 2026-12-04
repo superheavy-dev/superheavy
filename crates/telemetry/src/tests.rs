@@ -223,6 +223,28 @@ fn a_disable_after_start_stops_what_is_still_to_be_sent() {
     let nested = body.replacen("\"event\":", "\"event\":\"command\",\"event\":", 1);
     assert_ne!(nested, body);
     assert_eq!(deliverable(&fixture.env(), nested.as_bytes()), None);
+    let fixture_batch = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collector/test/fixtures/accepted.json"),
+    )
+    .expect("accepted fixture");
+    for literal in [
+        "0.9999999999999999",
+        "1.0000000000000002",
+        "5e-324",
+        "12345.678901234567",
+    ] {
+        let exact = fixture_batch.replace(
+            "\"savings_high_pct\": 33.3",
+            &format!("\"savings_high_pct\": {literal}"),
+        );
+        assert_ne!(exact, fixture_batch);
+        let sent = deliverable(&fixture.env(), exact.as_bytes()).map(|(_, sent)| sent);
+        assert!(
+            sent.as_deref()
+                .is_some_and(|s| s.contains(&format!("\"savings_high_pct\":{literal},"))),
+            "{literal} changed on the wire: {sent:?}"
+        );
+    }
     assert_eq!(deliverable(&fixture.env(), b"{\"sql\":\"select 1\"}"), None);
     fixture.set("DO_NOT_TRACK", "1");
     assert_eq!(deliverable(&fixture.env(), body.as_bytes()), None);
