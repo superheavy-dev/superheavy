@@ -878,6 +878,27 @@ fn a_decimal_literal_has_the_type_snowflake_records() {
     );
 }
 
+#[test]
+fn an_integer_sort_key_outside_the_select_list_goes_to_snowflake() {
+    let catalog = generator::catalog();
+    let session = VARIANTS[0].session();
+    for key in [
+        "-(9223372036854775808)",
+        "9223372036854775808",
+        "-(-99999999999999999999999)",
+        "+(5)",
+        "-(1)",
+        "0",
+    ] {
+        let t = translate(
+            &format!("SELECT id FROM stores ORDER BY {key}"),
+            &session,
+            &catalog,
+        );
+        assert!(t.outcome.is_err(), "ORDER BY {key} served");
+    }
+}
+
 fn stores_batch() -> BTreeSet<String> {
     ["5eed0001-7", "5eed0001-10"].map(String::from).into()
 }

@@ -507,7 +507,9 @@ fn integer_literal(expr: &Expr) -> Option<i64> {
 fn signed_position(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Value(v) => match &v.value {
-            Value::Number(text, _) => text.parse().ok(),
+            Value::Number(text, _) if text.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(text.parse().unwrap_or(i64::MAX))
+            }
             _ => None,
         },
         Expr::Nested(expr) => signed_position(expr),
