@@ -827,9 +827,20 @@ mod tests {
         unexpected: Arc<Mutex<Vec<String>>>,
         knobs: Knobs,
     ) -> superheavy_snowflake::Client {
+        account_recording(store, unexpected, knobs).await.0
+    }
+
+    async fn account_recording(
+        store: PathBuf,
+        unexpected: Arc<Mutex<Vec<String>>>,
+        knobs: Knobs,
+    ) -> (
+        superheavy_snowflake::Client,
+        superheavy_snowflake::fake::Requests,
+    ) {
         let loaded = staged_file(&ROWS);
         let changed = staged_file(&CHANGED_ROWS);
-        let (client, _) = superheavy_snowflake::fake::fake_account(move |sql| {
+        superheavy_snowflake::fake::fake_account(move |sql| {
             let file = if knobs.renamed.load(Ordering::SeqCst) {
                 &changed
             } else {
@@ -921,13 +932,16 @@ mod tests {
                     &["FILE_NAME", "FILE_SIZE", "ROW_COUNT"],
                     &[&[Some("data_0_0_0.snappy.parquet"), Some(&size), Some("3")]],
                 )
+            } else if sql == "select current_organization_name() || '-' || current_account_name()" {
+                rows(&["ACCOUNT"], &[&[Some("acct")]])
+            } else if sql.starts_with("CREATE STAGE IF NOT EXISTS") {
+                rows(&["status"], &[&[Some("created")]])
             } else {
                 unexpected.lock().unwrap().push(sql.to_string());
                 return Err("000904".into());
             })
         })
-        .await;
-        client
+        .await
     }
 
     fn table() -> TableRef {
@@ -1446,6 +1460,155 @@ mod tests {
                 .copy
                 .is_none()
         );
+    }
+
+    const CENSUS: [&str; 3] = [
+        "SHOW TABLES HISTORY IN ACCOUNT",
+        "SHOW DATABASES HISTORY",
+        "SHOW SCHEMAS HISTORY IN ACCOUNT",
+    ];
+
+    fn sent(requests: &superheavy_snowflake::fake::Requests, prefix: &str) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with(prefix))
+            .count()
+    }
+
+    /// Runs the daemon as the binary does, on MAIN and POLICY, until STOP.
+    async fn daemon_on(
+        root: &Path,
+        policy_role: Option<&'static str>,
+        main: superheavy_snowflake::Client,
+        policy: superheavy_snowflake::Client,
+        stop: impl Future<Output = ()>,
+    ) {
+        let plans = tempfile::tempdir().unwrap();
+        let plan = plans.path().join("plan.json");
+        let layout = json!({ "sort_by": ["ID"], "index_on": ["ID"] });
+        let plan_json = json!({
+            "generated_at": "2026-12-03T01:00:00Z", "source": "ACCT",
+            "window": { "from": "f", "to": "t", "days": 1 },
+            "cost_model": { "credit_price_usd": 1, "sync_warehouse": "WH", "credits_per_hour": 1,
+                            "unload_bytes_per_second": 1, "resume_minimum_seconds": 60,
+                            "poll_interval_seconds": 20, "stop_ratio": 2 },
+            "include": [], "exclude": [], "not_priced": [], "families": [],
+            "tables": [{
+                "table": "D.S.T", "created_on": "c0", "decision": "selected",
+                "not_eligible_because": [], "families": [], "removed_credits_per_day": 0,
+                "layout": layout,
+                "approved": { "at": "a", "revision": "r", "created_on": "c0",
+                              "selected_for": null, "layout": layout }
+            }]
+        });
+        std::fs::write(&plan, plan_json.to_string()).unwrap();
+        let var = move |name: &str| match name {
+            "SNOWFLAKE_DATABASE" => Some("D".to_string()),
+            "SNOWFLAKE_SCHEMA" => Some("S".to_string()),
+            "SNOWFLAKE_POLICY_ROLE" => policy_role.map(String::from),
+            _ => None,
+        };
+        let daemon = crate::daemon(
+            &plan,
+            root,
+            var,
+            || Ok((main, policy)),
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(2),
+            },
+            || Ok(stop),
+        );
+        tokio::time::timeout(Duration::from_secs(20), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn census_statements_run_under_the_policy_role_only_when_one_is_set() {
+        for policy_role in [Some("POLICY_READER"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let (main, main_sent) =
+                account_recording(root.join("store"), unexpected.clone(), Knobs::new()).await;
+            let (policy, policy_sent) =
+                account_recording(root.join("store"), unexpected.clone(), Knobs::new()).await;
+            let stop = wait_for(root, |log| {
+                !kind(log, "census").is_empty() && !kind(log, "copy").is_empty()
+            });
+            daemon_on(root, policy_role, main, policy, stop).await;
+            assert!(
+                unexpected
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|sql| sql.starts_with(r#"COPY INTO @"D"."S"."SYNC_STAGE"/"#)),
+                "{unexpected:?}"
+            );
+            let all = events(root);
+            assert!(
+                kind(&all, "census").iter().all(|e| e["error"].is_null()),
+                "{all:#?}"
+            );
+            let (census_side, other) = if policy_role.is_some() {
+                (&policy_sent, &main_sent)
+            } else {
+                (&main_sent, &policy_sent)
+            };
+            for prefix in CENSUS {
+                assert!(sent(census_side, prefix) > 0, "{prefix} {policy_role:?}");
+                assert_eq!(sent(other, prefix), 0, "{prefix} {policy_role:?}");
+            }
+            let census_only = |sql: &String| {
+                CENSUS.iter().any(|p| sql.starts_with(p))
+                    || sql == CASE
+                    || sql.starts_with(&format!("{CLOCK}, "))
+            };
+            let stray: Vec<String> = policy_sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| !census_only(sql))
+                .cloned()
+                .collect();
+            assert!(stray.is_empty(), "{stray:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_policy_role_fails_the_census_without_naming_the_role() {
+        const ROLE: &str = "PAYROLL_POLICY_READER";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let (main, main_sent) =
+            account_recording(root.join("store"), unexpected.clone(), Knobs::new()).await;
+        let (policy, policy_sent) = superheavy_snowflake::fake::fake_account(|_| {
+            Err(format!(
+                "003001 SQL access control error: Insufficient privileges to operate on \
+                 account 'ACCT' as role '{ROLE}'"
+            ))
+        })
+        .await;
+        let stop = wait_for(root, |log| {
+            !kind(log, "census").is_empty() && !kind(log, "copy").is_empty()
+        });
+        daemon_on(root, Some(ROLE), main, policy, stop).await;
+        let log = std::fs::read_to_string(root.join("events.jsonl")).unwrap();
+        assert!(!log.contains(ROLE), "{log}");
+        assert!(!policy_sent.lock().unwrap().is_empty());
+        let all = events(root);
+        for event in kind(&all, "census").into_iter().chain(kind(&all, "copy")) {
+            let error = event["error"].as_str().unwrap_or_default();
+            assert!(error.contains("003001"), "{event:#}");
+        }
+        for prefix in CENSUS {
+            assert_eq!(sent(&main_sent, prefix), 0, "{prefix}");
+        }
     }
 
     #[tokio::test]

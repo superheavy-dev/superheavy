@@ -53,6 +53,13 @@ pub enum SourceError {
          tables sharing a created_on is incomplete"
     )]
     IncompleteCensus { listing: String },
+    /// A statement on the connection given with [`SnowflakeSource::with_census_client`] failed.
+    /// Snowflake's message can name that connection's role, so only its code is kept.
+    #[error("the census connection could not {operation}: {failure}")]
+    Census {
+        operation: &'static str,
+        failure: String,
+    },
 }
 
 /// Polls run only metadata statements, which Snowflake answers without a warehouse. A full
@@ -359,12 +366,16 @@ impl<S> SnowflakeSource<S> {
             self.require_case_sensitive_census()
         )?;
         let census_client = self.census_client();
-        let listed = account_tables(census_client).await?;
+        let listed = self
+            .on_census_client("list the account's tables", account_tables(census_client))
+            .await?;
         let wanted = siblings::tokens_to_read(paths, &listed);
         let refs: Vec<[&Ident; 3]> = wanted.iter().map(|p| p.each_ref()).collect();
         let mut tokens = HashMap::new();
         for batch in refs.chunks(TOKENS_PER_SELECT) {
-            let (_, read) = read_tokens(census_client, at, batch).await?;
+            let (_, read) = self
+                .on_census_client("read change tokens", read_tokens(census_client, at, batch))
+                .await?;
             tokens.extend(batch.iter().map(|p| p.map(Clone::clone)).zip(read));
         }
         tokio::try_join!(
@@ -380,8 +391,22 @@ impl<S> SnowflakeSource<S> {
 
     async fn require_case_sensitive_census(&self) -> Result<(), SourceError> {
         match &self.census_client {
-            Some(client) => case_sensitive_identifiers(client).await,
+            Some(client) => case_sensitive_identifiers(client)
+                .await
+                .map_err(|e| withheld("read its session parameters", e)),
             None => Ok(()),
+        }
+    }
+
+    async fn on_census_client<T>(
+        &self,
+        operation: &'static str,
+        read: impl Future<Output = Result<T, SourceError>>,
+    ) -> Result<T, SourceError> {
+        let read = read.await;
+        match self.census_client {
+            Some(_) => read.map_err(|e| withheld(operation, e)),
+            None => read,
         }
     }
 
@@ -511,6 +536,27 @@ impl<S> SnowflakeSource<S> {
         }
         Ok(result)
     }
+}
+
+fn withheld(operation: &'static str, error: SourceError) -> SourceError {
+    let plain =
+        |s: &str| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let failure = match &error {
+        SourceError::Snowflake(crate::Error::Statement {
+            code, sql_state, ..
+        }) if plain(code) && plain(sql_state) => {
+            format!("Snowflake error {code} (SQLSTATE {sql_state})")
+        }
+        SourceError::Snowflake(crate::Error::Statement { .. }) => "a Snowflake error".into(),
+        SourceError::Snowflake(crate::Error::Response { status, .. }) => format!("HTTP {status}"),
+        SourceError::Snowflake(crate::Error::Http(e)) => e.status().map_or_else(
+            || "no HTTP response".into(),
+            |s| format!("HTTP {}", s.as_u16()),
+        ),
+        SourceError::Unexpected(_) => "an unexpected result".into(),
+        _ => return error,
+    };
+    SourceError::Census { operation, failure }
 }
 
 async fn case_sensitive_identifiers(client: &Client) -> Result<(), SourceError> {
@@ -2969,5 +3015,60 @@ mod tests {
             matches!(copy, Err(SourceError::IdentifiersIgnoreCase { .. })),
             "{copy:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_poll_spanning_a_settled_loss_neither_reuses_nor_stores_a_count() {
+        use std::future::{Future, poll_fn};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll as TaskPoll;
+
+        let switched = std::sync::Arc::new(AtomicBool::new(false));
+        let mut account = one_table_account("A", false);
+        let mut later = account.account_tables.clone();
+        let name = later.columns.iter().position(|c| c == "name").unwrap();
+        let mut twin = later.rows[0].clone();
+        twin[name] = Some("B".into());
+        later.rows.push(twin);
+        account.later_account_tables = Some((switched.clone(), later));
+        account.token = |call| if call.contains("\"B\"") { "5" } else { "7" };
+
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let tables = std::slice::from_ref(&a);
+        let path: [Ident; 3] = a.path.clone().try_into().unwrap();
+        source.check_siblings(tables).await.unwrap();
+        let first = source.poll(tables).await.unwrap();
+        assert_eq!(present_rows(&first[0]), None);
+        let mut in_flight = std::pin::pin!(source.poll(tables));
+        poll_fn(|cx| {
+            assert!(in_flight.as_mut().poll(cx).is_pending());
+            TaskPoll::Ready(())
+        })
+        .await;
+
+        switched.store(true, Ordering::SeqCst);
+        source.check_siblings(tables).await.unwrap();
+        let loss = siblings::claim(source.census.lock().unwrap().as_mut().unwrap(), &path);
+        assert!(loss.is_some());
+        source.copy_ended(&a, true);
+        assert!(
+            !source
+                .census
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .lost
+                .contains_key(&path)
+        );
+
+        let crossing = in_flight.await.unwrap();
+        assert_eq!(crossing[0].lost_since, None);
+        assert_eq!(present_rows(&crossing[0]), None, "{crossing:?}");
+        let first_after = source.poll(tables).await.unwrap();
+        assert_eq!(present_rows(&first_after[0]), None, "{first_after:?}");
+        let second_after = source.poll(tables).await.unwrap();
+        assert_eq!(present_rows(&second_after[0]), Some(0), "{second_after:?}");
     }
 }
