@@ -23,7 +23,8 @@ pub struct AuditLog {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event<'a> {
     /// A request refused before it reached Snowflake, because its client is not allowed or
-    /// cannot be identified. `client_ip` is the peer when the client is unknown.
+    /// cannot be identified, or because it names a session without a token Snowflake would
+    /// read. `client_ip` is the peer when the client is unknown.
     Refused {
         client_ip: IpAddr,
         path: &'a str,

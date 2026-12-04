@@ -114,16 +114,21 @@ fn has_param(query: Option<&str>, name: &str, value: &str) -> bool {
 }
 
 /// The session token from an `Authorization: Snowflake Token="..."` header, read the way
-/// Snowflake reads it: the scheme and the parameter name in any case, and the value up to its
-/// closing quote. A header with no quoted token has none.
+/// Snowflake reads it: the scheme and the parameter name in any case, the token as the first
+/// parameter after a space, and its value up to the closing quote. A header with no quoted token
+/// in that place has none.
 pub fn session_token(authorization: Option<&http::HeaderValue>) -> Option<&str> {
+    const NAME: &str = "token=\"";
     let value = authorization?.to_str().ok()?.trim();
-    let (scheme, params) = value.split_once(char::is_whitespace)?;
+    let (scheme, params) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("snowflake") {
         return None;
     }
-    let start = params.to_ascii_lowercase().find("token=\"")? + "token=\"".len();
-    let (token, _) = params[start..].split_once('"')?;
+    let params = params.trim_start_matches(' ');
+    if !params.get(..NAME.len())?.eq_ignore_ascii_case(NAME) {
+        return None;
+    }
+    let (token, _) = params[NAME.len()..].split_once('"')?;
     (!token.is_empty()).then_some(token)
 }
 
@@ -607,7 +612,8 @@ mod tests {
             "Snowflake token=\"abc\"",
             "Snowflake  Token=\"abc\"",
             "Snowflake Token=\"abc\", x=\"y\"",
-            "Snowflake x=\"y\", Token=\"abc\"",
+            "Snowflake Token=\"abc\", masterToken=\"other\"",
+            "Snowflake TOKEN=\"abc\", Token=\"other\"",
             "Snowflake Token=\"abc\" Token=\"other\"",
             "Snowflake Token=\"abc\";",
             "Snowflake Token=\"abc\"x",
@@ -622,6 +628,14 @@ mod tests {
             "Snowflake Token=abc",
             "Snowflake Token=\"abc",
             "Bearer Token=\"abc\"",
+            "Snowflake x=\"y\", Token=\"abc\"",
+            "Snowflake masterToken=\"other\", Token=\"abc\"",
+            "Snowflake xtoken=\"other\", Token=\"abc\"",
+            "Snowflake x=\"Token=\\\"other\\\"\", Token=\"abc\"",
+            "Snowflake\tToken=\"abc\"",
+            "Snowflake,Token=\"abc\"",
+            "Snowflake Token =\"abc\"",
+            "Snowflake Token= \"abc\"",
         ] {
             let v = http::HeaderValue::from_str(header).unwrap();
             assert_eq!(session_token(Some(&v)), None, "{header}");

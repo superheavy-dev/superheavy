@@ -852,6 +852,8 @@ async fn token_variants_snowflake_accepts_reach_the_same_session() {
         "Snowflake Token=\"t1\" Token=\"t2\"",
         "Snowflake Token=\"t1\";",
         "Snowflake Token=\"t1\"x",
+        "Snowflake Token=\"t1\", masterToken=\"t2\"",
+        "Snowflake TOKEN=\"t1\", Token=\"t2\"",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let upstream = Upstream::default();
@@ -2206,4 +2208,163 @@ async fn small_bodies_that_never_arrive_hold_back_no_one() {
     .await;
     assert_eq!(status, 200);
     drop(held);
+}
+
+fn stored(dir: &Path, kind: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(dir.join(format!("sessions/objects/front-door/{kind}")))
+        .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+        .unwrap_or_default()
+}
+
+fn stored_sessions(dir: &Path) -> Vec<Json> {
+    stored(dir, "sessions")
+        .into_iter()
+        .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+        .collect()
+}
+
+fn refusal(upstream: &Upstream, code: &'static str) {
+    upstream.reply_raw(
+        vec![JSON_TYPE, ("x-test-status", "401")],
+        serde_json::to_vec(&json!({
+            "data": null, "code": code, "message": "Invalid session token.", "success": false
+        }))
+        .unwrap()
+        .into(),
+    );
+}
+
+#[tokio::test]
+async fn tokens_snowflake_refuses_add_nothing_to_the_session_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    for token in ["forged-1", "forged-2", "forged-3"] {
+        refusal(&upstream, "390103");
+        let answer = post(
+            &door,
+            "/queries/v1/query-request?requestId=r1",
+            Some(token),
+            query("select 1"),
+        )
+        .await;
+        assert_eq!(answer["code"], "390103", "{token}");
+        refusal(&upstream, "390103");
+        assert_eq!(get(&door, "/api/v2/databases", token).await, 401, "{token}");
+    }
+    assert_eq!(stored(dir.path(), "sessions"), Vec::<PathBuf>::new());
+    assert_eq!(stored(dir.path(), "tokens"), Vec::<PathBuf>::new());
+    assert_eq!(statements(&door), 3);
+    assert_eq!(
+        results(&door),
+        ["rejected", "failed"]
+            .repeat(3)
+            .into_iter()
+            .map(|outcome| (Json::Null, json!(outcome)))
+            .collect::<Vec<_>>(),
+        "every forwarded request keeps its audit record"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_request_leaves_the_state_of_a_session_first_seen_on_accepted_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    for (n, sql) in ["create temporary table t (a int)", "begin"]
+        .into_iter()
+        .enumerate()
+    {
+        upstream.reply(query_reply(&format!("q{n}"), "PUBLIC"));
+        post(
+            &door,
+            "/queries/v1/query-request?requestId=r1",
+            Some("t9"),
+            query(sql),
+        )
+        .await;
+    }
+    refusal(&upstream, "390112");
+    post(
+        &door,
+        "/queries/v1/query-request?requestId=r2",
+        Some("t9"),
+        query("select 1"),
+    )
+    .await;
+    let sessions = stored_sessions(dir.path());
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0]["pins"],
+        json!(["temporary_object", "state_lost"])
+    );
+    assert_eq!(sessions[0]["transaction"], "open");
+    assert_eq!(sessions[0]["context"]["schema"], "PUBLIC");
+}
+
+#[tokio::test]
+async fn a_session_first_seen_on_a_statement_whose_answer_was_lost_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::default();
+    let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+    upstream.reply_raw(vec![DROP], Bytes::new());
+    let status = client()
+        .post(format!(
+            "http://{}/queries/v1/query-request?requestId=r1",
+            door.addr
+        ))
+        .header("authorization", "Snowflake Token=\"t9\"")
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&query("call p()")).unwrap())
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 502);
+    let sessions = stored_sessions(dir.path());
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0]["pins"],
+        json!(["procedure", "state_lost", "answer_lost"])
+    );
+    assert_eq!(sessions[0]["transaction"], "unknown");
+}
+
+#[tokio::test]
+async fn headers_snowflake_reads_no_token_from_are_refused_without_a_statement_record() {
+    let body = serde_json::to_vec(&query("select 1")).unwrap();
+    for header in [
+        "Snowflake masterToken=\"t2\", Token=\"t1\"",
+        "Snowflake xtoken=\"t2\", Token=\"t1\"",
+        "Snowflake x=\"Token=\\\"t2\\\"\", Token=\"t1\"",
+        "Snowflake\tToken=\"t1\"",
+        "Snowflake Token =\"t1\"",
+        "Snowflake Token= \"t1\"",
+        "Snowflake,Token=\"t1\"",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::default();
+        let door = front_door(dir.path(), "a", upstream.start().await, "127.0.0.1/32").await;
+        login(&door, &upstream, 7, "t1").await;
+        login(&door, &upstream, 8, "t2").await;
+        refusal(&upstream, "390103");
+        let (status, _) = raw(
+            &door,
+            "POST",
+            "/queries/v1/query-request?requestId=r1",
+            &[("authorization", header), JSON_TYPE],
+            &body,
+        )
+        .await;
+        assert_eq!(status, 401, "{header}");
+        assert_eq!(upstream.received().len(), 2, "{header}");
+        assert_eq!(statements(&door), 0, "{header}");
+        let refused: Vec<_> = audit(&door)
+            .into_iter()
+            .filter(|r| r["event"] == "refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "{header}");
+        assert_eq!(refused[0]["reason"], "session token cannot be read");
+        assert_eq!(refused[0]["path"], "/queries/v1/query-request");
+    }
 }

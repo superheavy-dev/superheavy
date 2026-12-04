@@ -138,7 +138,8 @@ impl Session {
         }
     }
 
-    fn lost(token: TokenHash) -> Self {
+    /// A session no front door saw log in, reached by `token`; nothing about it is known.
+    pub fn lost(token: TokenHash) -> Self {
         Self {
             id: SessionId(format!("unknown-{}", token.0)),
             user: None,
@@ -445,6 +446,8 @@ impl<S: ObjectStore> Sessions<S> {
     }
 
     /// Finds the session for `token`, recording one with lost state if no front door saw its login.
+    /// Call it only once Snowflake has accepted the token, so that a token Snowflake refuses
+    /// adds nothing to the store.
     pub async fn resolve(&self, token: &TokenHash) -> Result<SessionId, Error> {
         match self.find(token).await? {
             Some(id) => Ok(id),

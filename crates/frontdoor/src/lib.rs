@@ -204,6 +204,7 @@ enum Sent {
         kind: Kind,
         request_id: Option<String>,
         generation: u64,
+        unseen: Option<Unseen>,
     },
     SqlApi {
         request_id: Option<String>,
@@ -219,10 +220,17 @@ enum Sent {
         session: Option<SessionId>,
         request_id: Option<String>,
         read_only: bool,
+        unseen: Option<TokenHash>,
     },
     Close {
         session: SessionId,
     },
+}
+
+struct Unseen {
+    token: TokenHash,
+    statement: statement::Statement,
+    async_exec: bool,
 }
 
 enum Answer {
@@ -623,6 +631,13 @@ impl Shared {
                 }
             }
             (Endpoint::Query | Endpoint::Poll { .. } | Endpoint::Close, None) => {
+                self.audit
+                    .write(&Event::Refused {
+                        client_ip: client,
+                        path,
+                        reason: "session token cannot be read",
+                    })
+                    .map_err(|_| audit_unavailable())?;
                 return Err(no_token());
             }
             (Endpoint::Query, Some(token)) => {
@@ -635,13 +650,25 @@ impl Shared {
                 } else {
                     statement.kind.clone()
                 };
-                let id = self.sessions.resolve(&token).await.map_err(store_error)?;
-                let session = self
-                    .sessions
-                    .update(&id, |s| s.sent(&statement, request.async_exec))
-                    .await
-                    .map_err(store_error)?
-                    .ok_or_else(|| store_error(session::Error::Vanished(id)))?;
+                let (session, unseen) =
+                    match self.sessions.find(&token).await.map_err(store_error)? {
+                        Some(id) => (
+                            self.sessions
+                                .update(&id, |s| s.sent(&statement, request.async_exec))
+                                .await
+                                .map_err(store_error)?
+                                .ok_or_else(|| store_error(session::Error::Vanished(id)))?,
+                            None,
+                        ),
+                        None => (
+                            Session::lost(token.clone()),
+                            Some(Unseen {
+                                token,
+                                statement: statement.clone(),
+                                async_exec: request.async_exec,
+                            }),
+                        ),
+                    };
                 let event = Event::statement(
                     client,
                     request_id.as_deref(),
@@ -655,6 +682,7 @@ impl Shared {
                     session: session.id,
                     kind: effect,
                     request_id,
+                    unseen,
                 }
             }
             (Endpoint::SqlApi, _) => {
@@ -669,17 +697,19 @@ impl Shared {
             }
             (Endpoint::RestApi, token) => {
                 let read_only = method == http::Method::GET;
-                let session = match token {
-                    Some(token) => {
-                        let id = self.sessions.resolve(&token).await.map_err(store_error)?;
-                        self.sessions
-                            .update(&id, |s| s.rest_api_sent(read_only))
-                            .await
-                            .map_err(store_error)?
-                            .ok_or_else(|| store_error(session::Error::Vanished(id.clone())))?;
-                        Some(id)
-                    }
-                    None => None,
+                let (session, unseen) = match token {
+                    Some(token) => match self.sessions.find(&token).await.map_err(store_error)? {
+                        Some(id) => {
+                            self.sessions
+                                .update(&id, |s| s.rest_api_sent(read_only))
+                                .await
+                                .map_err(store_error)?
+                                .ok_or_else(|| store_error(session::Error::Vanished(id.clone())))?;
+                            (Some(id), None)
+                        }
+                        None => (Some(Session::lost(token.clone()).id), Some(token)),
+                    },
+                    None => (None, None),
                 };
                 self.audit
                     .write(&Event::RestApi {
@@ -695,6 +725,7 @@ impl Shared {
                     session,
                     request_id,
                     read_only,
+                    unseen,
                 }
             }
             (Endpoint::SqlApiPoll { handle }, _) => Sent::SqlApiPoll {
@@ -788,6 +819,7 @@ impl Shared {
                 kind,
                 request_id,
                 generation,
+                unseen,
             } => {
                 let response = json.and_then(protocol::query_response);
                 let audited = self.audit.write(&Event::Result {
@@ -799,12 +831,27 @@ impl Shared {
                         .map_or(Outcome::Unknown, |r| audit_outcome(r.outcome)),
                     code: response.as_ref().and_then(|r| r.code.as_deref()),
                 });
-                self.sessions
-                    .update(&session, |s| match &response {
-                        Some(response) => s.answered(&kind, response, generation),
-                        None => s.unanswered(),
-                    })
-                    .await?;
+                let refused = response
+                    .as_ref()
+                    .is_some_and(|r| r.outcome == session::Outcome::Rejected);
+                let recorded = match &unseen {
+                    None => Some(session),
+                    Some(_) if refused => None,
+                    Some(unseen) => Some(self.sessions.resolve(&unseen.token).await?),
+                };
+                if let Some(recorded) = recorded {
+                    self.sessions
+                        .update(&recorded, |s| {
+                            if let Some(unseen) = &unseen {
+                                s.sent(&unseen.statement, unseen.async_exec);
+                            }
+                            match &response {
+                                Some(response) => s.answered(&kind, response, generation),
+                                None => s.unanswered(),
+                            }
+                        })
+                        .await?;
+                }
                 audited?;
                 if response.is_none() {
                     return Err(AfterError::Unreadable);
@@ -872,6 +919,7 @@ impl Shared {
                 session,
                 request_id,
                 read_only,
+                unseen,
             } => {
                 let audited = self.audit.write(&Event::Result {
                     request_id: request_id.as_deref(),
@@ -885,10 +933,24 @@ impl Shared {
                     },
                     code: None,
                 });
-                if let Some(session) = &session {
-                    self.sessions
-                        .update(session, |s| s.rest_api_answered(read_only))
-                        .await?;
+                let refused = status.is_some_and(|s| s.is_client_error());
+                match (&session, &unseen) {
+                    (None, _) => {}
+                    (Some(session), None) => {
+                        self.sessions
+                            .update(session, |s| s.rest_api_answered(read_only))
+                            .await?;
+                    }
+                    (Some(_), Some(_)) if refused => {}
+                    (Some(_), Some(token)) => {
+                        let id = self.sessions.resolve(token).await?;
+                        self.sessions
+                            .update(&id, |s| {
+                                s.rest_api_sent(read_only);
+                                s.rest_api_answered(read_only);
+                            })
+                            .await?;
+                    }
                 }
                 audited?;
             }
