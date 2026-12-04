@@ -3,7 +3,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-use superheavy_core::policy::{Classification, PolicyState, PolicyStates, ReadPolicies};
+use superheavy_core::policy::{
+    Classification, MappingTable, PolicyState, PolicyStates, ReadPolicies,
+};
 use superheavy_core::{ObjectStore, SourceInstant, SourceVersion, TableRef};
 
 use crate::metadata::TableFacts;
@@ -63,10 +65,11 @@ impl Policies {
             Classification::RoleOnly {
                 roles,
                 tests_current_role,
-                ..
+                mapping_tables,
             } => RoleTests {
                 roles: roles.clone(),
                 tests_current_role: *tests_current_role,
+                mapping_tables: mapping_tables.clone(),
             },
             Classification::Unclassifiable { reason } => {
                 return Err(format!(
@@ -85,6 +88,8 @@ pub(crate) struct RoleTests {
     /// Roles(P).
     pub roles: BTreeSet<String>,
     pub tests_current_role: bool,
+    /// The tables the body reads, at the versions Roles(P) was read from.
+    pub mapping_tables: Vec<MappingTable>,
 }
 
 fn dotted(table: &TableRef) -> String {

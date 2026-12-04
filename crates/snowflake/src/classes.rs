@@ -6,7 +6,7 @@ use superheavy_core::{CopyOutcome, Ident, ObjectPath, ObjectStore, SourceVersion
 
 use crate::Rows;
 use crate::protected::RoleTests;
-use crate::source::{SnowflakeSource, SourceError, literal, quote};
+use crate::source::{SnowflakeSource, SourceError, literal, quote, read_tokens, server_now};
 
 /// K: everything a row access policy whose body depends only on role context can learn about a
 /// session. Sessions with equal K read equal rows.
@@ -205,6 +205,70 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             copies.push(ClassCopies { key, roles, copy });
         }
         Ok(copies)
+    }
+
+    /// Fails unless every table the body reads is still the object, at the change token, the
+    /// policy cycle read Roles(P) from: a mapping row added since can admit a role the class keys
+    /// do not test.
+    pub(crate) async fn require_mapping_read(
+        &self,
+        table: &TableRef,
+        tests: &RoleTests,
+    ) -> Result<(), SourceError> {
+        let refused = |reason: String| SourceError::Policies {
+            table: table.clone(),
+            reason,
+        };
+        let mut paths = Vec::new();
+        for mapping in &tests.mapping_tables {
+            match mapping.table.path.as_slice() {
+                [d, s, n] if mapping.table.source == table.source => paths.push([d, s, n]),
+                _ => {
+                    return Err(refused(format!(
+                        "{:?} is not a table of this source",
+                        mapping.table
+                    )));
+                }
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        for (mapping, [database, schema, name]) in tests.mapping_tables.iter().zip(&paths) {
+            let sql = format!(
+                "SHOW TABLES IN SCHEMA {}.{}",
+                quote(database),
+                quote(schema)
+            );
+            let listed = self.client.query_rows(&sql, &[]).await?;
+            let listed =
+                crate::metadata::parse_show_tables(&listed).map_err(SourceError::Unexpected)?;
+            match listed
+                .iter()
+                .filter(|t| t.name == **name)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [t] if t.created_on == mapping.created_on => {}
+                _ => {
+                    return Err(refused(format!(
+                        "mapping table {:?} is not the table the policy cycle read",
+                        mapping.table
+                    )));
+                }
+            }
+        }
+        let at = server_now(&self.client).await?;
+        let (_, tokens) = read_tokens(&self.client, at, &paths).await?;
+        for (mapping, token) in tests.mapping_tables.iter().zip(tokens) {
+            if token != mapping.change_token {
+                return Err(refused(format!(
+                    "mapping table {:?} changed since the policy cycle read its role names",
+                    mapping.table
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn role_tests(&self, table: &TableRef) -> Result<RoleTests, SourceError> {

@@ -1112,6 +1112,7 @@ pub(crate) fn literal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     mod adversarial;
+    mod role_classes_adversarial;
     use super::*;
     use superheavy_core::{
         Catalog, FileCatalog, IcebergLocation, MirrorTable, PollRecord, Sighting, SnapshotId,
@@ -2979,9 +2980,18 @@ mod tests {
         SnowflakeSource<superheavy_store::MemoryStore>,
         crate::fake::Requests,
     ) {
+        let mut account = created_at(one_table_account("A", false), "0.000000100");
+        let tables = account.schema_tables.as_mut().unwrap();
+        let column = |name: &str| tables.columns.iter().position(|c| c == name).unwrap();
+        let (name, created_on) = (column("name"), column("created_on"));
+        let mut mapping = tables.rows[0].clone();
+        mapping[name] = Some("REGION_ROLES".into());
+        mapping[created_on] = Some("0.000000001".into());
+        tables.rows.push(mapping);
+        account.account_tables = with_dropped_on(tables.clone());
         let (source, requests) = source(Account {
             in_session,
-            ..created_at(one_table_account("A", false), "0.000000100")
+            ..account
         })
         .await;
         let source = source.with_policy_states(Duration::from_secs(60));
@@ -3010,7 +3020,7 @@ mod tests {
     #[tokio::test]
     async fn serve_as_roles_with_equal_role_tests_share_one_copy_unloaded_as_that_role_alone() {
         let t = table("M2_ADAPTER", "A");
-        let (source, requests) = class_source(regions, class_state(&t, false, "5", "h1")).await;
+        let (source, requests) = class_source(regions, class_state(&t, false, "7", "h1")).await;
         let polled = version(&source.poll(std::slice::from_ref(&t)).await.unwrap()[0]);
         let copies = source
             .class_copies(&t, &roles(&["BI_WEST", "BI_EAST", "BI_EAST_2"]), staging)
@@ -3077,7 +3087,7 @@ mod tests {
         .await;
         let source = source.with_policy_states(Duration::from_secs(60));
         superheavy_core::policy::PolicyStates::new(&source.store)
-            .write(&class_state(&t, false, "5", "h1"))
+            .write(&class_state(&t, false, "7", "h1"))
             .await
             .unwrap();
 
@@ -3090,6 +3100,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mapping_table_replaced_since_the_policy_cycle_stages_no_class() {
+        use superheavy_core::policy::{Classification, TablePolicies};
+        let t = table("M2_ADAPTER", "A");
+        let mut state = class_state(&t, false, "7", "h1");
+        if let TablePolicies::Read(read) = &mut state.policies
+            && let Some(Classification::RoleOnly { mapping_tables, .. }) =
+                read.row_access.as_mut().map(|r| &mut r.classification)
+        {
+            mapping_tables[0].created_on = 2;
+        }
+        let (source, requests) = class_source(regions, state).await;
+        let copies = source
+            .class_copies(&t, &roles(&["BI_EAST"]), staging)
+            .await
+            .unwrap();
+        assert!(matches!(
+            &copies[0].copy,
+            Err(SourceError::Policies { reason, .. }) if reason.contains("REGION_ROLES")
+        ));
+        assert_eq!(unload(&requests), None);
+    }
+
+    #[tokio::test]
     async fn a_class_whose_roles_change_during_its_unload_is_not_staged() {
         let t = table("M2_ADAPTER", "A");
         let (source, requests) = class_source(
@@ -3097,7 +3130,7 @@ mod tests {
                 false => regions(current, tested, after_copy),
                 true => current == "BI_EAST" && matches!(tested, "EAST" | "WEST"),
             },
-            class_state(&t, false, "5", "h1"),
+            class_state(&t, false, "7", "h1"),
         )
         .await;
         let copies = source
@@ -3120,7 +3153,7 @@ mod tests {
     #[tokio::test]
     async fn the_current_role_splits_classes_only_when_the_body_can_name_it() {
         let t = table("M2_ADAPTER", "A");
-        let (source, _) = class_source(|_, _, _| false, class_state(&t, true, "5", "h1")).await;
+        let (source, _) = class_source(|_, _, _| false, class_state(&t, true, "7", "h1")).await;
         let copies = source
             .class_copies(&t, &roles(&["BI_ONE", "BI_TWO", "ADMIN"]), staging)
             .await
@@ -3142,7 +3175,7 @@ mod tests {
     async fn class_copies_need_a_role_only_row_access_policy() {
         use superheavy_core::policy::{Classification, TablePolicies};
         let t = table("M2_ADAPTER", "A");
-        let mut unclassifiable = class_state(&t, false, "5", "h1");
+        let mut unclassifiable = class_state(&t, false, "7", "h1");
         if let TablePolicies::Read(read) = &mut unclassifiable.policies {
             read.row_access.as_mut().unwrap().classification = Classification::Unclassifiable {
                 reason: "calls CURRENT_USER".into(),
@@ -3162,7 +3195,7 @@ mod tests {
                     .any(|sql| sql.starts_with("USE ROLE"))
             );
         }
-        let (source, requests) = class_source(regions, class_state(&t, false, "5", "h1")).await;
+        let (source, requests) = class_source(regions, class_state(&t, false, "7", "h1")).await;
         assert!(matches!(
             source.full_copy(&t, &ObjectPath("staging".into())).await,
             Err(SourceError::Policies { .. })
@@ -3173,7 +3206,7 @@ mod tests {
     #[tokio::test]
     async fn a_mapping_table_or_body_change_changes_every_class_version() {
         let t = table("M2_ADAPTER", "A");
-        let (source, _) = class_source(regions, class_state(&t, false, "5", "h1")).await;
+        let (source, _) = class_source(regions, class_state(&t, false, "7", "h1")).await;
         let states = superheavy_core::policy::PolicyStates::new(&source.store);
         let poll = async || version(&source.poll(std::slice::from_ref(&t)).await.unwrap()[0]);
         let key = crate::ClassKey {
@@ -3182,12 +3215,12 @@ mod tests {
         };
         let first = crate::class_version(&poll().await, &key);
         states
-            .write(&class_state(&t, false, "6", "h1"))
+            .write(&class_state(&t, false, "8", "h1"))
             .await
             .unwrap();
         let mapped = crate::class_version(&poll().await, &key);
         states
-            .write(&class_state(&t, false, "6", "h2"))
+            .write(&class_state(&t, false, "8", "h2"))
             .await
             .unwrap();
         let rewritten = crate::class_version(&poll().await, &key);

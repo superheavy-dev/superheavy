@@ -152,6 +152,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 read_at.0
             ));
         }
+        if let Some(tests) = &tests {
+            self.require_mapping_read(table, tests).await?;
+        }
         let (precision, judged_as) = self
             .sub_microsecond(&columns, &from, session.as_ref())
             .await?;
@@ -190,6 +193,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Err(SourceError::ClassChanged(
                 serve_as.expect("a class session").clone(),
             ));
+        }
+        if let Some(tests) = &tests {
+            self.require_mapping_read(table, tests).await?;
         }
         let rows = unloaded.iter().map(|f| f.rows).sum();
         let bytes = unloaded.iter().map(|f| f.size).sum();
