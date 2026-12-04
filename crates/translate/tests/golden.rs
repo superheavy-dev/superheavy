@@ -15,7 +15,7 @@ use serde::Deserialize;
 use superheavy_core::{Ident, SourceId, TableRef};
 use superheavy_translate::{
     Allowlist, Candidate, ColumnDef, Lookup, MemoryCatalog, NullOrdering, Refusal, Session,
-    SqlType, TableDef, TimestampMapping, translate,
+    SqlType, TableDef, TimestampMapping, UNANSWERABLE, translate,
 };
 
 use oracle::{EngineResult, Expected, NULL, canonical, run_engine};
@@ -112,6 +112,7 @@ enum Verdict {
     Refused(String),
     Pending,
     Equal,
+    Unanswerable,
     Mismatch(String),
 }
 
@@ -374,9 +375,12 @@ fn evaluate(area_name: &str, area: &Area, case: &Case) -> Result<Outcome, String
             ));
         }
     }
-    let verdict = match &case.snowflake {
-        None => Verdict::Pending,
-        Some(recorded) => compare(case, recorded, first),
+    let verdict = match (&case.snowflake, &first) {
+        (None, _) => Verdict::Pending,
+        (Some(recorded), Err(e)) if recorded.error.is_none() && e.contains(UNANSWERABLE) => {
+            Verdict::Unanswerable
+        }
+        (Some(recorded), _) => compare(case, recorded, first),
     };
     match (&verdict, &case.mismatch) {
         (Verdict::Mismatch(why), None) => return Err(format!("{id}: {why}\n  DuckDB: {sql}")),
@@ -498,12 +502,13 @@ fn golden_cases_hold_at_this_head() {
     assert!(violations.is_empty(), "{violations:#?}");
     let count = |v: fn(&Verdict) -> bool| outcomes.iter().filter(|o| v(&o.verdict)).count();
     println!(
-        "golden: {} cases; {} live, {} equal to Snowflake, {} declared mismatches, {} refused by the translator, {} pending a Snowflake recording",
+        "golden: {} cases; {} live, {} equal to Snowflake, {} declared mismatches, {} refused by the translator, {} left to Snowflake by the data, {} pending a Snowflake recording",
         outcomes.len(),
         count(|v| *v == Verdict::Live),
         count(|v| *v == Verdict::Equal),
         count(|v| matches!(v, Verdict::Mismatch(_))),
         count(|v| matches!(v, Verdict::Refused(_))),
+        count(|v| *v == Verdict::Unanswerable),
         count(|v| *v == Verdict::Pending),
     );
     for o in outcomes.iter().filter(|o| o.verdict == Verdict::Pending) {

@@ -223,14 +223,14 @@ def sweep(args) -> int:
                 except BaseException:
                     pool.shutdown(wait=True, cancel_futures=True)
                     raise
+            check_complete(corpus["queries"], results)
+            results.sort(key=lambda r: (r["seed"], r["index"]))
+            path = out / "snowflake.jsonl"
+            path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results))
         finally:
             cleanup(cur, schema if created else None, os.environ["SNOWFLAKE_WAREHOUSE"])
     finally:
         admin.close()
-    check_complete(corpus["queries"], results)
-    results.sort(key=lambda r: (r["seed"], r["index"]))
-    path = out / "snowflake.jsonl"
-    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results))
     elapsed = datetime.datetime.now(datetime.timezone.utc) - started
     print(f"{len(results)} answers in {elapsed.total_seconds():.0f} s written to {path}")
     print(f"metered credits: conformance/run credits --since {started:%Y-%m-%dT%H:%M:%SZ}")
@@ -239,20 +239,24 @@ def sweep(args) -> int:
 
 
 def cleanup(cur, schema, warehouse: str) -> None:
-    """Drops the sweep's own schema and suspends the warehouse, attempting both even when one fails."""
-    failures = []
+    """Drops the sweep's own schema and suspends the warehouse, attempting both even when one fails.
+
+    A refused suspend is a warning: the warehouse's AUTO_SUSPEND still stops it, and a role
+    without OPERATE on the warehouse can run a sweep.
+    """
+    failure = None
     if schema is not None:
         try:
             cur.execute(f'DROP SCHEMA IF EXISTS "{schema}"')
         except Exception as e:
-            failures.append(e)
+            failure = e
     try:
         cur.execute(f'ALTER WAREHOUSE "{warehouse}" SUSPEND')
     except Exception as e:
         if "already suspended" not in str(e) and "cannot be suspended" not in str(e):
-            failures.append(e)
-    if failures:
-        raise HarnessError(f"cleanup failed: {failures}") from failures[0]
+            print(f"warning: {warehouse} was not suspended, AUTO_SUSPEND will stop it: {e}", file=sys.stderr)
+    if failure is not None:
+        raise HarnessError(f"cleanup failed: {failure}") from failure
 
 
 def check_complete(queries: list, results: list) -> None:

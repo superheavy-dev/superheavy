@@ -60,6 +60,10 @@ impl fmt::Display for Construct {
     }
 }
 
+/// The start of a DuckDB error a translation raises when the data it reads has no answer
+/// DuckDB can give as Snowflake does; the router answers such a statement from Snowflake.
+pub const UNANSWERABLE: &str = "superheavy: no DuckDB answer";
+
 /// Why a statement cannot be answered from the mirror.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Refusal {
@@ -497,6 +501,32 @@ fn integer_literal(expr: &Expr) -> Option<i64> {
     }
 }
 
+/// The position an ORDER BY key of signs and parentheses around a numeric literal folds to.
+/// Snowflake reads such a key as a position: ORDER BY -(-1) sorts by the first column and
+/// ORDER BY -(1) is a compilation error. A literal that is not a whole number folds to no valid
+/// position.
+fn signed_position(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            Value::Number(text, _) if text.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(text.parse().unwrap_or(i64::MAX))
+            }
+            Value::Number(..) => Some(i64::MAX),
+            _ => None,
+        },
+        Expr::Nested(expr) => signed_position(expr),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => signed_position(expr).map(|n| -n),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => signed_position(expr),
+        _ => None,
+    }
+}
+
 fn string_value(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Value(v) => match &v.value {
@@ -531,6 +561,81 @@ impl Visitor for Names {
         }
         ControlFlow::Continue(())
     }
+}
+
+#[derive(Default)]
+struct ItemKind {
+    aggregate: bool,
+    nested: bool,
+}
+
+impl Visitor for ItemKind {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.nested = true;
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Function(f) = expr {
+            if f.over.is_some() {
+                self.nested = true;
+                return ControlFlow::Break(());
+            }
+            if matches!(
+                f.name.to_string().to_ascii_uppercase().as_str(),
+                "COUNT" | "SUM" | "MIN" | "MAX" | "AVG"
+            ) {
+                self.aggregate = true;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The select-list positions GROUP BY ALL stands for, every item without an aggregate.
+/// DuckDB leaves constant items out of GROUP BY ALL, so a grouping by constants alone returns
+/// one row over empty input where Snowflake returns none.
+fn group_by_all_keys(projection: &[SelectItem]) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    for (i, item) in projection.iter().enumerate() {
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => return None,
+        };
+        let mut kind = ItemKind::default();
+        let _ = expr.visit(&mut kind);
+        if kind.nested {
+            return None;
+        }
+        if !kind.aggregate {
+            keys.push((i + 1).to_string());
+        }
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
+/// A FLOAT grouping key that holds both -0.0 and 0.0 is one group in Snowflake, returned with
+/// the sign of a row Snowflake picks by its scan order, which DuckDB cannot reproduce. A FLOAT
+/// select item grouped by its position is grouped by its expression instead, and the item
+/// raises [UNANSWERABLE] for such a group.
+fn unsigned_group_keys(items: &mut [(E, Option<Ident>)], keys: &mut [String]) {
+    for key in keys {
+        if let Ok(n) = key.parse::<usize>()
+            && let Some((e, _)) = items.get_mut(n - 1)
+            && e.ty == Ty::Of(SqlType::Float)
+        {
+            *key = e.sql.clone();
+            e.sql = grouped_float(key);
+        }
+    }
+}
+
+fn grouped_float(key: &str) -> String {
+    format!(
+        "(CASE WHEN min(signbit({key})) IS NOT DISTINCT FROM max(signbit({key})) THEN {key} ELSE error('{UNANSWERABLE}: a FLOAT group holds -0.0 and 0.0') END)"
+    )
 }
 
 impl Binder<'_> {
@@ -821,7 +926,24 @@ impl Binder<'_> {
             return String::new();
         };
         let ty = cols[position - 1].ty;
+        if ty == Ty::Of(SqlType::Float) {
+            self.refuse("FLOAT sort key over a set operation");
+        }
         format!("{position}{}", self.direction(item, ty))
+    }
+
+    /// `key` sorted as `item` asks. Snowflake orders FLOAT -0.0 before 0.0 where DuckDB ties
+    /// them, so a FLOAT key adds the sign of `value`, the expression `key` stands for.
+    fn sort_key(&mut self, key: &str, value: &str, item: &ast::OrderByExpr, ty: Ty) -> String {
+        let direction = self.direction(item, ty);
+        if ty != Ty::Of(SqlType::Float) {
+            return format!("{key}{direction}");
+        }
+        let negative_first = matches!(item.options.sort, None | Some(OrderBySort::Asc));
+        format!(
+            "{key}{direction}, signbit({value}) {}",
+            if negative_first { "DESC" } else { "ASC" }
+        )
     }
 
     fn direction(&mut self, item: &ast::OrderByExpr, ty: Ty) -> String {
@@ -960,24 +1082,8 @@ impl Binder<'_> {
                 self.refuse("DISTINCT ON");
             }
         }
-        let mut cols = Vec::new();
-        let mut list = Vec::new();
-        for (i, (e, name)) in items.iter().enumerate() {
-            let alias = match (naming, name) {
-                (Naming::Output, Some(name)) => format!(" AS {}", quote(&name.0)),
-                (Naming::Output, None) => String::new(),
-                (Naming::Positional, _) => format!(" AS k{}", i + 1),
-            };
-            list.push(format!("{}{alias}", e.sql));
-            cols.push(OutCol {
-                name: name.clone(),
-                ty: e.ty,
-            });
-        }
-        if list.is_empty() {
-            self.refuse("empty projection");
-        }
-        sql.push_str(&list.join(", "));
+        let head = sql;
+        let mut sql = String::new();
         if !from.is_empty() {
             sql.push_str(" FROM ");
             sql.push_str(&from.join(", "));
@@ -998,7 +1104,7 @@ impl Binder<'_> {
                     self.refuse("GROUP BY modifier");
                 }
                 if !exprs.is_empty() {
-                    let keys: Vec<String> = exprs
+                    let mut keys: Vec<String> = exprs
                         .iter()
                         .map(|expr| {
                             let (sql, ty) = self.positional_or_expr(expr, &items);
@@ -1006,6 +1112,7 @@ impl Binder<'_> {
                             sql
                         })
                         .collect();
+                    unsigned_group_keys(&mut items, &mut keys);
                     sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
                 }
             }
@@ -1014,9 +1121,43 @@ impl Binder<'_> {
                     self.refuse("GROUP BY modifier");
                 }
                 self.construct("clause:GROUP BY ALL");
-                sql.push_str(" GROUP BY ALL");
+                match group_by_all_keys(&select.projection) {
+                    Some(mut keys) => {
+                        for key in &keys {
+                            if let Ok(n) = key.parse::<usize>() {
+                                self.construct(format!("group({})", ty_class(items[n - 1].0.ty)));
+                            }
+                        }
+                        unsigned_group_keys(&mut items, &mut keys);
+                        sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
+                    }
+                    None => {
+                        for (e, _) in &items {
+                            self.construct(format!("group({})", ty_class(e.ty)));
+                        }
+                        sql.push_str(" GROUP BY ALL");
+                    }
+                }
             }
         }
+        let mut cols = Vec::new();
+        let mut list = Vec::new();
+        for (i, (e, name)) in items.iter().enumerate() {
+            let alias = match (naming, name) {
+                (Naming::Output, Some(name)) => format!(" AS {}", quote(&name.0)),
+                (Naming::Output, None) => String::new(),
+                (Naming::Positional, _) => format!(" AS k{}", i + 1),
+            };
+            list.push(format!("{}{alias}", e.sql));
+            cols.push(OutCol {
+                name: name.clone(),
+                ty: e.ty,
+            });
+        }
+        if list.is_empty() {
+            self.refuse("empty projection");
+        }
+        let mut sql = format!("{head}{}{sql}", list.join(", "));
 
         if let Some(having) = &select.having {
             let e = self.expr(having);
@@ -1037,7 +1178,11 @@ impl Binder<'_> {
                 .iter()
                 .map(|item| {
                     let (key, ty) = self.positional_or_expr(&item.expr, &items);
-                    format!("{key}{}", self.direction(item, ty))
+                    let value = match key.parse::<usize>() {
+                        Ok(n) => items[n - 1].0.sql.clone(),
+                        Err(_) => key.clone(),
+                    };
+                    self.sort_key(&key, &value, item, ty)
                 })
                 .collect();
             sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
@@ -1089,9 +1234,26 @@ impl Binder<'_> {
                 }
             };
         }
+        if let Some(n) = signed_position(expr) {
+            return match usize::try_from(n) {
+                Ok(n)
+                    if n >= 1 && n <= items.len() && self.frame().clause == Some(Clause::Order) =>
+                {
+                    (n.to_string(), items[n - 1].0.ty)
+                }
+                _ => {
+                    self.refuse("signed number as a position");
+                    (String::new(), Ty::Refused)
+                }
+            };
+        }
         let e = self.expr(expr);
         let ty = e.ty;
-        if let Some(position) = items.iter().position(|(item, _)| item.sql == e.sql) {
+        let grouped = grouped_float(&e.sql);
+        if let Some(position) = items
+            .iter()
+            .position(|(item, _)| item.sql == e.sql || item.sql == grouped)
+        {
             return ((position + 1).to_string(), ty);
         }
         (e.sql, ty)
@@ -2154,8 +2316,11 @@ impl Binder<'_> {
                 }
                 let (int, frac) = text.split_once('.').unwrap_or((text, ""));
                 let int = int.trim_start_matches('0');
+                // Snowflake: a decimal literal is typed without its trailing fractional zeros,
+                // so 10.00 is NUMBER(2,0) and 10.00 / 3 has scale 6, not 8.
+                let frac = frac.trim_end_matches('0');
                 let scale = frac.len();
-                let precision = (int.len() + scale).max(1);
+                let precision = int.len().max(1) + scale;
                 if precision > 38 {
                     self.refuse("numeric literal over 38 digits");
                     return E::refused();
@@ -2165,10 +2330,15 @@ impl Binder<'_> {
                     scale: scale as u8,
                 };
                 self.construct(format!("literal:{}", ty.class()));
+                let digits = if frac.is_empty() {
+                    if int.is_empty() { "0" } else { int }.to_string()
+                } else {
+                    format!("{int}.{frac}")
+                };
                 E {
                     sql: format!(
                         "CAST({} AS {})",
-                        string_literal(text),
+                        string_literal(&digits),
                         ty.duckdb().expect("NUMBER maps")
                     ),
                     ty: Ty::Of(ty),
@@ -2456,7 +2626,7 @@ impl Binder<'_> {
         };
         self.construct(key);
         E {
-            sql: format!("{}({})", name.to_ascii_lowercase(), e.sql),
+            sql: unsigned_zero(format!("{}({})", name.to_ascii_lowercase(), e.sql), ty),
             ty,
         }
     }
@@ -2550,7 +2720,9 @@ impl Binder<'_> {
         let bound: Vec<E> = args.iter().map(|a| self.expr(a)).collect();
         let over = match &function.over {
             None => None,
-            Some(WindowType::WindowSpec(spec)) => Some(self.window(spec)),
+            Some(WindowType::WindowSpec(spec)) => {
+                Some(self.window(spec, matches!(name.as_deref(), Some("RANK" | "DENSE_RANK"))))
+            }
             Some(WindowType::NamedWindow(_)) => {
                 self.refuse("named window");
                 Some((String::new(), false))
@@ -2597,7 +2769,10 @@ impl Binder<'_> {
         }
     }
 
-    fn window(&mut self, spec: &ast::WindowSpec) -> (String, bool) {
+    /// The OVER clause. Snowflake ranks FLOAT -0.0 below 0.0, so a `ranking` function sorts by
+    /// the sign of a FLOAT key. A window frame keeps them peers and returns -0.0 from a FLOAT
+    /// column as 0.0, which DuckDB does not, so a frame ordered by a FLOAT key is refused.
+    fn window(&mut self, spec: &ast::WindowSpec, ranking: bool) -> (String, bool) {
         if spec.window_name.is_some() {
             self.refuse("named window");
         }
@@ -2620,7 +2795,14 @@ impl Binder<'_> {
                 .iter()
                 .map(|item| {
                     let e = self.expr(&item.expr);
-                    format!("{}{}", e.sql, self.direction(item, e.ty))
+                    if ranking {
+                        self.sort_key(&e.sql, &e.sql, item, e.ty)
+                    } else {
+                        if e.ty == Ty::Of(SqlType::Float) {
+                            self.refuse("FLOAT key in a window frame ORDER BY");
+                        }
+                        format!("{}{}", e.sql, self.direction(item, e.ty))
+                    }
                 })
                 .collect();
             parts.push(format!("ORDER BY {}", keys.join(", ")));
@@ -2918,9 +3100,19 @@ fn round(args: &[E], raw: &[&Expr]) -> Option<E> {
         _ => return None,
     };
     Some(E {
-        sql: format!("{function}({}, {digits})", args[0].sql),
+        sql: unsigned_zero(format!("{function}({}, {digits})", args[0].sql), ty),
         ty,
     })
+}
+
+/// Snowflake's ROUND, FLOOR and CEIL on FLOAT never return negative zero, where DuckDB keeps
+/// the operand's sign (ROUND(-0.4) is -0.0); adding positive zero clears it.
+fn unsigned_zero(sql: String, ty: Ty) -> String {
+    if ty == Ty::Of(SqlType::Float) {
+        format!("({sql} + CAST(0 AS DOUBLE))")
+    } else {
+        sql
+    }
 }
 
 fn qualifies(rel: &Rel, qualifier: &[Ident]) -> bool {
