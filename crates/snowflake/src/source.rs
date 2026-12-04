@@ -609,6 +609,7 @@ pub(crate) async fn account_containers(client: &Client) -> Result<Vec<Container>
         },
         created_on: s.created_on,
         dropped_on: s.dropped_on,
+        retention_days: s.retention_days,
     });
     Ok(databases
         .iter()
@@ -616,6 +617,7 @@ pub(crate) async fn account_containers(client: &Client) -> Result<Vec<Container>
             within: Within::Account,
             created_on: d.created_on,
             dropped_on: d.dropped_on,
+            retention_days: d.retention_days,
         })
         .chain(schemas)
         .collect())
@@ -895,7 +897,7 @@ mod tests {
     /// SHOW DATABASES HISTORY rows of (name, created_on, dropped_on).
     fn databases(listed: &[(&str, &str, Option<&str>)]) -> Rows {
         Rows {
-            columns: ["created_on", "name", "dropped_on"]
+            columns: ["created_on", "name", "dropped_on", "retention_time"]
                 .map(str::to_owned)
                 .to_vec(),
             rows: listed
@@ -905,6 +907,7 @@ mod tests {
                         Some(created.to_string()),
                         Some(name.to_string()),
                         dropped.map(str::to_owned),
+                        Some("1".into()),
                     ]
                 })
                 .collect(),
@@ -914,9 +917,15 @@ mod tests {
     /// SHOW SCHEMAS HISTORY rows of (database, name, created_on, dropped_on).
     fn schemas(listed: &[(&str, &str, &str, Option<&str>)]) -> Rows {
         Rows {
-            columns: ["created_on", "name", "database_name", "dropped_on"]
-                .map(str::to_owned)
-                .to_vec(),
+            columns: [
+                "created_on",
+                "name",
+                "database_name",
+                "dropped_on",
+                "retention_time",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             rows: listed
                 .iter()
                 .map(|(database, name, created, dropped)| {
@@ -925,6 +934,7 @@ mod tests {
                         Some(name.to_string()),
                         Some(database.to_string()),
                         dropped.map(str::to_owned),
+                        Some("1".into()),
                     ]
                 })
                 .collect(),
@@ -1989,8 +1999,12 @@ mod tests {
     /// The lost_since of a poll of A after a second check that lists `after` where the first
     /// listed the baseline. The first check is at 1000.
     async fn lost_after(after: Listing) -> Option<SourceInstant> {
+        lost_between(baseline(), after).await
+    }
+
+    async fn lost_between(before: Listing, after: Listing) -> Option<SourceInstant> {
         let account = one_table_account("A", false);
-        *account.containers.lock().unwrap() = baseline();
+        *account.containers.lock().unwrap() = before;
         let containers = account.containers.clone();
         let (source, _) = source(account).await;
         let a = table("M2_ADAPTER", "A");
@@ -2007,12 +2021,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_schema_that_disappears_is_an_undrop() {
+    async fn a_dropped_schema_that_disappears_before_its_retention_ends_is_an_undrop() {
         let after = baseline_with(&[
             ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
             ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
         ]);
         assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    /// Sets the retention_time SHOW lists for the rows named `name`.
+    fn retained(mut rows: Rows, name: &str, days: &str) -> Rows {
+        let names = rows.columns.iter().position(|c| c == "name").unwrap();
+        let retention = rows
+            .columns
+            .iter()
+            .position(|c| c == "retention_time")
+            .unwrap();
+        for row in &mut rows.rows {
+            if row[names].as_deref() == Some(name) {
+                row[retention] = Some(days.into());
+            }
+        }
+        rows
+    }
+
+    /// OTHER was dropped at 90 with no retention, so it was purgeable before the first check at
+    /// 1000 and can no longer be undropped.
+    #[tokio::test]
+    async fn a_dropped_schema_purged_after_its_retention_ended_is_no_undrop() {
+        let (databases_before, schemas_before) = baseline();
+        let before = (
+            databases_before,
+            Ok(retained(schemas_before.unwrap(), "OTHER", "0")),
+        );
+        let after = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ]);
+        assert_eq!(lost_between(before, after).await, None);
+    }
+
+    /// DB2 holds a dropped schema X. Dropping DB2 hides X from SHOW SCHEMAS HISTORY.
+    #[tokio::test]
+    async fn a_dropped_schema_hidden_by_dropping_its_database_is_no_undrop() {
+        let with_db2 = |db2_dropped: Option<&str>, x: bool| {
+            let mut listed = vec![
+                ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+                (
+                    "SUPERHEAVY_TEST",
+                    "OTHER",
+                    "0.000000080",
+                    Some("0.000000090"),
+                ),
+                ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+            ];
+            if x {
+                listed.push(("DB2", "X", "0.000000045", Some("0.000000046")));
+            }
+            (
+                Ok(databases(&[
+                    ("SUPERHEAVY_TEST", "0.000000001", None),
+                    ("OLD_DB", "0.000000050", Some("0.000000060")),
+                    ("DB2", "0.000000040", db2_dropped),
+                ])),
+                Ok(schemas(&listed)),
+            )
+        };
+        assert_eq!(
+            lost_between(with_db2(None, true), with_db2(Some("0.000002000"), false)).await,
+            None
+        );
+        assert_eq!(
+            lost_between(with_db2(None, true), with_db2(None, false)).await,
+            Some(SourceInstant(1_000)),
+            "X gone while DB2 stays live"
+        );
+    }
+
+    /// B shares A's created_on with another change token and is written between the checks.
+    #[tokio::test]
+    async fn a_write_to_a_clone_sibling_with_another_token_is_no_loss() {
+        static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (mut account, switched) = twin_appears(|call| match call.contains("\"B\"") {
+            false => "7",
+            true if WRITTEN.load(std::sync::atomic::Ordering::SeqCst) => "6",
+            true => "5",
+        });
+        switched.store(true, std::sync::atomic::Ordering::SeqCst);
+        account.account_tables = account.later_account_tables.take().unwrap().1;
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        source.check_siblings(a_only).await.unwrap();
+        WRITTEN.store(true, std::sync::atomic::Ordering::SeqCst);
+        source.check_siblings(a_only).await.unwrap();
+        let poll = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(poll.lost_since, None, "{poll:?}");
+        assert!(poll.confirms, "{poll:?}");
     }
 
     #[tokio::test]

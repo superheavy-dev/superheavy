@@ -19,7 +19,11 @@ pub(crate) struct Container {
     pub created_on: i64,
     /// Nanoseconds since the Unix epoch, while dropped.
     pub dropped_on: Option<i64>,
+    /// The Time Travel retention the listing reports, in days.
+    pub retention_days: Option<i64>,
 }
+
+const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Within {
@@ -176,12 +180,10 @@ pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
     };
     for (path, checked) in &next.tables {
         let appeared = undropped
-            || previous.tables.get(path).is_none_or(|before| {
-                checked
-                    .siblings
-                    .iter()
-                    .any(|s| !before.siblings.contains(s))
-            });
+            || previous
+                .tables
+                .get(path)
+                .is_none_or(|before| gained_sibling(before, checked));
         if appeared {
             let lost = next.lost.entry(path.clone()).or_insert(Lost {
                 since: previous.at,
@@ -195,27 +197,69 @@ pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
     }
 }
 
+/// Whether `after` lists a sibling `before` did not: one at a new path, with another
+/// created_on, newly dropped, or newly sharing the table's own created_on and change token. A
+/// write to a sibling that does not share the table's token is no new sibling: a twin swapped in
+/// and written to afterwards moves the table's own token, which polls see.
+fn gained_sibling(before: &Checked, after: &Checked) -> bool {
+    let twin = |checked: &Checked, sibling: &Sibling| {
+        sibling.created_on == checked.created_on
+            && matches!((&checked.shared, &sibling.token),
+                (Shared::Yes { token, .. }, Some(other)) if token == other)
+    };
+    after.siblings.iter().any(|sibling| {
+        let earlier: Vec<&Sibling> = before
+            .siblings
+            .iter()
+            .filter(|b| {
+                b.path == sibling.path
+                    && b.created_on == sibling.created_on
+                    && b.dropped == sibling.dropped
+            })
+            .collect();
+        earlier.is_empty() || (twin(after, sibling) && !earlier.iter().any(|b| twin(before, b)))
+    })
+}
+
 /// Whether `after` shows a container undropped since `before`, a listing taken after
 /// `since`: a dropped container with a given drop time is gone, or a live container created by
 /// `since` was not live in `before`, as after an UNDROP and a RENAME. A container is told apart
-/// by its created_on, and a schema also by its database's; a rename keeps both.
+/// by its created_on, and a schema also by its database's; a rename keeps both. A dropped
+/// container whose retention ended by `since` can no longer be undropped, and a dropped schema of
+/// a database `after` lists as dropped is hidden with it, so neither counts when it is gone.
 pub(crate) fn undropped(before: &[Container], after: &[Container], since: SourceInstant) -> bool {
+    type Key = (Within, i64, Option<i64>);
+    let key = |c: &Container| (c.within, c.created_on, c.dropped_on);
     let counts = |list: &[Container]| {
-        let mut counts: BTreeMap<Container, usize> = BTreeMap::new();
+        let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
         for container in list {
-            *counts.entry(container.clone()).or_default() += 1;
+            *counts.entry(key(container)).or_default() += 1;
         }
         counts
     };
     let (was, now) = (counts(before), counts(after));
-    let count = |counts: &BTreeMap<Container, usize>, c: &Container| {
-        counts.get(c).copied().unwrap_or_default()
+    let count = |counts: &BTreeMap<Key, usize>, k: &Key| counts.get(k).copied().unwrap_or_default();
+    let purged = |c: &Container| {
+        let expired = c
+            .dropped_on
+            .zip(c.retention_days)
+            .is_some_and(|(dropped, days)| {
+                dropped.saturating_add(days.saturating_mul(NANOS_PER_DAY)) <= since.0
+            });
+        let hidden = match c.within {
+            Within::Database(database) => after.iter().any(|d| {
+                d.within == Within::Account && d.created_on == database && d.dropped_on.is_some()
+            }),
+            Within::Account | Within::UnlistedDatabase => false,
+        };
+        expired || hidden
     };
-    was.iter()
-        .any(|(c, n)| c.dropped_on.is_some() && count(&now, c) < *n)
-        || now
-            .iter()
-            .any(|(c, n)| c.dropped_on.is_none() && c.created_on <= since.0 && count(&was, c) < *n)
+    before.iter().any(|c| {
+        c.dropped_on.is_some() && count(&now, &key(c)) < count(&was, &key(c)) && !purged(c)
+    }) || now.iter().any(|(k, n)| {
+        let (_, created_on, dropped_on) = *k;
+        dropped_on.is_none() && created_on <= since.0 && count(&was, k) < *n
+    })
 }
 
 /// Holds `path`'s loss back from polls while a copy that starts now runs, and returns the
