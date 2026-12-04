@@ -16,6 +16,7 @@ toml = "1.2.3"
 
 [dev-dependencies]
 duckdb = { version = "1.20001.0", features = ["bundled"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true
