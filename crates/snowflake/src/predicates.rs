@@ -38,6 +38,7 @@ pub fn predicate_columns(sql: &str, tables: &BaseColumns) -> Vec<PredicateColumn
 type BaseColumn = (TableRef, String);
 type Output = BTreeMap<String, Option<BaseColumn>>;
 type Ctes = BTreeMap<String, Option<Output>>;
+type Aliases<'a> = BTreeMap<String, &'a Expr>;
 
 enum Source {
     Base(TableRef),
@@ -93,20 +94,29 @@ impl Walk<'_> {
 
     fn select(&mut self, select: &Select, ctes: &Ctes) -> Output {
         let mut scope = Vec::new();
-        let mut predicates = Vec::new();
+        let mut joins = Vec::new();
         for from in &select.from {
             scope.push(self.relation(&from.relation, ctes));
             for join in &from.joins {
                 scope.push(self.relation(&join.relation, ctes));
                 if let Some(JoinConstraint::On(on)) = join_constraint(&join.join_operator) {
-                    predicates.push(on);
+                    joins.push(on);
                 }
             }
         }
-        predicates.extend(&select.selection);
-        predicates.extend(&select.qualify);
-        for predicate in predicates {
-            self.predicate(predicate, &scope, ctes);
+        for on in joins {
+            self.predicate(on, &scope, &Aliases::new(), ctes);
+        }
+        let aliases: Aliases = select
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::ExprWithAlias { expr, alias } => Some((normalize(alias), expr)),
+                _ => None,
+            })
+            .collect();
+        for predicate in select.selection.iter().chain(&select.qualify) {
+            self.predicate(predicate, &scope, &aliases, ctes);
         }
         for item in &select.projection {
             self.subqueries(item, ctes);
@@ -189,7 +199,7 @@ impl Walk<'_> {
                 }
                 for join in &table_with_joins.joins {
                     if let Some(JoinConstraint::On(on)) = join_constraint(&join.join_operator) {
-                        self.predicate(on, &scope, ctes);
+                        self.predicate(on, &scope, &Aliases::new(), ctes);
                     }
                 }
                 Relation::unknown(alias_name(alias))
@@ -268,10 +278,29 @@ impl Walk<'_> {
         }
     }
 
-    fn predicate(&mut self, expr: &Expr, scope: &[Relation], ctes: &Ctes) {
+    /// Records the columns EXPR compares. A bare name that no relation in SCOPE has as a column
+    /// refers to the select-list alias of that name, as Snowflake resolves it in WHERE and
+    /// QUALIFY.
+    fn predicate(&mut self, expr: &Expr, scope: &[Relation], aliases: &Aliases, ctes: &Ctes) {
         let mut collect = Collect::default();
         let _ = expr.visit(&mut collect);
         for (column, point_lookup) in &collect.columns {
+            let column = match column {
+                Expr::Identifier(ident) => {
+                    let name = normalize(ident);
+                    match aliases.get(&name) {
+                        Some(aliased)
+                            if !scope
+                                .iter()
+                                .any(|r| self.has_column(r, &name) == Some(true)) =>
+                        {
+                            unnest(aliased)
+                        }
+                        _ => column,
+                    }
+                }
+                _ => column,
+            };
             if let Some((table, column)) = self.resolve(column, scope) {
                 self.found.insert(PredicateColumn {
                     table,
@@ -567,6 +596,29 @@ mod tests {
                 ("B", "K", false),
                 ("B", "K", true),
             ])
+        );
+    }
+
+    #[test]
+    fn select_list_aliases_resolve_to_their_columns_and_computed_ones_to_nothing() {
+        let base = tables(&[("DB.S.T", &["ID", "K"])]);
+        assert_eq!(
+            found(
+                "SELECT ROW_NUMBER() OVER (ORDER BY ID) AS RN FROM DB.S.T QUALIFY RN = 1",
+                &base
+            ),
+            expect(&[])
+        );
+        assert_eq!(
+            found(
+                "select k as key, id + 1 as next_id from t where key = 3 and next_id > 7",
+                &base
+            ),
+            expect(&[("T", "K", false), ("T", "K", true)])
+        );
+        assert_eq!(
+            found("select k as id from t where id = 3", &base),
+            expect(&[("T", "ID", false), ("T", "ID", true)])
         );
     }
 
