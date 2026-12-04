@@ -13,6 +13,30 @@ pub struct TableRef {
     pub path: Vec<Ident>,
 }
 
+impl TableRef {
+    /// A stable object-store key for the table: the source and each identifier,
+    /// percent-encoded and joined with `/`.
+    pub fn key(&self) -> String {
+        std::iter::once(self.source.0.as_str())
+            .chain(self.path.iter().map(|ident| ident.0.as_str()))
+            .map(percent_encode)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+fn percent_encode(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for byte in part.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// An Iceberg snapshot id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SnapshotId(pub i64);
@@ -44,6 +68,10 @@ impl SourceVersion {
     pub fn new(token: Vec<u8>) -> Self {
         Self(token)
     }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for SourceVersion {
@@ -55,6 +83,18 @@ impl std::fmt::Debug for SourceVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_keys_are_unambiguous_path_segments() {
+        let table = |parts: &[&str]| TableRef {
+            source: SourceId("acct".into()),
+            path: parts.iter().map(|p| Ident((*p).into())).collect(),
+        };
+        assert_eq!(table(&["DB", "S", "T_1"]).key(), "acct/DB/S/T_1");
+        assert_eq!(table(&["a/b", "c"]).key(), "acct/a%2Fb/c");
+        assert_ne!(table(&["a/b", "c"]).key(), table(&["a", "b", "c"]).key());
+        assert_eq!(table(&["..", "x y"]).key(), "acct/%2E%2E/x%20y");
+    }
 
     #[test]
     fn debug_output_hides_the_source_version_token() {
@@ -87,6 +127,49 @@ pub enum Watermark {
 /// encoded exactly as the source would encode them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SourceType(pub String);
+
+/// The type a column has in the mirror, and how the source stages its values.
+///
+/// Temporal values are staged as exact integers, because the source's own file export may
+/// round them; the mirror stores microseconds, so a staged value below a microsecond is never
+/// mirrored.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MirrorType {
+    Boolean,
+    /// A decimal with exactly this precision and scale. Staged as any exact integer or decimal.
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
+    Double,
+    String,
+    Binary,
+    Date,
+    /// A time of day. Staged as nanoseconds since midnight.
+    Time,
+    /// A wall-clock date and time with no zone. Staged as nanoseconds since the Unix epoch.
+    Timestamp,
+    /// An instant. Staged as nanoseconds since the Unix epoch, UTC.
+    TimestampUtc,
+    /// The per-value offset from UTC in minutes of the instant in column `of`, kept so the
+    /// source's wall-clock value can be rebuilt. Staged as an integer.
+    OffsetMinutes {
+        of: Ident,
+    },
+    /// Semi-structured data as JSON text.
+    Json,
+}
+
+/// One column of a staged copy and of the mirror table built from it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MirrorColumn {
+    /// The column as the staged files and the mirror name it.
+    pub name: Ident,
+    pub mirror_type: MirrorType,
+    /// The source column this one carries, `None` for a column the mirror adds, such as an
+    /// offset.
+    pub source: Option<ColumnSpec>,
+}
 
 /// One column of a source table or result.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
