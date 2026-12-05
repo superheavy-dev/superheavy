@@ -307,11 +307,107 @@ async fn a_deposed_poll_cannot_bound_a_newer_controllers_loss() {
 
     answer(&new, &new_adapter, ms(150), 1).await;
     answer(&new, &new_adapter, ms(151), 1).await;
-    assert_eq!(
-        equal_at(&store).await,
-        [11],
-        "151 ms is past the old poll's bound (130 ms), but before the newer loss's bound (250 ms)"
+    let claimed = equal_at(&store).await;
+    assert!(
+        claimed == [11] || new_adapter.copies() > 0,
+        "past the old poll's bound (130 ms) and before the newer loss's bound (250 ms), only a new copy can be claimed: {claimed:?}"
     );
     answer(&new, &new_adapter, ms(251), 1).await;
-    assert_eq!(equal_at(&store).await, [11, ms(251)]);
+    assert!(equal_at(&store).await.contains(&ms(251)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_loss_write_from_a_deposed_controller_does_not_strand_freshness() {
+    let limit = Duration::from_millis(100);
+    let ms = |millis: i64| millis * 1_000_000;
+    let store = TestStore::new();
+    let old_adapter = Scripted::new(&store, Some(limit));
+    let old = controller(&store, &old_adapter).await;
+    answer(&old, &old_adapter, 10, 1).await;
+    answer(&old, &old_adapter, 20, 1).await;
+    assert_eq!(equal_at(&store).await, [11, 20]);
+
+    old_adapter.then(Step::Fail);
+    let (entered, release) = store.block_next_table_load();
+    let (deposed, (new, new_adapter)) = tokio::join!(old.poll(), async {
+        entered.await.unwrap();
+        let new_store = store.healthy();
+        let adapter = Scripted::new(&new_store, Some(limit));
+        let new = controller(&new_store, &adapter).await;
+        answer(&new, &adapter, ms(80), 1).await;
+        tokio::time::advance(Duration::from_millis(51)).await;
+        answer(&new, &adapter, ms(140), 1).await;
+        assert_eq!(equal_at(&new_store).await, [11]);
+        release.send(()).unwrap();
+        (new, adapter)
+    });
+    assert!(
+        matches!(
+            deposed,
+            Err(ControllerError::Poll(_) | ControllerError::AnotherPoller)
+        ),
+        "{deposed:?}"
+    );
+    assert!(matches!(
+        old.poll().await,
+        Err(ControllerError::AnotherPoller)
+    ));
+
+    answer(&new, &new_adapter, ms(150), 1).await;
+    answer(&new, &new_adapter, ms(251), 1).await;
+    answer(&new, &new_adapter, ms(500), 1).await;
+    let claimed = equal_at(&store).await;
+    let (state, _) = FileCatalog::new(store.healthy())
+        .load(&table("A"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        claimed.contains(&ms(500)),
+        "expected a confirmation after recovery, got {claimed:?}; needs_copy: {}; unanswered: {:?}; recopies: {}",
+        state.needs_copy(),
+        state.unanswered,
+        new_adapter.copies()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_loss_from_a_deposed_controller_after_the_new_bound_does_not_strand_the_table() {
+    let limit = Duration::from_millis(100);
+    let ms = |millis: i64| millis * 1_000_000;
+    let store = TestStore::new();
+    let old_adapter = Scripted::new(&store, Some(limit));
+    let old = controller(&store, &old_adapter).await;
+    answer(&old, &old_adapter, 10, 1).await;
+    answer(&old, &old_adapter, 20, 1).await;
+    assert_eq!(equal_at(&store).await, [11, 20]);
+    old_adapter.then(Step::Fail);
+    let (entered, release) = store.block_next_table_load();
+    let (_, (new, new_adapter)) = tokio::join!(old.poll(), async {
+        entered.await.unwrap();
+        let new_store = store.healthy();
+        let adapter = Scripted::new(&new_store, Some(limit));
+        let new = controller(&new_store, &adapter).await;
+        answer(&new, &adapter, ms(30), 1).await;
+        tokio::time::advance(Duration::from_millis(51)).await;
+        answer(&new, &adapter, ms(40), 1).await;
+        answer(&new, &adapter, ms(50), 1).await;
+        release.send(()).unwrap();
+        (new, adapter)
+    });
+    for at in [151, 300, 1_000, 5_000, 60_000] {
+        answer(&new, &new_adapter, ms(at), 1).await;
+    }
+    let s = FileCatalog::new(store.healthy())
+        .load(&table("A"))
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let claimed = equal_at(&store).await;
+    assert!(
+        claimed.contains(&ms(60_000)) || s.needs_copy(),
+        "the table is neither confirmed nor copied again: {claimed:?} {:?}",
+        s.unanswered
+    );
 }

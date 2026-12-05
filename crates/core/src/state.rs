@@ -413,7 +413,8 @@ impl TableState {
     /// every statement of a poll within a known limit. The table is not copied again while only such polls
     /// changed it: once [`TableState::end_unanswered`] bounds their reads, a later read of the
     /// copy's version clears the change (see [`TableState::observe`]), and a read of another
-    /// version makes it a change to copy.
+    /// version makes it a change to copy. Polls two pollers gave up on have no bound either
+    /// poller can know, so they also make it a change to copy.
     pub fn lose_bounded(
         &mut self,
         sent: SourceInstant,
@@ -437,9 +438,13 @@ impl TableState {
         }
         let before = self.changed_at;
         changed |= self.lose_copy(sent, latest);
-        let marked = match (self.changed_at, before, &self.unanswered, unanswered) {
-            (Some(since), None, _, Some(poller))
-            | (Some(since), Some(_), Some(_), Some(poller)) => Some(Unanswered {
+        let ours = |poller: &str| match (before, &self.unanswered) {
+            (None, _) => true,
+            (Some(_), Some(marker)) => marker.poller == poller,
+            (Some(_), None) => false,
+        };
+        let marked = match (self.changed_at, unanswered) {
+            (Some(since), Some(poller)) if ours(poller) => Some(Unanswered {
                 since,
                 ended_by: None,
                 poller: poller.to_string(),
@@ -1200,7 +1205,7 @@ mod tests {
     #[test]
     fn only_the_poller_that_gave_up_last_bounds_the_polls() {
         let mut state = committed(10, 1, 1, 20);
-        state.lose_bounded(SourceInstant(40), None, "old");
+        state.lose_bounded(SourceInstant(40), None, "new");
         state.lose_bounded(SourceInstant(60), None, "new");
         assert_eq!(
             state.end_unanswered(SourceInstant(100), "old"),
@@ -1216,6 +1221,22 @@ mod tests {
         assert_eq!(state.changed_at, Some(SourceInstant(40)));
         state.observe(&poll(210, Some(1)), None);
         assert_eq!(state.changed_at, None);
+    }
+
+    #[test]
+    fn polls_another_poller_gave_up_on_last_are_copied_again() {
+        let mut state = committed(10, 1, 1, 20);
+        state.lose_bounded(SourceInstant(40), None, "new");
+        state.end_unanswered(SourceInstant(100), "new");
+        state.lose_bounded(SourceInstant(30), None, "old");
+        assert_eq!(state.unanswered, None);
+        assert_eq!(
+            state.end_unanswered(SourceInstant(200), "new"),
+            Observation::Unchanged
+        );
+        state.observe(&poll(110, Some(1)), None);
+        assert!(state.needs_copy());
+        assert_eq!(state.changed_at, Some(SourceInstant(30)));
     }
 
     #[test]
