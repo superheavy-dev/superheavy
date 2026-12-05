@@ -21,13 +21,11 @@ enum Tool {
 }
 
 /// What the router does with a statement: serve it from the mirror, or send it to Snowflake
-/// because the translator has no translation for it, or because these translated constructs
-/// have no differential evidence on the allowlist.
+/// because the translator has no translation for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Route {
     Served,
     Unsupported,
-    NotAllowlisted(&'static [&'static str]),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,15 +38,9 @@ enum Actual {
 
 impl Route {
     fn actual(&self) -> Actual {
-        let owned = |items: &[&str]| {
-            let mut items: Vec<String> = items.iter().map(|i| (*i).to_owned()).collect();
-            items.sort();
-            items
-        };
         match self {
             Route::Served => Actual::Served,
             Route::Unsupported => Actual::Unsupported,
-            Route::NotAllowlisted(items) => Actual::NotAllowlisted(owned(items)),
         }
     }
 }
@@ -73,7 +65,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Sigma,
         shape: "window frame ROWS BETWEEN 3 PRECEDING",
         sql: "with Q1 as (select date_trunc('week', ORDERED_ON) WEEK, sum(AMOUNT) REVENUE from SALES.PUBLIC.ORDERS group by 1) select WEEK, REVENUE, avg(REVENUE) over (order by WEEK rows between 3 preceding and current row) REVENUE_4WK_AVG from Q1 order by WEEK desc limit 25001",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "sigma-list-filter",
@@ -115,14 +107,14 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Sigma,
         shape: "GROUP BY ROLLUP subtotals",
         sql: "select REGION, STATUS, sum(AMOUNT) REVENUE from SALES.PUBLIC.ORDERS group by rollup (REGION, STATUS) order by REGION, STATUS limit 25001",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "sigma-pivot-grouping-sets",
         tool: Tool::Sigma,
         shape: "GROUPING SETS pivot table with totals",
         sql: "select REGION, STATUS, sum(AMOUNT) REVENUE, grouping(REGION, STATUS) G from SALES.PUBLIC.ORDERS group by grouping sets ((REGION, STATUS), (REGION), ()) order by G, REGION, STATUS limit 25001",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "sigma-json-path",
@@ -136,7 +128,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Sigma,
         shape: "nested aggregate window, percent of total",
         sql: "select REGION, sum(AMOUNT) / sum(sum(AMOUNT)) over () SHARE from SALES.PUBLIC.ORDERS group by REGION order by REGION limit 25001",
-        expected: Route::NotAllowlisted(&["op:/(NUMBER(*,2),NUMBER(*,2))"]),
+        expected: Route::Served,
     },
     Pattern {
         id: "looker-dimension-measure",
@@ -150,7 +142,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Looker,
         shape: "TO_CHAR(DATE_TRUNC month) timeframe",
         sql: "SELECT\n    (TO_CHAR(DATE_TRUNC('month', orders.\"CREATED_AT\" ), 'YYYY-MM')) AS \"orders.created_month\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nGROUP BY\n    (DATE_TRUNC('month', orders.\"CREATED_AT\" ))\nORDER BY\n    1 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "looker-timezone",
@@ -178,12 +170,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Looker,
         shape: "pivot via DENSE_RANK/RANK nesting",
         sql: "SELECT * FROM (\nSELECT *, DENSE_RANK() OVER (ORDER BY z___min_rank) as z___pivot_row_rank, RANK() OVER (PARTITION BY z__pivot_col_rank ORDER BY z___min_rank) as z__pivot_col_ordering, CASE WHEN z___min_rank = z___rank THEN 1 ELSE 0 END AS z__is_highest_ranked_cell FROM (\nSELECT *, MIN(z___rank) OVER (PARTITION BY \"orders.region\") as z___min_rank FROM (\nSELECT *, RANK() OVER (ORDER BY \"orders.region\" ASC, z__pivot_col_rank) AS z___rank FROM (\nSELECT *, DENSE_RANK() OVER (ORDER BY \"orders.status\" NULLS LAST) AS z__pivot_col_rank FROM (\nSELECT\n    orders.\"STATUS\"  AS \"orders.status\",\n    orders.\"REGION\"  AS \"orders.region\",\n    COALESCE(SUM(orders.\"AMOUNT\" ), 0) AS \"orders.total_amount\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nGROUP BY\n    1,\n    2) ww\n) bb WHERE z__pivot_col_rank <= 16384\n) aa\n) xx\n) zz\n WHERE (z__pivot_col_rank <= 50 OR z__is_highest_ranked_cell = 1) AND (z___pivot_row_rank <= 500 OR z__pivot_col_ordering = 1) ORDER BY z___pivot_row_rank",
-        expected: Route::NotAllowlisted(&[
-            "fn:MIN(NUMBER(*,0)) OVER",
-            "op:<=(NUMBER(*,0),NUMBER(*,0))",
-            "op:AND",
-            "op:CASE(NUMBER(*,0))",
-        ]),
+        expected: Route::Served,
     },
     Pattern {
         id: "looker-totals",
@@ -204,7 +191,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Looker,
         shape: "UPPER() = UPPER() string filter",
         sql: "SELECT\n    orders.\"STATUS\"  AS \"orders.status\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nWHERE (UPPER(orders.\"REGION\" )) = (UPPER('west'))\nGROUP BY\n    1\nORDER BY\n    2 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::NotAllowlisted(&["fn:UPPER(VARCHAR)"]),
+        expected: Route::Served,
     },
     Pattern {
         id: "looker-derived-table",
@@ -253,7 +240,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Metabase,
         shape: "numeric binning FLOOR(x / w) * w",
         sql: "SELECT (floor((\"SALES\".\"PUBLIC\".\"ORDERS\".\"AMOUNT\" / 50.0)) * 50.0) AS \"AMOUNT\", count(*) AS \"count\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" GROUP BY (floor((\"SALES\".\"PUBLIC\".\"ORDERS\".\"AMOUNT\" / 50.0)) * 50.0) ORDER BY (floor((\"SALES\".\"PUBLIC\".\"ORDERS\".\"AMOUNT\" / 50.0)) * 50.0) ASC LIMIT 1048575",
-        expected: Route::NotAllowlisted(&["fn:FLOOR(NUMBER(*,8))"]),
+        expected: Route::Served,
     },
     Pattern {
         id: "metabase-distinct-count",
@@ -274,7 +261,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Metabase,
         shape: "case-insensitive contains filter",
         sql: "SELECT \"SALES\".\"PUBLIC\".\"CUSTOMERS\".\"NAME\" AS \"NAME\" FROM \"SALES\".\"PUBLIC\".\"CUSTOMERS\" WHERE lower(\"SALES\".\"PUBLIC\".\"CUSTOMERS\".\"NAME\") LIKE '%acme%' ORDER BY \"SALES\".\"PUBLIC\".\"CUSTOMERS\".\"NAME\" ASC LIMIT 2000",
-        expected: Route::NotAllowlisted(&["fn:LOWER(VARCHAR)"]),
+        expected: Route::Served,
     },
     Pattern {
         id: "metabase-row-preview",
@@ -288,7 +275,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Metabase,
         shape: "cumulative sum window over grouped month",
         sql: "SELECT date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") AS \"ORDERED_ON\", sum(sum(\"SALES\".\"PUBLIC\".\"ORDERS\".\"AMOUNT\")) OVER (ORDER BY date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ASC ROWS UNBOUNDED PRECEDING) AS \"sum\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" GROUP BY date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ORDER BY date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ASC LIMIT 1048575",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "hex-chained-cte",
@@ -302,7 +289,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Hex,
         shape: "Jinja-inlined date range literals",
         sql: "select region, sum(amount) as revenue from orders where ordered_on between '2026-01-01' and '2026-06-30' group by region order by region",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "hex-jinja-list",
@@ -323,7 +310,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Hex,
         shape: "IFF, ZEROIFNULL, DATEDIFF",
         sql: "select region, iff(sum(amount) > 100, 'large', 'small') as size, zeroifnull(sum(amount)) as revenue, datediff(day, min(ordered_on), max(ordered_on)) as span_days from orders group by region order by region",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "hex-dedupe-qualify",
@@ -358,7 +345,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Hex,
         shape: "UNION ALL of two segments",
         sql: "select 'west' as segment, sum(amount) as revenue from orders where region = 'WEST' union all select 'rest', sum(amount) from orders where region <> 'WEST' order by segment",
-        expected: Route::NotAllowlisted(&["op:<>(VARCHAR,VARCHAR)", "set:UNION ALL(NUMBER(*,2))"]),
+        expected: Route::Served,
     },
     Pattern {
         id: "embedded-tenant-kpi",
@@ -386,7 +373,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Embedded,
         shape: "per-tenant ranked table, RANK in QUALIFY",
         sql: "select customer_id, sum(amount) as revenue from orders where tenant_id = 42 group by customer_id qualify rank() over (order by sum(amount) desc) <= 10 order by revenue desc, customer_id",
-        expected: Route::NotAllowlisted(&["op:<=(NUMBER(*,0),NUMBER(*,0))"]),
+        expected: Route::Served,
     },
     Pattern {
         id: "embedded-tenant-bind",

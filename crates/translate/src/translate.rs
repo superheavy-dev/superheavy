@@ -232,6 +232,9 @@ impl E {
 struct OutCol {
     name: Option<Ident>,
     ty: Ty,
+    /// The column is one of the GROUP BY keys of its relation, and every key is a column, so
+    /// the key columns together hold a different value in every row.
+    key: bool,
 }
 
 struct Bound {
@@ -255,6 +258,7 @@ enum Clause {
 
 #[derive(Clone, Debug)]
 struct RelCol {
+    key: bool,
     name: Option<Ident>,
     ty: Ty,
     bad_type: Option<String>,
@@ -286,6 +290,7 @@ struct Frame {
     using: Vec<UsingCol>,
     aliases: Vec<(Ident, E, usize)>,
     clause: Option<Clause>,
+    row_frames: Vec<(String, Vec<String>)>,
 }
 
 struct CteDef {
@@ -431,6 +436,59 @@ fn ntz_value_fits(ty: SqlType, text: Option<&str>) -> bool {
 fn one_based(position: &str) -> String {
     let position = format!("CAST({position} AS BIGINT)");
     format!("(CASE WHEN {position} = 0 THEN 1 ELSE {position} END)")
+}
+
+/// `YYYY-MM-DD` naming a real date, and for TIMESTAMP_NTZ optionally ` HH:MI:SS` with up to
+/// six fractional digits.
+fn iso_temporal(text: &str, target: SqlType) -> bool {
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let (date, time) = match text.split_once(' ') {
+        Some((d, t)) => (d, Some(t)),
+        None => (text, None),
+    };
+    let parts: Vec<&str> = date.split('-').collect();
+    let [y, m, d] = parts.as_slice() else {
+        return false;
+    };
+    if !(digits(y, 4) && digits(m, 2) && digits(d, 2)) {
+        return false;
+    }
+    let (y, m, d): (u32, u32, u32) = (
+        y.parse().unwrap_or(0),
+        m.parse().unwrap_or(0),
+        d.parse().unwrap_or(0),
+    );
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if y == 0 || d == 0 || d > days {
+        return false;
+    }
+    match time {
+        None => true,
+        Some(_) if target == SqlType::Date => false,
+        Some(time) => {
+            let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+            let parts: Vec<&str> = hms.split(':').collect();
+            let [h, mi, sec] = parts.as_slice() else {
+                return false;
+            };
+            digits(h, 2)
+                && digits(mi, 2)
+                && digits(sec, 2)
+                && h.parse::<u32>().is_ok_and(|h| h < 24)
+                && mi.parse::<u32>().is_ok_and(|m| m < 60)
+                && sec.parse::<u32>().is_ok_and(|s| s < 60)
+                && frac.len() <= 6
+                && frac.bytes().all(|b| b.is_ascii_digit())
+                && (frac.is_empty() || !time.ends_with('.'))
+        }
+    }
 }
 
 fn string_literal(text: &str) -> String {
@@ -693,6 +751,17 @@ fn unsigned_group_keys(items: &mut [(E, Option<Ident>)], keys: &mut [String]) {
             e.sql = grouped_float(key);
         }
     }
+}
+
+/// The SQL of each GROUP BY key, with a select-list position replaced by its item. A ROWS
+/// frame ordered by every key sees one row per key value, so it picks no row among ties.
+fn resolved_keys(keys: &[String], items: &[(E, Option<Ident>)]) -> Vec<String> {
+    keys.iter()
+        .map(|k| match k.parse::<usize>() {
+            Ok(n) => items[n - 1].0.sql.clone(),
+            Err(_) => k.clone(),
+        })
+        .collect()
 }
 
 fn grouped_float(key: &str) -> String {
@@ -978,6 +1047,7 @@ impl Binder<'_> {
                         cols.push(OutCol {
                             name: l.name.clone(),
                             ty,
+                            key: false,
                         });
                     }
                 }
@@ -1200,20 +1270,43 @@ impl Binder<'_> {
         }
 
         self.frame().clause = Some(Clause::Filter);
+        let mut group_keys: Option<Vec<String>> = None;
         match &select.group_by {
             GroupByExpr::Expressions(exprs, modifiers) => {
                 if !modifiers.is_empty() {
                     self.refuse("GROUP BY modifier");
                 }
                 if !exprs.is_empty() {
-                    let mut keys: Vec<String> = exprs
-                        .iter()
-                        .map(|expr| {
-                            let (sql, ty) = self.positional_or_expr(expr, &items);
-                            self.construct(format!("group({})", ty_class(ty)));
-                            sql
-                        })
-                        .collect();
+                    let mut keys = Vec::new();
+                    let mut sets = false;
+                    for expr in exprs {
+                        let (kind, lists) = match expr {
+                            Expr::Rollup(lists) => ("ROLLUP", lists),
+                            Expr::GroupingSets(lists) => ("GROUPING SETS", lists),
+                            _ => {
+                                let (sql, ty) = self.positional_or_expr(expr, &items);
+                                self.construct(format!("group({})", ty_class(ty)));
+                                keys.push(sql);
+                                continue;
+                            }
+                        };
+                        sets = true;
+                        self.construct(format!("group:{kind}"));
+                        let lists: Vec<String> = lists
+                            .iter()
+                            .map(|list| {
+                                let list: Vec<String> = list
+                                    .iter()
+                                    .map(|e| self.grouping_set_key(e, &items))
+                                    .collect();
+                                format!("({})", list.join(", "))
+                            })
+                            .collect();
+                        keys.push(format!("{kind} ({})", lists.join(", ")));
+                    }
+                    if !sets {
+                        group_keys = Some(resolved_keys(&keys, &items));
+                    }
                     unsigned_group_keys(&mut items, &mut keys);
                     sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
                 }
@@ -1230,6 +1323,7 @@ impl Binder<'_> {
                                 self.construct(format!("group({})", ty_class(items[n - 1].0.ty)));
                             }
                         }
+                        group_keys = Some(resolved_keys(&keys, &items));
                         unsigned_group_keys(&mut items, &mut keys);
                         sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
                     }
@@ -1242,6 +1336,9 @@ impl Binder<'_> {
                 }
             }
         }
+        let keyed = group_keys
+            .as_ref()
+            .filter(|keys| keys.iter().all(|k| items.iter().any(|(e, _)| &e.sql == k)));
         let mut cols = Vec::new();
         let mut list = Vec::new();
         for (i, (e, name)) in items.iter().enumerate() {
@@ -1254,6 +1351,7 @@ impl Binder<'_> {
             cols.push(OutCol {
                 name: name.clone(),
                 ty: e.ty,
+                key: keyed.is_some_and(|keys| keys.contains(&e.sql)),
             });
         }
         if list.is_empty() {
@@ -1311,8 +1409,40 @@ impl Binder<'_> {
                 }
             }
         });
-        self.ctx.frames.pop();
+        let frame = self.ctx.frames.pop().expect("pushed above");
+        let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(e, _) if e.is_empty());
+        let row_keys: Option<Vec<String>> = match (&group_keys, frame.rels.as_slice()) {
+            (Some(keys), _) => Some(keys.clone()),
+            (None, [rel]) if !grouped && rel.cols.iter().any(|c| c.key) => Some(
+                rel.cols
+                    .iter()
+                    .filter(|c| c.key)
+                    .map(|c| format!("{}.{}", rel.sql, c.sql))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        for (name, order_keys) in frame.row_frames {
+            let unique = row_keys
+                .as_ref()
+                .is_some_and(|keys| keys.iter().all(|k| order_keys.contains(k)));
+            if !unique {
+                self.refuse(format!("window that picks among ties:{name}"));
+            }
+        }
         (sql, cols, top)
+    }
+
+    fn grouping_set_key(&mut self, expr: &Expr, items: &[(E, Option<Ident>)]) -> String {
+        let (sql, ty) = self.positional_or_expr(expr, items);
+        if ty == Ty::Of(SqlType::Float) {
+            self.refuse("FLOAT key in a grouping set");
+        }
+        self.construct(format!("group({})", ty_class(ty)));
+        match sql.parse::<usize>() {
+            Ok(n) => items[n - 1].0.sql.clone(),
+            Err(_) => sql,
+        }
     }
 
     fn push_alias(&mut self, name: &Option<Ident>, e: &E, index: usize) {
@@ -1673,6 +1803,7 @@ impl Binder<'_> {
             .into_iter()
             .enumerate()
             .map(|(i, c)| RelCol {
+                key: c.key,
                 name: c.name,
                 ty: c.ty,
                 bad_type: None,
@@ -1778,6 +1909,7 @@ impl Binder<'_> {
                 let parsed = SqlType::parse(&c.source_type, self.session.timestamp_mapping);
                 let representable = parsed.filter(|t| t.duckdb().is_some());
                 RelCol {
+                    key: false,
                     name: Some(c.name.clone()),
                     ty: representable.map_or(Ty::Refused, Ty::Of),
                     bad_type: representable.is_none().then(|| c.source_type.clone()),
@@ -2075,8 +2207,20 @@ impl Binder<'_> {
                 }
             }
             Expr::BinaryOp { left, op, right } => {
-                let l = self.expr(left);
-                let r = self.expr(right);
+                let mut l = self.expr(left);
+                let mut r = self.expr(right);
+                if matches!(
+                    op,
+                    BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq
+                ) {
+                    l = self.temporal_literal(l, left, r.ty);
+                    r = self.temporal_literal(r, right, l.ty);
+                }
                 self.binary(l, op, r)
             }
             Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
@@ -2138,7 +2282,13 @@ impl Binder<'_> {
                 }
                 match target {
                     ast::InTarget::List(list) => {
-                        let items: Vec<E> = list.iter().map(|i| self.expr(i)).collect();
+                        let items: Vec<E> = list
+                            .iter()
+                            .map(|i| {
+                                let item = self.expr(i);
+                                self.temporal_literal(item, i, e.ty)
+                            })
+                            .collect();
                         for item in &items {
                             self.compare_check(&e, item, "IN");
                         }
@@ -2179,6 +2329,8 @@ impl Binder<'_> {
                 high,
             } => {
                 let (e, lo, hi) = (self.expr(inner), self.expr(low), self.expr(high));
+                let lo = self.temporal_literal(lo, low, e.ty);
+                let hi = self.temporal_literal(hi, high, e.ty);
                 self.compare_check(&e, &lo, "BETWEEN");
                 self.compare_check(&e, &hi, "BETWEEN");
                 let not = if *negated { "NOT " } else { "" };
@@ -2490,6 +2642,21 @@ impl Binder<'_> {
         }
     }
 
+    /// Snowflake compares a DATE or TIMESTAMP_NTZ with a text value by casting the text to the
+    /// other side's type. A literal in ISO form casts the same way in DuckDB.
+    fn temporal_literal(&mut self, e: E, expr: &Expr, other: Ty) -> E {
+        let target = match other {
+            Ty::Of(t @ (SqlType::Date | SqlType::TimestampNtz { .. })) => t,
+            _ => return e,
+        };
+        match string_value(expr) {
+            Some(text) if e.ty == Ty::Of(SqlType::Varchar) && iso_temporal(text, target) => {
+                self.cast(e, &target.to_string(), false, Some(text))
+            }
+            _ => e,
+        }
+    }
+
     fn compare_check(&mut self, a: &E, b: &E, what: &str) {
         if a.ty == Ty::Refused || b.ty == Ty::Refused {
             return;
@@ -2620,7 +2787,7 @@ impl Binder<'_> {
                             self.refuse("nested division");
                             return E::refused();
                         }
-                        exact_divide(&l.sql, a.1, &r.sql, b.1, scale)
+                        exact_divide(&l.sql, a.1, &r.sql, b.1, scale, true)
                     }
                 };
                 self.construct(key);
@@ -2831,6 +2998,17 @@ impl Binder<'_> {
         } else {
             None
         };
+        let part = match (name.as_deref(), args.as_slice()) {
+            (Some("TO_CHAR" | "TO_VARCHAR"), [_, format]) => match string_value(format) {
+                Some(format) => {
+                    let format = format.to_owned();
+                    args.pop();
+                    Some(format)
+                }
+                None => part,
+            },
+            _ => part,
+        };
         let bound: Vec<E> = args.iter().map(|a| self.expr(a)).collect();
         let over = match &function.over {
             None => None,
@@ -2839,7 +3017,7 @@ impl Binder<'_> {
             }
             Some(WindowType::NamedWindow(_)) => {
                 self.refuse("named window");
-                Some((String::new(), false))
+                Some((String::new(), None))
             }
         };
         let Some(name) = name.filter(|_| well_formed) else {
@@ -2854,11 +3032,17 @@ impl Binder<'_> {
         let distinct_key = if distinct { "DISTINCT " } else { "" };
         let mut key = format!("fn:{name}{part_key}({distinct_key}{})", types.join(","));
         let over_sql = over.as_ref().map(|(sql, _)| format!(" OVER ({sql})"));
-        if let Some((_, ordered_rows)) = &over {
+        if let Some((_, row_order)) = &over {
             key.push_str(" OVER");
-            if TIES_PICKING.contains(&name.as_str()) || *ordered_rows {
+            if TIES_PICKING.contains(&name.as_str()) {
                 self.refuse(format!("window that picks among ties:{name}"));
                 return E::refused();
+            }
+            if let Some(order_keys) = row_order {
+                key.push_str(" ROWS");
+                self.frame()
+                    .row_frames
+                    .push((name.clone(), order_keys.clone()));
             }
         }
         let call = Call {
@@ -2886,11 +3070,12 @@ impl Binder<'_> {
     /// The OVER clause. Snowflake ranks FLOAT -0.0 below 0.0, so a `ranking` function sorts by
     /// the sign of a FLOAT key. A window frame keeps them peers and returns -0.0 from a FLOAT
     /// column as 0.0, which DuckDB does not, so a frame ordered by a FLOAT key is refused.
-    fn window(&mut self, spec: &ast::WindowSpec, ranking: bool) -> (String, bool) {
+    fn window(&mut self, spec: &ast::WindowSpec, ranking: bool) -> (String, Option<Vec<String>>) {
         if spec.window_name.is_some() {
             self.refuse("named window");
         }
         let mut parts = Vec::new();
+        let mut order_keys = Vec::new();
         if !spec.partition_by.is_empty() {
             let keys: Vec<String> = spec
                 .partition_by
@@ -2898,7 +3083,7 @@ impl Binder<'_> {
                 .map(|p| {
                     let e = self.expr(p);
                     self.construct(format!("group({})", ty_class(e.ty)));
-                    window_key(e.sql)
+                    self.window_key(e.sql)
                 })
                 .collect();
             parts.push(format!("PARTITION BY {}", keys.join(", ")));
@@ -2909,7 +3094,9 @@ impl Binder<'_> {
                 .iter()
                 .map(|item| {
                     let mut e = self.expr(&item.expr);
-                    e.sql = window_key(e.sql);
+                    let raw = e.sql.clone();
+                    e.sql = self.window_key(e.sql);
+                    order_keys.push(if e.sql == raw { raw } else { String::new() });
                     if ranking {
                         self.sort_key(&e.sql, &e.sql, item, e.ty)
                     } else {
@@ -2962,7 +3149,14 @@ impl Binder<'_> {
             self.construct(format!("window frame:{units}"));
             parts.push(sql);
         }
-        (parts.join(" "), ordered_rows)
+        (parts.join(" "), ordered_rows.then_some(order_keys))
+    }
+
+    fn window_key(&mut self, sql: String) -> String {
+        if sql.contains(&format!("error('{UNANSWERABLE}")) {
+            self.refuse("a value guard in a window key");
+        }
+        window_key(sql)
     }
 
     fn known_function(
@@ -3037,16 +3231,28 @@ impl Binder<'_> {
                 ty(0)?,
             ),
             ("AVG", 1) => match ty(0)? {
-                Ty::Of(Number { scale, .. }) => {
+                Ty::Of(Number {
+                    precision: input,
+                    scale,
+                }) => {
                     let sum = format!("sum({distinct_sql}{}){over_sql}", sql(0));
                     let count = format!(
                         "CAST(count({distinct_sql}{}){over_sql} AS DECIMAL(38,0))",
                         sql(0)
                     );
-                    let (precision, result_scale) =
-                        number_result(Arith::Divide, (38, scale), (18, 0));
+                    // Snowflake: a windowed AVG of NUMBER(p,s) is NUMBER(p+15,s+3) truncated to
+                    // that scale, while the aggregate is NUMBER(p+18,s+6) capped at scale 12 and
+                    // rounded.
+                    let (precision, result_scale) = if over.is_some() {
+                        if scale + 3 > 37 {
+                            return None;
+                        }
+                        ((input + 15).min(38), scale + 3)
+                    } else {
+                        number_result(Arith::Divide, (38, scale), (18, 0))
+                    };
                     e(
-                        exact_divide(&sum, scale, &count, 0, result_scale),
+                        exact_divide(&sum, scale, &count, 0, result_scale, over.is_none()),
                         Ty::Of(Number {
                             precision,
                             scale: result_scale,
@@ -3067,10 +3273,7 @@ impl Binder<'_> {
                 }),
             ),
             ("ABS", 1) if numeric(ty(0)) => e(format!("abs({})", sql(0)), ty(0)?),
-            ("UPPER" | "LOWER", 1) if text(ty(0)) => e(
-                format!("{}({})", name.to_ascii_lowercase(), sql(0)),
-                Ty::Of(Varchar),
-            ),
+            ("UPPER" | "LOWER", 1) if text(ty(0)) => e(case_mapped(name, sql(0)), Ty::Of(Varchar)),
             ("LENGTH" | "LEN", 1) if text(ty(0)) => {
                 e(format!("length({})", sql(0)), Ty::Of(INTEGER))
             }
@@ -3092,6 +3295,40 @@ impl Binder<'_> {
                 };
                 e(format!("coalesce({})", list.join(", ")), ty)
             }
+            ("TO_CHAR" | "TO_VARCHAR", 1) if temporal(ty(0)) => {
+                let pattern = strftime_pattern(part?, ty(0)? == Ty::Of(Date))?;
+                e(
+                    format!(
+                        "(CASE WHEN year({v}) NOT BETWEEN 1000 AND 9999 THEN error('{UNANSWERABLE}: TO_CHAR of a year outside 1000 to 9999') ELSE strftime({v}, '{pattern}') END)",
+                        v = sql(0)
+                    ),
+                    Ty::Of(Varchar),
+                )
+            }
+            ("GROUPING", n) if n >= 1 && over.is_none() => e(
+                format!(
+                    "grouping({})",
+                    args.iter()
+                        .map(|a| a.sql.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Ty::Of(Number {
+                    precision: 18,
+                    scale: 0,
+                }),
+            ),
+            ("ZEROIFNULL", 1) => match ty(0)? {
+                Ty::Of(Number { precision, scale }) => e(
+                    format!(
+                        "coalesce({}, CAST(0 AS DECIMAL({precision},{scale})))",
+                        sql(0)
+                    ),
+                    ty(0)?,
+                ),
+                Ty::Of(Float) => e(format!("coalesce({}, CAST(0 AS DOUBLE))", sql(0)), ty(0)?),
+                _ => None,
+            },
             ("IFF", 3) if matches!(ty(0)?, Ty::Of(Boolean) | Ty::Null) => {
                 let ty = unify(ty(1)?, ty(2)?)?;
                 e(
@@ -3201,6 +3438,53 @@ impl Binder<'_> {
     }
 }
 
+/// The strftime pattern for a TO_CHAR format built from YYYY, MM, DD, HH24, MI and SS
+/// (https://docs.snowflake.com/en/sql-reference/functions-conversion#label-date-time-format-conversion)
+/// and separators, each of which Snowflake prints zero-padded to a fixed width for years 1000 to
+/// 9999. A DATE takes only the date elements.
+fn strftime_pattern(format: &str, date: bool) -> Option<String> {
+    let mut rest = format;
+    let mut pattern = String::new();
+    while !rest.is_empty() {
+        let (token, spec) = [
+            ("YYYY", "%Y"),
+            ("MM", "%m"),
+            ("DD", "%d"),
+            ("HH24", "%H"),
+            ("MI", "%M"),
+            ("SS", "%S"),
+        ]
+        .into_iter()
+        .find(|(t, _)| rest.starts_with(t))
+        .map_or_else(
+            || {
+                let c = rest.chars().next().expect("not empty");
+                matches!(c, '-' | '/' | ':' | ' ' | '.' | ',').then(|| (&rest[..1], &rest[..1]))
+            },
+            |(t, spec)| (!date || matches!(t, "YYYY" | "MM" | "DD")).then_some((t, spec)),
+        )?;
+        pattern.push_str(spec);
+        rest = &rest[token.len()..];
+    }
+    (!pattern.is_empty()).then_some(pattern)
+}
+
+/// Snowflake upper- and lower-cases with Unicode's full mappings (UPPER('ß') is 'SS') and
+/// lower-cases a word-final sigma to 'ς', where DuckDB maps one code point to one. Measured
+/// over every code point, the two agree below U+0530 except on the characters listed, so a
+/// value holding any other character raises [UNANSWERABLE].
+fn case_mapped(name: &str, value: &str) -> String {
+    let differing = if name == "UPPER" {
+        "ßŉǰʂΐΰ"
+    } else {
+        "İΣ"
+    };
+    format!(
+        "(CASE WHEN regexp_matches({value}, '[^\\x00-\\x{{52F}}]|[{differing}]') THEN error('{UNANSWERABLE}: {name} of a character DuckDB cases differently') ELSE {}({value}) END)",
+        name.to_ascii_lowercase()
+    )
+}
+
 fn round(args: &[E], raw: &[&Expr]) -> Option<E> {
     let digits = match raw.get(1) {
         None => 0,
@@ -3285,10 +3569,10 @@ fn single_row_aggregate(query: &ast::Query) -> bool {
 }
 
 /// Snowflake NUMBER division: the exact quotient rounded half away from zero to the result
-/// scale. DuckDB divides DECIMAL through DOUBLE, so the quotient is computed on the unscaled
+/// scale, or truncated toward zero when `round` is false. DuckDB divides DECIMAL through DOUBLE, so the quotient is computed on the unscaled
 /// 128-bit integers instead; a value that does not fit makes DuckDB raise an error rather than
 /// return a wrong answer.
-fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8) -> String {
+fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8, round: bool) -> String {
     let unscaled = |sql: &str, s: u8| {
         if s == 0 {
             format!("CAST({sql} AS HUGEINT)")
@@ -3310,9 +3594,13 @@ fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8) -> String
         )
     };
     let d = unscaled(r, r_scale);
-    let quotient = format!(
-        "sign({n}) * sign({d}) * ((abs({n}) // abs({d})) + CASE WHEN (abs({n}) % abs({d})) >= abs({d}) - (abs({n}) % abs({d})) THEN 1 ELSE 0 END)"
-    );
+    let quotient = if round {
+        format!(
+            "sign({n}) * sign({d}) * ((abs({n}) // abs({d})) + CASE WHEN (abs({n}) % abs({d})) >= abs({d}) - (abs({n}) % abs({d})) THEN 1 ELSE 0 END)"
+        )
+    } else {
+        format!("sign({n}) * sign({d}) * (abs({n}) // abs({d}))")
+    };
     let value = if scale == 0 {
         format!("CAST({quotient} AS DECIMAL(38,0))")
     } else {

@@ -18,7 +18,7 @@ use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 use superheavy_translate::{Allowlist, Candidate, MemoryCatalog, UNANSWERABLE, translate};
 
-use generator::{BI_START, Query, SEEDS, TABLES, VARIANTS};
+use generator::{BI_FILTERS_START, BI_START, Query, SEEDS, TABLES, VARIANTS};
 use oracle::{ErrorClass, Expected, canonical, encodable, error_class, run_engine};
 
 const PER_SEED: u64 = 3_400;
@@ -277,7 +277,12 @@ fn run_seed(seed: u64, count: u64) -> SeedRun {
         compositions: 0,
     };
     let bi = generator::corpus(seed, BI_START, count / 4);
-    for query in generator::corpus(seed, 0, count).into_iter().chain(bi) {
+    let bi_filters = generator::corpus(seed, BI_FILTERS_START, count / 4);
+    for query in generator::corpus(seed, 0, count)
+        .into_iter()
+        .chain(bi)
+        .chain(bi_filters)
+    {
         let candidate = match admit(&query, &catalog, &allowlist) {
             Ok(Admission::Served(c)) => c,
             Ok(Admission::Refused(reason)) => {

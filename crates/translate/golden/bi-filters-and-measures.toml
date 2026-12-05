@@ -1,0 +1,859 @@
+area = "Filters, measures, windows and grouping sets BI tools generate"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/operators-logical",
+    "https://docs.snowflake.com/en/sql-reference/operators-comparison",
+    "https://docs.snowflake.com/en/sql-reference/functions/between",
+    "https://docs.snowflake.com/en/sql-reference/data-type-conversion#implicit-casting-coercion",
+    "https://docs.snowflake.com/en/sql-reference/functions/upper",
+    "https://docs.snowflake.com/en/sql-reference/functions/lower",
+    "https://docs.snowflake.com/en/sql-reference/functions/iff",
+    "https://docs.snowflake.com/en/sql-reference/functions/zeroifnull",
+    "https://docs.snowflake.com/en/sql-reference/functions/floor",
+    "https://docs.snowflake.com/en/sql-reference/functions/to_char",
+    "https://docs.snowflake.com/en/sql-reference/functions-analytic#window-frame-syntax-and-usage",
+    "https://docs.snowflake.com/en/sql-reference/constructs/group-by-rollup",
+    "https://docs.snowflake.com/en/sql-reference/constructs/group-by-grouping-sets",
+    "https://docs.snowflake.com/en/sql-reference/functions/grouping",
+    "https://docs.snowflake.com/en/sql-reference/operators-query",
+]
+
+[[table]]
+name = "ORDERS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "CUSTOMER_ID", type = "NUMBER(38,0)" },
+    { name = "REGION", type = "VARCHAR" },
+    { name = "STATUS", type = "VARCHAR" },
+    { name = "AMOUNT", type = "NUMBER(12,2)" },
+    { name = "ORDERED_ON", type = "DATE" },
+    { name = "CREATED_AT", type = "TIMESTAMP_NTZ(6)" },
+]
+rows = [
+    ["1", "10", "West", "complete", "100.00", "2024-12-29", "2024-12-29 23:59:59.999999"],
+    ["2", "10", "West", "complete", "100.00", "2024-12-30", "2024-12-30 00:00:00"],
+    ["3", "11", "East", "returned", "50.50", "2025-01-01", "2025-01-01 12:30:00.5"],
+    ["4", "\\N", "East", "pending", "75.25", "2025-03-31", "2025-03-31 23:00:00"],
+    ["5", "12", "\\N", "complete", "20.00", "2020-02-29", "1969-12-31 23:59:59.999999"],
+    ["6", "13", "west", "complete", "-5.00", "\\N", "\\N"],
+    ["7", "11", "Central", "pending", "\\N", "1969-12-31", "2025-04-01 00:00:00"],
+    ["8", "99", "East ", "complete", "12.34", "2025-01-05", "2025-01-05 08:15:00"],
+    ["9", "14", "West", "returned", "-49.99", "2025-01-31", "2025-01-31 00:00:00.000001"],
+    ["10", "10", "Central", "\\N", "149.99", "2025-02-01", "2025-03-01 00:00:00"],
+]
+
+[[table]]
+name = "CUSTOMERS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "NAME", type = "VARCHAR" },
+]
+rows = [
+    ["10", "Ava"], ["11", "Ben"], ["12", "Zoë"], ["13", "Ólafur"], ["14", "Ольга"], ["15", "Ωμέγα"],
+    ["16", "\\N"], ["17", "acme corp"], ["18", "ACME Inc"], ["19", "Çağrı"], ["20", "e\u0301clair"],
+]
+
+[[table]]
+name = "WORDS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "W", type = "VARCHAR" },
+]
+rows = [
+    ["1", "Straße"], ["2", "ΟΔΟΣ"], ["3", "İstanbul"], ["4", "ﬁne"], ["5", "ა"], ["6", "ok"],
+]
+
+[[case]]
+name = "and-filter"
+sql = "SELECT id FROM orders WHERE region = 'West' AND amount > 50 ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:56Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+]
+[[case]]
+name = "and-three-valued"
+sql = "SELECT id, (amount > 50 AND customer_id < 12) AS a, (customer_id <= 11 AND amount IS NULL) AS b FROM orders ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:56Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["A", "BOOLEAN"], ["B", "BOOLEAN"]]
+rows = [
+    ["1", "true", "false"],
+    ["2", "true", "false"],
+    ["3", "true", "false"],
+    ["4", "\\N", "false"],
+    ["5", "false", "false"],
+    ["6", "false", "false"],
+    ["7", "\\N", "true"],
+    ["8", "false", "false"],
+    ["9", "false", "false"],
+    ["10", "true", "false"],
+]
+[[case]]
+name = "integer-comparisons"
+sql = "SELECT id FROM orders WHERE customer_id <= 11 AND id >= 2 AND id < 9 ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:56Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["2"],
+    ["3"],
+    ["7"],
+]
+[[case]]
+name = "text-not-equal"
+sql = "SELECT id FROM orders WHERE region <> 'West' ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["3"],
+    ["4"],
+    ["6"],
+    ["7"],
+    ["8"],
+    ["10"],
+]
+[[case]]
+name = "case-to-integer"
+sql = "SELECT id, CASE WHEN amount > 60 THEN 1 WHEN amount IS NULL THEN NULL ELSE 0 END AS big FROM orders ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["BIG", "NUMBER(1,0)"]]
+rows = [
+    ["1", "1"],
+    ["2", "1"],
+    ["3", "0"],
+    ["4", "1"],
+    ["5", "0"],
+    ["6", "0"],
+    ["7", "\\N"],
+    ["8", "0"],
+    ["9", "0"],
+    ["10", "1"],
+]
+[[case]]
+name = "min-over-partition"
+sql = "SELECT id, MIN(id) OVER (PARTITION BY region) AS lo, MIN(customer_id) OVER (PARTITION BY status) AS c FROM orders ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["LO", "NUMBER(38,0)"], ["C", "NUMBER(38,0)"]]
+rows = [
+    ["1", "1", "10"],
+    ["2", "1", "10"],
+    ["3", "3", "11"],
+    ["4", "3", "11"],
+    ["5", "5", "10"],
+    ["6", "6", "10"],
+    ["7", "7", "11"],
+    ["8", "8", "10"],
+    ["9", "1", "11"],
+    ["10", "7", "10"],
+]
+[[case]]
+name = "looker-pivot"
+sql = "SELECT * FROM (SELECT *, DENSE_RANK() OVER (ORDER BY z___min_rank) as z___pivot_row_rank, RANK() OVER (PARTITION BY z__pivot_col_rank ORDER BY z___min_rank) as z__pivot_col_ordering, CASE WHEN z___min_rank = z___rank THEN 1 ELSE 0 END AS z__is_highest_ranked_cell FROM (SELECT *, MIN(z___rank) OVER (PARTITION BY \"orders.region\") as z___min_rank FROM (SELECT *, RANK() OVER (ORDER BY \"orders.region\" ASC, z__pivot_col_rank) AS z___rank FROM (SELECT *, DENSE_RANK() OVER (ORDER BY \"orders.status\" NULLS LAST) AS z__pivot_col_rank FROM (SELECT orders.\"STATUS\" AS \"orders.status\", orders.\"REGION\" AS \"orders.region\", COALESCE(SUM(orders.\"AMOUNT\"), 0) AS \"orders.total_amount\" FROM orders AS orders GROUP BY 1, 2) ww) bb WHERE z__pivot_col_rank <= 16384) aa) xx) zz WHERE (z__pivot_col_rank <= 50 OR z__is_highest_ranked_cell = 1) AND (z___pivot_row_rank <= 500 OR z__pivot_col_ordering = 1) ORDER BY z___pivot_row_rank"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["orders.status", "VARCHAR"], ["orders.region", "VARCHAR"], ["orders.total_amount", "NUMBER(24,2)"], ["Z__PIVOT_COL_RANK", "NUMBER(18,0)"], ["Z___RANK", "NUMBER(18,0)"], ["Z___MIN_RANK", "NUMBER(18,0)"], ["Z___PIVOT_ROW_RANK", "NUMBER(18,0)"], ["Z__PIVOT_COL_ORDERING", "NUMBER(18,0)"], ["Z__IS_HIGHEST_RANKED_CELL", "NUMBER(1,0)"]]
+rows = [
+    ["pending", "Central", "0.00", "2", "1", "1", "1", "1", "1"],
+    ["\\N", "Central", "149.99", "4", "2", "1", "1", "1", "0"],
+    ["pending", "East", "75.25", "2", "3", "3", "2", "2", "1"],
+    ["returned", "East", "50.50", "3", "4", "3", "2", "1", "0"],
+    ["complete", "East ", "12.34", "1", "5", "5", "3", "1", "1"],
+    ["complete", "West", "200.00", "1", "6", "6", "4", "2", "1"],
+    ["returned", "West", "-49.99", "3", "7", "6", "4", "2", "0"],
+    ["complete", "west", "-5.00", "1", "8", "8", "5", "3", "1"],
+    ["complete", "\\N", "20.00", "1", "9", "9", "6", "4", "1"],
+]
+[[case]]
+name = "percent-of-total"
+sql = "SELECT region, SUM(amount) / SUM(SUM(amount)) OVER () AS share FROM orders GROUP BY region ORDER BY region"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["SHARE", "NUMBER(32,8)"]]
+rows = [
+    ["Central", "0.33103798"],
+    ["East", "0.27753868"],
+    ["East ", "0.02723521"],
+    ["West", "0.33108212"],
+    ["west", "-0.01103534"],
+    ["\\N", "0.04414134"],
+]
+[[case]]
+name = "union-all-measures"
+sql = "SELECT 'west' AS segment, SUM(amount) AS revenue FROM orders WHERE region = 'West' UNION ALL SELECT 'rest', SUM(amount) FROM orders WHERE region <> 'West' ORDER BY segment"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["SEGMENT", "VARCHAR"], ["REVENUE", "NUMBER(24,2)"]]
+rows = [
+    ["rest", "283.08"],
+    ["west", "150.01"],
+]
+[[case]]
+name = "metabase-binning"
+sql = "SELECT (FLOOR((amount / 50.0)) * 50.0) AS bin, COUNT(*) AS n FROM orders GROUP BY (FLOOR((amount / 50.0)) * 50.0) ORDER BY (FLOOR((amount / 50.0)) * 50.0) ASC"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["BIN", "NUMBER(21,0)"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["-50", "2"],
+    ["0", "2"],
+    ["50", "2"],
+    ["100", "3"],
+    ["\\N", "1"],
+]
+[[case]]
+name = "embedded-rank-filter"
+sql = "SELECT customer_id, SUM(amount) AS revenue FROM orders WHERE id <> 0 GROUP BY customer_id QUALIFY RANK() OVER (ORDER BY SUM(amount) DESC) <= 3 ORDER BY revenue DESC, customer_id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CUSTOMER_ID", "NUMBER(38,0)"], ["REVENUE", "NUMBER(24,2)"]]
+rows = [
+    ["10", "349.99"],
+    ["\\N", "75.25"],
+    ["11", "50.50"],
+]
+[[case]]
+name = "upper-filter"
+sql = "SELECT id FROM customers WHERE UPPER(name) = UPPER('acme corp') OR UPPER(name) LIKE 'ACME%' ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:57Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["17"],
+    ["18"],
+]
+[[case]]
+name = "upper-values"
+sql = "SELECT id, UPPER(name) AS u FROM customers ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["U", "VARCHAR"]]
+rows = [
+    ["10", "AVA"],
+    ["11", "BEN"],
+    ["12", "ZOË"],
+    ["13", "ÓLAFUR"],
+    ["14", "ОЛЬГА"],
+    ["15", "ΩΜΈΓΑ"],
+    ["16", "\\N"],
+    ["17", "ACME CORP"],
+    ["18", "ACME INC"],
+    ["19", "ÇAĞRI"],
+    ["20", "ÉCLAIR"],
+]
+[[case]]
+name = "lower-contains"
+sql = "SELECT name FROM customers WHERE LOWER(name) LIKE '%a%' ORDER BY name"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["NAME", "VARCHAR"]]
+rows = [
+    ["ACME Inc"],
+    ["Ava"],
+    ["acme corp"],
+    ["éclair"],
+    ["Çağrı"],
+    ["Ólafur"],
+]
+[[case]]
+name = "lower-values"
+sql = "SELECT id, LOWER(name) AS l FROM customers ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["L", "VARCHAR"]]
+rows = [
+    ["10", "ava"],
+    ["11", "ben"],
+    ["12", "zoë"],
+    ["13", "ólafur"],
+    ["14", "ольга"],
+    ["15", "ωμέγα"],
+    ["16", "\\N"],
+    ["17", "acme corp"],
+    ["18", "acme inc"],
+    ["19", "çağrı"],
+    ["20", "éclair"],
+]
+[[case]]
+name = "upper-sharp-s-is-answered-by-snowflake"
+sql = "SELECT UPPER(w) AS u FROM words WHERE id = 1"
+expect = "recorded"
+documented = "STRASSE; DuckDB upper-cases ß to ẞ, so the translation raises instead"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["U", "VARCHAR"]]
+rows = [
+    ["STRASSE"],
+]
+[[case]]
+name = "upper-ligature-is-answered-by-snowflake"
+sql = "SELECT UPPER(w) AS u FROM words WHERE id = 4"
+expect = "recorded"
+documented = "FINE; DuckDB keeps the ligature"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["U", "VARCHAR"]]
+rows = [
+    ["FINE"],
+]
+[[case]]
+name = "lower-final-sigma-is-answered-by-snowflake"
+sql = "SELECT LOWER(w) AS l FROM words WHERE id = 2"
+expect = "recorded"
+documented = "οδος with a final sigma; DuckDB writes σ"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["L", "VARCHAR"]]
+rows = [
+    ["οδος"],
+]
+[[case]]
+name = "lower-dotted-capital-i-is-answered-by-snowflake"
+sql = "SELECT LOWER(w) AS l FROM words WHERE id = 3"
+expect = "recorded"
+documented = "i followed by a combining dot; DuckDB writes a plain i"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["L", "VARCHAR"]]
+rows = [
+    ["i̇stanbul"],
+]
+[[case]]
+name = "upper-georgian-is-answered-by-snowflake"
+sql = "SELECT UPPER(w) AS u FROM words WHERE id = 5"
+expect = "recorded"
+documented = "unchanged; DuckDB maps it to Mtavruli"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["U", "VARCHAR"]]
+rows = [
+    ["ა"],
+]
+[[case]]
+name = "case-mapping-ascii-word"
+sql = "SELECT UPPER(w) AS u, LOWER(w) AS l FROM words WHERE id = 6"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:58Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["U", "VARCHAR"], ["L", "VARCHAR"]]
+rows = [
+    ["OK", "ok"],
+]
+[[case]]
+name = "hex-snowflake-functions"
+sql = "SELECT region, IFF(SUM(amount) > 100, 'large', 'small') AS size, ZEROIFNULL(SUM(amount)) AS revenue, DATEDIFF(day, MIN(ordered_on), MAX(ordered_on)) AS span_days FROM orders GROUP BY region ORDER BY region"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["SIZE", "VARCHAR"], ["REVENUE", "NUMBER(24,2)"], ["SPAN_DAYS", "NUMBER(9,0)"]]
+rows = [
+    ["Central", "large", "149.99", "20121"],
+    ["East", "large", "125.75", "89"],
+    ["East ", "small", "12.34", "0"],
+    ["West", "large", "150.01", "33"],
+    ["west", "small", "-5.00", "\\N"],
+    ["\\N", "small", "20.00", "0"],
+]
+[[case]]
+name = "zeroifnull-and-date-extremes"
+sql = "SELECT status, ZEROIFNULL(SUM(amount)) AS s, MIN(ordered_on) AS first_on, MAX(ordered_on) AS last_on, IFF(MIN(id) > 3, 'late', NULL) AS f FROM orders GROUP BY status ORDER BY status"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["STATUS", "VARCHAR"], ["S", "NUMBER(24,2)"], ["FIRST_ON", "DATE"], ["LAST_ON", "DATE"], ["F", "VARCHAR"]]
+rows = [
+    ["complete", "227.34", "2020-02-29", "2025-01-05", "\\N"],
+    ["pending", "75.25", "1969-12-31", "2025-03-31", "late"],
+    ["returned", "0.51", "2025-01-01", "2025-01-31", "\\N"],
+    ["\\N", "149.99", "2025-02-01", "2025-02-01", "late"],
+]
+[[case]]
+name = "between-date-strings"
+sql = "SELECT id FROM orders WHERE ordered_on BETWEEN '2024-12-30' AND '2025-03-31' ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["2"],
+    ["3"],
+    ["4"],
+    ["8"],
+    ["9"],
+    ["10"],
+]
+[[case]]
+name = "not-between-date-strings"
+sql = "SELECT id FROM orders WHERE ordered_on NOT BETWEEN '1970-01-01' AND '2025-01-05' ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["4"],
+    ["7"],
+    ["9"],
+    ["10"],
+]
+[[case]]
+name = "date-compared-with-strings"
+sql = "SELECT id FROM orders WHERE ordered_on >= '2025-01-01' AND '2025-01-31' >= ordered_on ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["3"],
+    ["8"],
+    ["9"],
+]
+[[case]]
+name = "timestamp-compared-with-strings"
+sql = "SELECT id FROM orders WHERE created_at < '2025-01-31 00:00:00.000001' AND created_at >= '2024-12-30' ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["2"],
+    ["3"],
+    ["8"],
+]
+[[case]]
+name = "date-in-strings"
+sql = "SELECT id FROM orders WHERE ordered_on IN ('2024-12-29', '2025-01-05', '1969-12-31') ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["7"],
+    ["8"],
+]
+[[case]]
+name = "invalid-date-string-is-answered-by-snowflake"
+sql = "SELECT id FROM orders WHERE ordered_on BETWEEN '2025-1-1' AND '2025-02-30'"
+expect = "live"
+
+[[case]]
+name = "cumulative-sum-over-groups"
+sql = "SELECT DATE_TRUNC('month', ordered_on) AS m, SUM(SUM(amount)) OVER (ORDER BY DATE_TRUNC('month', ordered_on) ASC ROWS UNBOUNDED PRECEDING) AS running FROM orders GROUP BY DATE_TRUNC('month', ordered_on) ORDER BY DATE_TRUNC('month', ordered_on) ASC"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["M", "DATE"], ["RUNNING", "NUMBER(36,2)"]]
+rows = [
+    ["1969-12-01", "\\N"],
+    ["2020-02-01", "20.00"],
+    ["2024-12-01", "220.00"],
+    ["2025-01-01", "232.85"],
+    ["2025-02-01", "382.84"],
+    ["2025-03-01", "458.09"],
+    ["\\N", "453.09"],
+]
+[[case]]
+name = "moving-sum-over-two-keys"
+sql = "SELECT region, status, SUM(SUM(amount)) OVER (PARTITION BY region ORDER BY status DESC, region ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM orders GROUP BY region, status ORDER BY region, status"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["STATUS", "VARCHAR"], ["S", "NUMBER(36,2)"]]
+rows = [
+    ["Central", "pending", "149.99"],
+    ["Central", "\\N", "149.99"],
+    ["East", "pending", "125.75"],
+    ["East", "returned", "50.50"],
+    ["East ", "complete", "12.34"],
+    ["West", "complete", "150.01"],
+    ["West", "returned", "-49.99"],
+    ["west", "complete", "-5.00"],
+    ["\\N", "complete", "20.00"],
+]
+[[case]]
+name = "rows-frame-over-tied-keys-is-answered-by-snowflake"
+sql = "SELECT id, SUM(amount) OVER (ORDER BY region ROWS UNBOUNDED PRECEDING) AS s FROM orders"
+expect = "live"
+
+[[case]]
+name = "rows-frame-over-part-of-the-keys-is-answered-by-snowflake"
+sql = "SELECT region, status, SUM(SUM(amount)) OVER (ORDER BY region ROWS UNBOUNDED PRECEDING) AS s FROM orders GROUP BY region, status"
+expect = "live"
+
+[[case]]
+name = "rollup-subtotals"
+sql = "SELECT region, status, SUM(amount) AS revenue FROM orders GROUP BY ROLLUP (region, status) ORDER BY region, status"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["STATUS", "VARCHAR"], ["REVENUE", "NUMBER(24,2)"]]
+rows = [
+    ["Central", "pending", "\\N"],
+    ["Central", "\\N", "149.99"],
+    ["Central", "\\N", "149.99"],
+    ["East", "pending", "75.25"],
+    ["East", "returned", "50.50"],
+    ["East", "\\N", "125.75"],
+    ["East ", "complete", "12.34"],
+    ["East ", "\\N", "12.34"],
+    ["West", "complete", "200.00"],
+    ["West", "returned", "-49.99"],
+    ["West", "\\N", "150.01"],
+    ["west", "complete", "-5.00"],
+    ["west", "\\N", "-5.00"],
+    ["\\N", "complete", "20.00"],
+    ["\\N", "\\N", "20.00"],
+    ["\\N", "\\N", "453.09"],
+]
+[[case]]
+name = "grouping-sets-with-grouping"
+sql = "SELECT region, status, SUM(amount) AS revenue, GROUPING(region, status) AS g FROM orders GROUP BY GROUPING SETS ((region, status), (region), ()) ORDER BY g, region, status"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["STATUS", "VARCHAR"], ["REVENUE", "NUMBER(24,2)"], ["G", "NUMBER(18,0)"]]
+rows = [
+    ["Central", "pending", "\\N", "0"],
+    ["Central", "\\N", "149.99", "0"],
+    ["East", "pending", "75.25", "0"],
+    ["East", "returned", "50.50", "0"],
+    ["East ", "complete", "12.34", "0"],
+    ["West", "complete", "200.00", "0"],
+    ["West", "returned", "-49.99", "0"],
+    ["west", "complete", "-5.00", "0"],
+    ["\\N", "complete", "20.00", "0"],
+    ["Central", "\\N", "149.99", "1"],
+    ["East", "\\N", "125.75", "1"],
+    ["East ", "\\N", "12.34", "1"],
+    ["West", "\\N", "150.01", "1"],
+    ["west", "\\N", "-5.00", "1"],
+    ["\\N", "\\N", "20.00", "1"],
+    ["\\N", "\\N", "453.09", "3"],
+]
+[[case]]
+name = "to-char-month"
+sql = "SELECT TO_CHAR(DATE_TRUNC('month', created_at), 'YYYY-MM') AS m, COUNT(*) AS n FROM orders GROUP BY DATE_TRUNC('month', created_at) ORDER BY 1 DESC"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["M", "VARCHAR"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["\\N", "1"],
+    ["2025-04", "1"],
+    ["2025-03", "2"],
+    ["2025-01", "3"],
+    ["2024-12", "2"],
+    ["1969-12", "1"],
+]
+[[case]]
+name = "timestamp-group-and-sort"
+sql = "SELECT created_at, COUNT(*) AS n FROM orders GROUP BY created_at ORDER BY created_at"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:03:59Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CREATED_AT", "TIMESTAMP_NTZ(6)"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["1969-12-31 23:59:59.999999000", "1"],
+    ["2024-12-29 23:59:59.999999000", "1"],
+    ["2024-12-30 00:00:00.000000000", "1"],
+    ["2025-01-01 12:30:00.500000000", "1"],
+    ["2025-01-05 08:15:00.000000000", "1"],
+    ["2025-01-31 00:00:00.000001000", "1"],
+    ["2025-03-01 00:00:00.000000000", "1"],
+    ["2025-03-31 23:00:00.000000000", "1"],
+    ["2025-04-01 00:00:00.000000000", "1"],
+    ["\\N", "1"],
+]
+[[case]]
+name = "cast-to-timestamp-group-and-sort"
+sql = "SELECT CAST(created_at AS TIMESTAMP_NTZ) AS t, COUNT(*) AS n FROM orders GROUP BY CAST(created_at AS TIMESTAMP_NTZ) ORDER BY CAST(created_at AS TIMESTAMP_NTZ) DESC"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:04:00Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["T", "TIMESTAMP_NTZ(9)"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["\\N", "1"],
+    ["2025-04-01 00:00:00.000000000", "1"],
+    ["2025-03-31 23:00:00.000000000", "1"],
+    ["2025-03-01 00:00:00.000000000", "1"],
+    ["2025-01-31 00:00:00.000001000", "1"],
+    ["2025-01-05 08:15:00.000000000", "1"],
+    ["2025-01-01 12:30:00.500000000", "1"],
+    ["2024-12-30 00:00:00.000000000", "1"],
+    ["2024-12-29 23:59:59.999999000", "1"],
+    ["1969-12-31 23:59:59.999999000", "1"],
+]
+[[case]]
+name = "metabase-day-of-cast-timestamp"
+sql = "SELECT date_trunc(\"day\", CAST(ordered_on AS timestamp)) AS d, count(*) AS n FROM orders GROUP BY date_trunc(\"day\", CAST(ordered_on AS timestamp)) ORDER BY date_trunc(\"day\", CAST(ordered_on AS timestamp)) ASC"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:04:00Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["D", "TIMESTAMP_NTZ(9)"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["1969-12-31 00:00:00.000000000", "1"],
+    ["2020-02-29 00:00:00.000000000", "1"],
+    ["2024-12-29 00:00:00.000000000", "1"],
+    ["2024-12-30 00:00:00.000000000", "1"],
+    ["2025-01-01 00:00:00.000000000", "1"],
+    ["2025-01-05 00:00:00.000000000", "1"],
+    ["2025-01-31 00:00:00.000000000", "1"],
+    ["2025-02-01 00:00:00.000000000", "1"],
+    ["2025-03-31 00:00:00.000000000", "1"],
+    ["\\N", "1"],
+]
+
+[[case]]
+name = "moving-average-over-a-grouped-cte"
+sql = "WITH q1 AS (SELECT DATE_TRUNC('week', ordered_on) AS week, SUM(amount) AS revenue FROM orders GROUP BY 1) SELECT week, revenue, AVG(revenue) OVER (ORDER BY week ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS avg4 FROM q1 ORDER BY week DESC"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:15:26Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["WEEK", "DATE"], ["REVENUE", "NUMBER(24,2)"], ["AVG4", "NUMBER(38,5)"]]
+rows = [
+    ["\\N", "-5.00", "83.27250"],
+    ["2025-03-31", "75.25", "109.52250"],
+    ["2025-01-27", "100.00", "95.71000"],
+    ["2024-12-30", "162.84", "94.28000"],
+    ["2024-12-23", "100.00", "60.00000"],
+    ["2020-02-24", "20.00", "20.00000"],
+    ["1969-12-29", "\\N", "\\N"],
+]
+[[case]]
+name = "running-total-over-a-grouped-derived-table"
+sql = "SELECT region, status, n, SUM(n) OVER (PARTITION BY region ORDER BY status, region ROWS UNBOUNDED PRECEDING) AS running, AVG(total) OVER (ORDER BY region, status ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS smooth FROM (SELECT region, status, COUNT(*) AS n, SUM(amount) AS total FROM orders GROUP BY region, status) t ORDER BY region, status"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:15:27Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["STATUS", "VARCHAR"], ["N", "NUMBER(18,0)"], ["RUNNING", "NUMBER(30,0)"], ["SMOOTH", "NUMBER(38,5)"]]
+rows = [
+    ["Central", "pending", "1", "1", "149.99000"],
+    ["Central", "\\N", "1", "2", "112.62000"],
+    ["East", "pending", "1", "1", "91.91333"],
+    ["East", "returned", "1", "2", "46.03000"],
+    ["East ", "complete", "1", "1", "87.61333"],
+    ["West", "complete", "2", "2", "54.11666"],
+    ["West", "returned", "1", "3", "48.33666"],
+    ["west", "complete", "1", "1", "-11.66333"],
+    ["\\N", "complete", "1", "1", "7.50000"],
+]
+[[case]]
+name = "rows-frame-over-part-of-a-cte-key-is-answered-by-snowflake"
+sql = "WITH q AS (SELECT region, status, SUM(amount) AS revenue FROM orders GROUP BY region, status) SELECT region, AVG(revenue) OVER (ORDER BY region ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a FROM q"
+expect = "live"
+
+[[case]]
+name = "rows-frame-over-a-joined-cte-is-answered-by-snowflake"
+sql = "WITH q AS (SELECT customer_id, SUM(amount) AS revenue FROM orders GROUP BY customer_id) SELECT q.customer_id, SUM(q.revenue) OVER (ORDER BY q.customer_id ROWS UNBOUNDED PRECEDING) AS s FROM q JOIN customers c ON c.id = q.customer_id"
+expect = "live"
+
+[[case]]
+name = "rows-frame-over-a-union-is-answered-by-snowflake"
+sql = "SELECT k, SUM(k) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING) AS s FROM (SELECT customer_id AS k FROM orders GROUP BY customer_id UNION ALL SELECT id FROM customers GROUP BY id) u"
+expect = "live"
+
+[[case]]
+name = "windowed-average-truncates"
+sql = "SELECT id, AVG(a) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS m, AVG(a) OVER (ORDER BY id DESC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS n FROM (SELECT id, SUM(amount) AS a FROM orders GROUP BY id) t ORDER BY id"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:19:30Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["M", "NUMBER(38,5)"], ["N", "NUMBER(38,5)"]]
+rows = [
+    ["1", "100.00000", "100.00000"],
+    ["2", "100.00000", "83.50000"],
+    ["3", "83.50000", "75.25000"],
+    ["4", "75.25000", "48.58333"],
+    ["5", "48.58333", "30.08333"],
+    ["6", "30.08333", "7.50000"],
+    ["7", "7.50000", "3.67000"],
+    ["8", "3.67000", "-18.82500"],
+    ["9", "-18.82500", "37.44666"],
+    ["10", "37.44666", "50.00000"],
+]
+[[case]]
+name = "windowed-average-of-integers-truncates"
+sql = "SELECT region, AVG(n) OVER (ORDER BY region ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS m FROM (SELECT region, SUM(customer_id) AS n FROM orders GROUP BY region) t ORDER BY region"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T06:19:30Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["M", "NUMBER(38,3)"]]
+rows = [
+    ["Central", "21.000"],
+    ["East", "16.000"],
+    ["East ", "43.666"],
+    ["West", "48.000"],
+    ["west", "48.666"],
+    ["\\N", "19.666"],
+]
