@@ -337,15 +337,22 @@ fn rowtype(sql: &str) -> Json {
 }
 
 /// A Snowflake account where each tenant's embedding service user logs in with that tenant's
-/// reader role, and every live statement answers one row at once.
+/// reader role. Every login opens a new session with its own token, and every live statement
+/// answers at once with one row naming the role of the session that ran it.
 #[derive(Clone)]
 struct Snowflake {
     live: Arc<Mutex<usize>>,
+    sessions: Arc<Mutex<usize>>,
 }
 
 impl Snowflake {
     fn tenant_of(token: &str) -> Option<usize> {
-        token.strip_prefix("token-EMBED_TENANT_")?.parse().ok()
+        token
+            .strip_prefix("token-EMBED_TENANT_")?
+            .split('-')
+            .next()?
+            .parse()
+            .ok()
     }
 
     fn answer(&self, path: &str, authorization: Option<&str>, body: &[u8]) -> Json {
@@ -353,13 +360,18 @@ impl Snowflake {
         if path.starts_with("/session/v1/login-request") {
             let user = request["data"]["LOGIN_NAME"].as_str().unwrap().to_owned();
             let tenant: usize = user.strip_prefix("EMBED_TENANT_").unwrap().parse().unwrap();
+            let session = {
+                let mut sessions = self.sessions.lock().unwrap();
+                *sessions += 1;
+                *sessions
+            };
             return json!({
                 "success": true,
                 "code": null,
                 "data": {
-                    "token": format!("token-{user}"),
-                    "masterToken": format!("master-{user}"),
-                    "sessionId": tenant,
+                    "token": format!("token-{user}-{session}"),
+                    "masterToken": format!("master-{user}-{session}"),
+                    "sessionId": session,
                     "parameters": [
                         {"name": "TIMEZONE", "value": "America/New_York"},
                         {"name": "AUTOCOMMIT", "value": true},
@@ -433,16 +445,16 @@ impl Snowflake {
         *self.live.lock().unwrap() += 1;
         data["queryId"] = json!("live");
         data["rowtype"] = json!([column("SOURCE", "text", None)]);
-        data["rowset"] = json!([["snowflake"]]);
+        data["rowset"] = json!([[role(tenant)]]);
         data["parameters"] = json!([]);
         json!({"success": true, "code": null, "data": data})
     }
 
-    async fn start(&self) -> SocketAddr {
+    async fn start(&self) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let this = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let this = this.clone();
@@ -475,14 +487,14 @@ impl Snowflake {
                 });
             }
         });
-        addr
+        (addr, task)
     }
 }
 
 struct Door {
     addr: SocketAddr,
     audit: PathBuf,
-    _front_door: tokio::task::JoinHandle<()>,
+    front_door: tokio::task::JoinHandle<()>,
 }
 
 async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr) -> Door {
@@ -503,7 +515,7 @@ async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr) -> Door 
     Door {
         addr: door.local_addr(),
         audit: dir.join("audit.jsonl"),
-        _front_door: tokio::spawn(door.serve()),
+        front_door: tokio::spawn(door.serve()),
     }
 }
 
@@ -533,6 +545,9 @@ struct Sample {
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Correct,
+    /// A mirror tile Snowflake answered, correctly for the viewer's own session, with the
+    /// router's reason for not serving it.
+    Fallback(String),
     /// The answer holds rows or totals of another tenant.
     Leak(String),
     Wrong(String),
@@ -561,7 +576,7 @@ impl Viewer {
         }
     }
 
-    async fn query(&self, sql: &str) -> (bool, Json) {
+    async fn query(&self, sql: &str) -> (Option<String>, Json) {
         let response = self
             .http
             .post(format!(
@@ -577,11 +592,12 @@ impl Viewer {
             .send()
             .await
             .unwrap();
-        let mirrored = response
+        let source = response
             .headers()
             .get("x-superheavy-source")
-            .is_some_and(|v| v == "mirror");
-        (mirrored, response.json().await.unwrap())
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        (source, response.json().await.unwrap())
     }
 
     async fn tile(&self, tile: Tile, threshold: u32, expected: &[Expected]) -> Sample {
@@ -592,7 +608,8 @@ impl Viewer {
             Tile::Live => LIVE.to_owned(),
         };
         let started = Instant::now();
-        let (mirrored, answer) = self.query(&sql).await;
+        let (source, answer) = self.query(&sql).await;
+        let mirrored = source.as_deref() == Some("mirror");
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap();
         let rowset = &answer["data"]["rowset"];
         let own = &expected[self.tenant];
@@ -600,10 +617,12 @@ impl Viewer {
             Tile::Kpi => own.kpi.clone(),
             Tile::ByRegion => own.by_region.clone(),
             Tile::Large => own.large(threshold),
-            Tile::Live => json!([["snowflake"]]),
+            Tile::Live => json!([[role(self.tenant)]]),
         };
         let verdict = if *rowset == want && mirrored != (tile == Tile::Live) {
             Verdict::Correct
+        } else if !mirrored && *rowset == json!([[role(self.tenant)]]) {
+            Verdict::Fallback(source.unwrap_or_default())
         } else if let Some(other) = foreign(tile, rowset, self.tenant, expected) {
             Verdict::Leak(format!(
                 "tenant {} saw tenant {other}'s {tile:?}",
@@ -611,7 +630,7 @@ impl Viewer {
             ))
         } else {
             Verdict::Wrong(format!(
-                "tenant {} {tile:?} mirrored={mirrored}: {answer}",
+                "tenant {} {tile:?} source={source:?}: {answer}",
                 self.tenant
             ))
         };
@@ -635,12 +654,13 @@ fn foreign(tile: Tile, rowset: &Json, tenant: usize, expected: &[Expected]) -> O
         .filter_map(|r| r[0].as_str()?.parse().ok())
         .collect();
     expected.iter().enumerate().find_map(|(t, e)| {
-        let carries = match tile {
-            Tile::Kpi => *rowset == e.kpi,
-            Tile::ByRegion => *rowset == e.by_region,
-            Tile::Large => !ids.is_disjoint(&e.ids),
-            Tile::Live => false,
-        };
+        let carries = *rowset == json!([[role(t)]])
+            || match tile {
+                Tile::Kpi => *rowset == e.kpi,
+                Tile::ByRegion => *rowset == e.by_region,
+                Tile::Large => !ids.is_disjoint(&e.ids),
+                Tile::Live => false,
+            };
         (t != tenant && carries).then_some(t)
     })
 }
@@ -658,6 +678,7 @@ struct Run {
     cpu: Duration,
     cached: BTreeSet<String>,
     served: usize,
+    live_reasons: BTreeMap<String, usize>,
     live_upstream: usize,
     peak_rss_kib: u64,
     idle_rss_kib: u64,
@@ -701,18 +722,26 @@ async fn run(workload: &Workload) -> Run {
     let dir = tempfile::tempdir().unwrap();
     let snowflake = Snowflake {
         live: Arc::new(Mutex::new(0)),
+        sessions: Arc::new(Mutex::new(0)),
     };
-    let door = front_door(dir.path(), &mirror, snowflake.start().await).await;
+    let (upstream, upstream_task) = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, upstream).await;
 
     let mut viewers = Vec::new();
     for v in 0..workload.viewers {
         let viewer = Viewer::login(door.addr, v % workload.tenants).await;
         let (_, warm) = viewer.query("select 'warm'").await;
-        assert_eq!(warm["data"]["rowset"], json!([["snowflake"]]), "{warm}");
+        assert_eq!(
+            warm["data"]["rowset"],
+            json!([[role(viewer.tenant)]]),
+            "{warm}"
+        );
         viewers.push(Arc::new(viewer));
     }
     let warm_live = *snowflake.live.lock().unwrap();
     assert_eq!(warm_live, workload.viewers);
+    let tokens: BTreeSet<&str> = viewers.iter().map(|v| v.token.as_str()).collect();
+    assert_eq!(tokens.len(), workload.viewers);
     let idle_rss_kib = rss_kib();
 
     let sampling = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -756,6 +785,11 @@ async fn run(workload: &Workload) -> Run {
     let cpu = cpu_time().saturating_sub(cpu_before);
     sampling.store(false, std::sync::atomic::Ordering::Relaxed);
     let peak_rss_kib = peak.await.unwrap();
+    drop(viewers);
+    for task in [door.front_door, upstream_task] {
+        task.abort();
+        let _ = task.await;
+    }
 
     let events: Vec<Json> = std::fs::read_to_string(&door.audit)
         .unwrap()
@@ -767,6 +801,10 @@ async fn run(workload: &Workload) -> Run {
         .filter(|e| e.get("cached").is_some())
         .collect();
     let live_upstream = *snowflake.live.lock().unwrap() - warm_live;
+    let mut live_reasons = BTreeMap::new();
+    for reason in events.iter().filter_map(|e| e["reason"].as_str()) {
+        *live_reasons.entry(reason.to_owned()).or_default() += 1;
+    }
     Run {
         cached: served
             .iter()
@@ -774,6 +812,7 @@ async fn run(workload: &Workload) -> Run {
             .filter_map(|e| e["query_id"].as_str().map(str::to_owned))
             .collect(),
         served: served.len(),
+        live_reasons,
         live_upstream,
         samples,
         wall,
@@ -797,12 +836,22 @@ impl Run {
         let mut wrong = Vec::new();
         for s in &self.samples {
             match &s.verdict {
-                Verdict::Correct => {}
+                Verdict::Correct | Verdict::Fallback(_) => {}
                 Verdict::Leak(what) => leaks.push(what.as_str()),
                 Verdict::Wrong(what) => wrong.push(what.as_str()),
             }
         }
         (leaks, wrong)
+    }
+
+    fn fallbacks(&self) -> BTreeMap<&str, usize> {
+        let mut fallbacks = BTreeMap::new();
+        for s in &self.samples {
+            if let Verdict::Fallback(source) = &s.verdict {
+                *fallbacks.entry(source.as_str()).or_default() += 1;
+            }
+        }
+        fallbacks
     }
 
     fn summary(&self, workload: &Workload) -> Json {
@@ -849,8 +898,11 @@ impl Run {
             "cpu_s": self.cpu.as_secs_f64(),
             "busy_cores": self.cpu.as_secs_f64() / self.wall.as_secs_f64(),
             "live_upstream": self.live_upstream,
+            "live_reasons": self.live_reasons,
             "leaks": leaks.len(),
             "wrong": wrong.len(),
+            "mirror_tiles_answered_by_snowflake": self.fallbacks(),
+            "wrong_examples": wrong.iter().take(3).map(|w| w.chars().take(300).collect::<String>()).collect::<Vec<_>>(),
             "idle_rss_mib": self.idle_rss_kib / 1024,
             "peak_rss_mib": self.peak_rss_kib / 1024,
             "latency": latency,
@@ -872,6 +924,7 @@ async fn concurrent_tenant_dashboards_get_only_their_own_rows() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     let tiles = workload.viewers * workload.loads_per_viewer;
     assert_eq!(run.samples.len(), tiles * 4);
+    assert!(run.fallbacks().is_empty(), "{:?}", run.fallbacks());
     assert_eq!(run.served, tiles * 3);
     assert_eq!(run.live_upstream, tiles);
     assert!(
