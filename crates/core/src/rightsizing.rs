@@ -327,7 +327,11 @@ pub fn assess(warehouse: &Warehouse) -> Assessment {
         avoided_compute: 0.0,
         avoided_compute_low: 0.0,
         avoided_compute_high: 0.0,
-        removed_compute_bound: 0.0,
+        removed_compute_bound: if warehouse.stretches.iter().any(|s| s.served) {
+            warehouse.metered_compute
+        } else {
+            0.0
+        },
         verdict: Verdict::Unchanged,
         auto_suspend_assumed: warehouse.auto_suspend == AutoSuspend::Unknown,
         tune: None,
@@ -389,7 +393,6 @@ pub fn assess(warehouse: &Warehouse) -> Assessment {
     }
     assessment.avoided_compute_low = low;
     assessment.avoided_compute_high = high;
-    assessment.removed_compute_bound = warehouse.metered_compute;
     let peak_all = peak_clusters(all.iter().copied(), expected);
     let peak_rest = peak_clusters(rest.iter().copied(), expected);
     let negligible = warehouse.metered_compute * NEGLIGIBLE_SHARE;
@@ -779,6 +782,35 @@ mod tests {
             "{} vs {high}",
             a.avoided_compute_high
         );
+    }
+
+    #[test]
+    fn warehouses_the_replay_cannot_model_bound_their_removed_compute_by_what_they_metered() {
+        let base = warehouse(
+            AutoSuspend::Seconds(60),
+            vec![stretch(1, false, 0, 100), stretch(1, true, 500, 510)],
+        );
+        for billing in [Billing::Resized, Billing::Other("INTERACTIVE".into())] {
+            let a = assess(&Warehouse {
+                billing: billing.clone(),
+                ..base.clone()
+            });
+            assert!(matches!(a.verdict, Verdict::NotModelled(_)));
+            approx(a.avoided_compute_high, 0.0);
+            approx(a.removed_compute_bound, 10.0);
+            let unserved = assess(&Warehouse {
+                billing,
+                stretches: vec![stretch(1, false, 0, 100)],
+                ..base.clone()
+            });
+            approx(unserved.removed_compute_bound, 0.0);
+        }
+        let never = assess(&Warehouse {
+            auto_suspend: AutoSuspend::Never,
+            ..base
+        });
+        assert_eq!(never.verdict, Verdict::NeverSuspends);
+        approx(never.removed_compute_bound, 10.0);
     }
 
     #[test]
