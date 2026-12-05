@@ -112,14 +112,24 @@ impl Worker for Engine {
 }
 
 #[derive(Default)]
-struct Clock(AtomicI64, AtomicBool);
+struct Clock(
+    AtomicI64,
+    AtomicBool,
+    std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+);
 
 impl SourceClock for Clock {
     fn now(&self) -> Option<SourceInstant> {
         if self.1.load(Ordering::SeqCst) {
             return None;
         }
-        Some(SourceInstant(NOW + self.0.load(Ordering::SeqCst)))
+        let at = SourceInstant(NOW + self.0.load(Ordering::SeqCst));
+        let gate = self.2.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+            gate.wait();
+        }
+        Some(at)
     }
 }
 
@@ -466,6 +476,32 @@ async fn a_write_while_the_clock_is_unknown_lifts_after_a_poll_past_the_next_kno
         routes[1..].iter().all(|r| r.ends_with("mirror")),
         "{routes:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_clock_reading_never_places_a_later_write_before_it_returned() {
+    let (store, router) = mirror(STATE_TTL).await;
+    served(&query(&router).await);
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    *router.clock().2.lock().unwrap() = Some(gate.clone());
+    std::thread::scope(|scope| {
+        scope.spawn(|| router.wrote(&written("insert into other_table values (1)")));
+        gate.wait();
+        router.clock().0.store(20 * SECOND, Ordering::SeqCst);
+        router.clock().1.store(true, Ordering::SeqCst);
+        let (done, complete) = std::sync::mpsc::channel();
+        let router = &router;
+        scope.spawn(move || {
+            router.wrote(&written("insert into orders values (5, 'SOUTH', 1.00)"));
+            let _ = done.send(());
+        });
+        let _ = complete.recv_timeout(Duration::from_secs(1));
+        gate.wait();
+    });
+    router.clock().0.store(22 * SECOND, Ordering::SeqCst);
+    router.clock().1.store(false, Ordering::SeqCst);
+    poll_again(&store, &router, 5).await;
+    live_because(&query(&router).await, "write_fence:SALES.PUBLIC.ORDERS");
 }
 
 #[tokio::test(start_paused = true)]

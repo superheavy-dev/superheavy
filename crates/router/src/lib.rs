@@ -443,9 +443,9 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     /// and schema, so no spelling of the name escapes the fence. The match is made when a
     /// table is served, so a write also fences a table whose first copy appears later.
     pub fn wrote(&self, written: &Written) {
-        let now = self.clock.now();
         let tolerance = self.config.longest_tolerance();
         let mut writes = self.writes.lock().expect("not poisoned");
+        let now = self.clock.now();
         let any = matches!(written, Written::Any);
         let names: BTreeSet<String> = match written {
             Written::Any => BTreeSet::new(),
@@ -504,8 +504,8 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     }
 
     fn written(&self, table: &TableRef) -> Option<SourceInstant> {
-        let now = self.clock.now();
         let mut writes = self.writes.lock().expect("not poisoned");
+        let now = self.clock.now();
         writes.place(now, self.config.longest_tolerance());
         let name = last_name(table);
         if writes.unplaced.any
