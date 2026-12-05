@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use duckdb::Connection;
 use superheavy_translate::{Allowlist, translate};
 
-use generator::SEEDS;
-use oracle::{EngineResult, Expected, error_class, run_engine};
+use generator::{SALES, SEEDS, VARIANTS};
+use oracle::{EngineResult, ErrorClass, Expected, error_class, run_engine};
 
 type Example = (String, String, String);
 
@@ -215,4 +215,60 @@ fn count_wide_numbers() {
     for w in wide.iter().take(10) {
         eprintln!("  {w}");
     }
+}
+
+fn served(sql: &str) -> String {
+    let t = translate(sql, &VARIANTS[0].session(), &generator::catalog());
+    Allowlist::shipped()
+        .admit(&t)
+        .unwrap_or_else(|r| panic!("{sql}: refused {r:?}"));
+    t.outcome.expect("admitted").unproven_sql().to_string()
+}
+
+#[test]
+fn a_constant_text_or_null_sort_key_orders_nothing() {
+    let conn = duckdb();
+    for key in ["'text'", "('text')", "$$text$$", "NULL", "'text', id DESC"] {
+        let sql = served(&format!("SELECT id FROM sales ORDER BY {key}"));
+        let rows = run_engine(&conn, &sql)
+            .unwrap_or_else(|e| panic!("{key}: {e}"))
+            .rows;
+        assert_eq!(rows.len(), SALES.rows.len(), "{key}");
+    }
+}
+
+#[test]
+fn a_division_in_a_window_key_raises_only_on_a_zero_divisor() {
+    let conn = duckdb();
+    for sql in [
+        "SELECT id, DENSE_RANK() OVER (ORDER BY score / divisor) AS r FROM sales",
+        "SELECT id, score / divisor AS v, DENSE_RANK() OVER (ORDER BY v) AS r FROM sales",
+    ] {
+        let rows = run_engine(&conn, &served(sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .rows;
+        assert_eq!(rows.len(), SALES.rows.len(), "{sql}");
+    }
+    for sql in [
+        "SELECT id, DENSE_RANK() OVER (ORDER BY score / (qty - qty)) AS r FROM sales",
+        "SELECT id, score / (qty - qty) AS v, DENSE_RANK() OVER (ORDER BY v) AS r FROM sales",
+    ] {
+        let e = run_engine(&conn, &served(sql))
+            .err()
+            .unwrap_or_else(|| panic!("{sql}: no error"));
+        assert_eq!(
+            error_class(&e),
+            Some(ErrorClass::DivisionByZero),
+            "{sql}: {e}"
+        );
+    }
+}
+
+#[test]
+fn only_the_division_guard_conversion_is_a_division_by_zero() {
+    let conn = duckdb();
+    let e = run_engine(&conn, "SELECT CAST('Division by zero' AS INTEGER) AS \"X\"")
+        .err()
+        .expect("conversion fails");
+    assert_eq!(error_class(&e), Some(ErrorClass::Conversion), "{e}");
 }

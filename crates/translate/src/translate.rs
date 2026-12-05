@@ -169,7 +169,6 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         next: 0,
         views: Vec::new(),
         query_depth: 0,
-        window_key: false,
     };
     let bound = binder.query(query, Naming::Output);
     let columns = if binder.complete {
@@ -327,10 +326,10 @@ struct Binder<'a> {
     next: usize,
     views: Vec<TableRef>,
     query_depth: usize,
-    window_key: bool,
 }
 
 const MAX_VIEW_DEPTH: usize = 16;
+const RUNTIME_ERRORS: [&str; 2] = ["Division by zero", "Boolean value is not recognized"];
 const MAX_DIVISION_OPERAND: usize = 4096;
 const TIES_PICKING: [&str; 8] = [
     "ROW_NUMBER",
@@ -596,10 +595,29 @@ impl Visitor for ItemKind {
     }
 }
 
-/// A string or NULL literal sort key, which orders nothing in Snowflake and which DuckDB
-/// rejects as an ORDER BY non-integer literal.
+/// A text, boolean or NULL literal sort key, which orders nothing in Snowflake and which DuckDB rejects
+/// as an ORDER BY non-integer literal.
 fn constant_sort_key(expr: &Expr) -> bool {
-    string_value(expr).is_some() || matches!(expr, Expr::Value(v) if v.value == Value::Null)
+    match expr {
+        Expr::Nested(inner) => constant_sort_key(inner),
+        Expr::Value(v) => {
+            matches!(v.value, Value::Null | Value::Boolean(_))
+                || v.value.clone().into_string().is_some()
+        }
+        _ => false,
+    }
+}
+
+/// `sql` for a window PARTITION BY or ORDER BY key. DuckDB rejects a volatile function such as
+/// error() there, so each runtime error guard instead raises a conversion error that names the
+/// Snowflake error, which DuckDB treats as constant and evaluates only on the rows that reach it.
+fn window_key(sql: String) -> String {
+    RUNTIME_ERRORS.iter().fold(sql, |sql, message| {
+        sql.replace(
+            &format!("error('{message}')"),
+            &format!("(CASE WHEN CAST('{message}' AS BOOLEAN) THEN NULL END)"),
+        )
+    })
 }
 
 /// The select-list positions GROUP BY ALL stands for, every item without an aggregate.
@@ -647,17 +665,6 @@ fn grouped_float(key: &str) -> String {
 }
 
 impl Binder<'_> {
-    /// An expression that raises `message` when DuckDB evaluates it. DuckDB rejects a volatile
-    /// function such as error() in a window PARTITION BY or ORDER BY, so there it raises a
-    /// conversion error that names `message` instead.
-    fn raise(&self, message: &str) -> String {
-        if self.window_key {
-            format!("(CASE WHEN CAST('{message}' AS BOOLEAN) THEN NULL END)")
-        } else {
-            format!("error('{message}')")
-        }
-    }
-
     fn refuse(&mut self, what: impl Into<String>) {
         self.unsupported.insert(what.into());
     }
@@ -1196,14 +1203,14 @@ impl Binder<'_> {
             let mut keys = Vec::new();
             for item in order {
                 let (key, ty) = self.positional_or_expr(&item.expr, &items);
+                if constant_sort_key(&item.expr) {
+                    continue;
+                }
                 let value = match key.parse::<usize>() {
                     Ok(n) => items[n - 1].0.sql.clone(),
                     Err(_) => key.clone(),
                 };
-                let sorted = self.sort_key(&key, &value, item, ty);
-                if !constant_sort_key(&item.expr) {
-                    keys.push(sorted);
-                }
+                keys.push(self.sort_key(&key, &value, item, ty));
             }
             if !keys.is_empty() {
                 sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
@@ -2525,18 +2532,16 @@ impl Binder<'_> {
                         }
                     }
                     Arith::Modulo => format!(
-                        "(CASE WHEN {r} = 0 THEN {zero} ELSE {l} % {r} END)",
+                        "(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} % {r} END)",
                         l = l.sql,
-                        r = r.sql,
-                        zero = self.raise("Division by zero")
+                        r = r.sql
                     ),
                     Arith::Divide => {
                         if l.sql.len() + r.sql.len() > MAX_DIVISION_OPERAND {
                             self.refuse("nested division");
                             return E::refused();
                         }
-                        let zero = self.raise("Division by zero");
-                        exact_divide(&l.sql, a.1, &r.sql, b.1, scale, &zero)
+                        exact_divide(&l.sql, a.1, &r.sql, b.1, scale)
                     }
                 };
                 self.construct(key);
@@ -2553,10 +2558,7 @@ impl Binder<'_> {
                     format!("CAST({} AS DOUBLE)", r.sql),
                 );
                 let sql = if arith == Arith::Divide {
-                    format!(
-                        "(CASE WHEN {r} = 0 THEN {} ELSE {l} / {r} END)",
-                        self.raise("Division by zero")
-                    )
+                    format!("(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} / {r} END)")
                 } else {
                     format!("({l} {op} {r})")
                 };
@@ -2619,9 +2621,9 @@ impl Binder<'_> {
         self.construct(key);
         let sql = if from == Varchar && to == Boolean {
             let fallback = if lenient {
-                "NULL".to_string()
+                "NULL"
             } else {
-                self.raise("Boolean value is not recognized")
+                "error('Boolean value is not recognized')"
             };
             format!(
                 "(CASE WHEN {v} IS NULL THEN NULL WHEN lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END)",
@@ -2804,7 +2806,6 @@ impl Binder<'_> {
             self.refuse("named window");
         }
         let mut parts = Vec::new();
-        let outer_key = std::mem::replace(&mut self.window_key, true);
         if !spec.partition_by.is_empty() {
             let keys: Vec<String> = spec
                 .partition_by
@@ -2812,7 +2813,7 @@ impl Binder<'_> {
                 .map(|p| {
                     let e = self.expr(p);
                     self.construct(format!("group({})", ty_class(e.ty)));
-                    e.sql
+                    window_key(e.sql)
                 })
                 .collect();
             parts.push(format!("PARTITION BY {}", keys.join(", ")));
@@ -2822,7 +2823,8 @@ impl Binder<'_> {
                 .order_by
                 .iter()
                 .map(|item| {
-                    let e = self.expr(&item.expr);
+                    let mut e = self.expr(&item.expr);
+                    e.sql = window_key(e.sql);
                     if ranking {
                         self.sort_key(&e.sql, &e.sql, item, e.ty)
                     } else {
@@ -2835,7 +2837,6 @@ impl Binder<'_> {
                 .collect();
             parts.push(format!("ORDER BY {}", keys.join(", ")));
         }
-        self.window_key = outer_key;
         let mut ordered_rows = false;
         if let Some(frame) = &spec.window_frame {
             let units = match frame.units {
@@ -2959,14 +2960,7 @@ impl Binder<'_> {
                     let (precision, result_scale) =
                         number_result(Arith::Divide, (38, scale), (18, 0));
                     e(
-                        exact_divide(
-                            &sum,
-                            scale,
-                            &count,
-                            0,
-                            result_scale,
-                            "error('Division by zero')",
-                        ),
+                        exact_divide(&sum, scale, &count, 0, result_scale),
                         Ty::Of(Number {
                             precision,
                             scale: result_scale,
@@ -3201,7 +3195,7 @@ fn single_row_aggregate(query: &ast::Query) -> bool {
 /// scale. DuckDB divides DECIMAL through DOUBLE, so the quotient is computed on the unscaled
 /// 128-bit integers instead; a value that does not fit makes DuckDB raise an error rather than
 /// return a wrong answer.
-fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8, zero: &str) -> String {
+fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8) -> String {
     let unscaled = |sql: &str, s: u8| {
         if s == 0 {
             format!("CAST({sql} AS HUGEINT)")
@@ -3235,6 +3229,6 @@ fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8, zero: &st
         )
     };
     format!(
-        "(CASE WHEN {l} IS NULL OR {r} IS NULL THEN NULL WHEN {d} = 0 THEN {zero} ELSE {value} END)"
+        "(CASE WHEN {l} IS NULL OR {r} IS NULL THEN NULL WHEN {d} = 0 THEN error('Division by zero') ELSE {value} END)"
     )
 }
