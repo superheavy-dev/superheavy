@@ -1,0 +1,144 @@
+{{- $fd := .Values.frontDoor -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "superheavy.fullname" . }}-front-door
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: front-door
+spec:
+  replicas: {{ $fd.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "superheavy.selector" . | nindent 6 }}
+      app.kubernetes.io/component: front-door
+  template:
+    metadata:
+      labels:
+        {{- include "superheavy.selector" . | nindent 8 }}
+        app.kubernetes.io/component: front-door
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with $fd.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "superheavy.fullname" . }}-front-door
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "superheavy.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: front-door
+          image: {{ include "superheavy.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [front-door, /etc/superheavy/front-door.toml]
+          env:
+            - name: AWS_REGION
+              value: {{ .Values.mirror.region | quote }}
+            - name: HOME
+              value: /var/lib/superheavy
+          ports:
+            - name: snowflake
+              containerPort: 8085
+            - name: metrics
+              containerPort: 9090
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            {{- include "superheavy.securityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml $fd.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/superheavy/front-door.toml
+              subPath: front-door.toml
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/superheavy
+            {{- if $fd.tls.secretName }}
+            - name: tls
+              mountPath: /etc/superheavy/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "superheavy.fullname" . }}-front-door
+        - name: work
+          emptyDir:
+            sizeLimit: {{ $fd.workDir.sizeLimit }}
+        {{- if $fd.tls.secretName }}
+        - name: tls
+          secret:
+            secretName: {{ $fd.tls.secretName }}
+        {{- end }}
+      {{- with $fd.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $fd.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $fd.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "superheavy.fullname" . }}-front-door
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: front-door
+  {{- with $fd.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $fd.service.type }}
+  sessionAffinity: ClientIP
+  selector:
+    {{- include "superheavy.selector" . | nindent 4 }}
+    app.kubernetes.io/component: front-door
+  ports:
+    - name: snowflake
+      port: {{ $fd.service.port }}
+      targetPort: snowflake
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "superheavy.fullname" . }}-metrics
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "superheavy.selector" . | nindent 4 }}
+    app.kubernetes.io/component: front-door
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics

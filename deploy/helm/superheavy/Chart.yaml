@@ -1,0 +1,9 @@
+apiVersion: v2
+name: superheavy
+description: Superheavy front door and sync daemon, a read layer in front of Snowflake.
+type: application
+version: 0.1.0
+appVersion: "0.0.0"
+home: https://superheavy.dev
+sources:
+  - https://github.com/superheavy-dev/superheavy

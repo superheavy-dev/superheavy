@@ -1,0 +1,40 @@
+{{- $fd := .Values.frontDoor -}}
+{{- if and (not $fd.tls.secretName) (not $fd.trustedProxies) -}}
+{{- fail "set frontDoor.tls.secretName, or list the TLS-terminating load balancer under frontDoor.trustedProxies" -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "superheavy.fullname" . }}-front-door
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: front-door
+data:
+  front-door.toml: |
+    listen = "0.0.0.0:8085"
+    snowflake = {{ required "snowflake.url is required" .Values.snowflake.url | quote }}
+    audit_log = "/dev/stdout"
+    metrics = "0.0.0.0:9090"
+
+    [clients]
+    allow = {{ required "frontDoor.allow must list the client networks" $fd.allow | toJson }}
+    trusted_proxies = {{ $fd.trustedProxies | default list | toJson }}
+    {{- if $fd.tls.secretName }}
+
+    [tls]
+    certificate = "/etc/superheavy/tls/tls.crt"
+    private_key = "/etc/superheavy/tls/tls.key"
+    {{- end }}
+
+    [mirror]
+    source = {{ required "mirror.source is required" .Values.mirror.source | quote }}
+    store = {{ include "superheavy.storeUrl" . | quote }}
+    work_dir = "/var/lib/superheavy/worker"
+    tolerance_seconds = {{ .Values.mirror.toleranceSeconds | int }}
+    {{- with .Values.mirror.tolerances }}
+
+    [mirror.tolerances]
+    {{- range $table, $seconds := . }}
+    {{ $table | quote }} = {{ $seconds | int }}
+    {{- end }}
+    {{- end }}

@@ -1,0 +1,148 @@
+name: Container and deploy kit
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/container.yml
+      - Dockerfile
+      - .dockerignore
+      - deploy/**
+      - crates/frontdoor/src/metrics.rs
+      - crates/frontdoor/src/config.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  HELM: alpine/helm:4.3.2@sha256:a3b9d617c0c30a6c488cebb429c4ba83995a26dc2184599af5fd408a361b2e67
+  KUBECONFORM: ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
+  TERRAFORM: hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f
+  PROMETHEUS: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+
+jobs:
+  deploy-kit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Dockerfile pins every base image and builds with rust-toolchain.toml
+        run: |
+          if grep '^FROM ' Dockerfile | grep -v '@sha256:'; then
+            echo "::error::Pin every FROM in the Dockerfile by digest."
+            exit 1
+          fi
+          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          if ! grep -q "^FROM rust:$toolchain-alpine@" Dockerfile; then
+            echo "::error::The Dockerfile's Rust image does not match rust-toolchain.toml ($toolchain)."
+            exit 1
+          fi
+      - name: Check the chart's appVersion is the workspace version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          app="$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' deploy/helm/superheavy/Chart.yaml)"
+          if [ "$version" != "$app" ]; then
+            echo "::error::deploy/helm/superheavy/Chart.yaml has appVersion $app; set it to the workspace version $version."
+            exit 1
+          fi
+      - name: Lint and render the Helm chart
+        run: |
+          docker run --rm -v "$PWD/deploy:/d" -w /d "$HELM" lint helm/superheavy --strict -f helm/superheavy/ci/eks-values.yaml
+          docker run --rm -v "$PWD/deploy:/d" -w /d "$HELM" template superheavy helm/superheavy -f helm/superheavy/ci/eks-values.yaml > rendered.yaml
+          docker run --rm -v "$PWD:/w" "$KUBECONFORM" -strict -summary -ignore-missing-schemas /w/rendered.yaml
+      - name: Check the Terraform module
+        run: |
+          docker run --rm -v "$PWD/deploy/terraform/aws:/m" -w /m "$TERRAFORM" fmt -check -diff -recursive
+          docker run --rm -v "$PWD/deploy/terraform/aws:/m" -w /m "$TERRAFORM" init -backend=false -input=false
+          docker run --rm -v "$PWD/deploy/terraform/aws:/m" -w /m "$TERRAFORM" validate
+      - name: Check the Prometheus rules and the Grafana dashboard
+        run: |
+          docker run --rm -v "$PWD/deploy/observability/prometheus:/p" --entrypoint promtool "$PROMETHEUS" check rules /p/rules.yml
+          python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' deploy/observability/grafana/superheavy.json
+
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build -t superheavy:ci .
+      - name: Serve metrics from the image
+        run: |
+          mkdir -p smoke
+          printf '%s\n' 'listen = "127.0.0.1:8085"' 'snowflake = "https://example.snowflakecomputing.com"' \
+            'audit_log = "/dev/stdout"' 'metrics = "0.0.0.0:9090"' '[clients]' 'allow = ["127.0.0.1/32"]' > smoke/front-door.toml
+          docker run --rm superheavy:ci --version
+          docker run -d --name smoke --read-only -p 9090:9090 -v "$PWD/smoke:/etc/superheavy:ro" superheavy:ci front-door /etc/superheavy/front-door.toml
+          for _ in $(seq 30); do curl -fsS http://127.0.0.1:9090/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:9090/metrics | tee metrics.txt
+          docker run --rm -i --entrypoint promtool "$PROMETHEUS" check metrics < metrics.txt
+          docker rm -f smoke
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [deploy-kit, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}-$ARCH"
+          docker build -t "$image" .
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+
+  manifest:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Publish the multi-arch image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image" "$image-amd64" "$image-arm64"

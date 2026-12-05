@@ -506,6 +506,7 @@ struct Door {
     addr: SocketAddr,
     audit: PathBuf,
     fallbacks: Arc<superheavy_telemetry::Fallbacks>,
+    metrics: SocketAddr,
     _front_door: tokio::task::JoinHandle<()>,
 }
 
@@ -515,6 +516,7 @@ async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr, extra: &
         &config,
         format!(
             "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{snowflake}\"\naudit_log = \"audit.jsonl\"\n\
+             metrics = \"127.0.0.1:0\"\n\
              [clients]\nallow = [\"127.0.0.1/32\"]\n\
              [mirror]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n{extra}",
             mirror.root.join("mirror").display()
@@ -529,6 +531,7 @@ async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr, extra: &
         addr,
         audit: dir.join("audit.jsonl"),
         fallbacks: door.fallbacks(),
+        metrics: door.metrics_addr().unwrap(),
         _front_door: tokio::spawn(door.serve()),
     }
 }
@@ -2398,6 +2401,53 @@ async fn the_bypass_file_sends_the_next_query_live_and_removing_it_resumes_the_m
     assert!(mirrored(&client.query(BY_REGION).await));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metrics_address_answers_health_and_reports_the_bypass_and_statement_counts() {
+    let (dir, _mirror, _snowflake, door) = setup("json").await;
+    let get = |path: &'static str| {
+        let url = format!("http://{}{path}", door.metrics);
+        async move {
+            let response = reqwest::get(url).await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+    };
+    assert_eq!(get("/healthz").await, (200, "ok\n".to_owned()));
+    assert_eq!(get("/nothing").await.0, 404);
+    let posted = reqwest::Client::new()
+        .post(format!("http://{}/metrics", door.metrics))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posted.status().as_u16(), 405);
+    let has = |text: &str, line: &str| text.lines().any(|l| l == line);
+
+    let client = Client::login(&door).await;
+    client.warm().await;
+    assert!(mirrored(&client.query(BY_REGION).await));
+    let (status, text) = get("/metrics").await;
+    assert_eq!(status, 200);
+    assert!(has(&text, "superheavy_frontdoor_bypass 0"), "{text}");
+    assert!(
+        has(
+            &text,
+            "superheavy_frontdoor_statements_total{answered=\"mirror\"} 1"
+        ),
+        "{text}"
+    );
+
+    std::fs::write(bypass_file(&dir), b"").unwrap();
+    live_because(&client.query(BY_REGION).await, "bypass");
+    let text = get("/metrics").await.1;
+    assert!(has(&text, "superheavy_frontdoor_bypass 1"), "{text}");
+    assert!(
+        has(
+            &text,
+            "superheavy_frontdoor_snowflake_statements_total{reason=\"bypass\"} 1"
+        ),
+        "{text}"
+    );
+}
+
 fn bypass_file(dir: &tempfile::TempDir) -> PathBuf {
     dir.path().join("worker").join("bypass")
 }
@@ -2809,6 +2859,41 @@ async fn fallback_telemetry_carries_no_name_literal_comment_or_function_from_the
     ] {
         assert!(report.fallbacks.contains_key(key), "{key}: {report:?}");
     }
+    let metrics = reqwest::get(format!("http://{}/metrics", door.metrics))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let count = |series: &str| -> u64 {
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or_else(|| panic!("{series} in {metrics}"))
+    };
+    assert_eq!(
+        count("superheavy_frontdoor_statements_total{answered=\"mirror\"}"),
+        report.served
+    );
+    assert_eq!(
+        count("superheavy_frontdoor_statements_total{answered=\"snowflake\"}"),
+        report.live
+    );
+    for (key, n) in &report.fallbacks {
+        assert_eq!(
+            count(&format!(
+                "superheavy_frontdoor_snowflake_statements_total{{reason=\"{key}\"}}"
+            )),
+            *n
+        );
+    }
+    assert_eq!(
+        count("superheavy_frontdoor_statements_total{answered=\"mirror\"}")
+            + count("superheavy_frontdoor_statements_total{answered=\"snowflake\"}"),
+        statements.len() as u64 + 2
+    );
+    assert_eq!(count("superheavy_frontdoor_bypass"), 0);
+    assert!(!metrics.to_ascii_lowercase().contains("zq"), "{metrics}");
     let event = superheavy_telemetry::Event::FrontDoorStatements(report);
     assert!(superheavy_telemetry::matches_schema(&event));
     let sent = serde_json::to_string(&event).unwrap().to_ascii_lowercase();
