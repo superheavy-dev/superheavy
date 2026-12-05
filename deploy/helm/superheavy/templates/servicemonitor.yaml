@@ -12,7 +12,7 @@ spec:
   selector:
     matchLabels:
       {{- include "superheavy.selector" . | nindent 6 }}
-      app.kubernetes.io/component: front-door
+      app.kubernetes.io/component: metrics
   endpoints:
     - port: metrics
       path: /metrics

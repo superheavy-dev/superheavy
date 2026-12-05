@@ -125,6 +125,20 @@ spec:
     - name: snowflake
       port: {{ $fd.service.port }}
       targetPort: snowflake
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "superheavy.fullname" . }}-metrics
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "superheavy.selector" . | nindent 4 }}
+    app.kubernetes.io/component: front-door
+  ports:
     - name: metrics
       port: 9090
       targetPort: metrics

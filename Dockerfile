@@ -1,7 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG RUST_VERSION=1.99.1
-
-FROM rust:${RUST_VERSION}-alpine AS build
+FROM rust:1.99.1-alpine@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383 AS build
 RUN apk add --no-cache build-base cmake perl linux-headers
 WORKDIR /src
 COPY . .

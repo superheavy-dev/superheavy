@@ -34,6 +34,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the Dockerfile pins every base image and builds with rust-toolchain.toml
+        run: |
+          if grep '^FROM ' Dockerfile | grep -v '@sha256:'; then
+            echo "::error::Pin every FROM in the Dockerfile by digest."
+            exit 1
+          fi
+          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          if ! grep -q "^FROM rust:$toolchain-alpine@" Dockerfile; then
+            echo "::error::The Dockerfile's Rust image does not match rust-toolchain.toml ($toolchain)."
+            exit 1
+          fi
       - name: Check the chart's appVersion is the workspace version
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
@@ -78,9 +89,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the image
-        run: |
-          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
-          docker build --build-arg "RUST_VERSION=$toolchain" -t superheavy:ci .
+        run: docker build -t superheavy:ci .
       - name: Serve metrics from the image
         run: |
           mkdir -p smoke
