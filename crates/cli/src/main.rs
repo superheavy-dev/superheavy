@@ -229,18 +229,20 @@ fn bypass(action: &str, config: &Path) -> Result<(), Box<dyn Error>> {
         .into());
     };
     let file = mirror.bypass_file();
+    let at = |e: std::io::Error| format!("{}: {e}", file.display());
     match action {
         "on" => {
-            std::fs::create_dir_all(&mirror.work_dir)?;
-            std::fs::write(&file, b"")?;
+            std::fs::create_dir_all(&mirror.work_dir)
+                .map_err(|e| format!("{}: {e}", mirror.work_dir.display()))?;
+            std::fs::write(&file, b"").map_err(at)?;
         }
         "off" => match std::fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(at(e).into()),
             _ => {}
         },
         _ => {}
     }
-    if file.try_exists()? {
+    if file.try_exists().map_err(at)? {
         println!("bypass on: every query goes live to Snowflake");
     } else {
         println!("bypass off: eligible queries are served from the mirror");

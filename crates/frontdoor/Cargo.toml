@@ -30,7 +30,7 @@ superheavy-router.workspace = true
 superheavy-store.workspace = true
 superheavy-translate.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "io-util", "signal"] }
+tokio = { workspace = true, features = ["fs", "net", "rt-multi-thread", "sync", "io-util", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 toml = "0.9"
 tower-service = "0.3"

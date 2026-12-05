@@ -144,7 +144,7 @@ impl FrontDoor {
             Some(mirror) => {
                 let router = Arc::new(serving::router(mirror).await?);
                 if let Err(e) = router.refresh().await
-                    && !bypass.as_deref().is_some_and(switched_on)
+                    && !switched_on(bypass.as_deref()).await
                 {
                     return Err(Error::Refresh(e));
                 }
@@ -286,10 +286,6 @@ enum Answer {
 }
 
 impl Shared {
-    fn bypassed(&self) -> bool {
-        self.bypass.as_deref().is_some_and(switched_on)
-    }
-
     async fn read_body(
         mut body: Incoming,
         limit: usize,
@@ -764,8 +760,9 @@ impl Shared {
                     let block = session.serving_block().or_else(|| {
                         (request.async_exec || request.qualified()).then_some("request_options")
                     });
+                    let bypassed = switched_on(self.bypass.as_deref()).await;
                     let served = match (block, &effect) {
-                        _ if self.bypassed() => {
+                        _ if bypassed => {
                             live = Some("bypass".to_owned());
                             None
                         }
@@ -1295,8 +1292,14 @@ fn answer_error(code: &str, message: &str) -> Response<Body> {
     response
 }
 
-fn switched_on(file: &Path) -> bool {
-    !matches!(std::fs::metadata(file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+async fn switched_on(file: Option<&Path>) -> bool {
+    match file {
+        Some(file) => !matches!(
+            tokio::fs::metadata(file).await,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+        None => false,
+    }
 }
 
 fn drain(mut body: Incoming) {
