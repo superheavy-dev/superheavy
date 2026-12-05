@@ -1113,6 +1113,103 @@ fn separately_billed_resume_minimums_bound_the_cloud_services_rise() {
 }
 
 #[test]
+fn a_warehouse_the_replay_cannot_model_still_bounds_the_cloud_services_rise() {
+    let table = t("T");
+    let inputs = Inputs {
+        lookback: Lookback {
+            from: "2026-12-01T00:00:00+00:00".into(),
+            to: "2026-12-02T00:00:00+00:00".into(),
+            days: 1.0,
+        },
+        region: "AWS_US_EAST_1".into(),
+        price: CreditPrice {
+            usd: 3.0,
+            assumed: false,
+        },
+        commitment: None,
+        metering: Metering {
+            warehouses: vec![WarehouseCredits {
+                warehouse: "BI_WH".into(),
+                compute: 10.0,
+                attributed_compute: Some(4.0),
+                cloud_services: 2.0,
+            }],
+            days: vec![DayCredits {
+                day: "2026-12-01".into(),
+                warehouse_compute: 10.0,
+                other_compute: 0.0,
+                cloud_services: 2.0,
+            }],
+        },
+        workload: Workload {
+            groups: vec![],
+            attributed_by_warehouse: BTreeMap::new(),
+            warehouse_free_reads: 0,
+            tools_visible: false,
+        },
+        families: vec![ReadFamily {
+            family: Family {
+                id: "abc".into(),
+                tables: BTreeSet::from([table.clone()]),
+                queries: 1,
+                credits: 4.5,
+                predicates: vec![],
+                unsupported: vec![],
+            },
+            cloud_services: 0.0,
+            exclusions: vec![],
+        }],
+        table_bytes: BTreeMap::from([(table, 10_000)]),
+        table_writes: BTreeMap::new(),
+        policies: BTreeMap::new(),
+    };
+    let p = plan(&inputs);
+    assert!(p.served_hashes.contains("abc"));
+    let poll = p.daemon_cloud_services_per_day;
+    for (billing, verdict) in [
+        (Billing::Resized, "resized during the window"),
+        (
+            Billing::Other("INTERACTIVE".into()),
+            "interactive warehouse",
+        ),
+    ] {
+        let warehouse = |served: bool| Warehouse {
+            name: "BI_WH".into(),
+            metered_compute: 10.0,
+            attributed_compute: Some(4.0),
+            auto_suspend: AutoSuspend::Seconds(60),
+            billing: billing.clone(),
+            stretches: vec![
+                at(1, 0, 600, false),
+                at(1, 1000, 1100, served),
+                at(2, 2000, 2100, false),
+            ],
+        };
+
+        let result = estimate(&inputs, &p, &[warehouse(true)]);
+        assert_eq!(
+            result.warehouses[0].verdict,
+            Verdict::NotModelled(verdict.into())
+        );
+        approx(result.avoided_compute_range.low, 0.0);
+        approx(result.warehouses[0].removed_compute_bound, 10.0);
+        let billed_before = 2.0 - 0.1 * 10.0;
+        let billed_without_the_compute = 2.0 + poll;
+        let rise = billed_without_the_compute - billed_before;
+        approx(result.cloud_services_increase_bound, rise);
+        let months = 30.4375;
+        approx(
+            result.snowflake_saved_credits_per_month().low,
+            -rise * months - solo_resume_factor() * p.sync_credits_per_day * months,
+        );
+
+        let result = estimate(&inputs, &p, &[warehouse(false)]);
+        approx(result.warehouses[0].removed_compute_bound, 0.0);
+        approx(result.cloud_services_increase_bound, poll);
+    }
+}
+
+#[test]
 fn the_telemetry_event_holds_the_exact_savings_and_no_names() {
     let mut inputs = inputs(None);
     inputs.families.push(family(
