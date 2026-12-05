@@ -8,7 +8,6 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
 use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Warehouse};
 use superheavy_core::selection::Policy;
 use superheavy_snowflake::account_usage::{self, Busy, WarehouseSettings};
@@ -392,22 +391,7 @@ pub async fn run(
         std::fs::write(out, report::csv(&rows))?;
     }
     if args.json {
-        let figures: Vec<_> = rows
-            .iter()
-            .map(|r| {
-                json!({
-                    "section": r.section,
-                    "item": r.item,
-                    "value": r.value,
-                    "unit": r.unit,
-                    "formula": r.formula,
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({ "figures": figures }))?
-        );
+        println!("{}", report::json(&rows));
         return Ok(());
     }
 

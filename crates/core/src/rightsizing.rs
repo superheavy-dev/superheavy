@@ -127,6 +127,67 @@ pub struct Assessment {
     pub tune: Option<Tune>,
 }
 
+/// What a warehouse can do once its served reads move off it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// No other work runs on it, so it stops resuming.
+    Suspend,
+    /// The work left keeps fewer clusters running at once at its peak.
+    Shrink { from: u32, to: u32 },
+    /// The served reads split off, and it runs only for the work left.
+    Split,
+}
+
+/// A warehouse that bills less once its served reads move off it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recommendation {
+    pub warehouse: String,
+    pub action: Action,
+    /// Compute credits saved over the window at the expected suspend delay, and the least and
+    /// most over suspend delays from none to a full check interval.
+    pub saves_compute: f64,
+    pub saves_compute_low: f64,
+    pub saves_compute_high: f64,
+}
+
+impl Assessment {
+    /// The warehouse's right-sizing: whether it suspends, shrinks or splits once its served
+    /// reads move off it, and the compute that saves. None when it does none of these or saves
+    /// nothing, such as a warehouse whose other work keeps it running.
+    pub fn recommendation(&self) -> Option<Recommendation> {
+        let action = match self.verdict {
+            Verdict::Suspends => Action::Suspend,
+            Verdict::FewerClusters { from, to } => Action::Shrink { from, to },
+            Verdict::RunsLess => Action::Split,
+            _ => return None,
+        };
+        (self.avoided_compute > 0.0).then(|| Recommendation {
+            warehouse: self.name.clone(),
+            action,
+            saves_compute: self.avoided_compute,
+            saves_compute_low: self.avoided_compute_low,
+            saves_compute_high: self.avoided_compute_high,
+        })
+    }
+}
+
+/// Every warehouse that suspends, shrinks or splits once its served reads move off it, most
+/// saved first.
+pub fn recommendations<'a>(
+    assessments: impl IntoIterator<Item = &'a Assessment>,
+) -> Vec<Recommendation> {
+    let mut out: Vec<_> = assessments
+        .into_iter()
+        .filter_map(Assessment::recommendation)
+        .collect();
+    out.sort_by(|a, b| {
+        b.saves_compute
+            .total_cmp(&a.saves_compute)
+            .then_with(|| a.warehouse.cmp(&b.warehouse))
+    });
+    out
+}
+
 /// The running segments of each cluster: (cluster, first query start, last query end, rate).
 /// A gap of at most SUSPEND_AFTER seconds keeps the cluster running.
 fn segments<'a>(
@@ -748,5 +809,149 @@ mod tests {
         approx(a.avoided_compute_high, 200.0 * 60.0 / 3600.0);
         assert!(a.removed_compute_bound >= a.avoided_compute_high);
         approx(a.removed_compute_bound, 3.5);
+    }
+
+    fn named(name: &str, metered_compute: f64, stretches: Vec<Stretch>) -> Assessment {
+        assess(&Warehouse {
+            name: name.into(),
+            metered_compute,
+            ..warehouse(AutoSuspend::Seconds(60), stretches)
+        })
+    }
+
+    #[test]
+    fn a_warehouse_running_only_served_reads_is_recommended_to_suspend() {
+        let r = named(
+            "BI_WH",
+            10.0,
+            vec![stretch(1, true, 0, 10), stretch(1, true, 1000, 1010)],
+        )
+        .recommendation()
+        .expect("recommendation");
+        assert_eq!(r.warehouse, "BI_WH");
+        assert_eq!(r.action, Action::Suspend);
+        approx(r.saves_compute, 170.0 / 3600.0);
+        approx(r.saves_compute_low, 140.0 / 3600.0);
+        approx(r.saves_compute_high, 200.0 / 3600.0);
+    }
+
+    #[test]
+    fn served_reads_between_other_batches_are_a_split() {
+        let r = named(
+            "BI_WH",
+            0.2,
+            vec![
+                stretch(1, false, 0, 100),
+                stretch(1, true, 1000, 1010),
+                stretch(1, false, 2000, 2100),
+            ],
+        )
+        .recommendation()
+        .expect("recommendation");
+        assert_eq!(r.action, Action::Split);
+        approx(r.saves_compute, 85.0 / 3600.0);
+        approx(r.saves_compute_low, 70.0 / 3600.0);
+        approx(r.saves_compute_high, 100.0 / 3600.0);
+    }
+
+    #[test]
+    fn served_reads_on_their_own_cluster_are_a_shrink() {
+        let r = named(
+            "BI_WH",
+            10.0,
+            vec![stretch(1, false, 0, 600), stretch(2, true, 0, 600)],
+        )
+        .recommendation()
+        .expect("recommendation");
+        assert_eq!(r.action, Action::Shrink { from: 2, to: 1 });
+        approx(r.saves_compute, 675.0 / 3600.0);
+    }
+
+    #[test]
+    fn a_warehouse_with_writes_is_never_recommended_to_suspend() {
+        let busy = named(
+            "ETL_WH",
+            10.0,
+            vec![
+                stretch(1, false, 0, 3600),
+                stretch(1, true, 100, 200),
+                stretch(1, true, 1000, 1100),
+            ],
+        );
+        assert_eq!(busy.verdict, Verdict::StaysUp);
+        assert_eq!(busy.recommendation(), None);
+        let one_write = named(
+            "ETL_WH",
+            0.2,
+            vec![stretch(1, true, 0, 10), stretch(1, false, 5000, 5001)],
+        )
+        .recommendation()
+        .expect("recommendation");
+        assert_eq!(one_write.action, Action::Split);
+    }
+
+    #[test]
+    fn warehouses_that_save_nothing_get_no_recommendation() {
+        let mut costs_more = Vec::new();
+        for cycle in 0..60 {
+            let t = cycle * 52;
+            costs_more.push(stretch(1, false, t, t + 5));
+            costs_more.push(stretch(1, true, t + 25, t + 27));
+        }
+        let assessments = [
+            named("UNCHANGED_WH", 10.0, vec![stretch(1, false, 0, 10)]),
+            assess(&warehouse(
+                AutoSuspend::Never,
+                vec![stretch(1, true, 0, 10)],
+            )),
+            assess(&Warehouse {
+                billing: Billing::Other("ADAPTIVE".into()),
+                ..warehouse(AutoSuspend::Seconds(60), vec![stretch(1, true, 0, 10)])
+            }),
+            assess(&warehouse(AutoSuspend::Seconds(30), costs_more)),
+            named("UNMETERED_WH", 0.0, vec![stretch(1, true, 0, 10)]),
+        ];
+        assert_eq!(assessments[3].verdict, Verdict::CostsMore);
+        assert_eq!(assessments[4].verdict, Verdict::Suspends);
+        for a in &assessments {
+            assert_eq!(a.recommendation(), None, "{}", a.name);
+        }
+        assert!(recommendations(&assessments).is_empty());
+    }
+
+    #[test]
+    fn recommendations_cover_every_warehouse_that_saves_most_first() {
+        let assessments = [
+            named(
+                "SPLIT_WH",
+                0.2,
+                vec![
+                    stretch(1, false, 0, 100),
+                    stretch(1, true, 1000, 1010),
+                    stretch(1, false, 2000, 2100),
+                ],
+            ),
+            named("ETL_WH", 10.0, vec![stretch(1, false, 0, 10)]),
+            named("B_SUSPEND_WH", 10.0, vec![stretch(1, true, 0, 100)]),
+            named("A_SUSPEND_WH", 10.0, vec![stretch(1, true, 0, 100)]),
+            named(
+                "SHRINK_WH",
+                10.0,
+                vec![stretch(1, false, 0, 600), stretch(2, true, 0, 600)],
+            ),
+        ];
+        let got: Vec<_> = recommendations(&assessments)
+            .into_iter()
+            .map(|r| (r.warehouse, r.action))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("SHRINK_WH".into(), Action::Shrink { from: 2, to: 1 }),
+                ("A_SUSPEND_WH".into(), Action::Suspend),
+                ("B_SUSPEND_WH".into(), Action::Suspend),
+                ("SPLIT_WH".into(), Action::Split),
+            ]
+        );
     }
 }
