@@ -29,7 +29,7 @@ use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde_json::{Value as Json, json};
 use superheavy_router::{Context, Decision, MetadataKey, Route, Upstream, Written};
 use superheavy_telemetry::Fallbacks;
@@ -70,6 +70,16 @@ const UPLOAD_CHUNK: usize = 256 << 10;
 const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+const CLIENT_HEADER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+const PROXY_HEADER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+const MAX_CONNECTIONS: usize = 1024;
+
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 const SOURCE_HEADER: &str = "x-superheavy-source";
 
@@ -232,12 +242,17 @@ impl FrontDoor {
                 self.shared.bypass.clone(),
             ));
         }
+        let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         loop {
-            let Ok((stream, peer)) = self.listener.accept().await else {
-                continue;
-            };
+            let slot = connections
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("the connection semaphore is never closed");
+            let (stream, peer) = accept(&self.listener).await;
             let shared = self.shared.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 let service = hyper::service::service_fn(|request| {
                     let shared = shared.clone();
                     let handled =
@@ -252,16 +267,25 @@ impl FrontDoor {
                         }))
                     }
                 });
-                let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                let result = match &shared.edge.tls {
-                    Some(tls) => match tls.accept(stream).await {
-                        Ok(stream) => {
-                            builder
-                                .serve_connection(TokioIo::new(stream), service)
-                                .await
-                        }
-                        Err(_) => return,
+                let mut builder = hyper::server::conn::http1::Builder::new();
+                builder.timer(TokioTimer::new()).header_read_timeout(
+                    if shared.edge.is_proxy(peer.ip()) {
+                        PROXY_HEADER_DEADLINE
+                    } else {
+                        CLIENT_HEADER_DEADLINE
                     },
+                );
+                let result = match &shared.edge.tls {
+                    Some(tls) => {
+                        match tokio::time::timeout(HANDSHAKE_DEADLINE, tls.accept(stream)).await {
+                            Ok(Ok(stream)) => {
+                                builder
+                                    .serve_connection(TokioIo::new(stream), service)
+                                    .await
+                            }
+                            _ => return,
+                        }
+                    }
                     None => {
                         builder
                             .serve_connection(TokioIo::new(stream), service)
@@ -270,6 +294,22 @@ impl FrontDoor {
                 };
                 drop(result);
             });
+        }
+    }
+}
+
+async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
         }
     }
 }

@@ -92,6 +92,10 @@ impl Edge {
         self.trusted_proxies.iter().any(|n| n.contains(ip))
     }
 
+    pub fn is_proxy(&self, peer: IpAddr) -> bool {
+        self.trusted(&peer.to_canonical())
+    }
+
     pub fn client(&self, peer: IpAddr, headers: &http::HeaderMap) -> Result<IpAddr, Unidentified> {
         let peer = peer.to_canonical();
         if !self.trusted(&peer) {
