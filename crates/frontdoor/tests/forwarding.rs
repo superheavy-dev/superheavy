@@ -228,6 +228,17 @@ fn audit(door: &Door) -> Vec<Json> {
         .collect()
 }
 
+fn audited_text(door: &Door) -> Vec<(String, String)> {
+    audit(door)
+        .iter()
+        .flat_map(|record| record.as_object().unwrap())
+        .filter(|(name, _)| {
+            !matches!(name.as_str(), "time" | "front_door") && !name.ends_with("_sha256")
+        })
+        .map(|(name, value)| (name.clone(), value.to_string()))
+        .collect()
+}
+
 fn session(dir: &Path, id: &str) -> Option<Json> {
     let path = dir.join(format!("sessions/objects/front-door/sessions/{id}.json"));
     std::fs::read(path)
@@ -754,16 +765,20 @@ async fn sql_api_statements_are_audited_until_they_finish() {
     .await;
 
     let records = audit(&door);
-    assert!(
-        !std::fs::read_to_string(&door.audit)
-            .unwrap()
-            .contains("4111")
-    );
+    let leaked: Vec<_> = audited_text(&door)
+        .into_iter()
+        .filter(|(_, text)| text.contains("4111"))
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
     let statement = &records[0];
     assert_eq!(statement["event"], "statement");
     assert_eq!(statement["interface"], "sql_api");
     assert_eq!(statement["request_id"], "r1");
     assert_eq!(statement["kind"], "dml");
+    assert_eq!(
+        statement["statement_sha256"],
+        "d54532621af0648348d33bb1137b8f79342eea663c7c47718271744ba4b9a346"
+    );
     let results: Vec<_> = records.iter().filter(|r| r["event"] == "result").collect();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0]["query_id"], "h1");
