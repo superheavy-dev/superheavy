@@ -1177,6 +1177,13 @@ fn fallbacks_name_kinds_and_built_in_functions_never_what_the_statement_named() 
         ("snowflake_refused:002003", "snowflake_refused"),
         ("session:transaction", "session:transaction"),
         ("session:ACME_SECRET", "session:other"),
+        ("session:unconfirmed", "session:unconfirmed"),
+        ("unsupported:LIKE ANY", "unsupported:LIKE ANY"),
+        ("unsupported:ILIKE on NUMBER", "unsupported:ILIKE"),
+        ("unsupported:WHERE on NUMBER", "unsupported:WHERE"),
+        ("unsupported:HAVING on NUMBER", "unsupported:HAVING"),
+        ("unsupported:ON on VARCHAR", "unsupported:ON"),
+        ("unsupported:query body VALUES", "unsupported:query body"),
         ("bind_var", "bind_var"),
         ("bind_var:ACME_SECRET", "other"),
         ("bypass", "bypass"),
@@ -1188,64 +1195,169 @@ fn fallbacks_name_kinds_and_built_in_functions_never_what_the_statement_named() 
     }
 }
 
+fn sources(crate_dir: &str) -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(crate_dir);
+    let mut files: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .expect("source directory")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("source");
+            let text = match text.find("#[cfg(test)]") {
+                Some(end) => text[..end].to_string(),
+                None => text,
+            };
+            (path.display().to_string(), text)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn has_its_own_key(reason: &str) -> bool {
+    let key = fallback(reason);
+    key != "other" && !key.ends_with(":other")
+}
+
 #[test]
-fn every_reason_the_router_and_the_translator_give_has_a_key_of_its_own() {
-    let before_tests = |source: &'static str| match source.find("#[cfg(test)]") {
-        Some(end) => &source[..end],
-        None => source,
-    };
-    let router = [
-        include_str!("../../router/src/lib.rs"),
-        include_str!("../../router/src/instant.rs"),
-        include_str!("../../router/src/reply.rs"),
-    ];
-    let class = regex_lite::Regex::new(
-        r#"(?:Err|ok_or|ok_or_else|map_err)\((?:\|[^|]*\| )?(?:format!\()?"([a-z_]+)[:"]"#,
+fn every_reason_the_router_gives_has_a_key_of_its_own() {
+    let reason = regex_lite::Regex::new(
+        r#"(?:Err|ok_or|ok_or_else|map_err)\((?:\|[^|]*\|\s*)?(?:format!\(\s*)?"([a-z_]+(?::[^"]*)?)""#,
     )
     .expect("regex");
-    let mut classes = std::collections::BTreeSet::new();
-    for source in router {
-        for c in class.captures_iter(before_tests(source)) {
-            classes.insert(c.get(1).expect("class").as_str());
+    let placeholder = regex_lite::Regex::new(r"\{[^}]*\}").expect("regex");
+    let mut checked = 0;
+    for (file, source) in sources("router/src") {
+        for c in reason.captures_iter(&source) {
+            let literal = placeholder.replace_all(c.get(1).expect("reason").as_str(), "X");
+            if literal == "unsupported:X" {
+                continue;
+            }
+            assert!(
+                has_its_own_key(&literal),
+                "{file}: {literal} is sent as {}",
+                fallback(&literal)
+            );
+            checked += 1;
         }
     }
-    assert!(classes.len() > 25, "{classes:?}");
-    for class in classes {
-        let key = match class {
-            "unsupported" => fallback("unsupported:row limit"),
-            "session_parameter" => fallback("session_parameter:TIMEZONE"),
-            _ => fallback(class),
+    assert!(checked > 40, "{checked}");
+}
+
+#[test]
+fn every_refusal_the_translator_gives_has_a_key_of_its_own() {
+    let mut fixed = Vec::new();
+    let mut formatted = Vec::new();
+    let mut boolean_clauses = Vec::new();
+    let mut unified = Vec::new();
+    let fixed_re = regex_lite::Regex::new(r#"refused?\(\s*"([^"]+)"\s*\)"#).expect("regex");
+    let formatted_re =
+        regex_lite::Regex::new(r#"refuse\(\s*format!\(\s*"([^"]+)""#).expect("regex");
+    let boolean_re =
+        regex_lite::Regex::new(r#"require_boolean\([^;]*?"([^"]+)"\s*\)"#).expect("regex");
+    let unified_re =
+        regex_lite::Regex::new(r#"unify_or_refuse\([^;]*?"([^"]+)"\s*\)"#).expect("regex");
+    let clause_re = regex_lite::Regex::new(r#""clause:([^"{]+)""#).expect("regex");
+    for (_, source) in sources("translate/src") {
+        let capture = |re: &regex_lite::Regex| -> Vec<String> {
+            re.captures_iter(&source)
+                .map(|c| c.get(1).expect("literal").as_str().to_string())
+                .collect()
         };
-        assert_ne!(key, "other", "{class}");
+        fixed.extend(capture(&fixed_re));
+        formatted.extend(capture(&formatted_re));
+        boolean_clauses.extend(capture(&boolean_re));
+        unified.extend(capture(&unified_re));
+        for name in capture(&clause_re) {
+            assert!(names::CLAUSES.contains(&name.as_str()), "clause:{name}");
+        }
     }
-    let translator = before_tests(include_str!("../../translate/src/translate.rs"));
-    let fixed = regex_lite::Regex::new(r#"refused?\("([^"]+)"\)"#).expect("regex");
-    let fixed: Vec<&str> = fixed
-        .captures_iter(translator)
-        .map(|c| c.get(1).expect("what").as_str())
-        .collect();
     assert!(fixed.len() > 60, "{fixed:?}");
-    for what in fixed {
-        let key = fallback(&format!("unsupported:{what}"));
-        assert!(!key.ends_with("other"), "{what} is sent as {key}");
+    for what in &fixed {
+        assert!(has_its_own_key(&format!("unsupported:{what}")), "{what}");
     }
-    let formatted = regex_lite::Regex::new(r#"refuse\(format!\("([^"]+)""#).expect("regex");
     let placeholder = regex_lite::Regex::new(r"\{[^}]*\}").expect("regex");
-    let formatted: Vec<String> = formatted
-        .captures_iter(translator)
-        .map(|c| c.get(1).expect("what").as_str())
+    let led: std::collections::BTreeSet<&str> = formatted
+        .iter()
+        .map(String::as_str)
+        .filter(|what| what.starts_with('{'))
+        .collect();
+    assert_eq!(
+        led,
+        [
+            "{clause} on {}",
+            "{keyword} ANY",
+            "{keyword} on {}",
+            "{what} over {} and {}"
+        ]
+        .into_iter()
+        .collect(),
+        "a refusal that starts with a placeholder needs its words checked here"
+    );
+    let mut reasons: Vec<String> = formatted
+        .iter()
         .filter(|what| !what.starts_with('{'))
         .map(|what| placeholder.replace_all(what, "X").into_owned())
         .collect();
-    assert!(formatted.len() > 15, "{formatted:?}");
-    for what in formatted {
-        let key = fallback(&format!("unsupported:{what}"));
-        assert!(!key.ends_with("other"), "{what} is sent as {key}");
+    assert!(reasons.len() > 15, "{reasons:?}");
+    assert!(boolean_clauses.len() >= 4, "{boolean_clauses:?}");
+    reasons.extend(boolean_clauses.iter().map(|c| format!("{c} on NUMBER")));
+    assert!(!unified.is_empty());
+    reasons.extend(
+        unified
+            .iter()
+            .map(|w| format!("{w} over NUMBER and VARCHAR")),
+    );
+    for keyword in ["LIKE", "ILIKE"] {
+        reasons.push(format!("{keyword} ANY"));
+        reasons.push(format!("{keyword} on NUMBER"));
     }
-    let clause = regex_lite::Regex::new(r#""clause:([^"{]+)""#).expect("regex");
-    for c in clause.captures_iter(translator) {
-        let name = c.get(1).expect("clause").as_str();
-        assert!(names::CLAUSES.contains(&name), "clause:{name}");
+    for what in reasons {
+        assert!(
+            has_its_own_key(&format!("unsupported:{what}")),
+            "{what} is sent as {}",
+            fallback(&format!("unsupported:{what}"))
+        );
+    }
+}
+
+#[test]
+fn every_reason_the_front_door_gives_has_a_key_of_its_own() {
+    let session = include_str!("../../frontdoor/src/session.rs");
+    let start = session.find("pub fn serving_block").expect("serving_block");
+    let body = &session[start..start + session[start..].find("\n    }\n").expect("end")];
+    let literal = regex_lite::Regex::new(r#""([a-z_]+)""#).expect("regex");
+    let blocks: Vec<&str> = literal
+        .captures_iter(body)
+        .map(|c| c.get(1).expect("block").as_str())
+        .collect();
+    assert!(blocks.len() >= 7, "{blocks:?}");
+    for block in blocks {
+        let reason = format!("session:{block}");
+        assert_eq!(fallback(&reason), reason);
+    }
+    let protocol = include_str!("../../frontdoor/src/protocol.rs");
+    let start = protocol.find("pub fn option").expect("option");
+    let body = &protocol[start..start + protocol[start..].find("\n    }\n").expect("end")];
+    let options: Vec<&str> = literal
+        .captures_iter(body)
+        .map(|c| c.get(1).expect("option").as_str())
+        .collect();
+    assert_eq!(options.len(), 4, "{options:?}");
+    for option in options {
+        assert_eq!(fallback(option), option);
+    }
+    let front_door = include_str!("../../frontdoor/src/lib.rs");
+    let live = regex_lite::Regex::new(r#"live = Some\("([^"]+)""#).expect("regex");
+    let fixed: Vec<&str> = live
+        .captures_iter(front_door)
+        .map(|c| c.get(1).expect("reason").as_str())
+        .collect();
+    assert!(!fixed.is_empty());
+    for reason in fixed {
+        assert!(has_its_own_key(reason), "{reason}");
     }
 }
 
@@ -1302,9 +1414,15 @@ fn front_door_counts_go_nowhere_under_any_opt_out() {
             "{name}"
         );
     }
+    let paused = Fallbacks::default();
+    paused.set_counting(false);
+    paused.served();
+    paused.live("unsupported:bind variable");
+    assert_eq!(paused.report(), None);
     let fixture = Fixture::new();
     start(&fixture);
     let telemetry = start(&fixture);
+    assert!(telemetry.sends());
     let (_, body) = telemetry
         .outgoing(&fixture.env(), &report())
         .expect("on by default");

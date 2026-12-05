@@ -11,6 +11,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -161,67 +162,78 @@ pub struct FrontDoorStatements {
 pub const TOP_FALLBACKS: usize = 32;
 
 /// The queries a running front door answered from the mirror, and why each other one went to
-/// Snowflake, as keys from [fallback] only.
+/// Snowflake, as keys from [fallback] only. Counting never waits: each count is one atomic
+/// increment, and a front door whose telemetry cannot send counts nothing.
 #[derive(Debug)]
-pub struct Fallbacks(std::sync::Mutex<Counts>);
-
-#[derive(Debug)]
-struct Counts {
-    since: tokio::time::Instant,
-    served: u64,
-    live: u64,
-    reasons: BTreeMap<&'static str, u64>,
-}
-
-impl Counts {
-    fn new() -> Counts {
-        Counts {
-            since: tokio::time::Instant::now(),
-            served: 0,
-            live: 0,
-            reasons: BTreeMap::new(),
-        }
-    }
+pub struct Fallbacks {
+    counting: AtomicBool,
+    since: std::sync::Mutex<tokio::time::Instant>,
+    served: AtomicU64,
+    live: AtomicU64,
+    reasons: Box<[AtomicU64]>,
 }
 
 impl Default for Fallbacks {
     fn default() -> Self {
-        Fallbacks(std::sync::Mutex::new(Counts::new()))
+        Fallbacks {
+            counting: AtomicBool::new(true),
+            since: std::sync::Mutex::new(tokio::time::Instant::now()),
+            served: AtomicU64::new(0),
+            live: AtomicU64::new(0),
+            reasons: names::fallback_keys()
+                .iter()
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
     }
 }
 
 impl Fallbacks {
-    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Turns counting on or off; set it off when the telemetry it would be sent with is off.
+    pub fn set_counting(&self, on: bool) {
+        self.counting.store(on, Ordering::Relaxed);
     }
 
     pub fn served(&self) {
-        self.counts().served += 1;
+        if self.counting.load(Ordering::Relaxed) {
+            self.served.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Counts a query sent to Snowflake for REASON, under the key [fallback] gives it.
     pub fn live(&self, reason: &str) {
-        let key = fallback(reason);
-        let mut counts = self.counts();
-        counts.live += 1;
-        *counts.reasons.entry(key).or_default() += 1;
+        if self.counting.load(Ordering::Relaxed) {
+            self.live.fetch_add(1, Ordering::Relaxed);
+            self.reasons[names::fallback_index(reason)].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// The counts since the last report, with the [TOP_FALLBACKS] most frequent keys, and starts
     /// counting again; `None` when no query was counted.
     pub fn report(&self) -> Option<FrontDoorStatements> {
-        let counts = std::mem::replace(&mut *self.counts(), Counts::new());
-        if counts.served + counts.live == 0 {
+        let since = std::mem::replace(
+            &mut *self
+                .since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            tokio::time::Instant::now(),
+        );
+        let served = self.served.swap(0, Ordering::Relaxed);
+        let live = self.live.swap(0, Ordering::Relaxed);
+        let mut reasons: Vec<(&'static str, u64)> = names::fallback_keys()
+            .iter()
+            .zip(&self.reasons)
+            .map(|(key, count)| (key.as_str(), count.swap(0, Ordering::Relaxed)))
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        if served + live == 0 {
             return None;
         }
-        let mut reasons: Vec<(&'static str, u64)> = counts.reasons.into_iter().collect();
         reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         Some(FrontDoorStatements {
-            period_s: counts.since.elapsed().as_secs(),
-            served: counts.served,
-            live: counts.live,
+            period_s: since.elapsed().as_secs(),
+            served,
+            live,
             fallbacks: reasons.into_iter().take(TOP_FALLBACKS).collect(),
         })
     }
@@ -579,6 +591,12 @@ impl Telemetry {
         }
         let _ = writeln!(stderr, "{}", notice());
         Mode::Notice
+    }
+
+    /// Whether this process may send anything: telemetry is on and this is not the run that
+    /// printed the notice.
+    pub fn sends(&self) -> bool {
+        matches!(self.mode, Mode::On(_))
     }
 
     /// Milliseconds since [Telemetry::start].

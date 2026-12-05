@@ -231,3 +231,23 @@ test("the response does not wait for PostHog when the runtime keeps the work ali
     mock.restore();
   }
 });
+
+test("a member hidden behind a later member of the same name is rejected", async () => {
+  const fixture = readFileSync(new URL("accepted/front-door-statements.json", fixtures), "utf8");
+  const valid = JSON.stringify(JSON.parse(fixture));
+  const duplicated = [
+    valid.replace('"fallbacks":', '"fallbacks":{"PRIVATE_TABLE":1},"fallbacks":'),
+    valid.replace('"product":', '"product":"private","product":'),
+    valid.replace('"bind_var":', '"bind_var":1,"bind_var":'),
+    valid.replace('"bind_var":', '"bind\\u005fvar":1,"bind_var":'),
+  ];
+  for (const body of duplicated) {
+    assert.notEqual(body, valid);
+    const { env, written, stored } = environment();
+    const response = await worker.fetch(post(body), env);
+    assert.equal(response.status, 400, body);
+    assert.equal(stored.length + written.length, 0, body);
+  }
+  const { env } = environment();
+  assert.equal((await worker.fetch(post(valid), env)).status, 204);
+});

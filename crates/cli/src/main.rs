@@ -214,6 +214,7 @@ const FRONT_DOOR_REPORT_EVERY: std::time::Duration = std::time::Duration::from_s
 
 fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
     let config = Config::load(&config)?;
+    let root = config.mirror.as_ref().map(|m| m.work_dir.clone());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -226,7 +227,11 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
             };
             println!("front door listening on {}", front_door.local_addr());
             let front_door_fallbacks = front_door.fallbacks();
-            let telemetry = Telemetry::start(Product::FrontDoor);
+            let telemetry = match &root {
+                Some(root) => Telemetry::start_in_root(Product::FrontDoor, root),
+                None => Telemetry::off(Product::FrontDoor),
+            };
+            front_door_fallbacks.set_counting(telemetry.sends());
             let serve = async {
                 tokio::select! {
                     () = front_door.serve() => {}

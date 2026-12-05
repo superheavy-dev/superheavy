@@ -599,6 +599,7 @@ const SESSION_BLOCKS: &[&str] = &[
     "request_options",
     "statement_pending",
     "transaction",
+    "unconfirmed",
 ];
 
 /// The translator's refusals that name no part of the statement.
@@ -622,18 +623,25 @@ const UNSUPPORTED: &[&str] = &[
     "GLOBAL IN",
     "GROUP BY modifier",
     "GROUPS frame",
+    "HAVING",
     "IDENTIFIER()",
+    "ILIKE",
+    "ILIKE ANY",
     "IN subquery arity",
     "IN target",
     "IS TRUE",
     "LATERAL",
+    "LIKE",
+    "LIKE ANY",
     "LIMIT BY",
     "LIMIT expression",
     "LIMIT form",
     "OFFSET",
+    "ON",
     "ORDER BY USING",
     "ORDER BY form",
     "ORDER BY over a set operation by expression",
+    "QUALIFY",
     "SAFE_CAST",
     "SAMPLE",
     "SELECT clause",
@@ -643,6 +651,7 @@ const UNSUPPORTED: &[&str] = &[
     "USING column not on both sides",
     "USING form",
     "USING over different column types",
+    "WHERE",
     "WITH FILL",
     "WITH RECURSIVE",
     "a value guard in a window key",
@@ -664,6 +673,7 @@ const UNSUPPORTED: &[&str] = &[
     "op",
     "position out of range",
     "qualified wildcard",
+    "query body",
     "query clause",
     "row limit",
     "scalar subquery arity",
@@ -756,6 +766,15 @@ fn known(key: &str) -> &'static str {
         .or_else(|| keys.get("other"))
         .map(String::as_str)
         .expect("other is a key")
+}
+
+/// The position of REASON's key in [fallback_keys].
+pub(crate) fn fallback_index(reason: &str) -> usize {
+    static SORTED: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let sorted = SORTED.get_or_init(|| fallback_keys().iter().map(String::as_str).collect());
+    sorted
+        .binary_search(&fallback(reason))
+        .expect("fallback gives a key")
 }
 
 /// The built-in function a `fn:` or `function:` detail names, or `udf` for any other name.

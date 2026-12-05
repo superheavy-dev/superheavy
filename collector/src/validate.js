@@ -71,6 +71,43 @@ function checkObject(value, fields, extra, what) {
   return null;
 }
 
+/**
+ * Whether the JSON TEXT holds an object with two members of the same name. JSON.parse keeps only
+ * the last of them, so a member the schema would reject could otherwise hide behind a valid one.
+ */
+export function hasDuplicateMember(text) {
+  const objects = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      let end = i + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      const token = text.slice(i, end + 1);
+      i = end + 1;
+      const top = objects[objects.length - 1];
+      if (!top) continue;
+      let next = i;
+      while (/\s/.test(text[next] ?? "")) next += 1;
+      if (text[next] !== ":") continue;
+      let name;
+      try {
+        name = JSON.parse(token);
+      } catch {
+        return true;
+      }
+      if (top.has(name)) return true;
+      top.add(name);
+      continue;
+    }
+    if (c === "{") objects.push(new Set());
+    else if (c === "[") objects.push(null);
+    else if (c === "}" || c === "]") objects.pop();
+    i += 1;
+  }
+  return false;
+}
+
 /** Returns null when BATCH matches the schema, else the first reason it does not. */
 export function validate(batch) {
   const error = checkObject(batch, schema.envelope, [], "batch");

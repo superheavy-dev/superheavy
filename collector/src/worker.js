@@ -1,4 +1,4 @@
-import { schema, validate } from "./validate.js";
+import { hasDuplicateMember, schema, validate } from "./validate.js";
 
 const MAX_POINTS = 250;
 const DIMENSIONS = 10;
@@ -107,6 +107,7 @@ export default {
     if (length > schema.limits.max_batch_bytes) return new Response(null, { status: 413 });
     const text = await request.text();
     if (text.length > schema.limits.max_batch_bytes) return new Response(null, { status: 413 });
+    if (hasDuplicateMember(text)) return new Response(null, { status: 400 });
     let batch;
     try {
       batch = JSON.parse(text);

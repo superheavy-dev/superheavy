@@ -754,6 +754,7 @@ impl Shared {
                     }
                     _ => None,
                 });
+                let routed = self.router.is_some() && matches!(effect, Kind::Query);
                 let mut live = None;
                 let mut metadata = None;
                 if let Some(router) = &self.router
@@ -806,16 +807,6 @@ impl Shared {
                             None
                         }
                     };
-                    if matches!(effect, Kind::Query) {
-                        match (&served, live.as_deref()) {
-                            (Some(_), _) => self.fallbacks.served(),
-                            (None, Some("session:request_options")) => {
-                                self.fallbacks.live(request.option());
-                            }
-                            (None, Some(reason)) => self.fallbacks.live(reason),
-                            (None, None) => {}
-                        }
-                    }
                     if let Some(served) = served {
                         if let Event::Statement { source, .. } = &mut event {
                             *source = audit::Source::Mirror;
@@ -837,6 +828,9 @@ impl Shared {
                             })
                             .map_err(|_| audit_unavailable())?;
                         self.mark_local(&session.id, None, "").await?;
+                        if routed {
+                            self.fallbacks.served();
+                        }
                         return Err(answered(served.body.into(), "mirror"));
                     }
                 }
@@ -844,6 +838,12 @@ impl Shared {
                     *reason = live.as_deref();
                 }
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
+                match live.as_deref() {
+                    Some(_) if !routed => {}
+                    Some("session:request_options") => self.fallbacks.live(request.option()),
+                    Some(reason) => self.fallbacks.live(reason),
+                    None => {}
+                }
                 Sent::Statement {
                     generation: session.generation,
                     session: session.id,
