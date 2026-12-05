@@ -29,6 +29,10 @@ struct Counting {
     gets: AtomicUsize,
     failing: AtomicBool,
     hold_policy: AtomicBool,
+    hold_copy: AtomicBool,
+    hold_engine: AtomicBool,
+    release_engine: tokio::sync::Notify,
+    release_copy: tokio::sync::Notify,
     release_policy: tokio::sync::Notify,
 }
 
@@ -46,6 +50,11 @@ impl ObjectStore for Store {
             && self.0.hold_policy.swap(false, Ordering::SeqCst)
         {
             self.0.release_policy.notified().await;
+        }
+        if path.0.starts_with("_superheavy/tables/")
+            && self.0.hold_copy.swap(false, Ordering::SeqCst)
+        {
+            self.0.release_copy.notified().await;
         }
         found
     }
@@ -68,7 +77,7 @@ impl ObjectStore for Store {
     }
 }
 
-struct Engine;
+struct Engine(Store);
 
 impl Worker for Engine {
     fn relation(&self, table: &TableRef) -> String {
@@ -81,6 +90,9 @@ impl Worker for Engine {
         _sql: &str,
         _pins: &[MirrorTable],
     ) -> Result<Vec<RecordBatch>, String> {
+        if self.0.0.hold_engine.swap(false, Ordering::SeqCst) {
+            self.0.0.release_engine.notified().await;
+        }
         let regions: ArrayRef = Arc::new(StringArray::from(vec!["EAST", "WEST"]));
         let totals: ArrayRef = Arc::new(
             Decimal128Array::from(vec![2025, 1550])
@@ -246,7 +258,7 @@ async fn mirror(ttl: Duration) -> (Store, Router<Store, Engine, Clock>) {
     config.state_ttl = ttl;
     let router = Router::new(
         store.clone(),
-        Engine,
+        Engine(store.clone()),
         Clock::default(),
         config,
         Allowlist::shipped(),
@@ -398,7 +410,7 @@ async fn unknown(store: &Store) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn statements_waiting_on_a_read_from_before_a_privilege_change_read_again() {
+async fn statements_waiting_on_a_read_from_before_a_privilege_change_go_live() {
     let (store, router) = mirror(STATE_TTL).await;
     let before = gets(&store);
     store.0.hold_policy.store(true, Ordering::SeqCst);
@@ -412,8 +424,8 @@ async fn statements_waiting_on_a_read_from_before_a_privilege_change_read_again(
     live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
     store.0.release_policy.notify_one();
     let (leader, follower) = tokio::join!(leader, follower);
-    live_because(&leader, "policy_unknown:SALES.PUBLIC.ORDERS");
-    live_because(&follower, "policy_unknown:SALES.PUBLIC.ORDERS");
+    live_because(&leader, "state_changed");
+    live_because(&follower, "state_changed");
 }
 
 #[tokio::test(start_paused = true)]
@@ -469,4 +481,45 @@ async fn a_missing_policy_state_is_not_reused() {
     live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
     policies(&store, servable()).await;
     served(&query(&router).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_privilege_change_while_the_copy_state_is_read_sends_the_statement_live() {
+    let (store, router) = mirror(STATE_TTL).await;
+    store.0.hold_copy.store(true, Ordering::SeqCst);
+    let mut statement = std::pin::pin!(query(&router));
+    pending(statement.as_mut()).await;
+    assert!(!store.0.hold_copy.load(Ordering::SeqCst));
+    unknown(&store).await;
+    router.privileges_changed();
+    live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
+    store.0.release_copy.notify_one();
+    live_because(&statement.await, "state_changed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_statement_whose_reads_span_two_privilege_changes_goes_live() {
+    let (store, router) = mirror(STATE_TTL).await;
+    store.0.hold_policy.store(true, Ordering::SeqCst);
+    let mut statement = std::pin::pin!(query(&router));
+    pending(statement.as_mut()).await;
+    router.privileges_changed();
+    served(&query(&router).await);
+    unknown(&store).await;
+    router.privileges_changed();
+    live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
+    store.0.release_policy.notify_one();
+    live_because(&statement.await, "state_changed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_privilege_change_while_the_engine_runs_sends_the_statement_live() {
+    let (store, router) = mirror(STATE_TTL).await;
+    store.0.hold_engine.store(true, Ordering::SeqCst);
+    let mut statement = std::pin::pin!(query(&router));
+    pending(statement.as_mut()).await;
+    assert!(!store.0.hold_engine.load(Ordering::SeqCst));
+    router.privileges_changed();
+    store.0.release_engine.notify_one();
+    live_because(&statement.await, "state_changed");
 }

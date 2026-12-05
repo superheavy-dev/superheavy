@@ -10,19 +10,13 @@ use tokio::time::Instant;
 type Read<V> = Arc<OnceCell<Result<Option<V>, String>>>;
 
 /// Objects read from the object store, each reused until `ttl` after its read began. Callers that
-/// ask for a key while its read is in flight share that read. A value is returned only when its
-/// read began less than the TTL ago and after the last [`Recent::clear`]; otherwise it is read
-/// again. A failed read or a missing object is returned to the callers that shared it and kept
-/// for no one else.
+/// ask for a key while its read is in flight share that read, and a read that ends after its TTL
+/// is a failed read. A failed read or a missing object is returned to the callers that shared it
+/// and kept for no one else.
 pub(crate) struct Recent<K, V> {
     ttl: Duration,
     limit: usize,
-    state: Mutex<State<K, V>>,
-}
-
-struct State<K, V> {
-    generation: u64,
-    reads: HashMap<K, (Instant, Read<V>)>,
+    reads: Mutex<HashMap<K, (Instant, Read<V>)>>,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> Recent<K, V> {
@@ -30,10 +24,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Recent<K, V> {
         Self {
             ttl,
             limit,
-            state: Mutex::new(State {
-                generation: 0,
-                reads: HashMap::new(),
-            }),
+            reads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -41,55 +32,51 @@ impl<K: Eq + Hash + Clone, V: Clone> Recent<K, V> {
     pub async fn get<F: Future<Output = Result<Option<V>, String>>>(
         &self,
         key: &K,
-        read: impl Fn() -> F,
+        read: impl FnOnce() -> F,
     ) -> Result<Option<V>, String> {
         if self.ttl.is_zero() {
             return read().await;
         }
-        let (generation, began, cell) = {
-            let mut state = self.state.lock().expect("not poisoned");
-            let generation = state.generation;
-            match state.reads.get(key) {
+        let (began, cell) = {
+            let mut reads = self.reads.lock().expect("not poisoned");
+            match reads.get(key) {
                 Some((began, cell))
                     if began.elapsed() < self.ttl
                         && matches!(cell.get(), None | Some(Ok(Some(_)))) =>
                 {
-                    (generation, *began, cell.clone())
+                    (*began, cell.clone())
                 }
                 _ => {
-                    if state.reads.len() >= self.limit {
-                        state
-                            .reads
-                            .retain(|_, (began, _)| began.elapsed() < self.ttl);
+                    if reads.len() >= self.limit {
+                        reads.retain(|_, (began, _)| began.elapsed() < self.ttl);
                     }
                     let began = Instant::now();
                     let cell = Arc::new(OnceCell::new());
-                    state.reads.insert(key.clone(), (began, cell.clone()));
-                    (generation, began, cell)
+                    reads.insert(key.clone(), (began, cell.clone()));
+                    (began, cell)
                 }
             }
         };
-        let found = cell.get_or_init(&read).await.clone();
+        let found = cell.get_or_init(read).await.clone();
         if !matches!(found, Ok(Some(_))) {
-            let mut state = self.state.lock().expect("not poisoned");
-            if state
-                .reads
+            let mut reads = self.reads.lock().expect("not poisoned");
+            if reads
                 .get(key)
                 .is_some_and(|(_, kept)| Arc::ptr_eq(kept, &cell))
             {
-                state.reads.remove(key);
+                reads.remove(key);
             }
             return found;
         }
-        let current = began.elapsed() < self.ttl
-            && self.state.lock().expect("not poisoned").generation == generation;
-        if current { found } else { read().await }
+        if began.elapsed() < self.ttl {
+            found
+        } else {
+            Err("the read ended after its TTL".into())
+        }
     }
 
     pub fn clear(&self) {
-        let mut state = self.state.lock().expect("not poisoned");
-        state.generation += 1;
-        state.reads.clear();
+        self.reads.lock().expect("not poisoned").clear();
     }
 }
 
@@ -164,33 +151,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_read_in_flight_across_a_clear_is_read_again() {
+    async fn a_read_that_ends_after_the_ttl_fails() {
         let recent = Recent::new(Duration::from_secs(5), 16);
-        let reads = AtomicUsize::new(0);
-        let mut joined = std::pin::pin!(recent.get(&"t", || counted(&reads, Ok(Some(1)))));
-        assert!(futures_util::poll!(joined.as_mut()).is_pending());
-        recent.clear();
-        assert_eq!(joined.await, Ok(Some(1)));
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_read_that_ends_after_the_ttl_is_read_again() {
-        let recent = Recent::new(Duration::from_secs(5), 16);
-        let reads = AtomicUsize::new(0);
         let slow = || async {
-            let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
             tokio::time::sleep(Duration::from_secs(6)).await;
-            Ok(Some(n))
+            Ok(Some(1))
         };
-        let joiner = async {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            recent.get(&"t", slow).await
-        };
-        let (first, joiner) = tokio::join!(recent.get(&"t", slow), joiner);
-        assert_ne!(first, Ok(Some(1)));
-        assert_ne!(joiner, Ok(Some(1)));
-        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert!(recent.get(&"t", slow).await.is_err());
+        assert_eq!(
+            recent.get(&"t", || async { Ok(Some(2)) }).await,
+            Ok(Some(2))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -233,6 +204,6 @@ mod tests {
             .get(&"c", || counted(&reads, Ok(Some(1))))
             .await
             .unwrap();
-        assert_eq!(recent.state.lock().unwrap().reads.len(), 1);
+        assert_eq!(recent.reads.lock().unwrap().len(), 1);
     }
 }

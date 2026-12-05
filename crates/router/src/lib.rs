@@ -13,8 +13,8 @@
 //!    reads a column a masking or projection policy reaches. A table under a row access policy
 //!    is read only from the copy of the session's class K, which Snowflake reports for the
 //!    session's own token. The policy and copy states come from reads of the store that began
-//!    less than [`Config::state_ttl`] before and after the last GRANT, REVOKE or role change
-//!    that passed through this router.
+//!    less than [`Config::state_ttl`] before, and a statement whose routing overlapped a GRANT,
+//!    REVOKE or role change that passed through this router goes to Snowflake.
 //! 4. Every table has a copy equal to Snowflake at one common instant, later than any write to
 //!    it this router saw, and no older than any table's freshness tolerance.
 //! 5. Snowflake accepts the statement as describe-only on the session's own token, in the
@@ -33,6 +33,7 @@ mod states;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -277,6 +278,7 @@ pub struct Router<S, W, C> {
     policy_states: Recent<TableRef, Arc<PolicyState>>,
     readings: Recent<TableRef, Arc<Reading>>,
     writes: Mutex<Writes>,
+    epoch: AtomicU64,
 }
 
 #[derive(Default)]
@@ -334,6 +336,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 Some(METADATA_TTL),
             ),
             writes: Mutex::new(Writes::default()),
+            epoch: AtomicU64::new(0),
         })
     }
 
@@ -440,6 +443,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     }
 
     fn forget_states(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.policy_states.clear();
         self.readings.clear();
     }
@@ -468,6 +472,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         upstream: &impl Upstream,
         ran: &mut bool,
     ) -> Result<Served, String> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
         let format = cx.format.ok_or("result_format_unknown")?;
         let mut parameters: BTreeMap<String, String> = cx
             .parameters
@@ -514,6 +519,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         }
 
         let fresh = self.fresh(&tables, now, cx, upstream, ran).await?;
+        self.unchanged(epoch)?;
         let mut defs = HashMap::new();
         for t in &fresh {
             mirror::define(
@@ -615,6 +621,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         if let Some(encoded) = self.results.get(&key)
             && encoded.rowtype == described.rowtype
         {
+            self.unchanged(epoch)?;
             return Ok(Served {
                 body: reply::body(&query_id, &encoded, &names),
                 query_id,
@@ -643,6 +650,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         }
         let encoded = encode(format, described.rowtype.clone(), &batches, rows)
             .map_err(|e| format!("encode_error:{e}"))?;
+        self.unchanged(epoch)?;
         let body = reply::body(&query_id, &encoded, &names);
         let tags = fresh.iter().map(|t| t.table.key()).collect();
         self.results
@@ -655,6 +663,14 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             snapshots,
             class_keys,
         })
+    }
+
+    fn unchanged(&self, epoch: u64) -> Result<(), String> {
+        if self.epoch.load(Ordering::SeqCst) == epoch {
+            Ok(())
+        } else {
+            Err("state_changed".into())
+        }
     }
 
     fn admit(&self, translation: &superheavy_translate::Translation) -> Result<Servable, String> {
