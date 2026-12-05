@@ -610,7 +610,6 @@ async fn daemon<S: Future<Output = ()>>(
     telemetry::with_heartbeats(tables, HEARTBEAT_EVERY, heartbeat, Box::pin(mirror)).await
 }
 
-/// The roles a comma-separated list names, as Snowflake stores their names.
 fn serve_as_roles(list: Option<String>) -> Vec<Ident> {
     list.iter()
         .flat_map(|list| list.split(','))
@@ -620,8 +619,6 @@ fn serve_as_roles(list: Option<String>) -> Vec<Ident> {
         .collect()
 }
 
-/// The S3 store at SUPERHEAVY_S3_BUCKET and SUPERHEAVY_S3_PREFIX, and an external stage on its
-/// root through SNOWFLAKE_STORAGE_INTEGRATION, when SUPERHEAVY_S3_BUCKET is set.
 async fn s3_mirror(
     var: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<(S3Store, StageKind)>, Box<dyn Error>> {

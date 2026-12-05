@@ -34,9 +34,7 @@ pub(crate) struct Timing {
     pub poll_timeout: Duration,
 }
 
-/// A store the daemon can keep its catalog and mirror in, and the URL readers find it at.
 pub(crate) trait MirrorStore: ObjectStore + Clone + Send + Sync + 'static {
-    /// The URL each key is stored under, followed by the key.
     fn url(&self) -> String;
 }
 
@@ -52,7 +50,6 @@ impl MirrorStore for S3Store {
     }
 }
 
-/// What the daemon keeps under its data root.
 struct Dirs {
     lock: PathBuf,
     local: PathBuf,
@@ -71,8 +68,6 @@ impl Dirs {
     }
 }
 
-/// Resolves on SIGTERM or SIGINT. The handlers are installed before this returns, so a signal
-/// sent after it returns is never lost.
 pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
@@ -85,16 +80,6 @@ pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-/// Mirrors the approved tables into ROOT until STOP resolves, another poller takes over the
-/// source, or an event cannot be written. The catalog, the controller's records and the mirror
-/// live in STORE, local copies under ROOT/local/<table key>, and every event is appended to
-/// ROOT/events.jsonl. A daemon started on a root another one left
-/// resumes from its state, however the root is spelled. On STOP the poll and the copy round in
-/// flight finish and nothing new starts.
-///
-/// A table's local copies hold only its committed snapshot: a withdrawn snapshot is removed from
-/// local disk, and never installed again, before its withdrawal is stored, and a copy replaced
-/// by a newer snapshot is removed by the end of the copy round that follows the change.
 pub(crate) async fn run<S: MirrorStore>(
     root: &Path,
     approved: BTreeMap<TableRef, Layout>,
@@ -392,8 +377,6 @@ pub(crate) async fn run<S: MirrorStore>(
     Ok(outcome?)
 }
 
-/// Removes, while no copy can be installed, every local copy of TABLE that does not hold KEEP,
-/// and returns the event that reports it, if any was removed.
 fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>) -> Option<Json> {
     let dir = local.join(table.key());
     let removed = (|| -> Result<Vec<PathBuf>, superheavy_mirror::Error> {
@@ -440,7 +423,6 @@ fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>)
     }
 }
 
-/// The key, below the store, of the mirror history METADATA belongs to.
 fn history(metadata: &ObjectPath) -> ObjectPath {
     ObjectPath(
         metadata
@@ -460,7 +442,6 @@ fn location(url: &str, history: &ObjectPath) -> IcebergLocation {
     IcebergLocation(format!("{url}{}", history.0))
 }
 
-/// Sleeps until UNTIL, and returns whether the daemon is stopping, at once if it is.
 async fn rest(stopped: &mut watch::Receiver<bool>, until: Instant) -> bool {
     tokio::select! {
         _ = stopped.wait_for(|s| *s) => true,
@@ -472,8 +453,6 @@ fn names(table: &TableRef) -> Vec<String> {
     table.path.iter().map(|i| i.0.clone()).collect()
 }
 
-/// Appends one JSON object per line, stamped with the host time it was written, each line with
-/// one write to the append-mode file. The first write that fails is kept and wakes `broken`.
 struct Log {
     _lock: File,
     file: Mutex<File>,
@@ -482,10 +461,6 @@ struct Log {
 }
 
 impl Log {
-    /// Opens the log at PATH for appending, holding the lock file LOCK for as long as the log
-    /// is open, and fails if another holds it. A regular file whose last line is incomplete,
-    /// left by a write cut short, is first cut back to its last complete line; the number of
-    /// bytes cut is returned.
     fn open(lock: &Path, path: &Path) -> std::io::Result<(Self, Option<u64>)> {
         let lock_file = File::create(lock)?;
         if let Err(e) = lock_file.try_lock() {
@@ -526,7 +501,6 @@ impl Log {
         self.append(line, false);
     }
 
-    /// Writes LINE and returns once it is on disk.
     fn write_synced(&self, line: Json) {
         self.append(line, true);
     }
@@ -559,7 +533,6 @@ impl Log {
     }
 }
 
-/// The attempts of the copies the log at PATH reports, if it is a regular file.
 fn reported_copies(path: &Path) -> std::io::Result<HashSet<String>> {
     if !std::fs::metadata(path)?.is_file() {
         return Ok(HashSet::new());
@@ -573,7 +546,6 @@ fn reported_copies(path: &Path) -> std::io::Result<HashSet<String>> {
         .collect())
 }
 
-/// The length of FILE, LEN bytes long, up to the end of its last complete line.
 fn complete_lines(file: &mut File, len: u64) -> std::io::Result<u64> {
     let mut end = len;
     let mut chunk = vec![0; 64 * 1024];
@@ -598,10 +570,6 @@ enum WriteError {
     Mirror(#[from] superheavy_mirror::Error),
 }
 
-/// Writes each table's mirror under mirror/<table key>/<history>/ in the store, continuing the
-/// Iceberg table of its committed copy. A table with no committed copy, never copied or with its
-/// copy withdrawn, starts a new history with an Iceberg table of its own, so no reader of the
-/// old one, the local copy included, can take the new snapshots for a continuation of it.
 struct MirrorWriter<S> {
     store: S,
     catalog: FileCatalog<S>,
@@ -755,7 +723,6 @@ mod tests {
         rows(&columns, &[&row])
     }
 
-    /// LISTED, a SHOW TABLES answer holding T, with a table like T for each of OTHERS.
     fn with_others(mut listed: Rows, others: &[&str]) -> Rows {
         for (n, name) in others.iter().enumerate() {
             let mut row = listed.rows[0].clone();
@@ -847,8 +814,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A Snowflake account holding one table, D.S.T, whose external stage unloads into the
-    /// directory store at STORE.
     async fn account(
         store: PathBuf,
         unexpected: Arc<Mutex<Vec<String>>>,
@@ -856,38 +821,21 @@ mod tests {
         account_with(store, unexpected, Knobs::new()).await
     }
 
-    /// What the account of [`account_with`] reports, changeable while it runs.
     #[derive(Clone)]
     struct Knobs {
-        /// The table's change token.
         token: Arc<AtomicU64>,
-        /// The row count SHOW TABLES reports.
         rows: Arc<AtomicU64>,
-        /// Whether an unload writes CHANGED_ROWS rather than ROWS.
         renamed: Arc<AtomicBool>,
-        /// Whether an unload fails.
         fail_copy: Arc<AtomicBool>,
-        /// Tables in D.S besides T, each like T.
         others: &'static [&'static str],
-        /// Writes an unloaded file to its store key, instead of the directory store.
         unload_to: Option<Unload>,
-        /// Sessions of serve-as roles, and the rows an unload under each role reads.
         roles: Option<Roles>,
-        /// Whether USE ROLE fails, as for a serve-as role no longer granted.
         deny_role: Arc<AtomicBool>,
-        /// How ALTER WAREHOUSE ... SUSPEND answers: `Ok` or the error it fails with. SHOW
-        /// WAREHOUSES lists SYNC_WH, started and idle, when set.
         suspend: Option<Result<(), String>>,
-        /// Records every statement, in the order the account receives it.
         trace: Option<Trace>,
-        /// The change token of D.S.M, when it differs from the other tables'.
         mapping_token: Option<Arc<AtomicU64>>,
-        /// Whether SHOW SCHEMAS HISTORY lists a second live schema created with S, as after an
-        /// UNDROP and a RENAME.
         undropped: Option<Arc<AtomicBool>>,
-        /// Fails only the unloads that read this table of D.S.
         fail_copy_from: Option<&'static str>,
-        /// Whether SHOW DATABASES HISTORY fails.
         history_fails: Option<Arc<AtomicBool>>,
     }
 
@@ -896,7 +844,6 @@ mod tests {
     #[derive(Clone)]
     struct Roles {
         current: Arc<Mutex<String>>,
-        /// IS_ROLE_IN_SESSION(tested) in a session of the current role.
         in_session: fn(current: &str, tested: &str) -> bool,
         rows: fn(current: &str) -> Vec<(i128, &'static str)>,
     }
@@ -924,7 +871,6 @@ mod tests {
         }
     }
 
-    /// The account of [`account`], reporting what KNOBS hold.
     async fn account_with(
         store: PathBuf,
         unexpected: Arc<Mutex<Vec<String>>>,
@@ -1163,8 +1109,6 @@ mod tests {
         events.iter().filter(|e| e["event"] == kind).collect()
     }
 
-    /// Whether, after the COMMITS-th commit, a poll moved the catalog's claim that the mirror
-    /// equals the source past that copy's read.
     fn confirmed_after_commit(events: &[Json], commits: usize) -> bool {
         let Some((commit, read_at)) = events
             .iter()
@@ -1182,8 +1126,6 @@ mod tests {
         })
     }
 
-    /// The instants at which the catalog under ROOT claims the mirror of TABLE equals the
-    /// source, asserting that the catalog holds the copy with SNAPSHOT.
     async fn equal_at(root: &Path, table: &TableRef, snapshot: i64) -> Vec<i64> {
         use superheavy_core::Watermark;
         let reading = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
@@ -1201,8 +1143,6 @@ mod tests {
         }
     }
 
-    /// Runs the daemon on ROOT until DONE holds for its log, then sends this process SIGTERM.
-    /// Every daemon in the process that listens for signals stops, so only one test uses it.
     async fn run_until(
         root: &Path,
         unexpected: &Arc<Mutex<Vec<String>>>,
@@ -1262,7 +1202,6 @@ mod tests {
         ran.unwrap();
     }
 
-    /// The position of the first poll after the takeover that moved the claim forward.
     fn confirmed_after_takeover(events: &[Json]) -> Option<usize> {
         let takeover = events
             .iter()
@@ -1442,7 +1381,6 @@ mod tests {
         }
     }
 
-    /// Mirrors the table into ROOT until a poll confirms its first copy, then stops.
     async fn first(root: &Path) {
         let unexpected = Arc::new(Mutex::new(Vec::new()));
         let client = account(root.join("store"), unexpected.clone()).await;
@@ -1483,9 +1421,6 @@ mod tests {
             .collect()
     }
 
-    /// SHOW DATABASES HISTORY fails at every check after a restart. The table stops being
-    /// confirmed and nothing is unloaded while it fails; once it lists again, copies resume
-    /// until polls confirm one, and then stop.
     #[tokio::test]
     async fn failing_container_history_holds_copies_until_it_lists_and_copies_settle_after() {
         let dir = tempfile::tempdir().unwrap();
@@ -1774,7 +1709,6 @@ mod tests {
         "SHOW SCHEMAS HISTORY IN ACCOUNT",
     ];
 
-    /// Whether the policy poller sends SQL; it runs only on the policy connection.
     fn policy_poller(sql: &str) -> bool {
         sql == CLOCK
             || [
@@ -1799,7 +1733,6 @@ mod tests {
             .count()
     }
 
-    /// Runs the daemon as the binary does, on MAIN and POLICY, until STOP.
     async fn daemon_on(
         root: &Path,
         policy_role: Option<&'static str>,
@@ -1959,7 +1892,6 @@ mod tests {
         }
     }
 
-    /// The account of [`account`] after a write to the table moved its change token.
     async fn written_account(store: PathBuf) -> superheavy_snowflake::Client {
         let knobs = Knobs::new();
         knobs.token.store(8, Ordering::SeqCst);
@@ -2360,8 +2292,6 @@ mod tests {
         }
     }
 
-    /// The S3 store of a daemon whose copies stop, once their files are unloaded, until
-    /// `released` holds.
     #[derive(Clone)]
     struct HeldAfterUnload {
         store: S3Store,
@@ -2450,10 +2380,6 @@ mod tests {
         takeover_mid_copy(true).await;
     }
 
-    /// Runs a second daemon on the S3 prefix of a first one whose copy has unloaded its files
-    /// and whose polls wait from then on, until the second commits and confirms a copy. The
-    /// first then finishes its copy and its waiting poll, or dies mid-copy when FIRST_DIES
-    /// holds.
     async fn takeover_mid_copy(first_dies: bool) {
         use futures_util::FutureExt as _;
         use object_store::ObjectStoreExt as _;
@@ -2640,8 +2566,6 @@ mod tests {
         );
     }
 
-    /// The daemon of [`drive`], run in a child process by tests that kill it. It runs only when
-    /// SUPERHEAVY_TEST_DAEMON_ROOT names its root, and stops on SIGTERM.
     #[tokio::test]
     #[ignore = "runs only as the child process of another test"]
     async fn child_daemon() {
@@ -2799,12 +2723,6 @@ mod tests {
         superheavy_testdata::digest(&superheavy_testdata::Table { rows, ..run_t() })
     }
 
-    /// Mirrors one small table from the live account, changes it, and checks that each copy's
-    /// local copy holds exactly what Snowflake holds at the copy's read instant.
-    ///
-    /// Runs only when SNOWFLAKE_ACCOUNT is set, with SNOWFLAKE_USER, SNOWFLAKE_PRIVATE_KEY_PATH,
-    /// SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA (a scratch schema
-    /// the test fills) and SNOWFLAKE_QUERY_TAG.
     #[tokio::test]
     async fn live_a_change_is_copied_as_snowflake_holds_it_at_the_read_instant() {
         use superheavy_snowflake::{Client, Connection, KeyPair, connected_account};
@@ -2935,8 +2853,6 @@ mod tests {
         sql(format!("DROP TABLE {qualified}.RUN_T")).await;
     }
 
-    /// The directory store under ROOT, recording each mirror write in TRACE beside the
-    /// statements the account receives.
     #[derive(Clone)]
     struct Traced {
         store: DirectoryStore,
@@ -3022,8 +2938,6 @@ mod tests {
         .await
     }
 
-    /// The statements and mirror writes of the copy round that made the first commit: from
-    /// the first COPY INTO to the first write of that round's mirror snapshot.
     fn first_round(trace: &[String]) -> &[String] {
         let start = trace
             .iter()
@@ -3263,7 +3177,6 @@ mod tests {
         }
     }
 
-    /// T's policies as the policy poller reads them now: its two columns and ACCESS.
     fn policies_now(access: Option<superheavy_core::policy::RowAccess>) -> PolicyState {
         let columns = show_columns()
             .rows
@@ -3296,8 +3209,6 @@ mod tests {
         json!(names(table))
     }
 
-    /// Whether the log holds a commit of TABLE and, after it, a poll that confirmed that copy
-    /// past its read.
     fn confirmed(log: &[Json], table: &TableRef) -> bool {
         let names = names_of(table);
         let Some((at, read_at)) = log
@@ -3578,7 +3489,6 @@ mod tests {
         access
     }
 
-    /// Every instant after `after` at which a poll confirmed `table`'s copy.
     fn confirmations_after(log: &[Json], table: &TableRef, after: i64) -> Vec<i64> {
         let names = names_of(table);
         log.iter()
@@ -3611,9 +3521,6 @@ mod tests {
         ["BI_WEST", "BI_EAST"].map(|r| Ident(r.into())).to_vec()
     }
 
-    /// A write to a mapping table the policy body reads changes which rows each class may read,
-    /// so it ends every class copy's confirmations at once. The policy state is
-    /// left as the last policy cycle wrote it, as during the up to 60 s before the next cycle.
     #[tokio::test]
     async fn a_mapping_table_write_ends_class_confirmations_before_the_next_policy_cycle() {
         let dir = tempfile::tempdir().unwrap();
@@ -3664,8 +3571,6 @@ mod tests {
         );
     }
 
-    /// A plain table whose schema was undropped is copied again and its new copy is
-    /// confirmed.
     #[tokio::test]
     async fn a_plain_table_recovers_from_an_undropped_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -3724,8 +3629,6 @@ mod tests {
         );
     }
 
-    /// The same undropped schema under a row access table: each class copy settles the loss for
-    /// its class, so it is copied again once and then confirmed.
     #[tokio::test]
     async fn class_copies_recover_from_an_undropped_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -3796,8 +3699,6 @@ mod tests {
         );
     }
 
-    /// Once the policy poller reports the table's policies unknown, no class copy is
-    /// confirmed, recopied or withdrawn on the strength of the old state.
     #[tokio::test]
     async fn an_unknown_policy_state_neither_confirms_nor_overwrites_a_class_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -3867,7 +3768,6 @@ mod tests {
         assert!(kind(&log, "class_withdrawn").is_empty());
     }
 
-    /// A store whose mirror writes fail for one table's key.
     #[derive(Clone)]
     struct FailingWrites {
         store: DirectoryStore,
@@ -3913,9 +3813,6 @@ mod tests {
         }
     }
 
-    /// One unload of a round fails; the other table still commits and is confirmed, the
-    /// failed one holds no copy, no staged object outlives the round and the warehouse is still
-    /// suspended once.
     #[tokio::test]
     async fn one_failed_unload_leaves_the_rest_of_the_round_committed() {
         let dir = tempfile::tempdir().unwrap();
@@ -3997,9 +3894,6 @@ mod tests {
         assert!(suspends >= 1);
     }
 
-    /// The mirror write of one staged copy fails after the round staged both. The other
-    /// commits, the failed table holds no copy and is never confirmed, and no pending record says
-    /// it committed.
     #[tokio::test]
     async fn a_failed_mirror_write_mid_round_confirms_nothing_uncommitted() {
         let dir = tempfile::tempdir().unwrap();

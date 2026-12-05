@@ -1,5 +1,3 @@
-//! What superheavy sync reports to telemetry.
-
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -51,7 +49,6 @@ fn block_reasons(blocks: &[Block]) -> BTreeSet<String> {
     reasons
 }
 
-/// The counts of a finished plan, as sent.
 pub(crate) fn plan_event(selection: &Selection, plan: &Plan, days: u32) -> SyncPlan {
     let mut event = SyncPlan {
         days,
@@ -81,8 +78,6 @@ pub(crate) fn plan_event(selection: &Selection, plan: &Plan, days: u32) -> SyncP
     event
 }
 
-/// Runs MIRROR, handing HEARTBEAT a heartbeat when it starts, every EVERY while it runs and when
-/// it ends, however it ends.
 pub(crate) async fn with_heartbeats<T>(
     tables: u64,
     every: Duration,
