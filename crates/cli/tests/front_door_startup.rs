@@ -79,7 +79,7 @@ impl Started {
     }
 }
 
-fn front_door_waiting_on_a_hung_credential_process() -> Started {
+fn front_door_waiting_on_a_hung_credential_process(profile: &str) -> Started {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let pids = dir.path().join("pids");
     let helper = dir.path().join("helper.sh");
@@ -94,7 +94,8 @@ fn front_door_waiting_on_a_hung_credential_process() -> Started {
     std::fs::write(
         dir.path().join("aws-config"),
         format!(
-            "[profile process]\ncredential_process = sh {}\n",
+            "[profile process]\ncredential_process = sh {}\n\
+             [profile role]\nrole_arn = arn:aws:iam::123456789012:role/local-only\nsource_profile = process\n",
             helper.display()
         ),
     )
@@ -118,7 +119,7 @@ fn front_door_waiting_on_a_hung_credential_process() -> Started {
             "AWS_SHARED_CREDENTIALS_FILE",
             dir.path().join("aws-credentials"),
         )
-        .env("AWS_PROFILE", "process")
+        .env("AWS_PROFILE", profile)
         .env("AWS_REGION", "us-east-1")
         .env("AWS_ENDPOINT_URL", "http://127.0.0.1:9")
         .stdout(std::process::Stdio::null())
@@ -137,7 +138,7 @@ fn front_door_waiting_on_a_hung_credential_process() -> Started {
 
 #[test]
 fn ctrl_c_during_startup_ends_the_front_door_and_its_credential_process() {
-    let mut started = front_door_waiting_on_a_hung_credential_process();
+    let mut started = front_door_waiting_on_a_hung_credential_process("process");
     let status = started.exit_after("-INT");
     assert!(status.success(), "{status:?}");
     assert_eq!(started.surviving_helpers(), Vec::<String>::new());
@@ -145,7 +146,23 @@ fn ctrl_c_during_startup_ends_the_front_door_and_its_credential_process() {
 
 #[test]
 fn sigterm_during_startup_ends_the_front_door_and_its_credential_process() {
-    let mut started = front_door_waiting_on_a_hung_credential_process();
+    let mut started = front_door_waiting_on_a_hung_credential_process("process");
+    let status = started.exit_after("-TERM");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(started.surviving_helpers(), Vec::<String>::new());
+}
+
+#[test]
+fn ctrl_c_during_startup_ends_the_front_door_and_its_role_source_credential_process() {
+    let mut started = front_door_waiting_on_a_hung_credential_process("role");
+    let status = started.exit_after("-INT");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(started.surviving_helpers(), Vec::<String>::new());
+}
+
+#[test]
+fn sigterm_during_startup_ends_the_front_door_and_its_role_source_credential_process() {
+    let mut started = front_door_waiting_on_a_hung_credential_process("role");
     let status = started.exit_after("-TERM");
     assert!(status.success(), "{status:?}");
     assert_eq!(started.surviving_helpers(), Vec::<String>::new());

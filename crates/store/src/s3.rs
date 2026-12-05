@@ -489,7 +489,9 @@ tokio::task_local! {
 }
 
 /// The credential processes one fetch started. Each group leader stays unreaped until the fetch
-/// ends, so its process group ID cannot be reused while a kill may still be sent to it.
+/// ends, so neither its PID nor its process group ID can be reused while a kill may still be sent
+/// to it. The leader is also killed by PID, so one that moved itself into another process group
+/// cannot hold up the reap.
 #[derive(Debug, Default)]
 struct Helpers(std::sync::Mutex<Started>);
 
@@ -551,17 +553,26 @@ impl Helpers {
         let mut started = self.started();
         started.ended = true;
         for mut leader in std::mem::take(&mut started.leaders) {
-            let exited = exited(leader.id()).is_ok_and(|status| status.is_some());
-            if (kill || !exited)
-                && let Some(group) = i32::try_from(leader.id())
+            if let Ok(status) = exited(leader.id())
+                && (kill || status.is_none())
+                && let Some(pid) = i32::try_from(leader.id())
                     .ok()
                     .and_then(rustix::process::Pid::from_raw)
             {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
             }
             let _ = leader.wait();
         }
     }
+}
+
+/// Installs a SIGCHLD handler before a credential process starts. While SIGCHLD is ignored, which
+/// a parent can pass down through exec, or its action carries SA_NOCLDWAIT, POSIX lets the kernel
+/// reap a child as soon as it exits, so a leader's PID could be reused before it is killed. An
+/// installed handler without SA_NOCLDWAIT keeps exited children waitable until they are reaped.
+fn keep_exited_children_waitable() -> std::io::Result<()> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).map(drop)
 }
 
 fn exited(id: u32) -> std::io::Result<Option<rustix::process::WaitIdStatus>> {
@@ -586,6 +597,8 @@ struct CredentialProcess(String);
 impl CredentialProcess {
     async fn run(&self, helpers: &Helpers) -> Result<Credentials, String> {
         use tokio::io::AsyncReadExt as _;
+        keep_exited_children_waitable()
+            .map_err(|e| format!("credential_process was not started: {e}"))?;
         let (id, stdout, stderr) = helpers.spawn(&self.0)?;
         let read = |pipe: std::os::fd::OwnedFd| async move {
             let mut output = Vec::new();
@@ -2086,6 +2099,96 @@ mod tests {
         assert_eq!(pids.len(), 4, "{pids:?}");
         let left = left_over(&pids).await;
         assert!(left.is_empty(), "left over: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_role_fetch_kills_a_credential_process_that_left_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = format!(
+            "exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, q(>>), q({})) or die; print F qq($$\\n); close F; sleep 30'",
+            dir.path().join("pids").display()
+        );
+        let chain = role_from_process(dir.path(), &command).await;
+        let mut fetch = chain.provide_credentials();
+        while pids(dir.path()).is_empty() {
+            tokio::select! {
+                fetched = &mut fetch => panic!("{fetched:?}"),
+                () = tokio::time::sleep(ms(20)) => {}
+            }
+        }
+        let started = std::time::Instant::now();
+        drop(fetch);
+        let took = started.elapsed();
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 1, "{pids:?}");
+        let left = left_over(&pids).await;
+        assert!(left.is_empty(), "left over: {left:?}");
+        assert!(took < Duration::from_secs(2), "the drop took {took:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "runs inside a child process started by an_exited_credential_process_stays_waitable_when_sigchld_is_ignored"]
+    async fn ignored_sigchld_child() {
+        let dir = std::path::PathBuf::from(std::env::var("HELPER_DIR").unwrap());
+        let command = format!(
+            "echo $$ >> '{pids}'; sleep 60 & echo $! >> '{pids}'",
+            pids = dir.join("pids").display()
+        );
+        let chain = role_from_process(&dir, &command).await;
+        let mut fetch = chain.provide_credentials();
+        while pids(&dir).len() < 2 {
+            tokio::select! {
+                fetched = &mut fetch => panic!("{fetched:?}"),
+                () = tokio::time::sleep(ms(20)) => {}
+            }
+        }
+        let leader: u32 = pids(&dir)[0].parse().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match exited(leader) {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => tokio::select! {
+                    fetched = &mut fetch => panic!("{fetched:?}"),
+                    () = tokio::time::sleep(ms(20)) => {}
+                },
+                other => panic!("the leader {leader} is not waitable after it exits: {other:?}"),
+            }
+        }
+        drop(fetch);
+        let left = left_over(&pids(&dir)).await;
+        assert!(left.is_empty(), "left over: {left:?}");
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn an_exited_credential_process_stays_waitable_when_sigchld_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new("perl")
+            .args(["-e", "$SIG{CHLD} = 'IGNORE'; exec @ARGV or die", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "s3::tests::ignored_sigchld_child",
+                "--exact",
+                "--ignored",
+                "--test-threads",
+                "1",
+            ])
+            .env("HELPER_DIR", dir.path())
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            for pid in pids(dir.path()) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     #[tokio::test]
