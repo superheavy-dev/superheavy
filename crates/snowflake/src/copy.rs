@@ -324,8 +324,6 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         ))
     }
 
-    /// The rest of [`SnowflakeSource::copy_in_place`] for a table SHOW TABLES reports as an
-    /// Iceberg table, after the opening read `before` and the checks before it.
     async fn read_in_place(
         &self,
         table: &TableRef,

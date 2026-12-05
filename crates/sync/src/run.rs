@@ -872,8 +872,6 @@ mod tests {
         iceberg: Option<Iceberg>,
     }
 
-    /// T as a Snowflake-managed Iceberg table while `on` is set, whose metadata file
-    /// SYSTEM$GET_ICEBERG_TABLE_INFORMATION reports as `metadata`.
     #[derive(Clone)]
     struct Iceberg {
         on: Arc<AtomicBool>,

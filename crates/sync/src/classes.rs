@@ -16,11 +16,8 @@ use superheavy_snowflake::{
     SourceError, class_table, class_version,
 };
 
-/// Snowflake-managed Iceberg snapshots verified for serving in place, by table and the read
-/// instant of the staged copy that stands for them, until the writer takes them.
 pub(crate) type Adoptions = Arc<Mutex<BTreeMap<(TableRef, SourceInstant), Adopted>>>;
 
-/// Key prefixes the mirror writes and deletes under, which no adopted table may share.
 const MIRROR_PREFIXES: [&str; 2] = ["mirror/", "_superheavy/"];
 
 struct InPlace {
@@ -86,8 +83,6 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
         }
     }
 
-    /// Serves Snowflake-managed Iceberg tables whose files are in the store at `url` in place,
-    /// leaving each verified snapshot in `adopted` for the writer.
     pub(crate) fn serving_in_place(mut self, url: String, adopted: Adoptions) -> Self {
         self.in_place = Some(InPlace {
             url,

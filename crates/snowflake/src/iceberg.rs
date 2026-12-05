@@ -5,7 +5,6 @@ use crate::access_log::string_literal;
 use crate::source::{SourceError, quote};
 use crate::{Client, Rows};
 
-/// The kind SHOW TABLES reports for every Iceberg table, whoever manages it.
 pub(crate) const ICEBERG_KIND: &str = "ICEBERG TABLE";
 
 /// What a copy of a table returned: an outcome, or a Snowflake-managed Iceberg table to serve
@@ -28,8 +27,6 @@ pub struct IcebergCopy {
     pub metadata: String,
 }
 
-/// Whether SHOW ICEBERG TABLES describes a table whose files hold its columns under their own
-/// names, written by Snowflake: `Err` names why not.
 pub(crate) fn managed_in_place(
     catalog: Option<&str>,
     table_type: Option<&str>,
@@ -47,7 +44,6 @@ pub(crate) fn managed_in_place(
     }
 }
 
-/// Reads SHOW ICEBERG TABLES for the table at `path`.
 pub(crate) async fn read_managed(
     client: &Client,
     [database, schema, name]: [&Ident; 3],
@@ -100,10 +96,6 @@ fn parse_managed(rows: &Rows, name: &str) -> Result<Result<(), String>, String> 
     ))
 }
 
-/// Asks Snowflake for the table's current metadata file. For a Snowflake-managed table, the
-/// call first writes metadata for any change since Snowflake last wrote it
-/// (https://docs.snowflake.com/en/sql-reference/functions/system_get_iceberg_table_information),
-/// and it needs OWNERSHIP of the table.
 pub(crate) async fn read_metadata_location(
     client: &Client,
     path: [&Ident; 3],

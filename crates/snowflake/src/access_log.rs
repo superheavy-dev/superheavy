@@ -313,8 +313,6 @@ pub async fn list_tables(
 
 type Rows = Vec<Vec<Option<String>>>;
 
-/// Whether each Iceberg table in `database` that SHOW ICEBERG TABLES lists once can be served
-/// in place, by schema and name. A listing that fails or may be cut short lists none.
 async fn iceberg_in_place(
     client: &Client,
     database: &str,

@@ -1255,10 +1255,7 @@ mod tests {
         rows_after_first_read: Option<&'static str>,
         token_after_first_read: Option<&'static str>,
         containers: Containers,
-        /// The catalog_name, iceberg_table_type and name_mapping SHOW ICEBERG TABLES reports for
-        /// every table it is asked about.
         iceberg_listing: [Option<&'static str>; 3],
-        /// What SYSTEM$GET_ICEBERG_TABLE_INFORMATION returns, or the error it fails with.
         iceberg_information: Result<&'static str, &'static str>,
     }
 
