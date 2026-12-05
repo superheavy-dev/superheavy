@@ -326,12 +326,21 @@ impl TableState {
     /// they raised (see [`TableState::observe`]). Call it with the [`Poll::requested_at`] of a
     /// poll sent after the last [`TableState::lose_bounded`] plus the longest the source runs a
     /// poll statement ([`crate::SourceAdapter::poll_statement_limit`]), where `poller` is the
-    /// poller that sent both. A bound from any other poller changes nothing.
-    pub fn end_unanswered(&mut self, by: SourceInstant, poller: &str) -> Observation {
+    /// poller that sent both, or with `None` when `poller` gave up on no poll since its last
+    /// bound. Polls another poller gave up on and left unbounded have no bound `poller` can know,
+    /// so they become a change to copy.
+    pub fn end_unanswered(&mut self, by: Option<SourceInstant>, poller: &str) -> Observation {
         let changed = match &mut self.unanswered {
-            Some(unanswered) if unanswered.ended_by.is_none() && unanswered.poller == poller => {
-                unanswered.ended_by = Some(by);
-                true
+            Some(unanswered) if unanswered.ended_by.is_none() => {
+                if unanswered.poller != poller {
+                    self.unanswered = None;
+                    true
+                } else if let Some(by) = by {
+                    unanswered.ended_by = Some(by);
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         };
@@ -1070,11 +1079,11 @@ mod tests {
         );
         assert_eq!(state.changed_at, Some(SourceInstant(40)));
         assert_eq!(
-            state.end_unanswered(SourceInstant(100), "p"),
+            state.end_unanswered(Some(SourceInstant(100)), "p"),
             Observation::Changed
         );
         assert_eq!(
-            state.end_unanswered(SourceInstant(200), "p"),
+            state.end_unanswered(Some(SourceInstant(200)), "p"),
             Observation::Unchanged
         );
         state
@@ -1171,7 +1180,7 @@ mod tests {
         state.lose_bounded(SourceInstant(40), None, "p");
         assert_eq!(state.changed_at, Some(SourceInstant(40)));
         assert_eq!(state.unanswered, None);
-        state.end_unanswered(SourceInstant(100), "p");
+        state.end_unanswered(Some(SourceInstant(100)), "p");
         state.observe(&poll(110, Some(1)), None);
         assert!(state.needs_copy());
     }
@@ -1193,7 +1202,7 @@ mod tests {
         );
         state.observe(&poll(110, Some(1)), None);
         assert_eq!(state.changed_at, Some(SourceInstant(40)));
-        state.end_unanswered(SourceInstant(200), "p");
+        state.end_unanswered(Some(SourceInstant(200)), "p");
         state.observe(&poll(210, Some(1)), None);
         assert_eq!(state.changed_at, None);
         assert_eq!(
@@ -1207,16 +1216,17 @@ mod tests {
         let mut state = committed(10, 1, 1, 20);
         state.lose_bounded(SourceInstant(40), None, "new");
         state.lose_bounded(SourceInstant(60), None, "new");
+        assert_eq!(state.end_unanswered(None, "new"), Observation::Unchanged);
         assert_eq!(
-            state.end_unanswered(SourceInstant(100), "old"),
+            state.end_unanswered(Some(SourceInstant(200)), "new"),
+            Observation::Changed
+        );
+        assert_eq!(
+            state.end_unanswered(Some(SourceInstant(100)), "old"),
             Observation::Unchanged
         );
         state.observe(&poll(110, Some(1)), None);
         assert_eq!(state.changed_at, Some(SourceInstant(40)));
-        assert_eq!(
-            state.end_unanswered(SourceInstant(200), "new"),
-            Observation::Changed
-        );
         state.observe(&poll(150, Some(1)), None);
         assert_eq!(state.changed_at, Some(SourceInstant(40)));
         state.observe(&poll(210, Some(1)), None);
@@ -1224,14 +1234,25 @@ mod tests {
     }
 
     #[test]
+    fn polls_a_gone_poller_left_unbounded_are_copied_again() {
+        let mut state = committed(10, 1, 1, 20);
+        state.lose_bounded(SourceInstant(40), None, "old");
+        assert_eq!(state.end_unanswered(None, "new"), Observation::Changed);
+        assert_eq!(state.unanswered, None);
+        state.observe(&poll(110, Some(1)), None);
+        assert!(state.needs_copy());
+        assert_eq!(state.changed_at, Some(SourceInstant(40)));
+    }
+
+    #[test]
     fn polls_another_poller_gave_up_on_last_are_copied_again() {
         let mut state = committed(10, 1, 1, 20);
         state.lose_bounded(SourceInstant(40), None, "new");
-        state.end_unanswered(SourceInstant(100), "new");
+        state.end_unanswered(Some(SourceInstant(100)), "new");
         state.lose_bounded(SourceInstant(30), None, "old");
         assert_eq!(state.unanswered, None);
         assert_eq!(
-            state.end_unanswered(SourceInstant(200), "new"),
+            state.end_unanswered(Some(SourceInstant(200)), "new"),
             Observation::Unchanged
         );
         state.observe(&poll(110, Some(1)), None);
@@ -1247,7 +1268,7 @@ mod tests {
         state.observe(&found, None);
         assert_eq!(state.unanswered, None);
         assert_eq!(
-            state.end_unanswered(SourceInstant(40), "p"),
+            state.end_unanswered(Some(SourceInstant(40)), "p"),
             Observation::Unchanged
         );
         state.observe(&poll(50, Some(1)), None);

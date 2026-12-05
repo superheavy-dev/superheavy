@@ -835,7 +835,7 @@ where
     }
 
     /// Stores what `poll` saw of its table, after bounding the reads of polls given up on at
-    /// `ended_by`, if given (see [`TableState::end_unanswered`]).
+    /// `ended_by` (see [`TableState::end_unanswered`]).
     async fn apply(
         &self,
         poll: &Poll,
@@ -847,9 +847,7 @@ where
                 return Ok(());
             };
             let committed = state.copy.as_ref().map(|copy| copy.mirror.snapshot);
-            let bounded = ended_by.is_some_and(|by| {
-                state.end_unanswered(by, &self.publisher) == Observation::Changed
-            });
+            let bounded = state.end_unanswered(ended_by, &self.publisher) == Observation::Changed;
             let checked = self.poll_guard(&mut state, poll);
             let fired = checked.as_ref().filter(|(_, fired)| *fired);
             let observed = state.observe(poll, latest);
