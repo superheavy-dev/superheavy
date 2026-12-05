@@ -14,15 +14,13 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 superheavy-snowflake.workspace = true
+tempfile = "3"
 tokio.workspace = true
 toml = "1.2.3"
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints]
 workspace = true

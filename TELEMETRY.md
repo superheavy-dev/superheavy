@@ -58,12 +58,13 @@ nor written, and nothing is sent, not even a record that telemetry is off.
   16 KB and 64 events. `HTTPS_PROXY` is honoured. `SUPERHEAVY_TELEMETRY_ENDPOINT` sends to another
   URL instead, such as a collector of your own.
 - A command sends one batch when it ends. `superheavy sync run` also sends a heartbeat when it
-  starts and once a day, and its batch at the end holds the heartbeat for its stop. A detached
-  copy of the binary sends each batch, so no command waits for the network, not even while the
-  daemon shuts down. Before each batch, and again in that copy just before it posts, the
-  environment and the settings file are read again and the batch is checked against the schema,
-  so nothing more is sent once `telemetry disable` has run, even by a daemon that is still
-  running.
+  starts, once a day and when it stops, each in a batch of its own. A detached copy of the binary
+  sends each batch, so no command waits for the network, not even while the daemon shuts down.
+  Before each batch, and again in that copy just before it posts, the settings files are read
+  again and the batch is checked against the schema, so nothing more is sent once
+  `telemetry disable` has run, even by a daemon that is still running. A change to
+  `SUPERHEAVY_TELEMETRY` or `DO_NOT_TRACK` applies from the next start, since a running
+  process cannot see it.
 - Each request times out after 3 seconds and is never retried. A failure, including a name that
   does not resolve or a network with no route out, is dropped without a message and never changes
   how the command ends.

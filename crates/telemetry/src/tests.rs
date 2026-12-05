@@ -990,3 +990,70 @@ fn a_fifo_at_a_settings_path_turns_it_off_without_waiting() {
         }),
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_hand_off_never_waits_for_the_child_to_read_and_reaps_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let body = vec![b'x'; 1 << 20];
+    let started = Instant::now();
+    let held = hand_off(
+        std::process::Command::new("sleep").arg("30"),
+        &body,
+        start_thread,
+    )
+    .expect("handed off");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "waited {:?} for a child that never reads",
+        started.elapsed()
+    );
+    let alive = |pid: u32| {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .expect("kill runs")
+            .success()
+    };
+    assert!(alive(held));
+    let killed = std::process::Command::new("kill")
+        .arg(held.to_string())
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(held) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(held), "the child was left a zombie");
+
+    let out = dir.path().join("read");
+    let reader = hand_off(
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("wc -c > {}", out.display())),
+        &body,
+        start_thread,
+    )
+    .expect("handed off");
+    while alive(reader) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let read = std::fs::read_to_string(&out).expect("the child read its stdin");
+    assert_eq!(read.trim(), (1 << 20).to_string());
+}
+
+#[cfg(unix)]
+#[test]
+fn no_child_starts_when_its_reaper_cannot() {
+    let dir = tempfile::tempdir().expect("dir");
+    let marker = dir.path().join("started");
+    let result = hand_off(
+        std::process::Command::new("touch").arg(&marker),
+        b"{}",
+        |_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+    );
+    assert!(result.is_err());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!marker.exists(), "a child started without a reaper");
+}

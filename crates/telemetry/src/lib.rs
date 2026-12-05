@@ -303,6 +303,9 @@ fn update_settings(
             .truncate(false),
         &PathBuf::from(lock),
     )?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     lock.lock()?;
     let settings = change(read_settings(path));
     if let Some(settings) = &settings {
@@ -587,21 +590,45 @@ fn spawn_sender(endpoint: &str, root: Option<&Path>, body: &[u8]) -> std::io::Re
     command
         .arg(SEND_ARGUMENT)
         .env(SEND_VARIABLE, endpoint)
-        .env_remove(ROOT_VARIABLE)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .env_remove(ROOT_VARIABLE);
     if let Some(root) = root {
         command.env(ROOT_VARIABLE, root);
     }
-    let mut child = command.spawn()?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("no stdin"))?
-        .write_all(body);
-    let _ = std::thread::Builder::new().spawn(move || child.wait());
-    written
+    hand_off(&mut command, body, start_thread).map(drop)
+}
+
+type Reaper = Box<dyn FnOnce() + Send>;
+
+fn start_thread(reaper: Reaper) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(reaper).map(drop)
+}
+
+/// Starts COMMAND with BODY as its stdin, without waiting on it. BODY goes through an unlinked
+/// temporary file, so no write can wait for the child to read, and START runs the thread that
+/// reaps the child before the child exists, so a child is never left unreaped. Returns its id.
+fn hand_off(
+    command: &mut std::process::Command,
+    body: &[u8],
+    start: impl FnOnce(Reaper) -> std::io::Result<()>,
+) -> std::io::Result<u32> {
+    use std::io::{Seek, SeekFrom};
+    let mut stdin = tempfile::tempfile()?;
+    stdin.write_all(body)?;
+    stdin.seek(SeekFrom::Start(0))?;
+    let (give, take) = std::sync::mpsc::channel::<std::process::Child>();
+    start(Box::new(move || {
+        if let Ok(mut child) = take.recv() {
+            let _ = child.wait();
+        }
+    }))?;
+    let child = command
+        .stdin(stdin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let id = child.id();
+    let _ = give.send(child);
+    Ok(id)
 }
 
 /// Whether the collector accepted BODY.
