@@ -931,7 +931,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
         );
         let _ = writeln!(
             out,
-            "   zero. Warehouses not listed save nothing from the move or cost more; see Warehouses."
+            "   zero. See Warehouses for the full replay of every warehouse."
         );
     }
 

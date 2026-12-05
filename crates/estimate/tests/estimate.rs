@@ -1424,9 +1424,34 @@ fn right_sizing_is_an_estimate_and_never_calls_a_costlier_warehouse_unchanged() 
     assert!(section.contains("Estimates:"), "{section}");
     assert!(section.contains("can be below"), "{section}");
     assert!(
-        section.contains("or cost more; see Warehouses"),
+        section.contains("See Warehouses for the full replay"),
         "{section}"
     );
+}
+
+#[test]
+fn an_omitted_warehouse_that_still_saves_is_not_described_as_saving_nothing() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let mut account = mixed_account();
+    account.push(warehouse(
+        "LONG_WH",
+        10.2,
+        vec![at(1, 0, 36_000, false), at(1, 40_000, 40_100, true)],
+    ));
+    let e = estimate(&inputs, &plan, &account);
+    let long = e
+        .warehouses
+        .iter()
+        .find(|a| a.name == "LONG_WH")
+        .expect("LONG_WH");
+    assert_eq!(long.verdict, Verdict::StaysUp);
+    approx(long.avoided_compute, 175.0 / 3600.0);
+    let report = text(&inputs, &plan, &e);
+    let section = rightsizing_section(&report);
+    assert!(!section.contains("LONG_WH"), "{section}");
+    assert!(!section.contains("save nothing"), "{section}");
+    assert!(!section.contains("billing as now"), "{section}");
 }
 
 #[test]
