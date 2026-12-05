@@ -1221,29 +1221,72 @@ fn has_its_own_key(reason: &str) -> bool {
     key != "other" && !key.ends_with(":other")
 }
 
-#[test]
-fn every_reason_the_router_gives_has_a_key_of_its_own() {
-    let reason = regex_lite::Regex::new(
+/// The reasons in the router sources FILES that have no key of their own: every string literal
+/// shaped like a reason (snake case with an underscore, or `class:detail`), however it is
+/// wrapped, and every literal returned as an error.
+fn unmapped_router_reasons(files: &[(String, String)]) -> (Vec<String>, usize) {
+    let returned = regex_lite::Regex::new(
         r#"(?:Err|ok_or|ok_or_else|map_err)\((?:\|[^|]*\|\s*)?(?:format!\(\s*)?"([a-z_]+(?::[^"]*)?)""#,
     )
     .expect("regex");
+    let shaped = regex_lite::Regex::new(r#""([a-z]+(?:_[a-z]+)+|[a-z_]+:[^"]*)""#).expect("regex");
     let placeholder = regex_lite::Regex::new(r"\{[^}]*\}").expect("regex");
+    let not_reasons = [
+        "timestamp_ltz",
+        "timestamp_ntz",
+        "timestamp_tz",
+        "clause:LIMIT",
+    ];
+    let mut unmapped = Vec::new();
     let mut checked = 0;
-    for (file, source) in sources("router/src") {
-        for c in reason.captures_iter(&source) {
-            let literal = placeholder.replace_all(c.get(1).expect("reason").as_str(), "X");
-            if literal == "unsupported:X" {
-                continue;
+    for (file, source) in files {
+        for re in [&returned, &shaped] {
+            for c in re.captures_iter(source) {
+                let literal = placeholder.replace_all(&c[1], "X").into_owned();
+                if not_reasons.contains(&literal.as_str()) || literal == "unsupported:X" {
+                    continue;
+                }
+                checked += 1;
+                if !has_its_own_key(&literal) {
+                    unmapped.push(format!(
+                        "{file}: {literal} is sent as {}",
+                        fallback(&literal)
+                    ));
+                }
             }
-            assert!(
-                has_its_own_key(&literal),
-                "{file}: {literal} is sent as {}",
-                fallback(&literal)
-            );
-            checked += 1;
         }
     }
+    (unmapped, checked)
+}
+
+#[test]
+fn every_reason_the_router_gives_has_a_key_of_its_own() {
+    let (unmapped, checked) = unmapped_router_reasons(&sources("router/src"));
     assert!(checked > 40, "{checked}");
+    assert_eq!(unmapped, Vec::<String>::new());
+}
+
+#[test]
+fn the_router_scan_finds_a_new_reason_however_it_is_written() {
+    let files = sources("router/src");
+    let (file, lib) = files
+        .iter()
+        .find(|(file, _)| file.ends_with("lib.rs"))
+        .expect("lib.rs");
+    let site = r#"return Err("unsupported:row limit".into());"#;
+    assert!(lib.contains(site));
+    for written in [
+        r#"return Err("unsupported:novel refusal".into());"#,
+        r#"return Err(String::from("unsupported:novel refusal"));"#,
+        r#"return Err("unsupported:novel refusal".to_string());"#,
+        r#"return Err(format!("unsupported:novel refusal {}", 1));"#,
+        r#"return Err(String::from("novel_reason"));"#,
+        r#"let reason = "novel_reason:{name}"; return Err(reason.into());"#,
+    ] {
+        let changed = vec![(file.clone(), lib.replacen(site, written, 1))];
+        let (unmapped, _) = unmapped_router_reasons(&changed);
+        assert!(!unmapped.is_empty(), "{written} was not found");
+    }
 }
 
 #[test]
@@ -1260,6 +1303,14 @@ fn every_refusal_the_translator_gives_has_a_key_of_its_own() {
     let unified_re =
         regex_lite::Regex::new(r#"unify_or_refuse\([^;]*?"([^"]+)"\s*\)"#).expect("regex");
     let clause_re = regex_lite::Regex::new(r#""clause:([^"{]+)""#).expect("regex");
+    let construct_re = regex_lite::Regex::new(
+        r#"(?:construct\(\s*(?:format!\(\s*)?|let (?:mut )?key = format!\(\s*)"([^"]+)""#,
+    )
+    .expect("regex");
+    let argument_re =
+        regex_lite::Regex::new(r#"\.(refuse|construct)\(\s*([a-zA-Z_!&]+)"#).expect("regex");
+    let mut constructs = Vec::new();
+    let mut arguments = std::collections::BTreeSet::new();
     for (_, source) in sources("translate/src") {
         let capture = |re: &regex_lite::Regex| -> Vec<String> {
             re.captures_iter(&source)
@@ -1270,15 +1321,56 @@ fn every_refusal_the_translator_gives_has_a_key_of_its_own() {
         formatted.extend(capture(&formatted_re));
         boolean_clauses.extend(capture(&boolean_re));
         unified.extend(capture(&unified_re));
+        constructs.extend(capture(&construct_re));
+        for c in argument_re.captures_iter(&source) {
+            arguments.insert(format!("{}({}", &c[1], &c[2]));
+        }
         for name in capture(&clause_re) {
             assert!(names::CLAUSES.contains(&name.as_str()), "clause:{name}");
+        }
+    }
+    assert_eq!(
+        arguments,
+        [
+            "construct(format!",
+            "construct(key",
+            "refuse(format!",
+            "refuse(key",
+            "refuse(match",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        "a refusal or construct named another way needs its words checked here"
+    );
+    let placeholder = regex_lite::Regex::new(r"\{[^}]*\}").expect("regex");
+    let mut named: Vec<String> = Vec::new();
+    for template in &constructs {
+        if template.starts_with('{') {
+            assert_eq!(
+                template, "{}({}->{})",
+                "a construct that starts with a placeholder"
+            );
+            named.extend(["cast(X->X)".to_string(), "try_cast(X->X)".to_string()]);
+        } else {
+            named.push(placeholder.replace_all(template, "X").into_owned());
+        }
+    }
+    assert!(named.len() > 40, "{named:?}");
+    for construct in named {
+        for class in ["not-allowlisted", "unsupported"] {
+            let reason = format!("{class}:{construct}");
+            assert!(
+                has_its_own_key(&reason),
+                "{reason} is sent as {}",
+                fallback(&reason)
+            );
         }
     }
     assert!(fixed.len() > 60, "{fixed:?}");
     for what in &fixed {
         assert!(has_its_own_key(&format!("unsupported:{what}")), "{what}");
     }
-    let placeholder = regex_lite::Regex::new(r"\{[^}]*\}").expect("regex");
     let led: std::collections::BTreeSet<&str> = formatted
         .iter()
         .map(String::as_str)
@@ -1473,4 +1565,38 @@ async fn a_running_front_door_reports_once_a_day_and_when_it_stops() {
             (3_660, 0, 1, vec![("unmirrored", 1)]),
         ]
     );
+}
+
+#[test]
+fn a_report_agrees_with_itself_while_counting_goes_on() {
+    let fallbacks = Fallbacks::default();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let started = std::sync::Barrier::new(2);
+    let mut reports = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            started.wait();
+            for i in 0..20_000 {
+                if i % 2 == 0 {
+                    fallbacks.live("bypass");
+                } else {
+                    fallbacks.live("unsupported:bind variable");
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        started.wait();
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            reports.extend(fallbacks.report());
+        }
+    });
+    reports.extend(fallbacks.report());
+    for report in &reports {
+        assert_eq!(
+            report.live,
+            report.fallbacks.values().sum::<u64>(),
+            "{report:?}"
+        );
+    }
+    assert_eq!(reports.iter().map(|r| r.live).sum::<u64>(), 20_000);
 }

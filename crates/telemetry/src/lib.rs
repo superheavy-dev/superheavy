@@ -169,7 +169,6 @@ pub struct Fallbacks {
     counting: AtomicBool,
     since: std::sync::Mutex<tokio::time::Instant>,
     served: AtomicU64,
-    live: AtomicU64,
     reasons: Box<[AtomicU64]>,
 }
 
@@ -179,7 +178,6 @@ impl Default for Fallbacks {
             counting: AtomicBool::new(true),
             since: std::sync::Mutex::new(tokio::time::Instant::now()),
             served: AtomicU64::new(0),
-            live: AtomicU64::new(0),
             reasons: names::fallback_keys()
                 .iter()
                 .map(|_| AtomicU64::new(0))
@@ -203,7 +201,6 @@ impl Fallbacks {
     /// Counts a query sent to Snowflake for REASON, under the key [fallback] gives it.
     pub fn live(&self, reason: &str) {
         if self.counting.load(Ordering::Relaxed) {
-            self.live.fetch_add(1, Ordering::Relaxed);
             self.reasons[names::fallback_index(reason)].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -219,13 +216,13 @@ impl Fallbacks {
             tokio::time::Instant::now(),
         );
         let served = self.served.swap(0, Ordering::Relaxed);
-        let live = self.live.swap(0, Ordering::Relaxed);
         let mut reasons: Vec<(&'static str, u64)> = names::fallback_keys()
             .iter()
             .zip(&self.reasons)
             .map(|(key, count)| (key.as_str(), count.swap(0, Ordering::Relaxed)))
             .filter(|(_, count)| *count > 0)
             .collect();
+        let live = reasons.iter().map(|(_, count)| count).sum::<u64>();
         if served + live == 0 {
             return None;
         }

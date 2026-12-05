@@ -705,6 +705,7 @@ const UNSUPPORTED: &[&str] = &[
 const CONSTRUCT_FAMILIES: &[&str] = &[
     "cast",
     "collation",
+    "distinct",
     "from",
     "group",
     "join",
@@ -712,7 +713,10 @@ const CONSTRUCT_FAMILIES: &[&str] = &[
     "name",
     "op",
     "set",
+    "sort",
+    "try_cast",
     "type",
+    "window frame",
 ];
 
 /// The translator's `clause:` constructs.
