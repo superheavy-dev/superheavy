@@ -8,7 +8,7 @@ use superheavy_core::{
 };
 
 use crate::metadata::{self, ListedContainer, ShowColumn, TableFacts};
-use crate::siblings::{self, Census, Container, ListedTable, Standing, Within};
+use crate::siblings::{self, Census, Container, ListedTable, Retention, Standing, Within};
 use crate::stage::Landing;
 use crate::{Client, Rows, Stage};
 
@@ -432,6 +432,26 @@ impl<S> SnowflakeSource<S> {
                 }
             }
         }
+        let gone: Vec<Container> = {
+            let stored = self.census.lock().expect("census lock");
+            match (stored.as_ref(), &census.containers) {
+                (Some(previous), Some(after)) => previous
+                    .containers
+                    .as_deref()
+                    .map(|before| {
+                        siblings::gone_after_listed_retention(before, after, previous.at)
+                            .into_iter()
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        };
+        let retention = match &census.containers {
+            Some(after) if !gone.is_empty() => self.read_retention(&gone, after).await,
+            _ => Retention::default(),
+        };
         let (raised, unlisted): (Vec<[Ident; 3]>, _) = {
             let mut stored = self.census.lock().expect("census lock");
             let previous = stored.take();
@@ -442,7 +462,7 @@ impl<S> SnowflakeSource<S> {
                 *since = *first;
             }
             let unlisted = census.unlisted.clone();
-            siblings::follow(previous, &mut census);
+            siblings::follow(previous, &mut census, &retention);
             let raised = census
                 .lost
                 .iter()
@@ -513,6 +533,74 @@ impl<S> SnowflakeSource<S> {
             self.require_case_sensitive_census().await?;
         }
         Ok(siblings::census(at, paths, &listed, &tokens))
+    }
+
+    /// What SHOW PARAMETERS reports of the retention that bounds `gone`, each dropped container
+    /// that `after` no longer lists: the account's for a database, and its live database's for
+    /// a schema. A value it cannot read stays `None`, so the container counts as undropped.
+    async fn read_retention(&self, gone: &[Container], after: &[Container]) -> Retention {
+        let client = self.census_client();
+        let mut retention = Retention::default();
+        let account = async {
+            let rows = client
+                .query_rows(
+                    "SHOW PARAMETERS LIKE '%DATA_RETENTION_TIME_IN_DAYS' IN ACCOUNT",
+                    &[],
+                )
+                .await?;
+            Ok::<_, SourceError>((
+                retention_days(&rows, "MIN_DATA_RETENTION_TIME_IN_DAYS")?,
+                retention_days(&rows, "DATA_RETENTION_TIME_IN_DAYS")?,
+            ))
+        };
+        if let Ok((min, days)) = self
+            .on_census_client("read the account's retention", account)
+            .await
+        {
+            retention.min = Some(min);
+            retention.account = Some(days);
+        }
+        let databases: BTreeMap<i64, &Ident> = gone
+            .iter()
+            .filter_map(|c| match c.within {
+                Within::Database(database) => after
+                    .iter()
+                    .find(|d| {
+                        d.within == Within::Account
+                            && d.dropped_on.is_none()
+                            && d.created_on == database
+                    })
+                    .map(|d| (database, &d.name)),
+                _ => None,
+            })
+            .collect();
+        let check_case = !case_stable(databases.values().copied());
+        if check_case && self.require_case_sensitive_census().await.is_err() {
+            return retention;
+        }
+        for (created_on, name) in databases {
+            let read = async {
+                let rows = client
+                    .query_rows(
+                        &format!(
+                            "SHOW PARAMETERS LIKE 'DATA_RETENTION_TIME_IN_DAYS' IN DATABASE {}",
+                            quote(name)
+                        ),
+                        &[],
+                    )
+                    .await?;
+                retention_days(&rows, "DATA_RETENTION_TIME_IN_DAYS")
+            };
+            let days = self
+                .on_census_client("read a database's retention", read)
+                .await
+                .ok();
+            retention.databases.insert(created_on, days);
+        }
+        if check_case && self.require_case_sensitive_census().await.is_err() {
+            retention.databases.clear();
+        }
+        retention
     }
 
     fn census_client(&self) -> &Client {
@@ -698,6 +786,13 @@ fn withheld(operation: &'static str, error: SourceError) -> SourceError {
         _ => return error,
     };
     SourceError::Census { operation, failure }
+}
+
+fn retention_days(rows: &Rows, key: &str) -> Result<i64, SourceError> {
+    let value = metadata::parse_show_parameter(rows, key).map_err(SourceError::Unexpected)?;
+    value
+        .parse()
+        .map_err(|_| SourceError::Unexpected(format!("{key} is {value:?}")))
 }
 
 async fn case_sensitive_identifiers(client: &Client) -> Result<(), SourceError> {
@@ -897,6 +992,7 @@ pub(crate) async fn account_containers(
             Some(database) => Within::Database(*database),
             None => Within::UnlistedDatabase,
         },
+        name: s.name.clone(),
         created_on: s.created_on,
         dropped_on: s.dropped_on,
         retention_days: s.retention_days,
@@ -905,6 +1001,7 @@ pub(crate) async fn account_containers(
         .iter()
         .map(|d| Container {
             within: Within::Account,
+            name: d.name.clone(),
             created_on: d.created_on,
             dropped_on: d.dropped_on,
             retention_days: d.retention_days,
@@ -1287,6 +1384,44 @@ mod tests {
         /// The change token every token read reports from the second on.
         token_after_first_read: Option<&'static str>,
         containers: Containers,
+        parameters: Parameters,
+    }
+
+    /// What SHOW PARAMETERS LIKE '%DATA_RETENTION_TIME_IN_DAYS' IN ACCOUNT answers, and what
+    /// SHOW PARAMETERS LIKE 'DATA_RETENTION_TIME_IN_DAYS' IN DATABASE answers for each named
+    /// database. Any other database does not exist.
+    #[derive(Clone)]
+    struct Parameters {
+        account: Result<Rows, String>,
+        databases: Vec<(&'static str, Result<Rows, String>)>,
+    }
+
+    /// SHOW PARAMETERS rows of (key, value, level).
+    fn parameters(listed: &[(&str, &str, &str)]) -> Rows {
+        rows(
+            &["key", "value", "default", "level", "description", "type"],
+            &listed
+                .iter()
+                .map(|&(key, value, level)| [key, value, "", level, "", "NUMBER"])
+                .collect::<Vec<_>>()
+                .iter()
+                .map(|r| r.as_slice())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Retention as an account with no settings of its own reports it.
+    fn default_parameters() -> Parameters {
+        Parameters {
+            account: Ok(parameters(&[
+                ("DATA_RETENTION_TIME_IN_DAYS", "1", ""),
+                ("MIN_DATA_RETENTION_TIME_IN_DAYS", "0", ""),
+            ])),
+            databases: vec![(
+                "SUPERHEAVY_TEST",
+                Ok(parameters(&[("DATA_RETENTION_TIME_IN_DAYS", "1", "")])),
+            )],
+        }
     }
 
     /// What SHOW DATABASES HISTORY and SHOW SCHEMAS HISTORY IN ACCOUNT answer, as (databases,
@@ -1380,6 +1515,7 @@ mod tests {
                 ))),
                 rows_after_first_read: None,
                 token_after_first_read: None,
+                parameters: default_parameters(),
             }
         }
     }
@@ -1471,6 +1607,20 @@ mod tests {
                     schemas(&[])
                 } else if sql == "SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT 10000" {
                     account.containers.lock().unwrap().1.clone()?
+                } else if sql == "SHOW PARAMETERS LIKE '%DATA_RETENTION_TIME_IN_DAYS' IN ACCOUNT" {
+                    account.parameters.account.clone()?
+                } else if let Some(database) = sql
+                    .strip_prefix("SHOW PARAMETERS LIKE 'DATA_RETENTION_TIME_IN_DAYS' IN DATABASE ")
+                {
+                    account
+                        .parameters
+                        .databases
+                        .iter()
+                        .find(|(name, _)| database == format!("\"{name}\""))
+                        .map_or_else(
+                            || Err(format!("002003: Database {database} does not exist")),
+                            |(_, rows)| rows.clone(),
+                        )?
                 } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
                     let mut columns =
                         recorded(include_str!("../tests/recorded/show_columns_kinds.json"));
@@ -3756,10 +3906,25 @@ mod tests {
     }
 
     async fn lost_between(before: Listing, after: Listing) -> Option<SourceInstant> {
-        let account = one_table_account("A", false);
+        lost_between_with(before, after, default_parameters())
+            .await
+            .0
+    }
+
+    /// The lost_since of `lost_between` with `parameters`, and the SHOW PARAMETERS statements
+    /// the second check sent.
+    async fn lost_between_with(
+        before: Listing,
+        after: Listing,
+        parameters: Parameters,
+    ) -> (Option<SourceInstant>, Vec<String>) {
+        let account = Account {
+            parameters,
+            ..one_table_account("A", false)
+        };
         *account.containers.lock().unwrap() = before;
         let containers = account.containers.clone();
-        let (source, _) = source(account).await;
+        let (source, requests) = source(account).await;
         let a = table("M2_ADAPTER", "A");
         let a_only = std::slice::from_ref(&a);
         source.check_siblings(a_only).await.unwrap();
@@ -3769,6 +3934,7 @@ mod tests {
             "the first check has nothing to compare"
         );
         *containers.lock().unwrap() = after;
+        let sent = statements(&requests);
         let checked = source.check_siblings(a_only).await;
         assert!(
             matches!(
@@ -3777,7 +3943,15 @@ mod tests {
             ),
             "{checked:?}"
         );
-        source.poll(a_only).await.unwrap().remove(0).lost_since
+        let read = requests.lock().unwrap()[sent..]
+            .iter()
+            .filter(|r| r.starts_with("SHOW PARAMETERS") && r.contains("RETENTION"))
+            .cloned()
+            .collect();
+        (
+            source.poll(a_only).await.unwrap().remove(0).lost_since,
+            read,
+        )
     }
 
     #[tokio::test]
@@ -3805,20 +3979,175 @@ mod tests {
         rows
     }
 
-    /// OTHER was dropped at 90 with no retention, so it was purgeable before the first check at
-    /// 1000 and can no longer be undropped.
+    /// OTHER was dropped at 90 with no retention in a database and account with none, so it was
+    /// purgeable before the first check at 1000 and can no longer be undropped. Finding that
+    /// takes one statement for the account and one for OTHER's database.
     #[tokio::test]
     async fn a_dropped_schema_purged_after_its_retention_ended_is_no_undrop() {
-        let (databases_before, schemas_before) = baseline();
-        let before = (
-            databases_before,
-            Ok(retained(schemas_before.unwrap(), "OTHER", "0")),
+        let (lost, read) =
+            lost_between_with(other_retained("0"), other_gone(), no_retention()).await;
+        assert_eq!(lost, None);
+        assert_eq!(
+            read,
+            [
+                "SHOW PARAMETERS LIKE '%DATA_RETENTION_TIME_IN_DAYS' IN ACCOUNT",
+                r#"SHOW PARAMETERS LIKE 'DATA_RETENTION_TIME_IN_DAYS' IN DATABASE "SUPERHEAVY_TEST""#,
+            ]
         );
-        let after = baseline_with(&[
+    }
+
+    /// The baseline with OTHER, dropped at 90, listed with `days` of retention.
+    fn other_retained(days: &str) -> Listing {
+        let (databases_before, schemas_before) = baseline();
+        (
+            databases_before,
+            Ok(retained(schemas_before.unwrap(), "OTHER", days)),
+        )
+    }
+
+    fn other_gone() -> Listing {
+        baseline_with(&[
             ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
             ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
-        ]);
-        assert_eq!(lost_between(before, after).await, None);
+        ])
+    }
+
+    /// An account, and SUPERHEAVY_TEST in it, that set DATA_RETENTION_TIME_IN_DAYS to 0, with
+    /// no minimum.
+    fn no_retention() -> Parameters {
+        retention("0", "0", Ok(("0", "ACCOUNT")))
+    }
+
+    /// Parameters with the account's DATA_RETENTION_TIME_IN_DAYS, its
+    /// MIN_DATA_RETENTION_TIME_IN_DAYS, and SUPERHEAVY_TEST's DATA_RETENTION_TIME_IN_DAYS with
+    /// the level it is set at.
+    fn retention(account: &str, min: &str, database: Result<(&str, &str), &str>) -> Parameters {
+        Parameters {
+            account: Ok(parameters(&[
+                ("DATA_RETENTION_TIME_IN_DAYS", account, "ACCOUNT"),
+                ("MIN_DATA_RETENTION_TIME_IN_DAYS", min, "ACCOUNT"),
+            ])),
+            databases: vec![(
+                "SUPERHEAVY_TEST",
+                database
+                    .map(|(days, level)| {
+                        parameters(&[("DATA_RETENTION_TIME_IN_DAYS", days, level)])
+                    })
+                    .map_err(str::to_owned),
+            )],
+        }
+    }
+
+    /// OTHER is listed with 0 days, but SUPERHEAVY_TEST has 30 of its own, which OTHER inherits
+    /// unless it set 0 itself, and the listing cannot tell which. OTHER, dropped at 90, can be
+    /// undropped until 90 + 30 days.
+    #[tokio::test]
+    async fn a_listed_retention_shorter_than_its_databases_parameter_is_no_purge() {
+        let (lost, _) = lost_between_with(
+            other_retained("0"),
+            other_gone(),
+            retention("0", "0", Ok(("30", "DATABASE"))),
+        )
+        .await;
+        assert_eq!(lost, Some(SourceInstant(1_000)));
+    }
+
+    /// OTHER is listed with 0 days and its database and account set 0, but the account keeps
+    /// every object for at least 7 days.
+    #[tokio::test]
+    async fn a_minimum_retention_above_the_listed_one_is_no_purge() {
+        let (lost, _) = lost_between_with(
+            other_retained("0"),
+            other_gone(),
+            retention("0", "7", Ok(("0", "ACCOUNT"))),
+        )
+        .await;
+        assert_eq!(lost, Some(SourceInstant(1_000)));
+    }
+
+    /// SUPERHEAVY_TEST sets nothing, so SHOW PARAMETERS IN DATABASE reports the account's 2
+    /// days at level ACCOUNT, and OTHER inherits them through it.
+    #[tokio::test]
+    async fn a_schema_inherits_the_accounts_retention_through_its_database() {
+        let (lost, _) = lost_between_with(
+            other_retained("0"),
+            other_gone(),
+            retention("2", "0", Ok(("2", "ACCOUNT"))),
+        )
+        .await;
+        assert_eq!(lost, Some(SourceInstant(1_000)));
+    }
+
+    /// OLD_DB was dropped at 60 and is listed with 0 days. It inherits the account's
+    /// retention, so it is purged only when the account has none.
+    #[tokio::test]
+    async fn a_dropped_database_inherits_the_accounts_retention() {
+        let old_db = |days: &str| -> Listing {
+            let (databases, schemas) = baseline();
+            (Ok(retained(databases.unwrap(), "OLD_DB", days)), schemas)
+        };
+        let gone = || -> Listing {
+            (
+                Ok(databases(&[("SUPERHEAVY_TEST", "0.000000001", None)])),
+                baseline().1,
+            )
+        };
+        let (lost, read) = lost_between_with(old_db("0"), gone(), no_retention()).await;
+        assert_eq!(lost, None);
+        assert_eq!(
+            read,
+            ["SHOW PARAMETERS LIKE '%DATA_RETENTION_TIME_IN_DAYS' IN ACCOUNT"],
+            "a database needs no database parameter"
+        );
+        let (lost, _) = lost_between_with(
+            old_db("0"),
+            gone(),
+            retention("1", "0", Ok(("0", "DATABASE"))),
+        )
+        .await;
+        assert_eq!(lost, Some(SourceInstant(1_000)));
+    }
+
+    /// Each retention parameter that cannot be read leaves OTHER's purge unproven.
+    #[tokio::test]
+    async fn an_unreadable_retention_parameter_is_no_purge() {
+        let mut unreadable = vec![
+            retention("0", "0", Err("003001: SQL access control error")),
+            retention("0", "0", Ok(("unlimited", "DATABASE"))),
+            retention("0", "", Ok(("0", "ACCOUNT"))),
+            Parameters {
+                account: Err("003001: SQL access control error".into()),
+                ..no_retention()
+            },
+            Parameters {
+                account: Ok(parameters(&[("DATA_RETENTION_TIME_IN_DAYS", "0", "")])),
+                ..no_retention()
+            },
+        ];
+        unreadable.push(Parameters {
+            databases: Vec::new(),
+            ..no_retention()
+        });
+        for parameters in unreadable {
+            let (lost, _) = lost_between_with(other_retained("0"), other_gone(), parameters).await;
+            assert_eq!(lost, Some(SourceInstant(1_000)));
+        }
+    }
+
+    /// No dropped container is gone after its listed retention, so the check reads no
+    /// parameter.
+    #[tokio::test]
+    async fn a_check_with_no_retention_to_judge_reads_no_parameter() {
+        let (lost, read) = lost_between_with(baseline(), baseline(), default_parameters()).await;
+        assert_eq!(lost, None);
+        assert!(read.is_empty(), "{read:?}");
+        let (lost, read) = lost_between_with(baseline(), other_gone(), no_retention()).await;
+        assert_eq!(
+            lost,
+            Some(SourceInstant(1_000)),
+            "OTHER is listed with 1 day"
+        );
+        assert!(read.is_empty(), "{read:?}");
     }
 
     /// DB2 holds a dropped schema X. X can be undropped, swapped from and hidden again by
