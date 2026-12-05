@@ -3570,6 +3570,8 @@ dependencies = [
  "rand",
  "rsa",
  "serde_json",
+ "superheavy-core",
+ "superheavy-dashboard",
  "superheavy-estimate",
  "superheavy-frontdoor",
  "superheavy-sync",
@@ -3601,6 +3603,26 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
+]
+
+[[package]]
+name = "superheavy-dashboard"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "jiff",
+ "serde_json",
+ "superheavy-core",
+ "superheavy-estimate",
+ "superheavy-store",
+ "superheavy-telemetry",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

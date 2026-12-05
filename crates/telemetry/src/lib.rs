@@ -163,36 +163,55 @@ pub const TOP_FALLBACKS: usize = 32;
 
 /// The queries a running front door answered from the mirror, and why each other one went to
 /// Snowflake, as keys from [fallback] only. Counting never waits: each count is one atomic
-/// increment, and a front door whose telemetry cannot send counts nothing.
+/// increment. A front door whose telemetry cannot send reports nothing; its [Fallbacks::totals]
+/// still count, for its own dashboard.
 #[derive(Debug)]
 pub struct Fallbacks {
     counting: AtomicBool,
     since: std::sync::Mutex<tokio::time::Instant>,
     served: AtomicU64,
     reasons: Box<[AtomicU64]>,
+    served_total: AtomicU64,
+    reasons_total: Box<[AtomicU64]>,
+}
+
+/// The counts of a front door since it started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub served: u64,
+    pub live: u64,
+    /// Every key with a count above zero, the most frequent first.
+    pub fallbacks: Vec<(&'static str, u64)>,
 }
 
 impl Default for Fallbacks {
     fn default() -> Self {
+        let zeros = || {
+            names::fallback_keys()
+                .iter()
+                .map(|_| AtomicU64::new(0))
+                .collect()
+        };
         Fallbacks {
             counting: AtomicBool::new(true),
             since: std::sync::Mutex::new(tokio::time::Instant::now()),
             served: AtomicU64::new(0),
-            reasons: names::fallback_keys()
-                .iter()
-                .map(|_| AtomicU64::new(0))
-                .collect(),
+            reasons: zeros(),
+            served_total: AtomicU64::new(0),
+            reasons_total: zeros(),
         }
     }
 }
 
 impl Fallbacks {
-    /// Turns counting on or off; set it off when the telemetry it would be sent with is off.
+    /// Turns the counts [Fallbacks::report] returns on or off; set it off when the telemetry it
+    /// would be sent with is off.
     pub fn set_counting(&self, on: bool) {
         self.counting.store(on, Ordering::Relaxed);
     }
 
     pub fn served(&self) {
+        self.served_total.fetch_add(1, Ordering::Relaxed);
         if self.counting.load(Ordering::Relaxed) {
             self.served.fetch_add(1, Ordering::Relaxed);
         }
@@ -200,8 +219,27 @@ impl Fallbacks {
 
     /// Counts a query sent to Snowflake for REASON, under the key [fallback] gives it.
     pub fn live(&self, reason: &str) {
+        let index = names::fallback_index(reason);
+        self.reasons_total[index].fetch_add(1, Ordering::Relaxed);
         if self.counting.load(Ordering::Relaxed) {
-            self.reasons[names::fallback_index(reason)].fetch_add(1, Ordering::Relaxed);
+            self.reasons[index].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The counts since the front door started, whether or not telemetry is on. Reading them
+    /// resets nothing.
+    pub fn totals(&self) -> Totals {
+        let mut fallbacks: Vec<(&'static str, u64)> = names::fallback_keys()
+            .iter()
+            .zip(&self.reasons_total)
+            .map(|(key, count)| (key.as_str(), count.load(Ordering::Relaxed)))
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        fallbacks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        Totals {
+            served: self.served_total.load(Ordering::Relaxed),
+            live: fallbacks.iter().map(|(_, count)| count).sum(),
+            fallbacks,
         }
     }
 

@@ -75,7 +75,7 @@ fn action_key(action: Action) -> &'static str {
     }
 }
 
-fn action_label(action: Action) -> String {
+pub(crate) fn action_label(action: Action) -> String {
     match action {
         Action::Suspend => "suspend: every query on it moves off".into(),
         Action::Shrink { from, to } => format!("shrink: peak clusters {from} to {to}"),
@@ -569,11 +569,11 @@ pub fn usd(value: f64) -> String {
     format!("{}${grouped}", if rounded < 0.0 { "-" } else { "" })
 }
 
-fn usd_range(range: Range) -> String {
+pub(crate) fn usd_range(range: Range) -> String {
     format!("{} to {}", usd(range.low), usd(range.high))
 }
 
-fn percent(part: f64, whole: f64) -> String {
+pub(crate) fn percent(part: f64, whole: f64) -> String {
     if whole > 0.0 {
         format!("{:.0}%", 100.0 * part / whole + 0.0)
     } else {

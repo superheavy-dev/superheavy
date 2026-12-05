@@ -1483,6 +1483,30 @@ fn a_report_carries_the_most_frequent_fallbacks_and_starts_again() {
 }
 
 #[test]
+fn totals_count_since_start_with_telemetry_off_and_survive_reports() {
+    let fallbacks = Fallbacks::default();
+    assert_eq!(fallbacks.totals(), Totals::default());
+    fallbacks.set_counting(false);
+    fallbacks.served();
+    fallbacks.live("unmirrored:ACME.SECRET.ORDERS");
+    fallbacks.live("bypass");
+    fallbacks.live("bypass");
+    assert_eq!(fallbacks.report(), None);
+    fallbacks.set_counting(true);
+    fallbacks.served();
+    fallbacks.live("unsupported:function:MY_UDF");
+    assert!(fallbacks.report().is_some());
+    assert_eq!(
+        fallbacks.totals(),
+        Totals {
+            served: 2,
+            live: 4,
+            fallbacks: vec![("bypass", 2), ("udf", 1), ("unmirrored", 1)],
+        }
+    );
+}
+
+#[test]
 fn front_door_counts_go_nowhere_under_any_opt_out() {
     let report = || {
         let fallbacks = Fallbacks::default();

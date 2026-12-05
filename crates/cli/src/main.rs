@@ -221,6 +221,32 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
         .expect("the Tokio runtime starts")
         .block_on(async {
             let mut stop = std::pin::pin!(shutdown()?);
+            let dashboard = match &config.ui {
+                Some(ui) => {
+                    let listener = tokio::net::TcpListener::bind(ui.listen)
+                        .await
+                        .map_err(|e| {
+                            format!("listening for the dashboard on {}: {e}", ui.listen)
+                        })?;
+                    let mirror = match &config.mirror {
+                        Some(mirror) => Some(superheavy_dashboard::Mirror {
+                            catalog: superheavy_core::FileCatalog::new(
+                                superheavy_frontdoor::serving::store(mirror).await?,
+                            ),
+                            source: superheavy_core::SourceId(mirror.source.clone()),
+                            bypass: mirror.bypass_file(),
+                        }),
+                        None => None,
+                    };
+                    Some((
+                        listener,
+                        config.clients.allow.clone(),
+                        mirror,
+                        ui.estimate.clone(),
+                    ))
+                }
+                None => None,
+            };
             let front_door = tokio::select! {
                 bound = FrontDoor::bind(config) => bound?,
                 () = &mut stop => return Ok(()),
@@ -232,6 +258,18 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
                 None => Telemetry::off(Product::FrontDoor),
             };
             front_door_fallbacks.set_counting(telemetry.sends());
+            if let Some((listener, allow, mirror, estimate)) = dashboard {
+                println!("dashboard on http://{}", listener.local_addr()?);
+                tokio::spawn(superheavy_dashboard::serve(
+                    listener,
+                    std::sync::Arc::new(superheavy_dashboard::Dashboard::new(
+                        front_door_fallbacks.clone(),
+                        allow,
+                        mirror,
+                        estimate,
+                    )),
+                ));
+            }
             let serve = async {
                 tokio::select! {
                     () = front_door.serve() => {}
