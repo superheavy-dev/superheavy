@@ -5,11 +5,13 @@ use async_trait::async_trait;
 use aws_config::environment::EnvironmentVariableCredentialsProvider;
 use aws_config::meta::credentials::CredentialsProviderChain;
 use aws_config::meta::region::RegionProviderChain;
+use aws_config::profile::ProfileFileCredentialsProvider;
+use aws_config::provider_config::ProviderConfig;
 use aws_config::{BehaviorVersion, ConfigLoader, Region};
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
-use aws_runtime::env_config::file::EnvConfigFiles;
+use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
 use futures_util::TryStreamExt;
 use object_store::CredentialProvider;
 use object_store::aws::{AmazonS3Builder, AwsCredential};
@@ -38,7 +40,9 @@ pub struct S3Store {
 impl S3Store {
     pub async fn new(name: &str, prefix: &str) -> Result<Self, StoreError> {
         let process = off_runtime(credential_process(
-            EnvConfigFiles::default(),
+            EnvConfigFiles::builder()
+                .include_default_config_file(true)
+                .include_default_credentials_file(true),
             aws_types::os_shim_internal::Env::real(),
         ))
         .await
@@ -54,7 +58,7 @@ impl S3Store {
 
     async fn configured(
         loader: ConfigLoader,
-        process: Option<String>,
+        process: Option<Process>,
         name: &str,
         prefix: &str,
     ) -> Result<Self, StoreError> {
@@ -71,15 +75,38 @@ impl S3Store {
             builder = builder.with_region(region.as_ref());
         }
         if let Some(chain) = config.credentials_provider() {
+            let environment = CredentialsProviderChain::first_try(
+                "Environment",
+                EnvironmentVariableCredentialsProvider::new(),
+            );
             let chain = match process {
-                Some(command) => SharedCredentialsProvider::new(
-                    CredentialsProviderChain::first_try(
-                        "Environment",
-                        EnvironmentVariableCredentialsProvider::new(),
-                    )
-                    .or_else("CredentialProcess", CredentialProcess(command)),
+                Some(Process::Direct(command)) => SharedCredentialsProvider::new(
+                    environment.or_else("CredentialProcess", CredentialProcess::new(command)),
                 ),
-                None => SharedCredentialsProvider::new(OffRuntime(chain)),
+                Some(Process::Source {
+                    profile,
+                    files,
+                    command,
+                }) => {
+                    let mut provider_config = ProviderConfig::default()
+                        .with_region(config.region().cloned())
+                        .with_use_fips(config.use_fips())
+                        .with_use_dual_stack(config.use_dual_stack())
+                        .with_behavior_version(config.behavior_version());
+                    if let Some(retry) = config.retry_config() {
+                        provider_config = provider_config.with_retry_config(retry.clone());
+                    }
+                    if let Some(timeout) = config.timeout_config() {
+                        provider_config = provider_config.with_timeout_config(timeout.clone());
+                    }
+                    let helpers = Helpers::default();
+                    let roles = assumed(&provider_config, profile, files, command, &helpers);
+                    SharedCredentialsProvider::new(OffRuntime(
+                        SharedCredentialsProvider::new(environment.or_else("Profile", roles)),
+                        helpers,
+                    ))
+                }
+                None => SharedCredentialsProvider::new(OffRuntime(chain, Helpers::default())),
             };
             builder = builder.with_credentials(Arc::new(Renewing::new(chain, TIMING)));
         }
@@ -327,16 +354,27 @@ async fn off_runtime<T: Send + 'static>(
     (&mut task.0).await
 }
 
+/// Runs the chain on [`AWS_RUNTIME`]. Dropping a fetch kills the process groups of the
+/// credential processes the chain is still waiting on before it returns, because the aborted
+/// task is dropped later on the other runtime, or never when the program exits first.
 #[derive(Debug)]
-struct OffRuntime(SharedCredentialsProvider);
+struct OffRuntime(SharedCredentialsProvider, Helpers);
 
 impl ProvideCredentials for OffRuntime {
     fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
     where
         Self: 'a,
     {
+        struct KillOnDrop(Helpers);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                self.0.kill_all();
+            }
+        }
         let chain = self.0.clone();
+        let helpers = KillOnDrop(self.1.clone());
         future::ProvideCredentials::new(async move {
+            let _helpers = helpers;
             off_runtime(async move { chain.provide_credentials().await })
                 .await
                 .map_err(CredentialsError::provider_error)?
@@ -344,19 +382,86 @@ impl ProvideCredentials for OffRuntime {
     }
 }
 
-/// The selected profile's `credential_process` when the AWS default chain would run it
-/// directly, with no role, SSO, sign-in or web identity settings taking precedence.
-async fn credential_process(
+/// Where the AWS default chain gets its first credentials from a `credential_process`.
+enum Process {
+    /// The selected profile runs it, with no role, SSO, sign-in or web identity settings
+    /// taking precedence.
+    Direct(String),
+    /// A profile the selected profile assumes roles from runs it. `files` are the profile files
+    /// with that profile replaced by [`MANAGED_SOURCE`], so the AWS SDK keeps resolving every
+    /// role in the chain and runs the command only through the provider registered under that
+    /// name.
+    Source {
+        profile: String,
+        files: EnvConfigFiles,
+        command: String,
+    },
+}
+
+const MANAGED_SOURCE: &str = "SuperheavyCredentialProcess";
+
+fn assumed(
+    provider_config: &ProviderConfig,
+    profile: String,
     files: EnvConfigFiles,
+    command: String,
+    helpers: &Helpers,
+) -> ProfileFileCredentialsProvider {
+    ProfileFileCredentialsProvider::builder()
+        .configure(provider_config)
+        .profile_files(files)
+        .profile_name(profile)
+        .with_custom_provider(
+            MANAGED_SOURCE,
+            CredentialProcess {
+                command,
+                helpers: helpers.clone(),
+            },
+        )
+        .build()
+}
+
+/// The `credential_process` the AWS profile chain of `aws-config` would run for the selected
+/// profile, following `role_arn` and `source_profile` the way it does.
+async fn credential_process(
+    files: aws_runtime::env_config::file::Builder,
     env: aws_types::os_shim_internal::Env,
-) -> Option<String> {
-    let profiles =
-        aws_config::profile::load(&aws_types::os_shim_internal::Fs::real(), &env, &files, None)
-            .await
-            .ok()?;
-    let profile = profiles.get_profile(profiles.selected_profile())?;
+) -> Option<Process> {
+    let fs = aws_types::os_shim_internal::Fs::real();
+    let profiles = aws_config::profile::load(&fs, &env, &files.clone().build(), None)
+        .await
+        .ok()?;
+    let mut name = profiles.selected_profile();
+    let mut visited = Vec::new();
+    let mut assumer = None;
+    let base = loop {
+        let profile = profiles.get_profile(name)?;
+        if visited.contains(&name) {
+            return None;
+        }
+        visited.push(name);
+        if visited.len() > 1
+            && profile.get("aws_access_key_id").is_some()
+            && profile.get("aws_secret_access_key").is_some()
+        {
+            return None;
+        }
+        if profile.get("role_arn").is_none() || profile.get("web_identity_token_file").is_some() {
+            break profile;
+        }
+        let (Some(source), None) = (
+            profile.get("source_profile"),
+            profile.get("credential_source"),
+        ) else {
+            return None;
+        };
+        assumer = Some(name);
+        if source == name {
+            break profile;
+        }
+        name = source;
+    };
     let preceding = [
-        "role_arn",
         "credential_source",
         "web_identity_token_file",
         "sso_account_id",
@@ -366,10 +471,59 @@ async fn credential_process(
         "sso_session",
         "login_session",
     ];
-    if preceding.iter().any(|key| profile.get(key).is_some()) {
+    if preceding.iter().any(|key| base.get(key).is_some()) {
         return None;
     }
-    profile.get("credential_process").map(str::to_owned)
+    let command = base.get("credential_process")?.to_owned();
+    let Some(assumer) = assumer else {
+        return Some(Process::Direct(command));
+    };
+    let source = (0..)
+        .map(|n| format!("superheavy-credential-process-{n}"))
+        .find(|name| profiles.get_profile(name).is_none())?;
+    let files = files
+        .with_contents(
+            EnvConfigFileKind::Credentials,
+            format!(
+                "[{assumer}]\nsource_profile = {source}\n[{source}]\ncredential_source = {MANAGED_SOURCE}\n"
+            ),
+        )
+        .build();
+    let rerouted = aws_config::profile::load(&fs, &env, &files, None)
+        .await
+        .ok()?;
+    let replaced = rerouted.get_profile(assumer)?.get("source_profile") == Some(source.as_str())
+        && rerouted.get_profile(&source)?.get("credential_source") == Some(MANAGED_SOURCE);
+    replaced.then(|| Process::Source {
+        profile: profiles.selected_profile().to_owned(),
+        files,
+        command,
+    })
+}
+
+/// The process groups of credential processes that are still running.
+#[derive(Debug, Clone, Default)]
+struct Helpers(Arc<std::sync::Mutex<Vec<rustix::process::Pid>>>);
+
+impl Helpers {
+    fn groups(&self) -> std::sync::MutexGuard<'_, Vec<rustix::process::Pid>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take(&self, group: rustix::process::Pid) -> bool {
+        let mut groups = self.groups();
+        let before = groups.len();
+        groups.retain(|running| *running != group);
+        groups.len() < before
+    }
+
+    fn kill_all(&self) {
+        for group in std::mem::take(&mut *self.groups()) {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
 }
 
 /// A profile's `credential_process`, run with `sh -c` and parsed as the AWS CLI does. The
@@ -377,20 +531,35 @@ async fn credential_process(
 /// dropped, such as on a timeout; the AWS SDK's own provider leaves them running, and `sh`
 /// does not always exec the command, so killing `sh` alone would leave the command running.
 #[derive(Debug)]
-struct CredentialProcess(String);
+struct CredentialProcess {
+    command: String,
+    helpers: Helpers,
+}
 
-struct KillGroup(rustix::process::Pid);
+struct KillGroup {
+    group: rustix::process::Pid,
+    helpers: Helpers,
+}
 
 impl Drop for KillGroup {
     fn drop(&mut self) {
-        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
+        if self.helpers.take(self.group) {
+            let _ = rustix::process::kill_process_group(self.group, rustix::process::Signal::KILL);
+        }
     }
 }
 
 impl CredentialProcess {
+    fn new(command: String) -> Self {
+        Self {
+            command,
+            helpers: Helpers::default(),
+        }
+    }
+
     async fn run(&self) -> Result<Credentials, String> {
         let child = tokio::process::Command::new("sh")
-            .args(["-c", &self.0])
+            .args(["-c", &self.command])
             .process_group(0)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -401,12 +570,20 @@ impl CredentialProcess {
         let group = child
             .id()
             .and_then(|id| rustix::process::Pid::from_raw(i32::try_from(id).ok()?))
-            .map(KillGroup);
+            .map(|group| {
+                self.helpers.groups().push(group);
+                KillGroup {
+                    group,
+                    helpers: self.helpers.clone(),
+                }
+            });
         let output = child
             .wait_with_output()
             .await
             .map_err(|e| format!("credential_process could not be read: {e}"))?;
-        std::mem::forget(group);
+        if let Some(group) = &group {
+            self.helpers.take(group.group);
+        }
         if !output.status.success() {
             return Err(format!(
                 "credential_process failed with {}: {}",
@@ -1169,7 +1346,7 @@ mod tests {
             issued: Issued::default(),
         });
         let renewing = Renewing::new(
-            SharedCredentialsProvider::new(OffRuntime(sdk)),
+            SharedCredentialsProvider::new(OffRuntime(sdk, Helpers::default())),
             Timing {
                 early: Duration::from_secs(120),
                 ..TIMING
@@ -1183,7 +1360,12 @@ mod tests {
         runtime.block_on(async {
             renewing.get_credential().await.unwrap();
             renewing.get_credential().await.unwrap();
-            tokio::time::sleep(ms(200)).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while calls.load(std::sync::atomic::Ordering::SeqCst) < 2
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(ms(20)).await;
+            }
         });
         let started = std::time::Instant::now();
         drop(runtime);
@@ -1232,7 +1414,7 @@ mod tests {
     async fn a_credential_process_that_times_out_is_killed_with_everything_it_started() {
         let dir = tempfile::tempdir().unwrap();
         let renewing = Renewing::new(
-            SharedCredentialsProvider::new(CredentialProcess(descendants_ignoring_term(
+            SharedCredentialsProvider::new(CredentialProcess::new(descendants_ignoring_term(
                 dir.path(),
             ))),
             Timing {
@@ -1251,7 +1433,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_credential_process_fetch_kills_everything_it_started() {
         let dir = tempfile::tempdir().unwrap();
-        let process = CredentialProcess(descendants_ignoring_term(dir.path()));
+        let process = CredentialProcess::new(descendants_ignoring_term(dir.path()));
         assert!(
             tokio::time::timeout(ms(500), process.provide_credentials())
                 .await
@@ -1272,7 +1454,7 @@ mod tests {
             hang = descendants_ignoring_term(dir.path()),
         );
         let renewing = Renewing::new(
-            SharedCredentialsProvider::new(CredentialProcess(command)),
+            SharedCredentialsProvider::new(CredentialProcess::new(command)),
             TIMING,
         );
         runtime.block_on(async {
@@ -1362,7 +1544,7 @@ mod tests {
         };
         for json in printed {
             let command = format!("printf '%s' '{json}'");
-            let ours = CredentialProcess(command.clone())
+            let ours = CredentialProcess::new(command.clone())
                 .provide_credentials()
                 .await
                 .map(|c| read(&c));
@@ -1378,76 +1560,553 @@ mod tests {
         }
     }
 
+    type Requests = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn form_value(body: &str, name: &str) -> String {
+        let Some(value) = body
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        else {
+            return String::new();
+        };
+        let mut decoded = Vec::new();
+        let mut rest = value.as_bytes();
+        while let Some((&byte, tail)) = rest.split_first() {
+            rest = tail;
+            match byte {
+                b'%' => {
+                    let (hex, tail) = rest.split_at(2);
+                    decoded
+                        .push(u8::from_str_radix(std::str::from_utf8(hex).unwrap(), 16).unwrap());
+                    rest = tail;
+                }
+                b'+' => decoded.push(b' '),
+                byte => decoded.push(byte),
+            }
+        }
+        String::from_utf8(decoded).unwrap()
+    }
+
+    async fn mock_sts() -> (String, Requests) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Requests::default();
+        let log = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    loop {
+                        let mut request = String::new();
+                        if socket.read_line(&mut request).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let (mut length, mut key) = (0, String::new());
+                        loop {
+                            let mut line = String::new();
+                            socket.read_line(&mut line).await.unwrap();
+                            let line = line.trim_end();
+                            if line.is_empty() {
+                                break;
+                            }
+                            let (name, value) = line.split_once(':').unwrap();
+                            match name.to_ascii_lowercase().as_str() {
+                                "content-length" => length = value.trim().parse().unwrap(),
+                                "authorization" => {
+                                    key = value
+                                        .split("Credential=")
+                                        .nth(1)
+                                        .and_then(|c| c.split('/').next())
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        socket.read_exact(&mut body).await.unwrap();
+                        let body = String::from_utf8(body).unwrap();
+                        let role = form_value(&body, "RoleArn");
+                        log.lock().unwrap().push(format!(
+                            "{key} {} {role} external_id={:?} session={:?}",
+                            form_value(&body, "Action"),
+                            form_value(&body, "ExternalId"),
+                            form_value(&body, "RoleSessionName")
+                                .trim_end_matches(|c: char| c.is_ascii_digit()),
+                        ));
+                        let issued = format!("AS-{}", role.rsplit('/').next().unwrap_or_default());
+                        let body = format!(
+                            "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials><AccessKeyId>{issued}</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>2030-01-02T03:04:05Z</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>AROAEXAMPLE:s</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/r/s</Arn></AssumedRoleUser></AssumeRoleResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></AssumeRoleResponse>"
+                        );
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let socket = socket.get_mut();
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                        socket.write_all(body.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        (endpoint, requests)
+    }
+
+    fn us_east_1() -> ProviderConfig {
+        ProviderConfig::default().with_region(Some(Region::from_static("us-east-1")))
+    }
+
+    fn profile_files(dir: &std::path::Path) -> aws_runtime::env_config::file::Builder {
+        EnvConfigFiles::builder()
+            .with_file(EnvConfigFileKind::Config, dir.join("config"))
+            .with_file(EnvConfigFileKind::Credentials, dir.join("credentials"))
+    }
+
     #[tokio::test]
     async fn the_credential_process_runs_exactly_when_the_aws_sdk_would_run_it() {
-        use aws_runtime::env_config::file::EnvConfigFileKind;
-        let profiles = [
-            ("[default]\ncredential_process = RUN\n", ""),
-            ("[profile default]\ncredential_process = RUN\n", ""),
-            ("[  default  ]\n  credential_process   =   RUN  \n", ""),
+        let role = "role_arn = arn:aws:iam::123456789012:role/app\nendpoint_url = STS\n";
+        let hop = "role_arn = arn:aws:iam::123456789012:role/hop\n";
+        let process = "[profile proc]\ncredential_process = RUN\n";
+        let assumes_proc = format!("[profile app]\n{role}source_profile = proc\n");
+        let cases: Vec<(&str, String, &str, &str)> = vec![
+            ("default", "[default]\ncredential_process = RUN\n".into(), "", "direct"),
+            ("default", "[profile default]\ncredential_process = RUN\n".into(), "", "direct"),
+            ("default", "[  default  ]\n  credential_process   =   RUN  \n".into(), "", "sdk"),
             (
-                "[default]\ncredential_process = RUN\n",
+                "default",
+                "[default]\ncredential_process = RUN\n".into(),
                 "[default]\naws_access_key_id = STATIC\naws_secret_access_key = s\n",
+                "direct",
             ),
             (
-                "[default]\naws_access_key_id = STATIC\naws_secret_access_key = s\ncredential_process = RUN\n",
+                "default",
+                "[default]\naws_access_key_id = STATIC\naws_secret_access_key = s\ncredential_process = RUN\n".into(),
                 "",
+                "direct",
             ),
             (
-                "[default]\nsource_profile = other\ncredential_process = RUN\n[profile other]\naws_access_key_id = O\naws_secret_access_key = s\n",
+                "default",
+                "[default]\nsource_profile = other\ncredential_process = RUN\n[profile other]\naws_access_key_id = O\naws_secret_access_key = s\n".into(),
                 "",
+                "direct",
             ),
             (
-                "[default]\nsso_session = x\ncredential_process = RUN\n[sso-session x]\nsso_region = us-east-1\nsso_start_url = https://example.invalid/start\n",
+                "default",
+                "[default]\nsso_session = x\ncredential_process = RUN\n[sso-session x]\nsso_region = us-east-1\nsso_start_url = https://example.invalid/start\n".into(),
                 "",
+                "sdk",
             ),
             (
-                "[default]\nlogin_session = arn:aws:sts::123456789012:assumed-role/r/s\ncredential_process = RUN\n",
+                "default",
+                "[default]\nlogin_session = arn:aws:sts::123456789012:assumed-role/r/s\ncredential_process = RUN\n".into(),
                 "",
+                "sdk",
+            ),
+            ("app", format!("{assumes_proc}{process}"), "", "source"),
+            (
+                "app",
+                format!("{assumes_proc}external_id = ext-1\nrole_session_name = mirror-sync\n{process}"),
+                "",
+                "source",
+            ),
+            (
+                "app",
+                format!("[profile app]\n{role}source_profile = mid\n[profile mid]\n{hop}source_profile = proc\n{process}"),
+                "",
+                "source",
+            ),
+            (
+                "app",
+                format!("[profile app]\n{role}source_profile = app\ncredential_process = RUN\n"),
+                "",
+                "source",
+            ),
+            (
+                "app",
+                assumes_proc.clone(),
+                "[proc]\ncredential_process = RUN\n",
+                "source",
+            ),
+            (
+                "default",
+                format!("[profile default]\n{role}source_profile = proc\n{process}"),
+                "",
+                "source",
+            ),
+            (
+                "default",
+                format!("[default]\n{role}source_profile = proc\n{process}"),
+                "",
+                "source",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}aws_session_token = t\n"),
+                "",
+                "source",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}aws_access_key_id = STATIC\naws_secret_access_key = s\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                assumes_proc.clone(),
+                "[proc]\naws_access_key_id = STATIC\naws_secret_access_key = s\ncredential_process = RUN\n",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}sso_session = x\n[sso-session x]\nsso_region = us-east-1\nsso_start_url = https://example.invalid/start\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}sso_region = us-east-1\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}login_session = arn:aws:sts::123456789012:assumed-role/r/s\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}{hop}web_identity_token_file = /nonexistent/token\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}credential_source = Environment\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("[profile app]\n{role}credential_source = Environment\ncredential_process = RUN\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}credential_source = Environment\n{process}"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("[profile app]\n{role}web_identity_token_file = /nonexistent/token\nsource_profile = proc\n{process}"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("[profile app]\n{role}source_profile = mid\n[profile mid]\n{hop}source_profile = app\ncredential_process = RUN\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("[profile app]\n{role}source_profile = missing\n{process}"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("[profile app]\n{role}source_profile = mid\n[profile mid]\n{hop}source_profile = proc\naws_access_key_id = STATIC\naws_secret_access_key = s\n{process}"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}{hop}"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                format!("{assumes_proc}{process}{hop}source_profile = base\n[profile base]\naws_access_key_id = STATIC\naws_secret_access_key = s\n"),
+                "",
+                "sdk",
+            ),
+            (
+                "app",
+                "[profile app]\nsource_profile = proc\ncredential_process = RUN\n[profile proc]\naws_access_key_id = STATIC\naws_secret_access_key = s\n".into(),
+                "",
+                "direct",
             ),
         ];
-        let mut run_by_both = 0;
-        for (config, credentials) in profiles {
+        let (sts, requests) = mock_sts().await;
+        let take = || std::mem::take(&mut *requests.lock().unwrap());
+        let mut kinds = Vec::new();
+        for (selected, config, credentials, expected) in &cases {
             let dir = tempfile::tempdir().unwrap();
             let ran = dir.path().join("ran");
             let command = format!(
-                "touch '{}'; printf '%s' '{{\"Version\":1,\"AccessKeyId\":\"PROC\",\"SecretAccessKey\":\"s\"}}'",
+                "echo x >> '{}'; printf '%s' '{{\"Version\":1,\"AccessKeyId\":\"PROC\",\"SecretAccessKey\":\"s\"}}'",
                 ran.display()
             );
-            std::fs::write(dir.path().join("config"), config.replace("RUN", &command)).unwrap();
-            std::fs::write(dir.path().join("credentials"), credentials).unwrap();
-            let files = EnvConfigFiles::builder()
-                .with_file(EnvConfigFileKind::Config, dir.path().join("config"))
-                .with_file(
-                    EnvConfigFileKind::Credentials,
-                    dir.path().join("credentials"),
-                )
+            let fill = |text: &str| text.replace("RUN", &command).replace("STS", &sts);
+            std::fs::write(dir.path().join("config"), fill(config)).unwrap();
+            std::fs::write(dir.path().join("credentials"), fill(credentials)).unwrap();
+            let runs = || {
+                std::fs::read_to_string(&ran)
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            };
+            let key = |fetched: Result<Credentials, CredentialsError>| {
+                fetched
+                    .map(|c| c.access_key_id().to_owned())
+                    .map_err(|e| chain_message(&e))
+            };
+            let sdk = ProfileFileCredentialsProvider::builder()
+                .configure(&us_east_1())
+                .profile_files(profile_files(dir.path()).build())
+                .profile_name(*selected)
                 .build();
+            let sdk = key(
+                tokio::time::timeout(Duration::from_secs(20), sdk.provide_credentials())
+                    .await
+                    .unwrap(),
+            );
+            let (sdk_runs, sdk_requests) = (runs(), take());
             let ours = credential_process(
-                files.clone(),
-                aws_types::os_shim_internal::Env::from_slice(&[]),
+                profile_files(dir.path()),
+                aws_types::os_shim_internal::Env::from_slice(&[("AWS_PROFILE", selected)]),
             )
             .await;
-            let sdk = aws_config::profile::ProfileFileCredentialsProvider::builder()
-                .profile_files(files)
-                .profile_name("default")
-                .build()
-                .provide_credentials()
-                .await;
-            let sdk_ran_it = ran.exists() && sdk.is_ok_and(|c| c.access_key_id() == "PROC");
-            assert_eq!(ours.is_some(), sdk_ran_it, "{config}");
-            if let Some(ours) = ours {
-                assert_eq!(ours, command, "{config}");
-                run_by_both += 1;
+            let (kind, fetched) = match ours {
+                None => ("sdk", None),
+                Some(Process::Direct(ours)) => {
+                    assert_eq!(ours, command, "{config}");
+                    (
+                        "direct",
+                        Some(CredentialProcess::new(ours).provide_credentials().await),
+                    )
+                }
+                Some(Process::Source {
+                    profile,
+                    files,
+                    command: ours,
+                }) => {
+                    assert_eq!(profile, *selected, "{config}");
+                    assert_eq!(ours, command, "{config}");
+                    let provider = assumed(&us_east_1(), profile, files, ours, &Helpers::default());
+                    ("source", Some(provider.provide_credentials().await))
+                }
+            };
+            assert_eq!(
+                kind, *expected,
+                "{config}\n{credentials}\nthe AWS SDK: {sdk:?}"
+            );
+            assert_eq!(sdk_runs, usize::from(kind != "sdk"), "{config}\n{sdk:?}");
+            if kind == "source" {
+                assert!(
+                    sdk_requests
+                        .first()
+                        .is_some_and(|first| first.starts_with("PROC AssumeRole ")),
+                    "{sdk_requests:?}"
+                );
+            }
+            if let Some(fetched) = fetched {
+                assert_eq!(runs(), 2, "{config}");
+                assert_eq!(take(), sdk_requests, "{config}");
+                assert_eq!(key(fetched), sdk, "{config}");
+                assert!(sdk.is_ok(), "{config}\n{sdk:?}");
+            }
+            kinds.push(kind);
+        }
+        assert_eq!(kinds.iter().filter(|kind| **kind == "source").count(), 8);
+    }
+
+    fn present(pid: &str) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+    }
+
+    async fn left_over(pids: &[String]) -> Vec<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pids.iter().any(|pid| present(pid)) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(ms(50)).await;
+        }
+        pids.iter()
+            .filter(|pid| present(pid))
+            .map(|pid| {
+                let output = std::process::Command::new("ps")
+                    .args(["-o", "stat=,command=", "-p", pid])
+                    .output()
+                    .unwrap();
+                format!("{pid} {}", String::from_utf8_lossy(&output.stdout).trim())
+            })
+            .collect()
+    }
+
+    async fn role_from_process(dir: &std::path::Path, command: &str) -> OffRuntime {
+        std::fs::write(
+            dir.join("config"),
+            format!(
+                "[profile app]\nrole_arn = arn:aws:iam::123456789012:role/app\nsource_profile = proc\nendpoint_url = http://127.0.0.1:9\n[profile proc]\ncredential_process = {command}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("credentials"), "").unwrap();
+        let Some(Process::Source {
+            profile,
+            files,
+            command,
+        }) = credential_process(
+            profile_files(dir),
+            aws_types::os_shim_internal::Env::from_slice(&[("AWS_PROFILE", "app")]),
+        )
+        .await
+        else {
+            panic!("the role's credential_process is not run by Superheavy");
+        };
+        let helpers = Helpers::default();
+        OffRuntime(
+            SharedCredentialsProvider::new(assumed(
+                &us_east_1(),
+                profile,
+                files,
+                command,
+                &helpers,
+            )),
+            helpers,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_role_credential_process_that_times_out_is_killed_with_everything_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = role_from_process(dir.path(), &descendants_ignoring_term(dir.path())).await;
+        let renewing = Renewing::new(
+            SharedCredentialsProvider::new(chain),
+            Timing {
+                timeout: ms(3000),
+                ..TIMING
+            },
+        );
+        let error = renewing.get_credential().await.unwrap_err().to_string();
+        assert!(error.contains("did not answer"), "{error}");
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 4, "{pids:?}");
+        let left = left_over(&pids).await;
+        assert!(left.is_empty(), "left over: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_role_credential_fetch_kills_everything_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = role_from_process(dir.path(), &descendants_ignoring_term(dir.path())).await;
+        let mut fetch = chain.provide_credentials();
+        while pids(dir.path()).len() < 4 {
+            tokio::select! {
+                fetched = &mut fetch => panic!("{fetched:?}"),
+                () = tokio::time::sleep(ms(20)) => {}
             }
         }
-        assert_eq!(run_by_both, 5);
+        drop(fetch);
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 4, "{pids:?}");
+        let left = left_over(&pids).await;
+        assert!(left.is_empty(), "left over: {left:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "runs inside a child process started by a_dropped_role_fetch_kills_its_helpers_while_the_aws_runtime_is_busy"]
+    async fn dropped_role_fetch_child() {
+        let dir = std::path::PathBuf::from(std::env::var("HELPER_DIR").unwrap());
+        let chain = role_from_process(&dir, &descendants_ignoring_term(&dir)).await;
+        let mut fetch = chain.provide_credentials();
+        while pids(&dir).len() < 4 {
+            tokio::select! {
+                fetched = &mut fetch => panic!("{fetched:?}"),
+                () = tokio::time::sleep(ms(20)) => {}
+            }
+        }
+        let (busy, blocked) = std::sync::mpsc::channel();
+        AWS_RUNTIME.spawn(async move {
+            busy.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        blocked.recv().unwrap();
+        drop(fetch);
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn a_dropped_role_fetch_kills_its_helpers_while_the_aws_runtime_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "s3::tests::dropped_role_fetch_child",
+                "--exact",
+                "--ignored",
+                "--test-threads",
+                "1",
+            ])
+            .env("HELPER_DIR", dir.path())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status:?}");
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 4, "{pids:?}");
+        let left = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(left_over(&pids));
+        assert!(left.is_empty(), "left over: {left:?}");
+    }
+
+    #[test]
+    fn a_role_credential_process_ends_with_its_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let chain = runtime.block_on(role_from_process(
+            dir.path(),
+            &descendants_ignoring_term(dir.path()),
+        ));
+        let renewing = Arc::new(Renewing::new(SharedCredentialsProvider::new(chain), TIMING));
+        runtime.spawn({
+            let renewing = Arc::clone(&renewing);
+            async move { renewing.get_credential().await }
+        });
+        runtime.block_on(async {
+            while pids(dir.path()).len() < 4 {
+                tokio::time::sleep(ms(20)).await;
+            }
+        });
+        drop(runtime);
+        let left = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(left_over(&pids(dir.path())));
+        assert!(left.is_empty(), "left over: {left:?}");
     }
 
     #[tokio::test]
     async fn a_credential_process_is_read_as_the_aws_cli_reads_it() {
         let printed = r#"{"version": 1, "accessKeyId": "AKIDPROC", "SecretAccessKey": "s", "SessionToken": "t", "Expiration": "2030-01-02T03:04:05Z"}"#;
-        let fresh = CredentialProcess(format!("printf '%s' '{printed}'"))
+        let fresh = CredentialProcess::new(format!("printf '%s' '{printed}'"))
             .provide_credentials()
             .await
             .unwrap();
@@ -1473,7 +2132,7 @@ mod tests {
                 "Expiration",
             ),
         ] {
-            let error = CredentialProcess(command.to_owned())
+            let error = CredentialProcess::new(command.to_owned())
                 .provide_credentials()
                 .await
                 .unwrap_err();
