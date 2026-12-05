@@ -11,7 +11,7 @@ use superheavy_translate::{Catalog, ColumnDef, Lookup, TableDef};
 
 /// What the mirror held at the last refresh: every table of the source with a committed copy
 /// or a class copy, and the policies last read for it. Only name resolution uses it; a
-/// statement is served from state read again while it is routed.
+/// statement is served from the policy and copy states the router reads for it.
 #[derive(Default)]
 pub(crate) struct View {
     pub tables: HashMap<[Ident; 3], Entry>,

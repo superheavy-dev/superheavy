@@ -72,8 +72,9 @@ impl ObjectStore for MemoryStore {
     }
 }
 
-/// Objects as files under one directory, safe for several processes on one host: every
-/// operation holds an exclusive lock on the directory's lock file.
+/// Objects as files under one directory, safe for several processes on one host: every write
+/// holds an exclusive lock on the directory's lock file and replaces an object's file by renaming
+/// a complete file over it, so a read sees a whole object without taking the lock.
 #[derive(Clone)]
 pub struct DirectoryStore {
     root: PathBuf,
@@ -106,26 +107,32 @@ impl DirectoryStore {
         }
         Ok(self.root.join("objects").join(relative))
     }
+}
 
-    fn locked<T>(&self, f: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.root.join(".lock"))
-            .map_err(other)?;
-        lock.lock().map_err(other)?;
-        let result = f();
-        lock.unlock().map_err(other)?;
-        result
-    }
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    tokio::task::spawn_blocking(f).await.map_err(other)?
+}
 
-    fn read(file: &Path) -> Result<Option<Vec<u8>>, StoreError> {
-        match std::fs::read(file) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(other(e)),
-        }
+fn locked<T>(root: &Path, f: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".lock"))
+        .map_err(other)?;
+    lock.lock().map_err(other)?;
+    let result = f();
+    lock.unlock().map_err(other)?;
+    result
+}
+
+fn read(file: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(other(e)),
     }
 }
 
@@ -136,13 +143,15 @@ fn other(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
 impl ObjectStore for DirectoryStore {
     async fn get(&self, path: &ObjectPath) -> Result<Object, StoreError> {
         let file = self.file(path)?;
-        self.locked(|| {
-            let bytes = Self::read(&file)?.ok_or_else(|| StoreError::NotFound(path.clone()))?;
+        let path = path.clone();
+        blocking(move || {
+            let bytes = read(&file)?.ok_or(StoreError::NotFound(path))?;
             Ok(Object {
                 etag: etag(&bytes),
                 bytes,
             })
         })
+        .await
     }
 
     async fn put(
@@ -152,25 +161,30 @@ impl ObjectStore for DirectoryStore {
         mode: PutMode,
     ) -> Result<ETag, StoreError> {
         let file = self.file(path)?;
-        self.locked(|| {
-            check(path, Self::read(&file)?.map(|b| etag(&b)).as_ref(), &mode)?;
-            let parent = file.parent().expect("object files live under the root");
-            std::fs::create_dir_all(parent).map_err(other)?;
-            let temporary = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-            let mut out = File::create(&temporary).map_err(other)?;
-            out.write_all(&bytes).map_err(other)?;
-            out.sync_data().map_err(other)?;
-            std::fs::rename(&temporary, &file).map_err(other)?;
-            File::open(parent)
-                .and_then(|d| d.sync_all())
-                .map_err(other)?;
-            Ok(etag(&bytes))
+        let (root, path) = (self.root.clone(), path.clone());
+        blocking(move || {
+            locked(&root, || {
+                check(&path, read(&file)?.map(|b| etag(&b)).as_ref(), &mode)?;
+                let parent = file.parent().expect("object files live under the root");
+                std::fs::create_dir_all(parent).map_err(other)?;
+                let temporary = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+                let mut out = File::create(&temporary).map_err(other)?;
+                out.write_all(&bytes).map_err(other)?;
+                out.sync_data().map_err(other)?;
+                std::fs::rename(&temporary, &file).map_err(other)?;
+                File::open(parent)
+                    .and_then(|d| d.sync_all())
+                    .map_err(other)?;
+                Ok(etag(&bytes))
+            })
         })
+        .await
     }
 
     async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
         let base = self.root.join("objects");
-        self.locked(|| {
+        let prefix = prefix.clone();
+        blocking(move || {
             let mut found = Vec::new();
             let mut pending = vec![base.clone()];
             while let Some(dir) = pending.pop() {
@@ -201,15 +215,20 @@ impl ObjectStore for DirectoryStore {
             found.sort();
             Ok(found)
         })
+        .await
     }
 
     async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
         let file = self.file(path)?;
-        self.locked(|| match std::fs::remove_file(&file) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Err(StoreError::NotFound(path.clone())),
-            Err(e) => Err(other(e)),
+        let (root, path) = (self.root.clone(), path.clone());
+        blocking(move || {
+            locked(&root, || match std::fs::remove_file(&file) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Err(StoreError::NotFound(path)),
+                Err(e) => Err(other(e)),
+            })
         })
+        .await
     }
 }
 
@@ -268,6 +287,49 @@ mod tests {
     async fn directory_store_honours_conditions() {
         let dir = tempfile::tempdir().unwrap();
         conditional_writes(DirectoryStore::open(dir.path()).unwrap()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn directory_store_reads_see_whole_objects_while_a_writer_replaces_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::open(dir.path()).unwrap();
+        let p = ObjectPath("t/state.json".into());
+        let versions = [vec![b'a'; 1 << 20], vec![b'b'; 1 << 20]];
+        store
+            .put(&p, versions[0].clone(), PutMode::Overwrite)
+            .await
+            .unwrap();
+        let writer = {
+            let (store, p, versions) = (store.clone(), p.clone(), versions.clone());
+            tokio::spawn(async move {
+                for i in 0..200 {
+                    store
+                        .put(&p, versions[i % 2].clone(), PutMode::Overwrite)
+                        .await
+                        .unwrap();
+                }
+            })
+        };
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (store, p, versions) = (store.clone(), p.clone(), versions.clone());
+                tokio::spawn(async move {
+                    for _ in 0..200 {
+                        let object = store.get(&p).await.unwrap();
+                        assert!(versions.contains(&object.bytes));
+                        assert_eq!(object.etag, etag(&object.bytes));
+                        assert_eq!(
+                            store.list(&ObjectPath("t/".into())).await.unwrap(),
+                            std::slice::from_ref(&p)
+                        );
+                    }
+                })
+            })
+            .collect();
+        writer.await.unwrap();
+        for reader in readers {
+            reader.await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -156,6 +156,9 @@ pub async fn router(mirror: &Mirror) -> Result<MirrorRouter, Error> {
     )
     .map_err(|e| Error::Worker(e.to_string()))?;
     let mut config = RouterConfig::new(SourceId(mirror.source.clone()));
+    if matches!(store, MirrorStore::Directory(_)) {
+        config.state_ttl = Duration::ZERO;
+    }
     if let Some(seconds) = mirror.tolerance_seconds {
         config.tolerance = Duration::from_secs(seconds);
     }
