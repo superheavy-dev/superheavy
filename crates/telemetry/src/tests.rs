@@ -37,7 +37,7 @@ impl Fixture {
 
     fn start(&self) -> (Telemetry, String) {
         let mut stderr = Vec::new();
-        let telemetry = Telemetry::start_in(Product::Estimate, &self.env(), &mut stderr);
+        let telemetry = Telemetry::start_in(Product::Estimate, None, &self.env(), &mut stderr);
         (telemetry, String::from_utf8(stderr).expect("utf-8"))
     }
 
@@ -189,6 +189,7 @@ fn a_disable_while_the_first_run_prints_the_notice_is_kept() {
     let fixture = Fixture::new();
     let _ = Telemetry::start_in(
         Product::Estimate,
+        None,
         &fixture.env(),
         &mut DisablesWhenWritten(&fixture),
     );
@@ -203,21 +204,23 @@ fn a_disable_after_start_stops_what_is_still_to_be_sent() {
     let fixture = Fixture::new();
     fixture.start();
     let (telemetry, _) = fixture.start();
-    let (_, body) = telemetry.outgoing(&[command_event()]).expect("a batch");
+    let (_, body) = telemetry
+        .outgoing(&fixture.env(), &[command_event()])
+        .expect("a batch");
     assert_eq!(
-        deliverable(&fixture.env(), body.as_bytes()),
+        deliverable(&fixture.env(), None, body.as_bytes()),
         Some((fixture.settings().with_file_name(SENT_FILE), body.clone()))
     );
     let spaced = format!(" {body}\n");
     assert_eq!(
-        deliverable(&fixture.env(), spaced.as_bytes()).map(|(_, sent)| sent),
+        deliverable(&fixture.env(), None, spaced.as_bytes()).map(|(_, sent)| sent),
         Some(body.clone())
     );
     let doubled = format!("{{\"install_id\":\"/home/someone/secret\",{}", &body[1..]);
-    assert_eq!(deliverable(&fixture.env(), doubled.as_bytes()), None);
+    assert_eq!(deliverable(&fixture.env(), None, doubled.as_bytes()), None);
     let nested = body.replacen("\"event\":", "\"event\":\"command\",\"event\":", 1);
     assert_ne!(nested, body);
-    assert_eq!(deliverable(&fixture.env(), nested.as_bytes()), None);
+    assert_eq!(deliverable(&fixture.env(), None, nested.as_bytes()), None);
     let fixture_batch = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collector/test/fixtures/accepted.json"),
     )
@@ -233,19 +236,22 @@ fn a_disable_after_start_stops_what_is_still_to_be_sent() {
             &format!("\"savings_high_pct\": {literal}"),
         );
         assert_ne!(exact, fixture_batch);
-        let sent = deliverable(&fixture.env(), exact.as_bytes()).map(|(_, sent)| sent);
+        let sent = deliverable(&fixture.env(), None, exact.as_bytes()).map(|(_, sent)| sent);
         assert!(
             sent.as_deref()
                 .is_some_and(|s| s.contains(&format!("\"savings_high_pct\":{literal},"))),
             "{literal} changed on the wire: {sent:?}"
         );
     }
-    assert_eq!(deliverable(&fixture.env(), b"{\"sql\":\"select 1\"}"), None);
+    assert_eq!(
+        deliverable(&fixture.env(), None, b"{\"sql\":\"select 1\"}"),
+        None
+    );
     fixture.set("DO_NOT_TRACK", "1");
-    assert_eq!(deliverable(&fixture.env(), body.as_bytes()), None);
+    assert_eq!(deliverable(&fixture.env(), None, body.as_bytes()), None);
     fixture.vars.borrow_mut().remove("DO_NOT_TRACK");
     fixture.run("disable");
-    assert_eq!(deliverable(&fixture.env(), body.as_bytes()), None);
+    assert_eq!(deliverable(&fixture.env(), None, body.as_bytes()), None);
 }
 
 #[test]
@@ -258,6 +264,7 @@ fn every_error_kind_the_code_can_name_matches_the_schema_and_nothing_else_does()
             "http_timeout",
             "http_status:404",
             "response:503",
+            "response:other",
             "statement:002003",
             "statement:other",
             "source:not_a_table",
@@ -273,12 +280,43 @@ fn every_error_kind_the_code_can_name_matches_the_schema_and_nothing_else_does()
         "source:private",
         "io_private_table",
         "response:private",
+        "response:0",
         "http_status:4040",
     ] {
         assert!(check(spec, &Value::from(kind)).is_err(), "{kind}");
     }
     let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     assert_eq!(error_kind(&error), "io_permission_denied");
+}
+
+#[test]
+fn a_response_without_an_http_status_is_sent_with_its_batch() {
+    for (status, kind) in [
+        (0, "response:other"),
+        (99, "response:other"),
+        (1000, "response:other"),
+        (200, "response:200"),
+        (503, "response:503"),
+    ] {
+        let error = superheavy_snowflake::Error::Response {
+            status,
+            body: "/Users/someone/private".into(),
+        };
+        assert_eq!(error_kind(&error), kind);
+        let event = Event::Command(Command {
+            error_kind: Some(error_kind(&error)),
+            exit: Exit::Failed,
+            ..match command_event() {
+                Event::Command(command) => command,
+                _ => unreachable!("a command event"),
+            }
+        });
+        assert!(matches_schema(&event), "{kind}");
+        assert!(
+            telemetry().batch(&sender(), &[event]).is_some(),
+            "{kind} drops its batch"
+        );
+    }
 }
 
 #[test]
@@ -428,6 +466,11 @@ fn samples() -> Vec<Event> {
             incomplete_sibling_census: false,
         }),
         Event::SyncApprove(SyncApprove { tables: 3 }),
+        Event::SyncHeartbeat(SyncHeartbeat {
+            reason: Beat::Daily,
+            uptime_s: 86_400,
+            tables: 3,
+        }),
     ]
 }
 
@@ -439,6 +482,7 @@ fn sender() -> Sender {
         debug: false,
         tty: false,
         agent: "none",
+        root: None,
     }
 }
 
@@ -760,4 +804,189 @@ fn telemetry_md_lists_every_field_under_its_event() {
     for item in schema()["never_sent"].as_array().expect("never_sent") {
         assert!(never.contains(item.as_str().expect("text")), "{item}");
     }
+}
+
+fn start_in_root(fixture: &Fixture, root: &Path) -> (Telemetry, String) {
+    let mut stderr = Vec::new();
+    let telemetry = Telemetry::start_in(Product::Sync, Some(root), &fixture.env(), &mut stderr);
+    (telemetry, String::from_utf8(stderr).expect("utf-8"))
+}
+
+fn heartbeat() -> Event {
+    Event::SyncHeartbeat(SyncHeartbeat {
+        reason: Beat::Daily,
+        uptime_s: 86_400,
+        tables: 2,
+    })
+}
+
+#[test]
+fn a_running_process_sends_nothing_more_once_telemetry_is_turned_off() {
+    let fixture = Fixture::new();
+    fixture.start();
+    let (telemetry, _) = fixture.start();
+    assert!(telemetry.outgoing(&fixture.env(), &[heartbeat()]).is_some());
+    fixture.run("disable");
+    assert!(telemetry.outgoing(&fixture.env(), &[heartbeat()]).is_none());
+    fixture.run("enable");
+    assert!(telemetry.outgoing(&fixture.env(), &[heartbeat()]).is_some());
+    fixture.set("DO_NOT_TRACK", "1");
+    assert!(telemetry.outgoing(&fixture.env(), &[heartbeat()]).is_none());
+    fixture.vars.borrow_mut().remove("DO_NOT_TRACK");
+    std::fs::write(fixture.settings(), "enabled = \"no\"\n").expect("write");
+    assert!(telemetry.outgoing(&fixture.env(), &[heartbeat()]).is_none());
+}
+
+#[test]
+fn a_root_without_a_home_directory_keeps_one_install_id() {
+    let root = tempfile::tempdir().expect("root");
+    let fixture = Fixture::new();
+    fixture.vars.borrow_mut().remove("HOME");
+    let (first, stderr) = start_in_root(&fixture, root.path());
+    assert!(matches!(first.mode, Mode::Notice));
+    assert!(stderr.contains("Nothing is sent from this run"), "{stderr}");
+    let written = std::fs::read_to_string(root.path().join("telemetry.toml")).expect("root file");
+    assert!(written.contains("notice_shown = true"), "{written}");
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (telemetry, stderr) = start_in_root(&fixture, root.path());
+        assert_eq!(stderr, "");
+        let (sender, body) = telemetry
+            .outgoing(&fixture.env(), &[heartbeat()])
+            .expect("on in a root with the notice shown");
+        assert!(written.contains(&sender.install_id), "{written}");
+        assert_eq!(
+            deliverable(&fixture.env(), Some(root.path()), body.as_bytes()),
+            Some((root.path().join(SENT_FILE), body.clone()))
+        );
+        assert_eq!(deliverable(&fixture.env(), None, body.as_bytes()), None);
+        ids.push(sender.install_id.clone());
+    }
+    assert_eq!(ids[0], ids[1]);
+
+    fixture.set("HOME", fixture._dir.path().to_str().expect("utf-8"));
+    let (telemetry, _) = start_in_root(&fixture, root.path());
+    let Mode::On(sender) = &telemetry.mode else {
+        panic!("on with a fresh home directory");
+    };
+    assert_eq!(sender.install_id, ids[0]);
+    assert!(!fixture.settings().exists());
+
+    std::fs::write(
+        root.path().join("telemetry.toml"),
+        written.replace("notice_shown", "enabled = false\nnotice_shown"),
+    )
+    .expect("write");
+    assert!(telemetry.outgoing(&fixture.env(), &[heartbeat()]).is_none());
+    let (telemetry, _) = start_in_root(&fixture, root.path());
+    assert!(matches!(telemetry.mode, Mode::Off));
+}
+
+#[test]
+fn a_new_root_reuses_the_install_id_of_a_user_who_saw_the_notice() {
+    let fixture = Fixture::new();
+    fixture.start();
+    let user = read_settings(&fixture.settings()).expect("user settings");
+    let root = tempfile::tempdir().expect("root");
+    let (telemetry, stderr) = start_in_root(&fixture, root.path());
+    assert_eq!(stderr, "");
+    let Mode::On(sender) = &telemetry.mode else {
+        panic!("on");
+    };
+    assert_eq!(Some(sender.install_id.clone()), user.install_id);
+    let kept = read_settings(&root.path().join(SETTINGS_FILE)).expect("root settings");
+    assert_eq!(kept.install_id, user.install_id);
+    fixture.run("disable");
+    assert!(telemetry.outgoing(&fixture.env(), &[heartbeat()]).is_none());
+    let (telemetry, _) = start_in_root(&fixture, root.path());
+    assert!(matches!(telemetry.mode, Mode::Off));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_at_a_settings_path_turns_it_off_without_waiting() {
+    let fifo = |path: &Path| {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let made = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+    };
+    let within = |what: &'static str, check: Box<dyn FnOnce() -> bool + Send>| {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(check()));
+        let off = wait
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{what} waited on the FIFO"));
+        assert!(off, "{what}");
+    };
+
+    let home = tempfile::tempdir().expect("home");
+    let settings = home.path().join(".config/superheavy").join(SETTINGS_FILE);
+    fifo(&settings);
+    let env = move |home: &Path| {
+        let home = home.display().to_string();
+        move |name: &str| (name == "HOME").then(|| home.clone())
+    };
+    let user = home.path().to_path_buf();
+    within(
+        "start",
+        Box::new(move || {
+            let telemetry =
+                Telemetry::start_in(Product::Estimate, None, &env(&user), &mut Vec::new());
+            matches!(telemetry.mode, Mode::Off)
+        }),
+    );
+    let user = home.path().to_path_buf();
+    within("status", Box::new(move || !status(&env(&user)).on));
+    let user = home.path().to_path_buf();
+    within(
+        "telemetry status",
+        Box::new(move || {
+            let mut out = Vec::new();
+            command_in(&["status".into()], &env(&user), &mut out);
+            String::from_utf8_lossy(&out).contains("Telemetry is off")
+        }),
+    );
+    std::fs::remove_file(&settings).expect("remove");
+    std::fs::write(
+        &settings,
+        "install_id = \"9b2f7c1e-3d4a-4b5c-8d6e-7f8091a2b3c4\"\nnotice_shown = true\n",
+    )
+    .expect("settings");
+    fifo(&settings.with_file_name(SENT_FILE));
+    let user = home.path().to_path_buf();
+    within(
+        "telemetry show",
+        Box::new(move || {
+            command_in(&["show".into()], &env(&user), &mut Vec::new()) == ExitCode::SUCCESS
+        }),
+    );
+    fifo(&settings.with_extension("toml.lock"));
+    let user = home.path().to_path_buf();
+    within(
+        "telemetry disable",
+        Box::new(move || {
+            command_in(&["disable".into()], &env(&user), &mut Vec::new()) != ExitCode::SUCCESS
+        }),
+    );
+
+    let root = tempfile::tempdir().expect("root");
+    fifo(&root.path().join(SETTINGS_FILE));
+    let fresh = tempfile::tempdir().expect("fresh home");
+    let (user, root_path) = (fresh.path().to_path_buf(), root.path().to_path_buf());
+    within(
+        "start in a root",
+        Box::new(move || {
+            let telemetry = Telemetry::start_in(
+                Product::Sync,
+                Some(&root_path),
+                &env(&user),
+                &mut Vec::new(),
+            );
+            matches!(telemetry.mode, Mode::Off)
+        }),
+    );
 }

@@ -126,9 +126,9 @@
           "doc": "How the command ended."
         },
         "error_kind": {
-          "pattern": "^(other|key|account|host|token|http_timeout|http_connect|http_other|http_status:[0-9]{3}|response:[0-9]{3}|statement:([0-9]{1,12}|other)|source:(path|unexpected_result|not_a_table|changed_during_copy|store|identifiers_ignore_case|other)|io_(not_found|permission_denied|connection_refused|connection_reset|host_unreachable|network_unreachable|connection_aborted|not_connected|addr_in_use|addr_not_available|network_down|broken_pipe|already_exists|would_block|not_a_directory|is_a_directory|directory_not_empty|read_only_filesystem|stale_network_file_handle|invalid_input|invalid_data|timed_out|write_zero|storage_full|not_seekable|quota_exceeded|file_too_large|resource_busy|executable_file_busy|deadlock|crosses_devices|too_many_links|invalid_filename|argument_list_too_long|interrupted|unsupported|unexpected_eof|out_of_memory|in_progress|other))$",
+          "pattern": "^(other|key|account|host|token|http_timeout|http_connect|http_other|http_status:[0-9]{3}|response:([0-9]{3}|other)|statement:([0-9]{1,12}|other)|source:(path|unexpected_result|not_a_table|changed_during_copy|store|identifiers_ignore_case|other)|io_(not_found|permission_denied|connection_refused|connection_reset|host_unreachable|network_unreachable|connection_aborted|not_connected|addr_in_use|addr_not_available|network_down|broken_pipe|already_exists|would_block|not_a_directory|is_a_directory|directory_not_empty|read_only_filesystem|stale_network_file_handle|invalid_input|invalid_data|timed_out|write_zero|storage_full|not_seekable|quota_exceeded|file_too_large|resource_busy|executable_file_busy|deadlock|crosses_devices|too_many_links|invalid_filename|argument_list_too_long|interrupted|unsupported|unexpected_eof|out_of_memory|in_progress|other))$",
           "optional": true,
-          "doc": "The kind of error from a fixed list, such as http_timeout, statement:002003 (a Snowflake error code), response:503 or io_permission_denied. Never the error message."
+          "doc": "The kind of error from a fixed list, such as http_timeout, statement:002003 (a Snowflake error code), response:503 (response:other when a response has no HTTP status) or io_permission_denied. Never the error message."
         }
       }
     },
@@ -722,6 +722,27 @@
         "tables": {
           "type": "integer",
           "doc": "Number of tables approved."
+        }
+      }
+    },
+    "sync_heartbeat": {
+      "doc": "Sent by sync run when it starts, once a day while it runs, and when it stops.",
+      "fields": {
+        "reason": {
+          "enum": [
+            "start",
+            "daily",
+            "stop"
+          ],
+          "doc": "Why the heartbeat was sent."
+        },
+        "uptime_s": {
+          "type": "integer",
+          "doc": "Seconds since the daemon started."
+        },
+        "tables": {
+          "type": "integer",
+          "doc": "Number of approved tables it mirrors."
         }
       }
     }

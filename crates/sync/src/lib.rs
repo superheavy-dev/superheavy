@@ -24,7 +24,7 @@ mod run;
 mod telemetry;
 
 use plan::{Inputs, Plan};
-use superheavy_telemetry::Event;
+use superheavy_telemetry::{Event, SyncHeartbeat, Telemetry};
 
 /// The full description of `superheavy sync` for --help.
 pub const LONG_ABOUT: &str = "Plan, approve and run the mirror of the Snowflake tables Superheavy serves.
@@ -86,10 +86,12 @@ withdraws a class's copy once the policy, its mapping tables or the classes chan
 or for any other role, such tables stay live.
 
 superheavy sync sends anonymous usage telemetry to tel.superheavy.dev: the command and the
-names of its flags, durations, error kinds, and counts of tables, query shapes, copies and their
-results. It never sends names, SQL, data or credentials; every field is listed in TELEMETRY.md.
-superheavy telemetry disable, SUPERHEAVY_TELEMETRY=off or DO_NOT_TRACK=1 turns it off, and
-it is off in CI.";
+names of its flags, durations, error kinds, and counts of tables and query shapes. run also sends
+a heartbeat with its uptime and the number of approved tables when it starts, once a day and when
+it stops, and keeps its anonymous install id in telemetry.toml in the root directory. It never
+sends names, SQL, data or credentials; every field is listed in TELEMETRY.md. superheavy
+telemetry disable, SUPERHEAVY_TELEMETRY=off or DO_NOT_TRACK=1 turns it off, also for a run
+that is already running, and it is off in CI.";
 
 const DEFAULT_PLAN: &str = "superheavy-plan.json";
 const DEFAULT_DAYS: u32 = 7;
@@ -101,6 +103,7 @@ const CENSUS_EVERY_SECONDS: u64 = 600;
 const LONGEST_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 const POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const RESUME_MINIMUM_SECONDS: f64 = 60.0;
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
 
 /// The subcommands of `superheavy sync`.
@@ -156,8 +159,12 @@ fn positive(value: &str) -> Result<f64, String> {
 }
 
 /// Runs one `superheavy sync` subcommand to completion. A finished plan or approval leaves its
-/// telemetry event in FINISHED.
-pub fn run(command: Command, finished: &mut Option<Event>) -> Result<(), Box<dyn Error>> {
+/// telemetry event in FINISHED; run sends its heartbeats through TELEMETRY.
+pub fn run(
+    command: Command,
+    telemetry: &Telemetry,
+    finished: &mut Option<Event>,
+) -> Result<(), Box<dyn Error>> {
     match command {
         Command::Plan {
             credit_price_usd,
@@ -178,7 +185,7 @@ pub fn run(command: Command, finished: &mut Option<Event>) -> Result<(), Box<dyn
             plan,
             revision,
         } => runtime().block_on(approve_tables(&tables, &plan, &revision, finished)),
-        Command::Run { plan, root } => runtime().block_on(run_daemon(&plan, &root)),
+        Command::Run { plan, root } => runtime().block_on(run_daemon(&plan, &root, telemetry)),
     }
 }
 
@@ -511,7 +518,7 @@ async fn approve(
     Ok(())
 }
 
-async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
+async fn run_daemon(path: &Path, root: &Path, telemetry: &Telemetry) -> Result<(), Box<dyn Error>> {
     let every = intervals(&|name: &str| std::env::var(name))?;
     daemon(
         path,
@@ -524,10 +531,15 @@ async fn run_daemon(path: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
         },
         every.census,
         run::shutdown,
+        |beat| telemetry.send(&[Event::SyncHeartbeat(beat)]),
     )
     .await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one outside dependency that tests replace"
+)]
 async fn daemon<S: Future<Output = ()>>(
     path: &Path,
     root: &Path,
@@ -536,6 +548,7 @@ async fn daemon<S: Future<Output = ()>>(
     timing: run::Timing,
     census_every: Duration,
     stop: impl FnOnce() -> std::io::Result<S>,
+    heartbeat: impl Fn(SyncHeartbeat),
 ) -> Result<(), Box<dyn Error>> {
     let plan = read_plan(path)?;
     let approved = plan.approved()?;
@@ -575,19 +588,25 @@ async fn daemon<S: Future<Output = ()>>(
             .map(|name| classes::Warehouse::new(client.clone(), name)),
     };
     let stop = stop()?;
-    match s3 {
-        Some((store, _)) => {
-            let source =
-                |store| daemon_source(store, client, census_client, account, stage, census_every);
-            run::run(root, approved, store, source, serving, timing, stop).await
+    let tables = approved.len() as u64;
+    let mirror = async move {
+        match s3 {
+            Some((store, _)) => {
+                let source = |store| {
+                    daemon_source(store, client, census_client, account, stage, census_every)
+                };
+                run::run(root, approved, store, source, serving, timing, stop).await
+            }
+            None => {
+                let store = run::directory_store(root)?;
+                let source = |store| {
+                    daemon_source(store, client, census_client, account, stage, census_every)
+                };
+                run::run(root, approved, store, source, serving, timing, stop).await
+            }
         }
-        None => {
-            let store = run::directory_store(root)?;
-            let source =
-                |store| daemon_source(store, client, census_client, account, stage, census_every);
-            run::run(root, approved, store, source, serving, timing, stop).await
-        }
-    }
+    };
+    telemetry::with_heartbeats(tables, HEARTBEAT_EVERY, heartbeat, Box::pin(mirror)).await
 }
 
 /// The roles a comma-separated list names, as Snowflake stores their names.
@@ -920,6 +939,7 @@ mod tests {
             },
             Duration::from_secs(600),
             || -> std::io::Result<std::future::Pending<()>> { panic!("started") },
+            |_| panic!("heartbeat"),
         )
         .await
         .unwrap_err();

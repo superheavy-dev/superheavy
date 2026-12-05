@@ -22,11 +22,20 @@ Any one of these turns telemetry off:
 - Put `enabled = false` in the settings file, `$XDG_CONFIG_HOME/superheavy/telemetry.toml`, or
   `~/.config/superheavy/telemetry.toml` when `XDG_CONFIG_HOME` is not set
   (`%APPDATA%\superheavy\telemetry.toml` on Windows).
+- For `superheavy sync run` only, put `enabled = false` in `telemetry.toml` in its `--root`
+  directory.
 
 Telemetry is also off in CI: when `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI`,
 `JENKINS_URL`, `TF_BUILD`, `TEAMCITY_VERSION`, `CODEBUILD_BUILD_ID`, `BITBUCKET_BUILD_NUMBER`,
 `TRAVIS` or `DRONE` is set to anything but an empty value. It is off when neither `HOME` nor
-`XDG_CONFIG_HOME` is set, and when the settings file cannot be read.
+`XDG_CONFIG_HOME` is set, except for `superheavy sync run`, and when a settings file cannot be
+read or is not a regular file.
+
+`superheavy sync run` keeps its install id in `telemetry.toml` in its `--root` directory, so a
+container whose home directory does not persist keeps one install id across restarts. The first
+run in a root directory that exists prints the notice and sends nothing, unless the user's
+settings file shows the notice was already printed; its install id is then reused. A run whose
+root directory does not exist yet sends nothing and writes nothing.
 
 The environment is checked first. When it turns telemetry off, the settings file is neither read
 nor written, and nothing is sent, not even a record that telemetry is off.
@@ -39,7 +48,8 @@ nor written, and nothing is sent, not even a record that telemetry is off.
 - The first run prints a notice to stderr, never to stdout, so `--json` output stays clean. That
   run sends nothing.
 - `superheavy telemetry show` prints the last 10 batches the collector accepted from your
-  user account. They are kept in `telemetry-sent.jsonl` next to the settings file.
+  user account. They are kept in `telemetry-sent.jsonl` next to the settings file, or in the
+  `--root` directory for `superheavy sync run` without a home directory.
 - `SUPERHEAVY_TELEMETRY_DEBUG=1` prints each batch to stderr instead of sending it.
 
 ## How it is sent
@@ -47,11 +57,13 @@ nor written, and nothing is sent, not even a record that telemetry is off.
 - Each batch is one HTTPS POST of JSON to `https://tel.superheavy.dev/v1/batch`, at most
   16 KB and 64 events. `HTTPS_PROXY` is honoured. `SUPERHEAVY_TELEMETRY_ENDPOINT` sends to another
   URL instead, such as a collector of your own.
-- A command sends one batch when it ends. A detached copy of the binary sends it, so the command
-  never waits for the network. `superheavy sync run` sends its batch when the daemon stops.
-  Just before it sends, that copy checks the environment and the settings file again and checks
-  the batch against the schema, so a batch is not sent when `telemetry disable` has run since
-  the command started.
+- A command sends one batch when it ends. `superheavy sync run` also sends a heartbeat when it
+  starts and once a day, and its batch at the end holds the heartbeat for its stop. A detached
+  copy of the binary sends each batch, so no command waits for the network, not even while the
+  daemon shuts down. Before each batch, and again in that copy just before it posts, the
+  environment and the settings file are read again and the batch is checked against the schema,
+  so nothing more is sent once `telemetry disable` has run, even by a daemon that is still
+  running.
 - Each request times out after 3 seconds and is never retried. A failure, including a name that
   does not resolve or a network with no route out, is dropped without a message and never changes
   how the command ends.
@@ -98,7 +110,7 @@ One per command run, when it ends.
 | `days` | integer (optional) | The --days value, a whole number of days. |
 | `duration_ms` | integer | Wall time of the command in milliseconds. |
 | `exit` | one of `ok`, `usage_error`, `failed`, `interrupted` | How the command ended. |
-| `error_kind` | one of a fixed list of error kinds (see `collector/schema.json`), optional | The kind of error from a fixed list, such as http_timeout, statement:002003 (a Snowflake error code), response:503 or io_permission_denied. Never the error message. |
+| `error_kind` | one of a fixed list of error kinds (see `collector/schema.json`), optional | The kind of error from a fixed list, such as http_timeout, statement:002003 (a Snowflake error code), response:503 (response:other when a response has no HTTP status) or io_permission_denied. Never the error message. |
 
 ### `estimate`
 
@@ -149,6 +161,16 @@ One per approval that is recorded.
 | Field | Type | What it is |
 |---|---|---|
 | `tables` | integer | Number of tables approved. |
+
+### `sync_heartbeat`
+
+Sent by sync run when it starts, once a day while it runs, and when it stops.
+
+| Field | Type | What it is |
+|---|---|---|
+| `reason` | one of `start`, `daily`, `stop` | Why the heartbeat was sent. |
+| `uptime_s` | integer | Seconds since the daemon started. |
+| `tables` | integer | Number of approved tables it mirrors. |
 
 ## Never sent
 

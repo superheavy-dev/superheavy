@@ -65,14 +65,14 @@ fn main() -> ExitCode {
     superheavy_telemetry::serve_sender();
     let argv: Vec<OsString> = std::env::args_os().collect();
     let tracked = tracked(&argv);
-    let mut telemetry = tracked.map(|(product, _)| Telemetry::start(product));
     let flags = flags_given(&argv);
     let matches = match Cli::command().try_get_matches_from(&argv) {
         Ok(matches) => matches,
         Err(e) => {
-            if let (Some((_, name)), Some(mut telemetry)) = (tracked, telemetry)
+            if let Some((product, name)) = tracked
                 && e.use_stderr()
             {
+                let mut telemetry = Telemetry::start(product);
                 let event = command_event(&telemetry, name, flags, None, Exit::UsageError, None);
                 telemetry.record(event);
                 telemetry.finish();
@@ -83,6 +83,12 @@ fn main() -> ExitCode {
     let command = Cli::from_arg_matches(&matches)
         .unwrap_or_else(|e| e.exit())
         .command;
+    let mut telemetry = tracked.map(|(product, _)| match &command {
+        Command::Sync(superheavy_sync::Command::Run { root, .. }) => {
+            Telemetry::start_in_root(product, root)
+        }
+        _ => Telemetry::start(product),
+    });
     let mut finished = None;
     let (days, result) = match command {
         Command::Estimate(args) => {
@@ -97,7 +103,9 @@ fn main() -> ExitCode {
                 superheavy_sync::Command::Plan { days, .. } => Some(*days),
                 _ => None,
             };
-            (days, superheavy_sync::run(command, &mut finished))
+            let off = Telemetry::off(Product::Sync);
+            let sending = telemetry.as_ref().unwrap_or(&off);
+            (days, superheavy_sync::run(command, sending, &mut finished))
         }
         Command::FrontDoor { config } => (None, front_door(config)),
         Command::Bypass { action, config } => (None, bypass(&action, &config)),
