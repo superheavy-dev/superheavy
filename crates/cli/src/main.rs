@@ -209,14 +209,32 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
         .build()
         .expect("the Tokio runtime starts")
         .block_on(async {
-            let front_door = FrontDoor::bind(config).await?;
+            let mut stop = std::pin::pin!(shutdown()?);
+            let front_door = tokio::select! {
+                bound = FrontDoor::bind(config) => bound?,
+                () = &mut stop => return Ok(()),
+            };
             println!("front door listening on {}", front_door.local_addr());
             tokio::select! {
                 () = front_door.serve() => {}
-                _ = tokio::signal::ctrl_c() => {}
+                () = stop => {}
             }
             Ok(())
         })
+}
+
+/// Resolves on SIGTERM or SIGINT. The handlers are installed before this returns, so a signal
+/// sent after it returns is never lost.
+fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
 }
 
 fn bypass(action: &str, config: &Path) -> Result<(), Box<dyn Error>> {
