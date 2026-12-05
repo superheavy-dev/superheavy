@@ -30,6 +30,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value as Json, json};
 use superheavy_router::{Context, Decision, MetadataKey, Route, Upstream, Written};
+use superheavy_telemetry::Fallbacks;
 use tokio::net::TcpListener;
 
 use crate::audit::{AuditLog, Event, Outcome};
@@ -120,6 +121,7 @@ struct Shared {
     small: Budget,
     router: Option<Arc<MirrorRouter>>,
     bypass: Option<PathBuf>,
+    fallbacks: Arc<Fallbacks>,
 }
 
 impl FrontDoor {
@@ -180,8 +182,14 @@ impl FrontDoor {
                 small: Budget::new(SMALL_BODY_BYTES, CLIENT_SMALL_BODY_BYTES),
                 router,
                 bypass,
+                fallbacks: Arc::default(),
             }),
         })
+    }
+
+    /// The counts of the queries this front door routes, for telemetry.
+    pub fn fallbacks(&self) -> Arc<Fallbacks> {
+        self.shared.fallbacks.clone()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -798,6 +806,16 @@ impl Shared {
                             None
                         }
                     };
+                    if matches!(effect, Kind::Query) {
+                        match (&served, live.as_deref()) {
+                            (Some(_), _) => self.fallbacks.served(),
+                            (None, Some("session:request_options")) => {
+                                self.fallbacks.live(request.option());
+                            }
+                            (None, Some(reason)) => self.fallbacks.live(reason),
+                            (None, None) => {}
+                        }
+                    }
                     if let Some(served) = served {
                         if let Event::Statement { source, .. } = &mut event {
                             *source = audit::Source::Mirror;

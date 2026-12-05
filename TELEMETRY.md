@@ -1,9 +1,9 @@
 # Telemetry
 
-`superheavy estimate` and `superheavy sync` send anonymous usage data to the Superheavy project:
-which commands run and with which flags, how long each stage takes, which kinds of error occur,
-counts of tables and query shapes and why they can or cannot be served, and the savings each
-estimate finds. It shows which features are used, where runs are slow and what keeps queries on
+`superheavy estimate`, `superheavy sync` and `superheavy front-door` send anonymous usage data to
+the Superheavy project: which commands run and with which flags, how long each stage takes, which
+kinds of error occur, counts of tables, query shapes and queries and why they can or cannot be
+served, and the savings each estimate finds. It shows which features are used, where runs are slow and what keeps queries on
 Snowflake, so that work goes where it saves the most. It never sends your data, your SQL, the names
 of anything in your account, or your credentials.
 
@@ -57,6 +57,8 @@ nor written, and nothing is sent, not even a record that telemetry is off.
 - Each batch is one HTTPS POST of JSON to `https://tel.superheavy.dev/v1/batch`, at most
   16 KB and 64 events. `HTTPS_PROXY` is honoured. `SUPERHEAVY_TELEMETRY_ENDPOINT` sends to another
   URL instead, such as a collector of your own.
+- `superheavy front-door` sends the counts of the queries it routed once a day and when it stops,
+  each in a batch of its own, and nothing for a day in which it routed none.
 - A command sends one batch when it ends. `superheavy sync run` also sends a heartbeat when it
   starts, once a day and when it stops, each in a batch of its own. A detached copy of the binary
   sends each batch, so no command waits for the network, not even while the daemon shuts down.
@@ -85,7 +87,7 @@ for 3 months.
 | `schema` | the integer 1 | Version of this schema. Always 1. |
 | `install_id` | uuid | A random UUID v4 made on the first run and kept in telemetry.toml. It is not derived from anything about you, your machine or your account. |
 | `session_id` | uuid | A random UUID v4 made for each process, so the events of one run can be grouped. |
-| `product` | one of `estimate`, `sync` | Which command sent the batch: `superheavy estimate` or `superheavy sync`. |
+| `product` | one of `estimate`, `sync`, `front_door` | Which command sent the batch: `superheavy estimate`, `superheavy sync` or `superheavy front-door`. |
 | `version` | a version number such as 1.2.3 or 1.2.3-rc.1 | The Superheavy version of the CLI, such as 1.2.3 or 1.2.3-rc.1. |
 | `os` | one of `linux`, `macos`, `windows`, `other` | Operating system. |
 | `arch` | one of `x86_64`, `aarch64`, `other` | CPU architecture. |
@@ -172,6 +174,18 @@ Sent by sync run when it starts, once a day while it runs, and when it stops.
 | `reason` | one of `start`, `daily`, `stop` | Why the heartbeat was sent. |
 | `uptime_s` | integer | Seconds since the daemon started. |
 | `tables` | integer | Number of approved tables it mirrors. |
+
+### `front_door_statements`
+
+Sent by front-door once a day while it runs and when it stops, when it routed at least one query in
+that time. The reasons show which SQL Superheavy should learn to serve next.
+
+| Field | Type | What it is |
+|---|---|---|
+| `period_s` | integer | Seconds the counts cover. |
+| `served` | integer | Queries answered from the mirror. |
+| `live` | integer | Queries sent to Snowflake. |
+| `fallbacks` | map from a fixed list of reasons (see `collector/schema.json`) to integer | For the 32 most frequent reasons a query went to Snowflake, the number of queries sent for each. A reason is a kind from the fixed list, such as `bind_var`, `session:transaction`, `unsupported:clause:QUALIFY` or `not_allowlisted:fn:FLOOR`, with built-in Snowflake function names and SQL clauses from the fixed list. Any other function name, such as a user-defined function, is sent as `udf`, a statement that does not parse as `parse_error`, and any other reason as `other`. Table, column, policy and parameter names, literals and error text are never part of a reason. |
 
 ## Never sent
 

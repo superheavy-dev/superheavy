@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
 /// Flag names that may be sent, without values.
 pub const FLAGS: [&str; 14] = [
     "connection",
@@ -541,5 +544,294 @@ pub fn region(current_region: &str) -> (String, String) {
         Some(cloud) if REGIONS.contains(&region.as_str()) => (cloud.into(), region),
         Some(cloud) => (cloud.into(), "other".into()),
         None => ("other".into(), "other".into()),
+    }
+}
+
+/// Why a front door sent a statement to Snowflake, for the reasons that carry no detail or whose
+/// detail is never sent.
+const FALLBACK_CLASSES: &[&str] = &[
+    "bypass",
+    "class_database",
+    "class_database_scope",
+    "columns_incomplete",
+    "context_mismatch",
+    "describe_lost",
+    "encode_error",
+    "engine_error",
+    "limit_reached",
+    "mirror_changed",
+    "mirror_columns",
+    "mirror_unreadable",
+    "no_common_instant",
+    "policy_live",
+    "policy_row_access",
+    "policy_unknown",
+    "result_format_unknown",
+    "role_probe",
+    "role_probe_lost",
+    "session_parameter",
+    "session_parameter_unknown",
+    "session_parameters",
+    "session_parameters_lost",
+    "snowflake_refused",
+    "snowflake_unreadable",
+    "source_clock_unknown",
+    "stale",
+    "state_changed",
+    "type_mismatch",
+    "unmirrored",
+    "write_fence",
+];
+
+/// What in a driver's request, rather than in its SQL, keeps a statement off the mirror.
+pub(crate) const REQUEST_OPTIONS: &[&str] = &[
+    "async_exec",
+    "bind_var",
+    "describe_only",
+    "statement_parameters",
+];
+
+const SESSION_BLOCKS: &[&str] = &[
+    "autocommit",
+    "context_unknown",
+    "parameters_unknown",
+    "pinned",
+    "request_options",
+    "statement_pending",
+    "transaction",
+];
+
+/// The translator's refusals that name no part of the statement.
+const UNSUPPORTED: &[&str] = &[
+    "* over a USING join",
+    "* without FROM",
+    "AT or BEFORE",
+    "CASE",
+    "CAST FORMAT",
+    "COLLATE",
+    "CTE body that names its own CTE",
+    "CTE modifier",
+    "CTE name defined twice",
+    "DISTINCT ON",
+    "EXCLUDE form",
+    "EXCLUDE of a missing column",
+    "FETCH form",
+    "FLOAT key in a grouping set",
+    "FLOAT key in a window frame ORDER BY",
+    "FLOAT sort key over a set operation",
+    "GLOBAL IN",
+    "GROUP BY modifier",
+    "GROUPS frame",
+    "IDENTIFIER()",
+    "IN subquery arity",
+    "IN target",
+    "IS TRUE",
+    "LATERAL",
+    "LIMIT BY",
+    "LIMIT expression",
+    "LIMIT form",
+    "OFFSET",
+    "ORDER BY USING",
+    "ORDER BY form",
+    "ORDER BY over a set operation by expression",
+    "SAFE_CAST",
+    "SAMPLE",
+    "SELECT clause",
+    "TOP form",
+    "TOP in a set operation",
+    "TOP with LIMIT",
+    "USING column not on both sides",
+    "USING form",
+    "USING over different column types",
+    "WITH FILL",
+    "WITH RECURSIVE",
+    "a value guard in a window key",
+    "ambiguous column",
+    "collation",
+    "column alias list",
+    "column names that differ only in case",
+    "empty projection",
+    "expression",
+    "join constraint",
+    "join kind",
+    "literal",
+    "multiple aliases",
+    "name is both a column and an alias",
+    "named window",
+    "nested division",
+    "numeric literal over 38 digits",
+    "object not mirrored",
+    "op",
+    "position out of range",
+    "qualified wildcard",
+    "query clause",
+    "row limit",
+    "scalar subquery arity",
+    "scalar subquery that may return several rows",
+    "secure view",
+    "semi-structured path",
+    "set operation",
+    "set operation arity",
+    "set operation over different column types",
+    "signed number as a position",
+    "statement",
+    "string escape",
+    "table function or other FROM item",
+    "table modifier",
+    "type",
+    "typed literal",
+    "unresolved column",
+    "unresolved object",
+    "view column list",
+    "view nesting",
+    "view text",
+    "wildcard option",
+    "window frame offset",
+    "window frame without ORDER BY",
+    "window that picks among ties",
+];
+
+/// The translator's construct families, the part of a construct before its first `:` or `(`.
+const CONSTRUCT_FAMILIES: &[&str] = &[
+    "cast",
+    "collation",
+    "from",
+    "group",
+    "join",
+    "literal",
+    "name",
+    "op",
+    "set",
+    "type",
+];
+
+/// The translator's `clause:` constructs.
+pub(crate) const CLAUSES: &[&str] = &[
+    "*",
+    "* EXCLUDE",
+    "* RENAME",
+    "DISTINCT",
+    "FETCH",
+    "GROUP BY ALL",
+    "HAVING",
+    "LIMIT",
+    "LIMIT in subquery",
+    "QUALIFY",
+    "WHERE",
+];
+
+/// Every fallback key that may be sent; nothing else ever is.
+pub(crate) fn fallback_keys() -> &'static BTreeSet<String> {
+    static KEYS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys: BTreeSet<String> = ["udf", "parse_error", "other", "policy:column"]
+            .into_iter()
+            .chain(FALLBACK_CLASSES.iter().copied())
+            .chain(REQUEST_OPTIONS.iter().copied())
+            .map(str::to_string)
+            .collect();
+        keys.extend(
+            SESSION_BLOCKS
+                .iter()
+                .chain(&["other"])
+                .map(|b| format!("session:{b}")),
+        );
+        keys.extend(UNSUPPORTED.iter().map(|u| format!("unsupported:{u}")));
+        for class in ["unsupported", "not_allowlisted"] {
+            keys.insert(format!("{class}:other"));
+            keys.insert(format!("{class}:clause:other"));
+            keys.extend(FUNCTIONS.iter().map(|f| format!("{class}:fn:{f}")));
+            keys.extend(CLAUSES.iter().map(|c| format!("{class}:clause:{c}")));
+            keys.extend(CONSTRUCT_FAMILIES.iter().map(|f| format!("{class}:{f}")));
+        }
+        keys
+    })
+}
+
+/// The key FALLBACK is counted under: one of [fallback_keys], so never a string that came from
+/// the statement.
+fn known(key: &str) -> &'static str {
+    let keys = fallback_keys();
+    keys.get(key)
+        .or_else(|| keys.get("other"))
+        .map(String::as_str)
+        .expect("other is a key")
+}
+
+/// The built-in function a `fn:` or `function:` detail names, or `udf` for any other name.
+fn function_key(class: &str, detail: &str) -> &'static str {
+    let name: String = detail
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let ends = detail[name.len()..]
+        .chars()
+        .next()
+        .is_none_or(|c| matches!(c, '(' | '[' | ' '));
+    let name = name.to_ascii_uppercase();
+    if ends && FUNCTIONS.contains(&name.as_str()) {
+        known(&format!("{class}:fn:{name}"))
+    } else {
+        known("udf")
+    }
+}
+
+/// The key of a translator construct such as `fn:FLOOR(NUMBER)` or `clause:QUALIFY`, refused as
+/// CLASS.
+fn construct_key(class: &str, construct: &str) -> Option<&'static str> {
+    if let Some(name) = construct
+        .strip_prefix("fn:")
+        .or_else(|| construct.strip_prefix("function:"))
+    {
+        return Some(function_key(class, name));
+    }
+    if let Some(clause) = construct.strip_prefix("clause:") {
+        let key = if CLAUSES.contains(&clause) {
+            format!("{class}:clause:{clause}")
+        } else {
+            format!("{class}:clause:other")
+        };
+        return Some(known(&key));
+    }
+    let family = construct.split([':', '(']).next().unwrap_or_default();
+    (family.len() < construct.len() && CONSTRUCT_FAMILIES.contains(&family))
+        .then(|| known(&format!("{class}:{family}")))
+}
+
+/// The key a front door counts a fallback REASON under, such as `not_allowlisted:fn:FLOOR`,
+/// `unsupported:clause:QUALIFY`, `bind_var` or `session:transaction`. The key is always one of a
+/// fixed list compiled into the binary: a name that is not on it, such as a user-defined
+/// function, a table or a column, becomes `udf` or `other`, and an unparsable statement
+/// `parse_error`.
+pub fn fallback(reason: &str) -> &'static str {
+    let (class, detail) = reason.split_once(':').unwrap_or((reason, ""));
+    match class {
+        "unsupported" => match detail {
+            "parse" => known("parse_error"),
+            "bind variable" => known("bind_var"),
+            _ if UNSUPPORTED.contains(&detail) => known(&format!("unsupported:{detail}")),
+            _ => construct_key("unsupported", detail).unwrap_or_else(|| {
+                let kind = UNSUPPORTED
+                    .iter()
+                    .filter(|u| {
+                        detail
+                            .strip_prefix(**u)
+                            .is_some_and(|rest| rest.starts_with([':', ' ']))
+                    })
+                    .max_by_key(|u| u.len());
+                match kind {
+                    Some(kind) => known(&format!("unsupported:{kind}")),
+                    None => known("unsupported:other"),
+                }
+            }),
+        },
+        "not-allowlisted" => construct_key("not_allowlisted", detail)
+            .unwrap_or_else(|| known("not_allowlisted:other")),
+        "policy" if detail.starts_with("column") => known("policy:column"),
+        "session" if SESSION_BLOCKS.contains(&detail) => known(&format!("session:{detail}")),
+        "session" => known("session:other"),
+        _ if detail.is_empty() && REQUEST_OPTIONS.contains(&class) => known(class),
+        _ if FALLBACK_CLASSES.contains(&class) => known(class),
+        _ => known("other"),
     }
 }

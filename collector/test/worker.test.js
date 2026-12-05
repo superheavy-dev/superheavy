@@ -123,6 +123,10 @@ test("inherited names, labels outside the fixed lists and other schema versions 
     "a table name as a construct": (b) => (b.events[estimate].constructs = { PRIVATE_TABLE_NAME: 1 }),
     "an unknown region": (b) => (b.events[estimate].snowflake_region = "aws_private_account"),
     "an unknown block reason": (b) => (b.events[sync].block_reasons = { "unsupported_type:private": 1 }),
+    "a front door event with a table name as a fallback": (b) =>
+      b.events.push({ event: "front_door_statements", period_s: 1, served: 0, live: 1, fallbacks: { "unmirrored:PRIVATE_TABLE": 1 } }),
+    "a front door event with a user-defined function as a fallback": (b) =>
+      b.events.push({ event: "front_door_statements", period_s: 1, served: 0, live: 1, fallbacks: { "not_allowlisted:fn:PRIVATE_UDF": 1 } }),
     "schema 2": (b) => (b.schema = 2),
     "an install id that is not RFC 4122": (b) => (b.install_id = "00000000-0000-4000-0000-000000000000"),
     "a name in an error kind": (b) => (b.events[0].error_kind = "statement:private_account"),

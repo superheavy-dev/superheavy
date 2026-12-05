@@ -3672,6 +3672,7 @@ dependencies = [
  "superheavy-router",
  "superheavy-snowflake",
  "superheavy-store",
+ "superheavy-telemetry",
  "superheavy-testdata",
  "superheavy-translate",
  "tempfile",

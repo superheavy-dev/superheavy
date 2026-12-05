@@ -471,6 +471,19 @@ fn samples() -> Vec<Event> {
             uptime_s: 86_400,
             tables: 3,
         }),
+        Event::FrontDoorStatements(FrontDoorStatements {
+            period_s: 86_400,
+            served: 900,
+            live: 100,
+            fallbacks: [
+                ("not_allowlisted:fn:FLOOR", 40),
+                ("bind_var", 30),
+                ("udf", 20),
+                ("parse_error", 10),
+            ]
+            .into_iter()
+            .collect(),
+        }),
     ]
 }
 
@@ -704,6 +717,10 @@ fn the_fixed_lists_are_the_schema_lists() {
     assert_eq!(
         listed(&schema["events"]["sync_plan"]["fields"]["block_reasons"]["map"]["enum"]),
         reasons
+    );
+    assert_eq!(
+        &listed(&schema["events"]["front_door_statements"]["fields"]["fallbacks"]["map"]["enum"]),
+        names::fallback_keys()
     );
 }
 
@@ -1076,4 +1093,266 @@ fn no_child_starts_when_its_reaper_cannot() {
     assert!(result.is_err());
     std::thread::sleep(Duration::from_millis(500));
     assert!(!marker.exists(), "a child started without a reaper");
+}
+
+#[test]
+fn fallbacks_name_kinds_and_built_in_functions_never_what_the_statement_named() {
+    for (reason, key) in [
+        (
+            "not-allowlisted:fn:FLOOR(NUMBER(*,2))",
+            "not_allowlisted:fn:FLOOR",
+        ),
+        (
+            "not-allowlisted:fn:DATE_TRUNC[DAY](DATE)",
+            "not_allowlisted:fn:DATE_TRUNC",
+        ),
+        (
+            "not-allowlisted:clause:QUALIFY",
+            "not_allowlisted:clause:QUALIFY",
+        ),
+        (
+            "not-allowlisted:cast(NUMBER(*,0)->FLOAT)",
+            "not_allowlisted:cast",
+        ),
+        (
+            "not-allowlisted:op:/(NUMBER(*,0),NUMBER(*,2))",
+            "not_allowlisted:op",
+        ),
+        ("not-allowlisted:fn:ACME_SECRET_UDF(NUMBER)", "udf"),
+        (
+            "not-allowlisted:clause:ACME_SECRET",
+            "not_allowlisted:clause:other",
+        ),
+        ("not-allowlisted:ACME_SECRET", "not_allowlisted:other"),
+        (
+            "unsupported:function:CONVERT_TIMEZONE(VARCHAR,TIMESTAMP_NTZ)",
+            "unsupported:fn:CONVERT_TIMEZONE",
+        ),
+        (
+            "unsupported:function:FLOOR with scale",
+            "unsupported:fn:FLOOR",
+        ),
+        ("unsupported:function:acme_secret_udf", "udf"),
+        ("unsupported:function:ACME.SECRET.FLOOR", "udf"),
+        ("unsupported:function:\"floor\"", "udf"),
+        ("unsupported:function:FLOORS", "udf"),
+        (
+            "unsupported:clause:LIMIT in subquery",
+            "unsupported:clause:LIMIT in subquery",
+        ),
+        ("unsupported:parse", "parse_error"),
+        ("unsupported:bind variable", "bind_var"),
+        ("unsupported:WITH RECURSIVE", "unsupported:WITH RECURSIVE"),
+        (
+            "unsupported:unresolved object:ACME.SECRET.ORDERS",
+            "unsupported:unresolved object",
+        ),
+        (
+            "unsupported:unresolved column:SECRET_SSN",
+            "unsupported:unresolved column",
+        ),
+        (
+            "unsupported:typed literal:DATE '2024-01-01'",
+            "unsupported:typed literal",
+        ),
+        ("unsupported:IS TRUE on VARIANT", "unsupported:IS TRUE"),
+        (
+            "unsupported:CASE over NUMBER and VARCHAR",
+            "unsupported:CASE",
+        ),
+        (
+            "unsupported:set operation UNION DISTINCT",
+            "unsupported:set operation",
+        ),
+        ("unsupported:ACME secret text", "unsupported:other"),
+        ("unsupported", "unsupported:other"),
+        ("policy:column:ACME.SECRET.ORDERS.SSN", "policy:column"),
+        ("unmirrored:ACME.SECRET.ORDERS", "unmirrored"),
+        ("stale:ACME.SECRET.ORDERS", "stale"),
+        ("policy_live:ACME.SECRET.MASK_SSN", "policy_live"),
+        (
+            "encode_error:value 'secret@example.com' does not fit",
+            "encode_error",
+        ),
+        ("snowflake_refused:002003", "snowflake_refused"),
+        ("session:transaction", "session:transaction"),
+        ("session:ACME_SECRET", "session:other"),
+        ("bind_var", "bind_var"),
+        ("bind_var:ACME_SECRET", "other"),
+        ("bypass", "bypass"),
+        ("select ssn from acme.secret.orders", "other"),
+        ("", "other"),
+    ] {
+        assert_eq!(fallback(reason), key, "{reason}");
+        assert!(names::fallback_keys().contains(key), "{key}");
+    }
+}
+
+#[test]
+fn every_reason_the_router_and_the_translator_give_has_a_key_of_its_own() {
+    let before_tests = |source: &'static str| match source.find("#[cfg(test)]") {
+        Some(end) => &source[..end],
+        None => source,
+    };
+    let router = [
+        include_str!("../../router/src/lib.rs"),
+        include_str!("../../router/src/instant.rs"),
+        include_str!("../../router/src/reply.rs"),
+    ];
+    let class = regex_lite::Regex::new(
+        r#"(?:Err|ok_or|ok_or_else|map_err)\((?:\|[^|]*\| )?(?:format!\()?"([a-z_]+)[:"]"#,
+    )
+    .expect("regex");
+    let mut classes = std::collections::BTreeSet::new();
+    for source in router {
+        for c in class.captures_iter(before_tests(source)) {
+            classes.insert(c.get(1).expect("class").as_str());
+        }
+    }
+    assert!(classes.len() > 25, "{classes:?}");
+    for class in classes {
+        let key = match class {
+            "unsupported" => fallback("unsupported:row limit"),
+            "session_parameter" => fallback("session_parameter:TIMEZONE"),
+            _ => fallback(class),
+        };
+        assert_ne!(key, "other", "{class}");
+    }
+    let translator = before_tests(include_str!("../../translate/src/translate.rs"));
+    let fixed = regex_lite::Regex::new(r#"refused?\("([^"]+)"\)"#).expect("regex");
+    let fixed: Vec<&str> = fixed
+        .captures_iter(translator)
+        .map(|c| c.get(1).expect("what").as_str())
+        .collect();
+    assert!(fixed.len() > 60, "{fixed:?}");
+    for what in fixed {
+        let key = fallback(&format!("unsupported:{what}"));
+        assert!(!key.ends_with("other"), "{what} is sent as {key}");
+    }
+    let formatted = regex_lite::Regex::new(r#"refuse\(format!\("([^"]+)""#).expect("regex");
+    let placeholder = regex_lite::Regex::new(r"\{[^}]*\}").expect("regex");
+    let formatted: Vec<String> = formatted
+        .captures_iter(translator)
+        .map(|c| c.get(1).expect("what").as_str())
+        .filter(|what| !what.starts_with('{'))
+        .map(|what| placeholder.replace_all(what, "X").into_owned())
+        .collect();
+    assert!(formatted.len() > 15, "{formatted:?}");
+    for what in formatted {
+        let key = fallback(&format!("unsupported:{what}"));
+        assert!(!key.ends_with("other"), "{what} is sent as {key}");
+    }
+    let clause = regex_lite::Regex::new(r#""clause:([^"{]+)""#).expect("regex");
+    for c in clause.captures_iter(translator) {
+        let name = c.get(1).expect("clause").as_str();
+        assert!(names::CLAUSES.contains(&name), "clause:{name}");
+    }
+}
+
+#[test]
+fn a_report_carries_the_most_frequent_fallbacks_and_starts_again() {
+    let fallbacks = Fallbacks::default();
+    assert_eq!(fallbacks.report(), None);
+    fallbacks.served();
+    fallbacks.served();
+    let functions: Vec<String> = names::FUNCTIONS
+        .iter()
+        .take(TOP_FALLBACKS + 8)
+        .map(|f| format!("unsupported:function:{f}"))
+        .collect();
+    for (i, reason) in functions.iter().enumerate() {
+        for _ in 0..=i {
+            fallbacks.live(reason);
+        }
+    }
+    let report = fallbacks.report().expect("counted");
+    assert_eq!(report.served, 2);
+    assert_eq!(report.live, (1..=functions.len() as u64).sum::<u64>());
+    assert_eq!(report.fallbacks.len(), TOP_FALLBACKS);
+    assert!(report.fallbacks.values().all(|n| *n > 8));
+    assert!(matches_schema(&Event::FrontDoorStatements(report)));
+    assert_eq!(fallbacks.report(), None);
+    fallbacks.live("unmirrored:ACME.SECRET.ORDERS");
+    let again = fallbacks.report().expect("counted");
+    assert_eq!((again.served, again.live), (0, 1));
+    assert_eq!(again.fallbacks, [("unmirrored", 1)].into_iter().collect());
+}
+
+#[test]
+fn front_door_counts_go_nowhere_under_any_opt_out() {
+    let report = || {
+        let fallbacks = Fallbacks::default();
+        fallbacks.live("unsupported:function:CONVERT_TIMEZONE(VARCHAR)");
+        vec![Event::FrontDoorStatements(
+            fallbacks.report().expect("counted"),
+        )]
+    };
+    let start = |fixture: &Fixture| {
+        let mut stderr = Vec::new();
+        Telemetry::start_in(Product::FrontDoor, None, &fixture.env(), &mut stderr)
+    };
+    for (name, value) in [("SUPERHEAVY_TELEMETRY", "off"), ("DO_NOT_TRACK", "1")] {
+        let fixture = Fixture::new();
+        start(&fixture);
+        fixture.set(name, value);
+        let telemetry = start(&fixture);
+        assert!(matches!(telemetry.mode, Mode::Off), "{name}");
+        assert!(
+            telemetry.outgoing(&fixture.env(), &report()).is_none(),
+            "{name}"
+        );
+    }
+    let fixture = Fixture::new();
+    start(&fixture);
+    let telemetry = start(&fixture);
+    let (_, body) = telemetry
+        .outgoing(&fixture.env(), &report())
+        .expect("on by default");
+    let batch: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(batch["product"], "front_door");
+    assert_eq!(validate(&batch), Ok(()));
+    fixture.run("disable");
+    assert!(telemetry.outgoing(&fixture.env(), &report()).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_front_door_reports_once_a_day_and_when_it_stops() {
+    let fallbacks = Fallbacks::default();
+    let sent = RefCell::new(Vec::new());
+    let serve = async {
+        fallbacks.served();
+        fallbacks.live("unsupported:bind variable");
+        tokio::time::sleep(Duration::from_secs(86_400 + 60)).await;
+        tokio::time::sleep(Duration::from_secs(86_400)).await;
+        fallbacks.live("unmirrored:ACME.SECRET.ORDERS");
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        7
+    };
+    let outcome = report_while(
+        &fallbacks,
+        Duration::from_secs(86_400),
+        |s| sent.borrow_mut().push(s),
+        serve,
+    )
+    .await;
+    assert_eq!(outcome, 7);
+    let sent: Vec<_> = sent
+        .into_inner()
+        .into_iter()
+        .map(|s| {
+            (
+                s.period_s,
+                s.served,
+                s.live,
+                s.fallbacks.into_iter().collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (86_400, 1, 1, vec![("bind_var", 1)]),
+            (3_660, 0, 1, vec![("unmirrored", 1)]),
+        ]
+    );
 }
