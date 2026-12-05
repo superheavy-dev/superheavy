@@ -19,6 +19,9 @@ tokio.workspace = true
 toml = "1.2.3"
 uuid.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 

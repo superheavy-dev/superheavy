@@ -379,11 +379,25 @@ impl QueryRequest<'_> {
     /// Whether the request asks for something beyond running its text as it stands: bind
     /// values, statement parameters or a describe-only answer.
     pub fn qualified(&self) -> bool {
-        let given = |raw: Option<&RawValue>| {
-            raw.is_some_and(|r| !matches!(r.get().trim(), "null" | "{}" | "[]"))
-        };
         self.describe_only || given(self.bindings) || given(self.parameters)
     }
+
+    /// What, beyond its text, keeps the request off the mirror, as telemetry names it.
+    pub fn option(&self) -> &'static str {
+        if given(self.bindings) {
+            "bind_var"
+        } else if self.async_exec {
+            "async_exec"
+        } else if self.describe_only {
+            "describe_only"
+        } else {
+            "statement_parameters"
+        }
+    }
+}
+
+fn given(raw: Option<&RawValue>) -> bool {
+    raw.is_some_and(|r| !matches!(r.get().trim(), "null" | "{}" | "[]"))
 }
 
 #[derive(Deserialize, Default)]

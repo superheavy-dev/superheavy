@@ -30,6 +30,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value as Json, json};
 use superheavy_router::{Context, Decision, MetadataKey, Route, Upstream, Written};
+use superheavy_telemetry::Fallbacks;
 use tokio::net::TcpListener;
 
 use crate::audit::{AuditLog, Event, Outcome};
@@ -120,6 +121,7 @@ struct Shared {
     small: Budget,
     router: Option<Arc<MirrorRouter>>,
     bypass: Option<PathBuf>,
+    fallbacks: Arc<Fallbacks>,
 }
 
 impl FrontDoor {
@@ -180,8 +182,14 @@ impl FrontDoor {
                 small: Budget::new(SMALL_BODY_BYTES, CLIENT_SMALL_BODY_BYTES),
                 router,
                 bypass,
+                fallbacks: Arc::default(),
             }),
         })
+    }
+
+    /// The counts of the queries this front door routes, for telemetry.
+    pub fn fallbacks(&self) -> Arc<Fallbacks> {
+        self.shared.fallbacks.clone()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -746,6 +754,7 @@ impl Shared {
                     }
                     _ => None,
                 });
+                let routed = self.router.is_some() && matches!(effect, Kind::Query);
                 let mut live = None;
                 let mut metadata = None;
                 if let Some(router) = &self.router
@@ -819,6 +828,9 @@ impl Shared {
                             })
                             .map_err(|_| audit_unavailable())?;
                         self.mark_local(&session.id, None, "").await?;
+                        if routed {
+                            self.fallbacks.served();
+                        }
                         return Err(answered(served.body.into(), "mirror"));
                     }
                 }
@@ -826,6 +838,12 @@ impl Shared {
                     *reason = live.as_deref();
                 }
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
+                match live.as_deref() {
+                    Some(_) if !routed => {}
+                    Some("session:request_options") => self.fallbacks.live(request.option()),
+                    Some(reason) => self.fallbacks.live(reason),
+                    None => {}
+                }
                 Sent::Statement {
                     generation: session.generation,
                     session: session.id,

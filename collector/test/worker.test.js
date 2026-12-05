@@ -123,6 +123,10 @@ test("inherited names, labels outside the fixed lists and other schema versions 
     "a table name as a construct": (b) => (b.events[estimate].constructs = { PRIVATE_TABLE_NAME: 1 }),
     "an unknown region": (b) => (b.events[estimate].snowflake_region = "aws_private_account"),
     "an unknown block reason": (b) => (b.events[sync].block_reasons = { "unsupported_type:private": 1 }),
+    "a front door event with a table name as a fallback": (b) =>
+      b.events.push({ event: "front_door_statements", period_s: 1, served: 0, live: 1, fallbacks: { "unmirrored:PRIVATE_TABLE": 1 } }),
+    "a front door event with a user-defined function as a fallback": (b) =>
+      b.events.push({ event: "front_door_statements", period_s: 1, served: 0, live: 1, fallbacks: { "not_allowlisted:fn:PRIVATE_UDF": 1 } }),
     "schema 2": (b) => (b.schema = 2),
     "an install id that is not RFC 4122": (b) => (b.install_id = "00000000-0000-4000-0000-000000000000"),
     "a name in an error kind": (b) => (b.events[0].error_kind = "statement:private_account"),
@@ -226,4 +230,24 @@ test("the response does not wait for PostHog when the runtime keeps the work ali
   } finally {
     mock.restore();
   }
+});
+
+test("a member hidden behind a later member of the same name is rejected", async () => {
+  const fixture = readFileSync(new URL("accepted/front-door-statements.json", fixtures), "utf8");
+  const valid = JSON.stringify(JSON.parse(fixture));
+  const duplicated = [
+    valid.replace('"fallbacks":', '"fallbacks":{"PRIVATE_TABLE":1},"fallbacks":'),
+    valid.replace('"product":', '"product":"private","product":'),
+    valid.replace('"bind_var":', '"bind_var":1,"bind_var":'),
+    valid.replace('"bind_var":', '"bind\\u005fvar":1,"bind_var":'),
+  ];
+  for (const body of duplicated) {
+    assert.notEqual(body, valid);
+    const { env, written, stored } = environment();
+    const response = await worker.fetch(post(body), env);
+    assert.equal(response.status, 400, body);
+    assert.equal(stored.length + written.length, 0, body);
+  }
+  const { env } = environment();
+  assert.equal((await worker.fetch(post(valid), env)).status, 204);
 });

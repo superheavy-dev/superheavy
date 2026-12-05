@@ -28,6 +28,7 @@ superheavy-core.workspace = true
 superheavy-engine.workspace = true
 superheavy-router.workspace = true
 superheavy-store.workspace = true
+superheavy-telemetry.workspace = true
 superheavy-translate.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "rt-multi-thread", "sync", "io-util", "signal"] }

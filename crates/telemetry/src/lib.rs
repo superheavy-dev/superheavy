@@ -11,6 +11,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ use serde_json::Value;
 
 mod names;
 
-pub use names::{FLAGS, construct, object_kind, region, source_type};
+pub use names::{FLAGS, construct, fallback, object_kind, region, source_type};
 
 /// Where batches go unless SUPERHEAVY_TELEMETRY_ENDPOINT names another URL.
 pub const ENDPOINT: &str = "https://tel.superheavy.dev/v1/batch";
@@ -56,6 +57,7 @@ const CI_VARIABLES: [&str; 12] = [
 pub enum Product {
     Estimate,
     Sync,
+    FrontDoor,
 }
 
 /// One event. The fields of each are documented in collector/schema.json.
@@ -67,6 +69,7 @@ pub enum Event {
     SyncPlan(SyncPlan),
     SyncApprove(SyncApprove),
     SyncHeartbeat(SyncHeartbeat),
+    FrontDoorStatements(FrontDoorStatements),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -145,6 +148,120 @@ pub enum Beat {
     Start,
     Daily,
     Stop,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct FrontDoorStatements {
+    pub period_s: u64,
+    pub served: u64,
+    pub live: u64,
+    pub fallbacks: BTreeMap<&'static str, u64>,
+}
+
+/// The most fallback keys one [FrontDoorStatements] carries.
+pub const TOP_FALLBACKS: usize = 32;
+
+/// The queries a running front door answered from the mirror, and why each other one went to
+/// Snowflake, as keys from [fallback] only. Counting never waits: each count is one atomic
+/// increment, and a front door whose telemetry cannot send counts nothing.
+#[derive(Debug)]
+pub struct Fallbacks {
+    counting: AtomicBool,
+    since: std::sync::Mutex<tokio::time::Instant>,
+    served: AtomicU64,
+    reasons: Box<[AtomicU64]>,
+}
+
+impl Default for Fallbacks {
+    fn default() -> Self {
+        Fallbacks {
+            counting: AtomicBool::new(true),
+            since: std::sync::Mutex::new(tokio::time::Instant::now()),
+            served: AtomicU64::new(0),
+            reasons: names::fallback_keys()
+                .iter()
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
+    }
+}
+
+impl Fallbacks {
+    /// Turns counting on or off; set it off when the telemetry it would be sent with is off.
+    pub fn set_counting(&self, on: bool) {
+        self.counting.store(on, Ordering::Relaxed);
+    }
+
+    pub fn served(&self) {
+        if self.counting.load(Ordering::Relaxed) {
+            self.served.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a query sent to Snowflake for REASON, under the key [fallback] gives it.
+    pub fn live(&self, reason: &str) {
+        if self.counting.load(Ordering::Relaxed) {
+            self.reasons[names::fallback_index(reason)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The counts since the last report, with the [TOP_FALLBACKS] most frequent keys, and starts
+    /// counting again; `None` when no query was counted.
+    pub fn report(&self) -> Option<FrontDoorStatements> {
+        let since = std::mem::replace(
+            &mut *self
+                .since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            tokio::time::Instant::now(),
+        );
+        let served = self.served.swap(0, Ordering::Relaxed);
+        let mut reasons: Vec<(&'static str, u64)> = names::fallback_keys()
+            .iter()
+            .zip(&self.reasons)
+            .map(|(key, count)| (key.as_str(), count.swap(0, Ordering::Relaxed)))
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        let live = reasons.iter().map(|(_, count)| count).sum::<u64>();
+        if served + live == 0 {
+            return None;
+        }
+        reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        Some(FrontDoorStatements {
+            period_s: since.elapsed().as_secs(),
+            served,
+            live,
+            fallbacks: reasons.into_iter().take(TOP_FALLBACKS).collect(),
+        })
+    }
+}
+
+/// Runs SERVE, handing SEND the [Fallbacks::report] of FALLBACKS every EVERY while it runs and
+/// once more when it ends, however it ends.
+pub async fn report_while<T>(
+    fallbacks: &Fallbacks,
+    every: Duration,
+    send: impl Fn(FrontDoorStatements),
+    serve: impl Future<Output = T>,
+) -> T {
+    let report = || {
+        if let Some(statements) = fallbacks.report() {
+            send(statements);
+        }
+    };
+    let daily = async {
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        loop {
+            ticks.tick().await;
+            report();
+        }
+    };
+    let outcome = tokio::select! {
+        outcome = serve => outcome,
+        _ = daily => unreachable!("reports never end"),
+    };
+    report();
+    outcome
 }
 
 /// Why telemetry is on or off.
@@ -471,6 +588,12 @@ impl Telemetry {
         }
         let _ = writeln!(stderr, "{}", notice());
         Mode::Notice
+    }
+
+    /// Whether this process may send anything: telemetry is on and this is not the run that
+    /// printed the notice.
+    pub fn sends(&self) -> bool {
+        matches!(self.mode, Mode::On(_))
     }
 
     /// Milliseconds since [Telemetry::start].

@@ -210,8 +210,11 @@ fn run_estimate(
         .block_on(estimate::run(args, finished))
 }
 
+const FRONT_DOOR_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
     let config = Config::load(&config)?;
+    let root = config.mirror.as_ref().map(|m| m.work_dir.clone());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -223,10 +226,25 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
                 () = &mut stop => return Ok(()),
             };
             println!("front door listening on {}", front_door.local_addr());
-            tokio::select! {
-                () = front_door.serve() => {}
-                () = stop => {}
-            }
+            let front_door_fallbacks = front_door.fallbacks();
+            let telemetry = match &root {
+                Some(root) => Telemetry::start_in_root(Product::FrontDoor, root),
+                None => Telemetry::off(Product::FrontDoor),
+            };
+            front_door_fallbacks.set_counting(telemetry.sends());
+            let serve = async {
+                tokio::select! {
+                    () = front_door.serve() => {}
+                    () = stop => {}
+                }
+            };
+            superheavy_telemetry::report_while(
+                &front_door_fallbacks,
+                FRONT_DOOR_REPORT_EVERY,
+                |statements| telemetry.send(&[Event::FrontDoorStatements(statements)]),
+                serve,
+            )
+            .await;
             Ok(())
         })
 }

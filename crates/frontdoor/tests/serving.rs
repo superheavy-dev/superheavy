@@ -505,6 +505,7 @@ fn column(name: &str, kind: &str, fixed: Option<(u32, u32)>) -> Json {
 struct Door {
     addr: SocketAddr,
     audit: PathBuf,
+    fallbacks: Arc<superheavy_telemetry::Fallbacks>,
     _front_door: tokio::task::JoinHandle<()>,
 }
 
@@ -527,6 +528,7 @@ async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr, extra: &
     Door {
         addr,
         audit: dir.join("audit.jsonl"),
+        fallbacks: door.fallbacks(),
         _front_door: tokio::spawn(door.serve()),
     }
 }
@@ -2751,4 +2753,62 @@ async fn row_limit_attacks_never_serve_cut_rows() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_telemetry_carries_no_name_literal_comment_or_function_from_the_sql() {
+    let (_dir, _mirror, _snowflake, door) = setup("json").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let statements = [
+        "select zq_secret_col from zq_secret_table where zq_secret_col = 'zq-literal-4242' -- zq_line_comment",
+        "select zq_udf_payroll(amount) as zq_alias from orders /* zq_block_comment */",
+        "select zq_db.zq_schema.zq_scalar(region) from orders where region = 'ZQ_WEST'",
+        "select zq_parse_marker from orders where (",
+        "select amount from orders where region = :zq_bind_name",
+        "with recursive zq_cte as (select 1 as zq_n) select zq_n from zq_cte",
+        "select \"zq_quoted_col\" from orders",
+        "select amount from orders where region = 'zq_served_literal' order by amount",
+        "select region, sum(amount) as total from orders group by region order by region /* zq_tag */",
+    ];
+    for sql in statements {
+        client.query(sql).await;
+    }
+    client
+        .http
+        .post(format!(
+            "http://{}/queries/v1/query-request?requestId={}",
+            client.addr,
+            uuid::Uuid::new_v4()
+        ))
+        .header("authorization", "Snowflake Token=\"token-1\"")
+        .json(&json!({
+            "sqlText": "select amount from orders where region = ?",
+            "asyncExec": false,
+            "bindings": {"1": {"type": "TEXT", "value": "ZQ_BIND_VALUE"}},
+        }))
+        .send()
+        .await
+        .unwrap();
+    let report = door.fallbacks.report().expect("queries were routed");
+    assert_eq!(
+        report.served + report.live,
+        statements.len() as u64 + 2,
+        "{report:?}"
+    );
+    for key in [
+        "udf",
+        "parse_error",
+        "bind_var",
+        "unsupported:WITH RECURSIVE",
+    ] {
+        assert!(report.fallbacks.contains_key(key), "{key}: {report:?}");
+    }
+    let event = superheavy_telemetry::Event::FrontDoorStatements(report);
+    assert!(superheavy_telemetry::matches_schema(&event));
+    let sent = serde_json::to_string(&event).unwrap().to_ascii_lowercase();
+    assert!(!sent.contains("zq"), "{sent}");
+    for word in ["secret", "orders", "amount", "region", "4242", "comment"] {
+        assert!(!sent.contains(word), "{word} in {sent}");
+    }
 }

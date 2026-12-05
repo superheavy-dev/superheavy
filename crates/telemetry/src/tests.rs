@@ -471,6 +471,19 @@ fn samples() -> Vec<Event> {
             uptime_s: 86_400,
             tables: 3,
         }),
+        Event::FrontDoorStatements(FrontDoorStatements {
+            period_s: 86_400,
+            served: 900,
+            live: 100,
+            fallbacks: [
+                ("not_allowlisted:fn:FLOOR", 40),
+                ("bind_var", 30),
+                ("udf", 20),
+                ("parse_error", 10),
+            ]
+            .into_iter()
+            .collect(),
+        }),
     ]
 }
 
@@ -704,6 +717,10 @@ fn the_fixed_lists_are_the_schema_lists() {
     assert_eq!(
         listed(&schema["events"]["sync_plan"]["fields"]["block_reasons"]["map"]["enum"]),
         reasons
+    );
+    assert_eq!(
+        &listed(&schema["events"]["front_door_statements"]["fields"]["fallbacks"]["map"]["enum"]),
+        names::fallback_keys()
     );
 }
 
@@ -1076,4 +1093,510 @@ fn no_child_starts_when_its_reaper_cannot() {
     assert!(result.is_err());
     std::thread::sleep(Duration::from_millis(500));
     assert!(!marker.exists(), "a child started without a reaper");
+}
+
+#[test]
+fn fallbacks_name_kinds_and_built_in_functions_never_what_the_statement_named() {
+    for (reason, key) in [
+        (
+            "not-allowlisted:fn:FLOOR(NUMBER(*,2))",
+            "not_allowlisted:fn:FLOOR",
+        ),
+        (
+            "not-allowlisted:fn:DATE_TRUNC[DAY](DATE)",
+            "not_allowlisted:fn:DATE_TRUNC",
+        ),
+        (
+            "not-allowlisted:clause:QUALIFY",
+            "not_allowlisted:clause:QUALIFY",
+        ),
+        (
+            "not-allowlisted:cast(NUMBER(*,0)->FLOAT)",
+            "not_allowlisted:cast",
+        ),
+        (
+            "not-allowlisted:op:/(NUMBER(*,0),NUMBER(*,2))",
+            "not_allowlisted:op",
+        ),
+        ("not-allowlisted:fn:ACME_SECRET_UDF(NUMBER)", "udf"),
+        (
+            "not-allowlisted:clause:ACME_SECRET",
+            "not_allowlisted:clause:other",
+        ),
+        ("not-allowlisted:ACME_SECRET", "not_allowlisted:other"),
+        (
+            "unsupported:function:CONVERT_TIMEZONE(VARCHAR,TIMESTAMP_NTZ)",
+            "unsupported:fn:CONVERT_TIMEZONE",
+        ),
+        (
+            "unsupported:function:FLOOR with scale",
+            "unsupported:fn:FLOOR",
+        ),
+        ("unsupported:function:acme_secret_udf", "udf"),
+        ("unsupported:function:ACME.SECRET.FLOOR", "udf"),
+        ("unsupported:function:\"floor\"", "udf"),
+        ("unsupported:function:FLOORS", "udf"),
+        (
+            "unsupported:clause:LIMIT in subquery",
+            "unsupported:clause:LIMIT in subquery",
+        ),
+        ("unsupported:parse", "parse_error"),
+        ("unsupported:bind variable", "bind_var"),
+        ("unsupported:WITH RECURSIVE", "unsupported:WITH RECURSIVE"),
+        (
+            "unsupported:unresolved object:ACME.SECRET.ORDERS",
+            "unsupported:unresolved object",
+        ),
+        (
+            "unsupported:unresolved column:SECRET_SSN",
+            "unsupported:unresolved column",
+        ),
+        (
+            "unsupported:typed literal:DATE '2024-01-01'",
+            "unsupported:typed literal",
+        ),
+        ("unsupported:IS TRUE on VARIANT", "unsupported:IS TRUE"),
+        (
+            "unsupported:CASE over NUMBER and VARCHAR",
+            "unsupported:CASE",
+        ),
+        (
+            "unsupported:set operation UNION DISTINCT",
+            "unsupported:set operation",
+        ),
+        ("unsupported:ACME secret text", "unsupported:other"),
+        ("unsupported", "unsupported:other"),
+        ("policy:column:ACME.SECRET.ORDERS.SSN", "policy:column"),
+        ("unmirrored:ACME.SECRET.ORDERS", "unmirrored"),
+        ("stale:ACME.SECRET.ORDERS", "stale"),
+        ("policy_live:ACME.SECRET.MASK_SSN", "policy_live"),
+        (
+            "encode_error:value 'secret@example.com' does not fit",
+            "encode_error",
+        ),
+        ("snowflake_refused:002003", "snowflake_refused"),
+        ("session:transaction", "session:transaction"),
+        ("session:ACME_SECRET", "session:other"),
+        ("session:unconfirmed", "session:unconfirmed"),
+        ("unsupported:LIKE ANY", "unsupported:LIKE ANY"),
+        ("unsupported:ILIKE on NUMBER", "unsupported:ILIKE"),
+        ("unsupported:WHERE on NUMBER", "unsupported:WHERE"),
+        ("unsupported:HAVING on NUMBER", "unsupported:HAVING"),
+        ("unsupported:ON on VARCHAR", "unsupported:ON"),
+        ("unsupported:query body VALUES", "unsupported:query body"),
+        ("bind_var", "bind_var"),
+        ("bind_var:ACME_SECRET", "other"),
+        ("bypass", "bypass"),
+        ("select ssn from acme.secret.orders", "other"),
+        ("", "other"),
+    ] {
+        assert_eq!(fallback(reason), key, "{reason}");
+        assert!(names::fallback_keys().contains(key), "{key}");
+    }
+}
+
+fn sources(crate_dir: &str) -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(crate_dir);
+    let mut files: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .expect("source directory")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("source");
+            let text = match text.find("#[cfg(test)]") {
+                Some(end) => text[..end].to_string(),
+                None => text,
+            };
+            (path.display().to_string(), text)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn has_its_own_key(reason: &str) -> bool {
+    let key = fallback(reason);
+    key != "other" && !key.ends_with(":other")
+}
+
+/// The reasons in the router sources FILES that have no key of their own: every string literal
+/// shaped like a reason (snake case with an underscore, or `class:detail`), however it is
+/// wrapped, and every literal returned as an error.
+fn unmapped_router_reasons(files: &[(String, String)]) -> (Vec<String>, usize) {
+    let returned = regex_lite::Regex::new(
+        r#"(?:Err|ok_or|ok_or_else|map_err)\((?:\|[^|]*\|\s*)?(?:format!\(\s*)?"([a-z_]+(?::[^"]*)?)""#,
+    )
+    .expect("regex");
+    let shaped = regex_lite::Regex::new(r#""([a-z]+(?:_[a-z]+)+|[a-z_]+:[^"]*)""#).expect("regex");
+    let placeholder = regex_lite::Regex::new(r"\{[^}]*\}").expect("regex");
+    let not_reasons = [
+        "timestamp_ltz",
+        "timestamp_ntz",
+        "timestamp_tz",
+        "clause:LIMIT",
+    ];
+    let mut unmapped = Vec::new();
+    let mut checked = 0;
+    for (file, source) in files {
+        for re in [&returned, &shaped] {
+            for c in re.captures_iter(source) {
+                let literal = placeholder.replace_all(&c[1], "X").into_owned();
+                if not_reasons.contains(&literal.as_str()) || literal == "unsupported:X" {
+                    continue;
+                }
+                checked += 1;
+                if !has_its_own_key(&literal) {
+                    unmapped.push(format!(
+                        "{file}: {literal} is sent as {}",
+                        fallback(&literal)
+                    ));
+                }
+            }
+        }
+    }
+    (unmapped, checked)
+}
+
+#[test]
+fn every_reason_the_router_gives_has_a_key_of_its_own() {
+    let (unmapped, checked) = unmapped_router_reasons(&sources("router/src"));
+    assert!(checked > 40, "{checked}");
+    assert_eq!(unmapped, Vec::<String>::new());
+}
+
+#[test]
+fn the_router_scan_finds_a_new_reason_however_it_is_written() {
+    let files = sources("router/src");
+    let (file, lib) = files
+        .iter()
+        .find(|(file, _)| file.ends_with("lib.rs"))
+        .expect("lib.rs");
+    let site = r#"return Err("unsupported:row limit".into());"#;
+    assert!(lib.contains(site));
+    for written in [
+        r#"return Err("unsupported:novel refusal".into());"#,
+        r#"return Err(String::from("unsupported:novel refusal"));"#,
+        r#"return Err("unsupported:novel refusal".to_string());"#,
+        r#"return Err(format!("unsupported:novel refusal {}", 1));"#,
+        r#"return Err(String::from("novel_reason"));"#,
+        r#"let reason = "novel_reason:{name}"; return Err(reason.into());"#,
+    ] {
+        let changed = vec![(file.clone(), lib.replacen(site, written, 1))];
+        let (unmapped, _) = unmapped_router_reasons(&changed);
+        assert!(!unmapped.is_empty(), "{written} was not found");
+    }
+}
+
+#[test]
+fn every_refusal_the_translator_gives_has_a_key_of_its_own() {
+    let mut fixed = Vec::new();
+    let mut formatted = Vec::new();
+    let mut boolean_clauses = Vec::new();
+    let mut unified = Vec::new();
+    let fixed_re = regex_lite::Regex::new(r#"refused?\(\s*"([^"]+)"\s*\)"#).expect("regex");
+    let formatted_re =
+        regex_lite::Regex::new(r#"refuse\(\s*format!\(\s*"([^"]+)""#).expect("regex");
+    let boolean_re =
+        regex_lite::Regex::new(r#"require_boolean\([^;]*?"([^"]+)"\s*\)"#).expect("regex");
+    let unified_re =
+        regex_lite::Regex::new(r#"unify_or_refuse\([^;]*?"([^"]+)"\s*\)"#).expect("regex");
+    let clause_re = regex_lite::Regex::new(r#""clause:([^"{]+)""#).expect("regex");
+    let construct_re = regex_lite::Regex::new(
+        r#"(?:construct\(\s*(?:format!\(\s*)?|let (?:mut )?key = format!\(\s*)"([^"]+)""#,
+    )
+    .expect("regex");
+    let argument_re =
+        regex_lite::Regex::new(r#"\.(refuse|construct)\(\s*([a-zA-Z_!&]+)"#).expect("regex");
+    let mut constructs = Vec::new();
+    let mut arguments = std::collections::BTreeSet::new();
+    for (_, source) in sources("translate/src") {
+        let capture = |re: &regex_lite::Regex| -> Vec<String> {
+            re.captures_iter(&source)
+                .map(|c| c.get(1).expect("literal").as_str().to_string())
+                .collect()
+        };
+        fixed.extend(capture(&fixed_re));
+        formatted.extend(capture(&formatted_re));
+        boolean_clauses.extend(capture(&boolean_re));
+        unified.extend(capture(&unified_re));
+        constructs.extend(capture(&construct_re));
+        for c in argument_re.captures_iter(&source) {
+            arguments.insert(format!("{}({}", &c[1], &c[2]));
+        }
+        for name in capture(&clause_re) {
+            assert!(names::CLAUSES.contains(&name.as_str()), "clause:{name}");
+        }
+    }
+    assert_eq!(
+        arguments,
+        [
+            "construct(format!",
+            "construct(key",
+            "refuse(format!",
+            "refuse(key",
+            "refuse(match",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        "a refusal or construct named another way needs its words checked here"
+    );
+    let placeholder = regex_lite::Regex::new(r"\{[^}]*\}").expect("regex");
+    let mut named: Vec<String> = Vec::new();
+    for template in &constructs {
+        if template.starts_with('{') {
+            assert_eq!(
+                template, "{}({}->{})",
+                "a construct that starts with a placeholder"
+            );
+            named.extend(["cast(X->X)".to_string(), "try_cast(X->X)".to_string()]);
+        } else {
+            named.push(placeholder.replace_all(template, "X").into_owned());
+        }
+    }
+    assert!(named.len() > 40, "{named:?}");
+    for construct in named {
+        for class in ["not-allowlisted", "unsupported"] {
+            let reason = format!("{class}:{construct}");
+            assert!(
+                has_its_own_key(&reason),
+                "{reason} is sent as {}",
+                fallback(&reason)
+            );
+        }
+    }
+    assert!(fixed.len() > 60, "{fixed:?}");
+    for what in &fixed {
+        assert!(has_its_own_key(&format!("unsupported:{what}")), "{what}");
+    }
+    let led: std::collections::BTreeSet<&str> = formatted
+        .iter()
+        .map(String::as_str)
+        .filter(|what| what.starts_with('{'))
+        .collect();
+    assert_eq!(
+        led,
+        [
+            "{clause} on {}",
+            "{keyword} ANY",
+            "{keyword} on {}",
+            "{what} over {} and {}"
+        ]
+        .into_iter()
+        .collect(),
+        "a refusal that starts with a placeholder needs its words checked here"
+    );
+    let mut reasons: Vec<String> = formatted
+        .iter()
+        .filter(|what| !what.starts_with('{'))
+        .map(|what| placeholder.replace_all(what, "X").into_owned())
+        .collect();
+    assert!(reasons.len() > 15, "{reasons:?}");
+    assert!(boolean_clauses.len() >= 4, "{boolean_clauses:?}");
+    reasons.extend(boolean_clauses.iter().map(|c| format!("{c} on NUMBER")));
+    assert!(!unified.is_empty());
+    reasons.extend(
+        unified
+            .iter()
+            .map(|w| format!("{w} over NUMBER and VARCHAR")),
+    );
+    for keyword in ["LIKE", "ILIKE"] {
+        reasons.push(format!("{keyword} ANY"));
+        reasons.push(format!("{keyword} on NUMBER"));
+    }
+    for what in reasons {
+        assert!(
+            has_its_own_key(&format!("unsupported:{what}")),
+            "{what} is sent as {}",
+            fallback(&format!("unsupported:{what}"))
+        );
+    }
+}
+
+#[test]
+fn every_reason_the_front_door_gives_has_a_key_of_its_own() {
+    let session = include_str!("../../frontdoor/src/session.rs");
+    let start = session.find("pub fn serving_block").expect("serving_block");
+    let body = &session[start..start + session[start..].find("\n    }\n").expect("end")];
+    let literal = regex_lite::Regex::new(r#""([a-z_]+)""#).expect("regex");
+    let blocks: Vec<&str> = literal
+        .captures_iter(body)
+        .map(|c| c.get(1).expect("block").as_str())
+        .collect();
+    assert!(blocks.len() >= 7, "{blocks:?}");
+    for block in blocks {
+        let reason = format!("session:{block}");
+        assert_eq!(fallback(&reason), reason);
+    }
+    let protocol = include_str!("../../frontdoor/src/protocol.rs");
+    let start = protocol.find("pub fn option").expect("option");
+    let body = &protocol[start..start + protocol[start..].find("\n    }\n").expect("end")];
+    let options: Vec<&str> = literal
+        .captures_iter(body)
+        .map(|c| c.get(1).expect("option").as_str())
+        .collect();
+    assert_eq!(options.len(), 4, "{options:?}");
+    for option in options {
+        assert_eq!(fallback(option), option);
+    }
+    let front_door = include_str!("../../frontdoor/src/lib.rs");
+    let live = regex_lite::Regex::new(r#"live = Some\("([^"]+)""#).expect("regex");
+    let fixed: Vec<&str> = live
+        .captures_iter(front_door)
+        .map(|c| c.get(1).expect("reason").as_str())
+        .collect();
+    assert!(!fixed.is_empty());
+    for reason in fixed {
+        assert!(has_its_own_key(reason), "{reason}");
+    }
+}
+
+#[test]
+fn a_report_carries_the_most_frequent_fallbacks_and_starts_again() {
+    let fallbacks = Fallbacks::default();
+    assert_eq!(fallbacks.report(), None);
+    fallbacks.served();
+    fallbacks.served();
+    let functions: Vec<String> = names::FUNCTIONS
+        .iter()
+        .take(TOP_FALLBACKS + 8)
+        .map(|f| format!("unsupported:function:{f}"))
+        .collect();
+    for (i, reason) in functions.iter().enumerate() {
+        for _ in 0..=i {
+            fallbacks.live(reason);
+        }
+    }
+    let report = fallbacks.report().expect("counted");
+    assert_eq!(report.served, 2);
+    assert_eq!(report.live, (1..=functions.len() as u64).sum::<u64>());
+    assert_eq!(report.fallbacks.len(), TOP_FALLBACKS);
+    assert!(report.fallbacks.values().all(|n| *n > 8));
+    assert!(matches_schema(&Event::FrontDoorStatements(report)));
+    assert_eq!(fallbacks.report(), None);
+    fallbacks.live("unmirrored:ACME.SECRET.ORDERS");
+    let again = fallbacks.report().expect("counted");
+    assert_eq!((again.served, again.live), (0, 1));
+    assert_eq!(again.fallbacks, [("unmirrored", 1)].into_iter().collect());
+}
+
+#[test]
+fn front_door_counts_go_nowhere_under_any_opt_out() {
+    let report = || {
+        let fallbacks = Fallbacks::default();
+        fallbacks.live("unsupported:function:CONVERT_TIMEZONE(VARCHAR)");
+        vec![Event::FrontDoorStatements(
+            fallbacks.report().expect("counted"),
+        )]
+    };
+    let start = |fixture: &Fixture| {
+        let mut stderr = Vec::new();
+        Telemetry::start_in(Product::FrontDoor, None, &fixture.env(), &mut stderr)
+    };
+    for (name, value) in [("SUPERHEAVY_TELEMETRY", "off"), ("DO_NOT_TRACK", "1")] {
+        let fixture = Fixture::new();
+        start(&fixture);
+        fixture.set(name, value);
+        let telemetry = start(&fixture);
+        assert!(matches!(telemetry.mode, Mode::Off), "{name}");
+        assert!(
+            telemetry.outgoing(&fixture.env(), &report()).is_none(),
+            "{name}"
+        );
+    }
+    let paused = Fallbacks::default();
+    paused.set_counting(false);
+    paused.served();
+    paused.live("unsupported:bind variable");
+    assert_eq!(paused.report(), None);
+    let fixture = Fixture::new();
+    start(&fixture);
+    let telemetry = start(&fixture);
+    assert!(telemetry.sends());
+    let (_, body) = telemetry
+        .outgoing(&fixture.env(), &report())
+        .expect("on by default");
+    let batch: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(batch["product"], "front_door");
+    assert_eq!(validate(&batch), Ok(()));
+    fixture.run("disable");
+    assert!(telemetry.outgoing(&fixture.env(), &report()).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_front_door_reports_once_a_day_and_when_it_stops() {
+    let fallbacks = Fallbacks::default();
+    let sent = RefCell::new(Vec::new());
+    let serve = async {
+        fallbacks.served();
+        fallbacks.live("unsupported:bind variable");
+        tokio::time::sleep(Duration::from_secs(86_400 + 60)).await;
+        tokio::time::sleep(Duration::from_secs(86_400)).await;
+        fallbacks.live("unmirrored:ACME.SECRET.ORDERS");
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        7
+    };
+    let outcome = report_while(
+        &fallbacks,
+        Duration::from_secs(86_400),
+        |s| sent.borrow_mut().push(s),
+        serve,
+    )
+    .await;
+    assert_eq!(outcome, 7);
+    let sent: Vec<_> = sent
+        .into_inner()
+        .into_iter()
+        .map(|s| {
+            (
+                s.period_s,
+                s.served,
+                s.live,
+                s.fallbacks.into_iter().collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (86_400, 1, 1, vec![("bind_var", 1)]),
+            (3_660, 0, 1, vec![("unmirrored", 1)]),
+        ]
+    );
+}
+
+#[test]
+fn a_report_agrees_with_itself_while_counting_goes_on() {
+    let fallbacks = Fallbacks::default();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let started = std::sync::Barrier::new(2);
+    let mut reports = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            started.wait();
+            for i in 0..20_000 {
+                if i % 2 == 0 {
+                    fallbacks.live("bypass");
+                } else {
+                    fallbacks.live("unsupported:bind variable");
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        started.wait();
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            reports.extend(fallbacks.report());
+        }
+    });
+    reports.extend(fallbacks.report());
+    for report in &reports {
+        assert_eq!(
+            report.live,
+            report.fallbacks.values().sum::<u64>(),
+            "{report:?}"
+        );
+    }
+    assert_eq!(reports.iter().map(|r| r.live).sum::<u64>(), 20_000);
 }
