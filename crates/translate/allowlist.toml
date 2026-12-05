@@ -84,7 +84,7 @@ cases = ["round/floor-and-ceil"]
 
 [[entry]]
 construct = "fn:COALESCE(NUMBER(*,2),NUMBER(*,0))"
-cases = ["bi-shapes/looker-coalesce-sum"]
+cases = ["bi-shapes/coalesce-keeps-the-wider-scale", "bi-shapes/looker-coalesce-sum"]
 
 [[entry]]
 construct = "fn:CONCAT(VARCHAR,VARCHAR)"

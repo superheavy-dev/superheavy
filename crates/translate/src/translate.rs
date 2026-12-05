@@ -298,6 +298,7 @@ struct CteDef {
 struct Ctx {
     frames: Vec<Frame>,
     ctes: Vec<Vec<CteDef>>,
+    defining: Vec<Ident>,
     database: Option<Ident>,
     search_path: Vec<[Ident; 2]>,
 }
@@ -766,11 +767,16 @@ impl Binder<'_> {
                 if cte.from.is_some() || cte.materialized.is_some() {
                     self.refuse("CTE modifier");
                 }
+                let name = self.fold(&cte.alias.name);
+                if self.ctx.ctes.iter().flatten().any(|c| c.name == name) {
+                    self.refuse("CTE name defined twice");
+                }
+                self.ctx.defining.push(name.clone());
                 let body = self.query(&cte.query, Naming::Positional);
+                self.ctx.defining.pop();
                 let cols = self.rename(body.cols, &cte.alias.columns);
                 let sql = self.fresh("c");
                 with.push(format!("{sql} AS ({})", body.sql));
-                let name = self.fold(&cte.alias.name);
                 self.ctx
                     .ctes
                     .last_mut()
@@ -814,7 +820,11 @@ impl Binder<'_> {
                 (sql, bound.cols)
             }
         };
-        let fetch = query.fetch.as_ref().map(|f| self.fetch(f, &limit));
+        let over_select = matches!(query.body.as_ref(), SetExpr::Select(_));
+        let fetch = query
+            .fetch
+            .as_ref()
+            .map(|f| self.fetch(f, &limit, over_select));
         sql.push_str(&limit);
         if let Some(Some(n)) = fetch {
             sql = format!(
@@ -869,7 +879,7 @@ impl Binder<'_> {
 
     /// The row count of a FETCH this query can answer. Snowflake picks rows among ties at the
     /// cut, so the DuckDB statement raises [UNANSWERABLE] whenever FETCH drops a row.
-    fn fetch(&mut self, fetch: &ast::Fetch, limit: &str) -> Option<i64> {
+    fn fetch(&mut self, fetch: &ast::Fetch, limit: &str, over_select: bool) -> Option<i64> {
         let n = fetch.quantity.as_ref().and_then(integer_literal);
         if n.is_none() {
             self.complete = false;
@@ -880,6 +890,7 @@ impl Binder<'_> {
                     && !fetch.with_ties
                     && !fetch.percent
                     && limit.is_empty()
+                    && over_select
                     && self.query_depth == 1 =>
             {
                 self.construct("clause:FETCH");
@@ -1686,6 +1697,9 @@ impl Binder<'_> {
 
     fn object(&mut self, parts: &[Ident], alias: &Option<ast::TableAlias>) -> String {
         if let [name] = parts {
+            if self.ctx.defining.contains(name) {
+                self.refuse("CTE body that names its own CTE");
+            }
             let found = self
                 .ctx
                 .ctes
@@ -3069,7 +3083,13 @@ impl Binder<'_> {
                 for arg in args {
                     ty = unify(ty, arg.ty)?;
                 }
-                let list: Vec<&str> = args.iter().map(|a| a.sql.as_str()).collect();
+                let list: Vec<String> = match ty {
+                    Ty::Of(Number { scale, .. }) => args
+                        .iter()
+                        .map(|a| format!("CAST({} AS DECIMAL(38,{scale}))", a.sql))
+                        .collect(),
+                    _ => args.iter().map(|a| a.sql.clone()).collect(),
+                };
                 e(format!("coalesce({})", list.join(", ")), ty)
             }
             ("IFF", 3) if matches!(ty(0)?, Ty::Of(Boolean) | Ty::Null) => {

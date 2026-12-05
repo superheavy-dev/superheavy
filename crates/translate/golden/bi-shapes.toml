@@ -720,3 +720,63 @@ rows = [
     ["7", "Mid-market", "\\N"],
     ["8", "Enterprise", "\\N"],
 ]
+[[case]]
+name = "coalesce-keeps-the-wider-scale"
+sql = "SELECT id, COALESCE(amount, customer_id) AS x, COALESCE(customer_id, amount) AS y FROM orders"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T05:10:56Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["X", "NUMBER(38,2)"], ["Y", "NUMBER(38,2)"]]
+rows = [
+    ["1", "100.00", "10.00"],
+    ["2", "100.00", "10.00"],
+    ["3", "50.50", "11.00"],
+    ["4", "75.25", "75.25"],
+    ["5", "20.00", "12.00"],
+    ["6", "5.00", "13.00"],
+    ["7", "11.00", "11.00"],
+    ["8", "12.34", "99.00"],
+]
+[[case]]
+name = "cte-name-defined-twice"
+sql = "WITH a AS (SELECT 'first' AS x), A AS (SELECT 'second' AS x) SELECT x FROM a"
+expect = "live"
+documented = "Snowflake answers with the first definition"
+
+[[case]]
+name = "nested-cte-reusing-an-outer-name"
+sql = "WITH b AS (SELECT 1 AS id), a AS (WITH b AS (SELECT id FROM orders) SELECT COUNT(*) AS n FROM b) SELECT n FROM a"
+expect = "live"
+documented = "Snowflake resolves b to the outer definition and returns 1"
+
+[[case]]
+name = "cte-body-naming-itself"
+sql = "WITH orders AS (SELECT id FROM orders WHERE region IN ('West')) SELECT COUNT(*) AS n FROM orders"
+expect = "live"
+documented = "Snowflake fails: 'ORDERS' is an invalid Recursive CTE"
+
+[[case]]
+name = "cte-body-naming-itself-in-a-derived-table"
+sql = "WITH orders AS (SELECT id FROM (SELECT id FROM orders) d) SELECT COUNT(*) AS n FROM orders"
+expect = "live"
+
+[[case]]
+name = "cte-forward-reference-reads-the-table"
+sql = "WITH a AS (SELECT COUNT(*) AS n FROM customers), customers AS (SELECT 1 AS id) SELECT n FROM a"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T05:10:56Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["N", "NUMBER(18,0)"]]
+rows = [
+    ["6"],
+]
+[[case]]
+name = "fetch-over-a-set-operation"
+sql = "SELECT id FROM orders UNION ALL SELECT id FROM customers ORDER BY 1 FETCH FIRST 100 ROWS ONLY"
+expect = "live"
