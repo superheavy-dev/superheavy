@@ -3804,6 +3804,7 @@ dependencies = [
  "sha2 0.11.3",
  "superheavy-controller",
  "superheavy-core",
+ "superheavy-engine",
  "superheavy-mirror",
  "superheavy-snowflake",
  "superheavy-store",

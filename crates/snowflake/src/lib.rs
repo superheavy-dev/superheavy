@@ -5,6 +5,7 @@ mod constructs;
 mod copy;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+mod iceberg;
 mod metadata;
 mod oauth;
 mod policy;
@@ -26,6 +27,7 @@ pub use classes::{
     CLASS_PART, ClassCopies, ClassCopy, ClassKey, CurrentRole, Loss, class_table, class_version,
 };
 pub use constructs::unsupported_constructs;
+pub use iceberg::{Copied, IcebergCopy};
 pub use oauth::sign_in_with_browser;
 pub use policy::PolicyPoller;
 pub use predicates::{BaseColumns, predicate_columns};

@@ -1,19 +1,32 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value as Json, json};
 use superheavy_core::policy::{
     Classification, MappingTable, PolicyStates, RowAccess, TablePolicies,
 };
 use superheavy_core::{
-    Catalog, CopyOutcome, FileCatalog, Ident, ObjectPath, ObjectStore, Observed, Poll,
-    SourceAdapter, SourceInstant, SourceVersion, TableRef,
+    Catalog, CopyOutcome, FileCatalog, Ident, Ineligible, ObjectPath, ObjectStore, Observed, Poll,
+    SourceAdapter, SourceInstant, SourceVersion, StoreError, TableRef,
 };
+use superheavy_mirror::{AdoptError, Adopted, adopt};
 use superheavy_snowflake::{
-    CLASS_PART, ClassKey, Client, Loss, PolicyPoller, SnowflakeSource, SourceError, class_table,
-    class_version,
+    CLASS_PART, ClassKey, Client, Copied, IcebergCopy, Loss, PolicyPoller, SnowflakeSource,
+    SourceError, class_table, class_version,
 };
+
+/// Snowflake-managed Iceberg snapshots verified for serving in place, by table and the read
+/// instant of the staged copy that stands for them, until the writer takes them.
+pub(crate) type Adoptions = Arc<Mutex<BTreeMap<(TableRef, SourceInstant), Adopted>>>;
+
+/// Key prefixes the mirror writes and deletes under, which no adopted table may share.
+const MIRROR_PREFIXES: [&str; 2] = ["mirror/", "_superheavy/"];
+
+struct InPlace {
+    url: String,
+    adopted: Adoptions,
+}
 
 #[derive(Default)]
 pub(crate) struct Serving {
@@ -30,6 +43,7 @@ pub(crate) struct DaemonSource<S> {
     known: Mutex<BTreeMap<TableRef, Class>>,
     losses: Mutex<Losses>,
     report: Box<dyn Fn(Json) + Send + Sync>,
+    in_place: Option<InPlace>,
 }
 
 #[derive(Default)]
@@ -67,7 +81,15 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             known: Mutex::default(),
             losses: Mutex::default(),
             report: Box::new(report),
+            in_place: None,
         }
+    }
+
+    /// Serves Snowflake-managed Iceberg tables whose files are in the store at `url` in place,
+    /// leaving each verified snapshot in `adopted` for the writer.
+    pub(crate) fn serving_in_place(mut self, url: String, adopted: Adoptions) -> Self {
+        self.in_place = Some(InPlace { url, adopted });
+        self
     }
 
     pub(crate) fn snowflake(&self) -> &SnowflakeSource<S> {
@@ -261,7 +283,7 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
         let Some(class) = self.class(table) else {
-            return self.source.full_copy(table, staging).await;
+            return self.plain_copy(table, staging).await;
         };
         if self.row_access(&class.table).await != Some(Some(class.access.clone())) {
             return Err(SourceError::Policies {
@@ -315,6 +337,71 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
 }
 
 impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
+    async fn plain_copy(
+        &self,
+        table: &TableRef,
+        staging: &ObjectPath,
+    ) -> Result<CopyOutcome, SourceError> {
+        let Some(in_place) = &self.in_place else {
+            return self.source.full_copy(table, staging).await;
+        };
+        let IcebergCopy { staged, metadata } =
+            match self.source.copy_in_place(table, staging).await? {
+                Copied::Outcome(outcome) => return Ok(outcome),
+                Copied::Iceberg(iceberg) => iceberg,
+            };
+        let names: Vec<&str> = table.path.iter().map(|i| i.0.as_str()).collect();
+        let adopted = adopt(
+            &self.store,
+            &in_place.url,
+            table,
+            &metadata,
+            &staged.columns,
+            staged.rows,
+        )
+        .await;
+        let refused = match adopted {
+            Ok(adopted)
+                if MIRROR_PREFIXES
+                    .iter()
+                    .any(|prefix| adopted.metadata.0.starts_with(prefix)) =>
+            {
+                "its files are under keys the mirror writes".to_owned()
+            }
+            Ok(adopted) => {
+                (self.report)(json!({
+                    "event": "in_place",
+                    "table": names,
+                    "metadata": metadata,
+                    "snapshot": adopted.mirror.snapshot.0,
+                }));
+                in_place
+                    .adopted
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert((table.clone(), staged.read_at), adopted);
+                return Ok(CopyOutcome::Staged(staged));
+            }
+            Err(AdoptError::Unreadable {
+                source: source @ StoreError::Other(_),
+                ..
+            }) => return Err(SourceError::Store(source)),
+            Err(e) => e.to_string(),
+        };
+        (self.report)(json!({
+            "event": "in_place",
+            "table": names,
+            "metadata": metadata,
+            "refused": refused,
+        }));
+        Ok(CopyOutcome::Ineligible {
+            version: staged.before,
+            reasons: vec![Ineligible::UnsupportedObject {
+                kind: format!("ICEBERG TABLE that is not served in place: {refused}"),
+            }],
+        })
+    }
+
     async fn class_copy(
         &self,
         class: &Class,

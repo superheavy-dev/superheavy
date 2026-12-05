@@ -23,7 +23,7 @@ use superheavy_mirror::{
 use superheavy_snowflake::{SnowflakeSource, SourceError};
 use superheavy_store::{DirectoryStore, S3Store};
 
-use crate::classes::{DaemonSource, Serving};
+use crate::classes::{Adoptions, DaemonSource, Serving};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
@@ -126,10 +126,12 @@ pub(crate) async fn run<S: MirrorStore>(
         serve_as,
         warehouse,
     } = serving;
+    let adopted = Adoptions::default();
     let source = DaemonSource::new(source(store.clone()), store.clone(), serve_as, warehouse, {
         let log = log.clone();
         move |line| log.write(line)
-    });
+    })
+    .serving_in_place(url.clone(), adopted.clone());
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let resumed_from = catalog
         .latest_poll(&source_id)
@@ -151,6 +153,7 @@ pub(crate) async fn run<S: MirrorStore>(
         url,
         work: dirs.work.clone(),
         written: written.clone(),
+        adopted: adopted.clone(),
     };
     let mut config = Config::new(ELIGIBILITY_RULES.into());
     config.poll_timeout = timing.poll_timeout;
@@ -244,6 +247,7 @@ pub(crate) async fn run<S: MirrorStore>(
             if let Err(e) = Box::pin(controller.copy()).await {
                 log.write(json!({ "event": "error", "during": "copy", "error": e.to_string() }));
             }
+            adopted.lock().expect("lock poisoned").clear();
             let built: Vec<(Snapshot, superheavy_mirror::Layout)> = {
                 let ids = std::mem::take(&mut *committed.lock().expect("lock poisoned"));
                 let mut written = written.lock().expect("lock poisoned");
@@ -576,6 +580,7 @@ struct MirrorWriter<S> {
     url: String,
     work: PathBuf,
     written: Arc<Mutex<BTreeMap<i64, (Snapshot, superheavy_mirror::Layout)>>>,
+    adopted: Adoptions,
 }
 
 impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
@@ -587,14 +592,28 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
         layout: &Layout,
         table: &TableRef,
     ) -> Result<Written, WriteError> {
+        let adopted = self
+            .adopted
+            .lock()
+            .expect("lock poisoned")
+            .remove(&(table.clone(), staged.read_at));
+        if let Some(adopted) = adopted.filter(|_| staged.files.is_empty()) {
+            return Ok(Written {
+                mirror: adopted.mirror,
+                metadata: adopted.metadata,
+                rows: adopted.rows,
+            });
+        }
+        let owned = format!("mirror/{}/", table.key());
         let previous = self
             .catalog
             .load(table)
             .await?
             .and_then(|(state, _)| state.copy)
-            .map(|copy| copy.metadata);
+            .map(|copy| copy.metadata)
+            .filter(|metadata| metadata.0.starts_with(&owned));
         let root = previous.as_ref().map_or_else(
-            || ObjectPath(format!("mirror/{}/{}", table.key(), uuid::Uuid::new_v4())),
+            || ObjectPath(format!("{owned}{}", uuid::Uuid::new_v4())),
             history,
         );
         let destination = Destination {
@@ -837,6 +856,15 @@ mod tests {
         undropped: Option<Arc<AtomicBool>>,
         fail_copy_from: Option<&'static str>,
         history_fails: Option<Arc<AtomicBool>>,
+        iceberg: Option<Iceberg>,
+    }
+
+    /// T as a Snowflake-managed Iceberg table while `on` is set, whose metadata file
+    /// SYSTEM$GET_ICEBERG_TABLE_INFORMATION reports as `metadata`.
+    #[derive(Clone)]
+    struct Iceberg {
+        on: Arc<AtomicBool>,
+        metadata: String,
     }
 
     type Trace = Arc<Mutex<Vec<String>>>;
@@ -867,6 +895,7 @@ mod tests {
                 undropped: None,
                 fail_copy_from: None,
                 history_fails: None,
+                iceberg: None,
             }
         }
     }
@@ -913,7 +942,30 @@ mod tests {
             } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
                 let mut listed = with_others(show_tables(false), knobs.others);
                 listed.rows[0][7] = Some(knobs.rows.load(Ordering::SeqCst).to_string());
+                if knobs
+                    .iceberg
+                    .as_ref()
+                    .is_some_and(|i| i.on.load(Ordering::SeqCst))
+                {
+                    listed.rows[0][21] = Some("Y".into());
+                }
                 listed
+            } else if let (Some(_), true) = (
+                &knobs.iceberg,
+                sql == "SHOW ICEBERG TABLES LIKE 'T' IN SCHEMA \"D\".\"S\"",
+            ) {
+                rows(
+                    &["name", "catalog_name", "iceberg_table_type", "name_mapping"],
+                    &[&[Some("T"), Some("SNOWFLAKE"), Some("NOT ICEBERG"), None]],
+                )
+            } else if let (Some(iceberg), true) = (
+                &knobs.iceberg,
+                sql == r#"SELECT SYSTEM$GET_ICEBERG_TABLE_INFORMATION('"D"."S"."T"')"#,
+            ) {
+                let information =
+                    json!({ "metadataLocation": iceberg.metadata, "status": "success" })
+                        .to_string();
+                rows(&["INFO"], &[&[Some(&information)]])
             } else if sql.starts_with("SHOW TABLES HISTORY IN SCHEMA")
                 || sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000"
             {
@@ -3983,5 +4035,336 @@ mod tests {
             .await
             .unwrap();
         assert!(pending.is_empty(), "{pending:?}");
+    }
+
+    async fn lake_table(root: &Path) -> Snapshot {
+        let store = directory_store(root).unwrap();
+        let staged = ObjectPath("lake-staging/0.parquet".into());
+        let bytes = staged_file(&ROWS);
+        let size = u64::try_from(bytes.len()).unwrap();
+        store.put(&staged, bytes, PutMode::Create).await.unwrap();
+        let column = |name: &str, mirror_type, source_type: &str| superheavy_core::MirrorColumn {
+            name: Ident(name.into()),
+            mirror_type,
+            source: Some(superheavy_core::ColumnSpec {
+                name: Ident(name.into()),
+                source_type: superheavy_core::SourceType(source_type.into()),
+                nullable: true,
+            }),
+        };
+        let version = superheavy_core::SourceVersion::new(vec![1]);
+        let copy = StagedCopy {
+            lost_since: None,
+            read_at: superheavy_core::SourceInstant(1),
+            before: version.clone(),
+            before_at: superheavy_core::SourceInstant(1),
+            after: version,
+            after_at: superheavy_core::SourceInstant(2),
+            columns: vec![
+                column(
+                    "ID",
+                    superheavy_core::MirrorType::Decimal {
+                        precision: 38,
+                        scale: 0,
+                    },
+                    "NUMBER(38,0)",
+                ),
+                column("NAME", superheavy_core::MirrorType::String, "VARCHAR"),
+            ],
+            rows: 3,
+            bytes: size,
+            files: vec![staged],
+        };
+        let lake = ObjectPath("lake/D/S/T.k1".into());
+        let work = root.join("lake-work");
+        std::fs::create_dir_all(&work).unwrap();
+        write_snapshot(
+            &store,
+            &copy,
+            &superheavy_mirror::Layout::default(),
+            &Destination {
+                table: table(),
+                location: location(&store.url(), &lake),
+                root: lake,
+            },
+            &work,
+            None,
+            Resources::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn run_in_place(
+        root: &Path,
+        knobs: Knobs,
+        stop: impl Future<Output = ()>,
+    ) -> Vec<String> {
+        let trace = Trace::default();
+        let knobs = Knobs {
+            trace: Some(trace.clone()),
+            ..knobs
+        };
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(
+                root,
+                approved_tables(&["T"]),
+                directory_store(root).unwrap(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                stop,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        trace.lock().unwrap().clone()
+    }
+
+    fn traced_unloads(trace: &[String]) -> usize {
+        trace
+            .iter()
+            .filter(|t| t.starts_with("sql:COPY INTO"))
+            .count()
+    }
+
+    fn iceberg_knobs(root: &Path, metadata: &ObjectPath) -> Knobs {
+        let store = directory_store(root).unwrap();
+        Knobs {
+            iceberg: Some(Iceberg {
+                on: Arc::new(AtomicBool::new(true)),
+                metadata: format!("{}{}", store.url(), metadata.0),
+            }),
+            ..Knobs::new()
+        }
+    }
+
+    async fn served(root: &Path, pin: &superheavy_core::MirrorTable) -> Vec<Option<String>> {
+        use arrow_array::cast::AsArray;
+        use futures_util::TryStreamExt;
+        use superheavy_core::Engine;
+
+        let store = directory_store(root).unwrap();
+        let engine = superheavy_engine::DuckDbEngine::open(
+            FileCatalog::new(store.clone()),
+            store,
+            &superheavy_engine::Resources {
+                local_dir: root.join("engine"),
+                cache_bytes: 1 << 20,
+                memory_limit_bytes: 1 << 28,
+                threads: 1,
+            },
+        )
+        .unwrap();
+        let sql = format!(
+            "SELECT CAST(ID AS VARCHAR) || ':' || NAME FROM {} ORDER BY ID",
+            superheavy_engine::relation(&pin.table)
+        );
+        let batches: Vec<RecordBatch> = engine
+            .session("UTC")
+            .execute(&sql, std::slice::from_ref(pin))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|v| v.map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_snowflake_managed_iceberg_table_in_the_store_is_served_in_place_without_an_unload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table(root).await;
+        let lake_files = directory_store(root)
+            .unwrap()
+            .list(&ObjectPath("lake/".into()))
+            .await
+            .unwrap();
+        let trace = run_in_place(
+            root,
+            iceberg_knobs(root, &lake.metadata),
+            wait_for(root, |log| confirmed_after_commit(log, 1)),
+        )
+        .await;
+        let log = events(root);
+        assert_eq!(traced_unloads(&trace), 0, "{trace:#?}");
+        let in_place = kind(&log, "in_place");
+        assert_eq!(
+            in_place[0]["snapshot"], lake.mirror.snapshot.0,
+            "{in_place:#?}"
+        );
+        assert!(
+            in_place.iter().all(|e| e["refused"].is_null()),
+            "{in_place:#?}"
+        );
+        let commits = kind(&log, "commit");
+        assert_eq!(commits[0]["snapshot"], lake.mirror.snapshot.0);
+
+        let store = directory_store(root).unwrap();
+        let (state, _) = FileCatalog::new(store.clone())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap();
+        let copy = state.copy.unwrap();
+        assert_eq!(copy.metadata, lake.metadata);
+        assert_eq!(copy.mirror.iceberg, lake.mirror.iceberg);
+        assert_eq!(copy.mirror.snapshot, lake.mirror.snapshot);
+        assert_eq!(copy.rows, 3);
+        assert!(copy.source_version.is_some());
+        assert!(
+            confirmations_after(&log, &table(), copy.read_at.0)
+                .iter()
+                .any(|at| *at > copy.read_at.0),
+            "{log:#?}"
+        );
+        assert!(
+            store
+                .list(&ObjectPath("mirror/".into()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list(&ObjectPath("lake/".into())).await.unwrap(),
+            lake_files
+        );
+        assert_eq!(
+            served(root, &copy.mirror).await,
+            ["1:Austin", "2:Boston", "3:Chicago"].map(|s| Some(s.to_owned()))
+        );
+    }
+
+    async fn assert_refused_in_place(root: &Path, knobs: Knobs) {
+        let trace = run_in_place(
+            root,
+            knobs,
+            wait_for(root, |log| {
+                kind(log, "copy")
+                    .iter()
+                    .filter(|c| c["result"] == "ineligible")
+                    .count()
+                    >= 1
+            }),
+        )
+        .await;
+        let log = events(root);
+        assert_eq!(traced_unloads(&trace), 0, "{trace:#?}");
+        assert!(kind(&log, "commit").is_empty(), "{log:#?}");
+        let refused = kind(&log, "in_place");
+        assert!(
+            !refused.is_empty() && refused.iter().all(|e| e["refused"].is_string()),
+            "{log:#?}"
+        );
+        let state = FileCatalog::new(directory_store(root).unwrap())
+            .load(&table())
+            .await
+            .unwrap();
+        assert!(state.and_then(|(s, _)| s.copy).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_iceberg_snapshot_that_differs_from_the_source_is_refused_in_place_and_never_unloaded()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table(root).await;
+        let store = directory_store(root).unwrap();
+        let mut json: Json =
+            serde_json::from_slice(&store.get(&lake.metadata).await.unwrap().bytes).unwrap();
+        let mut older = json["schemas"][0].clone();
+        older["schema-id"] = json!(-1);
+        older["fields"][1]["name"] = json!("CITY");
+        json["schemas"].as_array_mut().unwrap().push(older);
+        store
+            .put(
+                &lake.metadata,
+                serde_json::to_vec(&json).unwrap(),
+                PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+        assert_refused_in_place(root, iceberg_knobs(root, &lake.metadata)).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        lake_table(root).await;
+        let mut knobs = iceberg_knobs(root, &lake.metadata);
+        if let Some(iceberg) = &mut knobs.iceberg {
+            iceberg.metadata = format!("s3://another-bucket/{}", lake.metadata.0);
+        }
+        assert_refused_in_place(root, knobs).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table(root).await;
+        let knobs = iceberg_knobs(root, &lake.metadata);
+        knobs.rows.store(4, Ordering::SeqCst);
+        assert_refused_in_place(root, knobs).await;
+    }
+
+    #[tokio::test]
+    async fn a_table_no_longer_served_in_place_is_copied_into_a_lineage_the_mirror_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table(root).await;
+        let store = directory_store(root).unwrap();
+        let lake_files = store.list(&ObjectPath("lake/".into())).await.unwrap();
+        let knobs = iceberg_knobs(root, &lake.metadata);
+        let (on, token) = (
+            knobs.iceberg.as_ref().unwrap().on.clone(),
+            knobs.token.clone(),
+        );
+        let stop = async {
+            wait_for(root, |log| !kind(log, "commit").is_empty()).await;
+            on.store(false, Ordering::SeqCst);
+            token.fetch_add(1, Ordering::SeqCst);
+            wait_for(root, |log| kind(log, "commit").len() >= 2).await;
+        };
+        let trace = run_in_place(root, knobs, stop).await;
+        assert_eq!(traced_unloads(&trace), 1, "{trace:#?}");
+        let (state, _) = FileCatalog::new(store.clone())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap();
+        let copy = state.copy.unwrap();
+        assert!(
+            copy.metadata
+                .0
+                .starts_with(&format!("mirror/{}/", table().key())),
+            "{copy:?}"
+        );
+        assert_ne!(copy.mirror.iceberg, lake.mirror.iceberg);
+        assert_eq!(
+            store.list(&ObjectPath("lake/".into())).await.unwrap(),
+            lake_files
+        );
+        assert_eq!(
+            served(root, &copy.mirror).await,
+            ["1:Austin", "2:Boston", "3:Chicago"].map(|s| Some(s.to_owned()))
+        );
     }
 }
