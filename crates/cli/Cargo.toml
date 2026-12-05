@@ -14,6 +14,7 @@ superheavy-core.workspace = true
 superheavy-dashboard.workspace = true
 superheavy-estimate.workspace = true
 superheavy-frontdoor.workspace = true
+superheavy-pgwire.workspace = true
 superheavy-sync.workspace = true
 superheavy-telemetry.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }

@@ -40,6 +40,15 @@ enum Command {
         #[arg(value_name = "CONFIG.TOML")]
         config: PathBuf,
     },
+    /// Answer Postgres clients from the mirror, scoped per tenant by signed tokens
+    #[command(
+        long_about = "Answer Postgres clients from the mirror, scoped per tenant by signed tokens.\n\nPoint psql, an ORM or any Postgres driver at the address it prints. Statements are read-only\nSELECTs over mirrored tables; with [tenancy], each connection's password is a signed token\nand every statement reads only that tenant's rows."
+    )]
+    Pgwire {
+        /// The listener's configuration file
+        #[arg(value_name = "CONFIG.TOML")]
+        config: PathBuf,
+    },
     /// Send every query live to Snowflake, or serve from the mirror again
     #[command(
         long_about = "Send every query live to Snowflake, or serve from the mirror again.\n\non makes the front door with this configuration file send every query live to Snowflake from\nits next statement, off resumes serving from the mirror, and status says which is in effect.\nClients stay connected and need no change. The switch persists across restarts."
@@ -108,6 +117,7 @@ fn main() -> ExitCode {
             (days, superheavy_sync::run(command, sending, &mut finished))
         }
         Command::FrontDoor { config } => (None, front_door(config)),
+        Command::Pgwire { config } => (None, pgwire(config)),
         Command::Bypass { action, config } => (None, bypass(&action, &config)),
         Command::Telemetry { action } => {
             return superheavy_telemetry::command(std::slice::from_ref(&action));
@@ -286,6 +296,27 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
                 serve,
             )
             .await;
+            Ok(())
+        })
+}
+
+fn pgwire(config: PathBuf) -> Result<(), Box<dyn Error>> {
+    let config = superheavy_pgwire::config::Config::load(&config)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the Tokio runtime starts")
+        .block_on(async {
+            let mut stop = std::pin::pin!(shutdown()?);
+            let server = tokio::select! {
+                bound = superheavy_pgwire::Server::bind(config) => bound?,
+                () = &mut stop => return Ok(()),
+            };
+            println!("postgres listening on {}", server.local_addr());
+            tokio::select! {
+                () = server.serve() => {}
+                () = stop => {}
+            }
             Ok(())
         })
 }
@@ -517,6 +548,15 @@ mod tests {
         ));
         assert!(parse("superheavy front-door").is_err());
         assert!(parse("superheavy front-door a.toml b.toml").is_err());
+    }
+
+    #[test]
+    fn pgwire_takes_one_configuration_file() {
+        assert!(matches!(
+            parse("superheavy pgwire pgwire.toml"),
+            Ok(Command::Pgwire { config }) if config.as_os_str() == "pgwire.toml"
+        ));
+        assert!(parse("superheavy pgwire").is_err());
     }
 
     #[test]
