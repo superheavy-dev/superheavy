@@ -1,3 +1,5 @@
+mod docs;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,7 +12,9 @@ fn main() -> ExitCode {
     let root = std::env::args_os()
         .nth(1)
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    match check(&root) {
+    let target =
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    match check(&root, &target) {
         Ok(violations) if violations.is_empty() => ExitCode::SUCCESS,
         Ok(violations) => {
             for violation in &violations {
@@ -35,7 +39,8 @@ enum Kind {
 
 #[derive(Debug)]
 struct Comment {
-    line: usize,
+    start: LineColumn,
+    end: LineColumn,
     kind: Kind,
     text: String,
     own_line: bool,
@@ -56,7 +61,8 @@ impl fmt::Display for Violation {
                 "block comments are not allowed. Delete it, or use one of the line comment forms."
                     .to_string()
             }
-            Kind::Line | Kind::Doc => format!(
+            Kind::Doc => "this doc comment is not on the library's public API as rustc sees it: an item another crate can name, a pub member of a type another crate can reach, or an exported module. Delete it. If callers rely on what it says, put it on the public item they call; private items, pub items reachable only inside their crate, cfg(test) code and code behind no cargo feature carry no doc comments.".to_string(),
+            Kind::Line => format!(
                 "this line comment names no external cause. Delete it, or, when it explains behaviour forced by something we cannot change, start it with \"// <cause>: \" where <cause> is one of {} (add a new external system to EXTERNAL_CAUSES in crates/lint/src/main.rs), or link the issue that records the constraint with an https:// URL.",
                 EXTERNAL_CAUSES.join(", ")
             ),
@@ -72,22 +78,39 @@ impl fmt::Display for Violation {
     }
 }
 
-fn check(root: &Path) -> Result<Vec<Violation>, String> {
+struct Source {
+    relative: PathBuf,
+    text: String,
+    comments: Vec<Comment>,
+}
+
+fn check(root: &Path, target: &Path) -> Result<Vec<Violation>, String> {
     let mut files = Vec::new();
     rust_files(root, &mut files)?;
-    let mut violations = Vec::new();
+    let mut sources = Vec::new();
     for path in files {
-        let source =
+        let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        for (line, kind, text) in
-            judge(&source).map_err(|e| format!("{}: {e}", relative.display()))?
-        {
+        let comments = comments(&text).map_err(|e| format!("{}: {e}", relative.display()))?;
+        sources.push(Source {
+            relative,
+            text,
+            comments,
+        });
+    }
+    let public = docs::public(root, target, &sources)?;
+    let mut violations = Vec::new();
+    for (file, source) in sources.iter().enumerate() {
+        let checked = docs::in_library(&source.relative);
+        let doc_fine = |index: usize| !checked || public.contains(&(file, index));
+        for index in judge(&source.comments, doc_fine) {
+            let comment = &source.comments[index];
             violations.push(Violation {
-                path: relative.clone(),
-                line,
-                kind,
-                text,
+                path: source.relative.clone(),
+                line: comment.start.line,
+                kind: comment.kind,
+                text: comment.text.clone(),
             });
         }
     }
@@ -116,26 +139,27 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-fn judge(source: &str) -> Result<Vec<(usize, Kind, String)>, String> {
+fn judge(comments: &[Comment], doc_fine: impl Fn(usize) -> bool) -> Vec<usize> {
     let mut out = Vec::new();
     let mut cause_line = None;
-    for comment in comments(source)? {
+    for (index, comment) in comments.iter().enumerate() {
+        let line = comment.start.line;
         let fine = match comment.kind {
-            Kind::Doc => true,
+            Kind::Doc => doc_fine(index),
             Kind::Block => false,
             Kind::Line => {
-                let continues = comment.own_line && cause_line == Some(comment.line - 1);
+                let continues = comment.own_line && cause_line == Some(line - 1);
                 names_cause(&comment.text) || continues
             }
         };
         if comment.kind == Kind::Line && fine {
-            cause_line = Some(comment.line);
+            cause_line = Some(line);
         }
         if !fine {
-            out.push((comment.line, comment.kind, comment.text));
+            out.push(index);
         }
     }
-    Ok(out)
+    out
 }
 
 fn names_cause(text: &str) -> bool {
@@ -191,12 +215,20 @@ fn comments(source: &str) -> Result<Vec<Comment>, String> {
         }
         let own_line = line[..c].iter().all(|ch| ch.is_whitespace());
         let text: String = line[c..].iter().collect();
+        let start = LineColumn {
+            line: l + 1,
+            column: c,
+        };
         match line.get(c + 1) {
             Some('/') => {
                 let doc = (text.starts_with("///") && !text.starts_with("////"))
                     || text.starts_with("//!");
                 out.push(Comment {
-                    line: l + 1,
+                    start,
+                    end: LineColumn {
+                        line: l + 1,
+                        column: line.len(),
+                    },
                     kind: if doc { Kind::Doc } else { Kind::Line },
                     text,
                     own_line,
@@ -209,12 +241,6 @@ fn comments(source: &str) -> Result<Vec<Comment>, String> {
                     && !text.starts_with("/***")
                     && !text.starts_with("/**/"))
                     || text.starts_with("/*!");
-                out.push(Comment {
-                    line: l + 1,
-                    kind: if doc { Kind::Doc } else { Kind::Block },
-                    text,
-                    own_line,
-                });
                 let mut depth = 1;
                 c += 2;
                 while depth > 0 && l < lines.len() {
@@ -236,6 +262,16 @@ fn comments(source: &str) -> Result<Vec<Comment>, String> {
                         _ => c += 1,
                     }
                 }
+                out.push(Comment {
+                    start,
+                    end: LineColumn {
+                        line: l + 1,
+                        column: c,
+                    },
+                    kind: if doc { Kind::Doc } else { Kind::Block },
+                    text,
+                    own_line,
+                });
             }
             _ => c += 1,
         }
@@ -261,12 +297,16 @@ mod tests {
         comments(source)
             .unwrap()
             .into_iter()
-            .map(|c| (c.line, c.kind))
+            .map(|c| (c.start.line, c.kind))
             .collect()
     }
 
     fn rejected(source: &str) -> Vec<usize> {
-        judge(source).unwrap().into_iter().map(|v| v.0).collect()
+        let comments = comments(source).unwrap();
+        judge(&comments, |_| true)
+            .into_iter()
+            .map(|index| comments[index].start.line)
+            .collect()
     }
 
     #[test]
@@ -294,5 +334,137 @@ mod tests {
     fn rejects_the_comment_added_by_the_driver_path_change() {
         let source = "/// Whether a path is in a form Snowflake's drivers send.\npub fn driver_path(path: &str) -> bool {\n    // Python connector 5.x asks for a query's status at /monitoring/queries//<query id>.\n    path.is_empty()\n}\n";
         assert_eq!(rejected(source), vec![3]);
+    }
+
+    fn lint(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+        let root =
+            std::env::temp_dir().join(format!("superheavy-lint-{}-{name}", std::process::id()));
+        let manifests = [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/demo\"]\nresolver = \"3\"\n",
+            ),
+            (
+                "crates/demo/Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nextra = []\n",
+            ),
+        ];
+        for (path, text) in manifests.iter().chain(files) {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let violations = check(&root, &root.join("target"));
+        std::fs::remove_dir_all(&root).unwrap();
+        violations
+            .unwrap()
+            .into_iter()
+            .map(|v| format!("{}:{}", v.path.to_string_lossy().replace('\\', "/"), v.line))
+            .collect()
+    }
+
+    #[test]
+    fn accepts_inner_docs_of_an_inline_public_module() {
+        let lib = "//! Crate contract,\n//! over two lines.\npub mod api {\n    //! Treat ANSWER\n    //! as a lower bound.\n    pub const ANSWER: u8 = 42;\n}\n";
+        assert_eq!(
+            lint("inline", &[("crates/demo/src/lib.rs", lib)]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn accepts_docs_on_a_public_re_export_of_a_private_item() {
+        let lib = "mod wire {\n    pub fn value() -> u64 {\n        42\n    }\n}\n\n/// Returns a value in bytes.\npub use wire::value as api_value;\n";
+        assert_eq!(
+            lint("reexport", &[("crates/demo/src/lib.rs", lib)]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn rejects_a_test_only_method_on_a_type_reachable_only_through_a_signature() {
+        let lib = "mod hidden {\n    pub struct Output;\n    impl Output {\n        #[cfg(test)]\n        /// Test-only method.\n        pub fn test_helper(&self) {}\n    }\n}\npub fn make() -> hidden::Output {\n    hidden::Output\n}\n";
+        assert_eq!(
+            lint("test-only", &[("crates/demo/src/lib.rs", lib)]),
+            ["crates/demo/src/lib.rs:5"]
+        );
+    }
+
+    #[test]
+    fn rejects_docs_that_no_other_crate_can_reach() {
+        let lib = "mod hidden {\n    mod detail {\n        /// Internal helper.\n        pub fn helper() {}\n    }\n    pub use detail::helper;\n}\n#[cfg(test)]\n/// Test-only helper.\npub fn test_helper() {}\npub struct Same;\nmod private_type {\n    struct Same;\n    impl Same {\n        /// This method isn't on the public Same.\n        pub fn helper() {}\n    }\n}\n";
+        assert_eq!(
+            lint("private", &[("crates/demo/src/lib.rs", lib)]),
+            [
+                "crates/demo/src/lib.rs:3",
+                "crates/demo/src/lib.rs:9",
+                "crates/demo/src/lib.rs:15"
+            ]
+        );
+    }
+
+    #[test]
+    fn accepts_docs_on_re_exported_and_signature_reachable_items() {
+        let lib = "//! Crate contract.\nmod hidden {\n    pub mod api {\n        /// Returns 42.\n        pub fn answer() -> u8 { 42 }\n    }\n    /// Output of make.\n    pub struct Output {\n        /// Public field.\n        pub value: u8,\n    }\n    impl Output {\n        /// Returns 42.\n        pub fn answer(self) -> u8 { 42 }\n    }\n}\npub use hidden::api as exported;\n/// Makes an output.\npub fn make() -> hidden::Output { hidden::Output { value: 0 } }\n";
+        assert_eq!(
+            lint("public", &[("crates/demo/src/lib.rs", lib)]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn follows_path_attributes_and_rejects_private_members() {
+        let lib =
+            "#[path = \"public.rs\"]\npub mod exported;\nmod inner;\npub use inner::Exported;\n";
+        let public = "//! Public module contract.\npub const ANSWER: u8 = 42;\n";
+        let inner = "//! Private module.\n/// Exported.\npub struct Exported {\n    /// Public field.\n    pub a: u8,\n    /// Private field.\n    b: u8,\n}\nimpl Exported {\n    /// Public method.\n    pub fn f(&self) -> u8 { self.b }\n    /// Private method.\n    fn g(&self) {}\n}\nimpl Clone for Exported {\n    /// Trait impl.\n    fn clone(&self) -> Self { Exported { a: self.a, b: self.b } }\n}\n";
+        assert_eq!(
+            lint(
+                "custom",
+                &[
+                    ("crates/demo/src/lib.rs", lib),
+                    ("crates/demo/src/public.rs", public),
+                    ("crates/demo/src/inner.rs", inner),
+                ]
+            ),
+            [
+                "crates/demo/src/inner.rs:1",
+                "crates/demo/src/inner.rs:6",
+                "crates/demo/src/inner.rs:12",
+                "crates/demo/src/inner.rs:16",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_test_modules_and_items_public_only_inside_the_crate() {
+        let lib = "mod plan;\npub use plan::Plan;\n/// Builds a plan.\npub fn build() -> Plan {\n    plan::build()\n}\n/// Crate-visible.\npub(crate) fn visible() {}\n#[cfg(test)]\nmod tests {\n    //! Tests.\n    /// Fixture.\n    pub fn fixture() {}\n}\n";
+        let plan = "/// A plan.\npub struct Plan;\n/// Builds a plan for this crate only.\npub fn build() -> Plan {\n    Plan\n}\n";
+        let tests = "/// An integration test.\n#[test]\nfn t() {}\n";
+        assert_eq!(
+            lint(
+                "crate-only",
+                &[
+                    ("crates/demo/src/lib.rs", lib),
+                    ("crates/demo/src/plan.rs", plan),
+                    ("crates/demo/tests/it.rs", tests),
+                ]
+            ),
+            [
+                "crates/demo/src/lib.rs:7",
+                "crates/demo/src/lib.rs:11",
+                "crates/demo/src/lib.rs:12",
+                "crates/demo/src/plan.rs:3",
+            ]
+        );
+    }
+
+    #[test]
+    fn accepts_docs_behind_a_cargo_feature() {
+        let lib = "#[cfg(feature = \"extra\")]\n/// Extra contract.\npub fn extra() {}\n";
+        assert_eq!(
+            lint("feature", &[("crates/demo/src/lib.rs", lib)]),
+            Vec::<String>::new()
+        );
     }
 }
