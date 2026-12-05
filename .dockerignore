@@ -4,6 +4,10 @@ target
 conformance-runs
 **/__pycache__
 **/node_modules
+**/*.p8
+**/*.pem
+**/*.key
+**/.env*
 deploy
 docs
 packaging

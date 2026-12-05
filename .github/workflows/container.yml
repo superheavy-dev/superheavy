@@ -79,11 +79,6 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: write
-    env:
-      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,20 +96,42 @@ jobs:
           curl -fsS http://127.0.0.1:9090/metrics | tee metrics.txt
           docker run --rm -i --entrypoint promtool "$PROMETHEUS" check metrics < metrics.txt
           docker rm -f smoke
-      - name: Push the image
-        if: startsWith(github.ref, 'refs/tags/v')
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [deploy-kit, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push the image
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}-$ARCH"
+          docker build -t "$image" .
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag superheavy:ci "$image"
           docker push "$image"
 
   manifest:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [deploy-kit, image]
+    needs: [publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
