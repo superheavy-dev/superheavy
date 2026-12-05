@@ -486,7 +486,7 @@ fn iso_temporal(text: &str, target: SqlType) -> bool {
                 && sec.parse::<u32>().is_ok_and(|s| s < 60)
                 && frac.len() <= 6
                 && frac.bytes().all(|b| b.is_ascii_digit())
-                && (frac.is_empty() || !time.ends_with('.'))
+                && !time.ends_with('.')
         }
     }
 }
@@ -1271,6 +1271,7 @@ impl Binder<'_> {
 
         self.frame().clause = Some(Clause::Filter);
         let mut group_keys: Option<Vec<String>> = None;
+        let mut grouping_sets = false;
         match &select.group_by {
             GroupByExpr::Expressions(exprs, modifiers) => {
                 if !modifiers.is_empty() {
@@ -1307,6 +1308,7 @@ impl Binder<'_> {
                     if !sets {
                         group_keys = Some(resolved_keys(&keys, &items));
                     }
+                    grouping_sets = sets;
                     unsigned_group_keys(&mut items, &mut keys);
                     sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
                 }
@@ -1359,11 +1361,19 @@ impl Binder<'_> {
         }
         let mut sql = format!("{head}{}{sql}", list.join(", "));
 
+        // DuckDB: the empty grouping set yields a grand-total row over no input rows, where
+        // Snowflake yields none.
+        let nonempty = grouping_sets.then_some("count(*) > 0");
         if let Some(having) = &select.having {
             let e = self.expr(having);
             self.require_boolean(&e, "HAVING");
             self.construct("clause:HAVING");
-            sql.push_str(&format!(" HAVING {}", e.sql));
+            match nonempty {
+                Some(guard) => sql.push_str(&format!(" HAVING {guard} AND ({})", e.sql)),
+                None => sql.push_str(&format!(" HAVING {}", e.sql)),
+            }
+        } else if let Some(guard) = nonempty {
+            sql.push_str(&format!(" HAVING {guard}"));
         }
         if let Some(qualify) = &select.qualify {
             let e = self.expr(qualify);
@@ -3119,7 +3129,10 @@ impl Binder<'_> {
                     "GROUPS"
                 }
             };
-            ordered_rows = units == "ROWS" && !spec.order_by.is_empty();
+            if spec.order_by.is_empty() {
+                self.refuse("window frame without ORDER BY");
+            }
+            ordered_rows = units == "ROWS";
             let mut bound = |b: &WindowFrameBound| -> String {
                 match b {
                     WindowFrameBound::CurrentRow => "CURRENT ROW".into(),
@@ -3446,6 +3459,9 @@ fn strftime_pattern(format: &str, date: bool) -> Option<String> {
     let mut rest = format;
     let mut pattern = String::new();
     while !rest.is_empty() {
+        if rest.starts_with("MMMM") {
+            return None;
+        }
         let (token, spec) = [
             ("YYYY", "%Y"),
             ("MM", "%m"),
