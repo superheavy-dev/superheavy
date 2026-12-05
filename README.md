@@ -114,6 +114,21 @@ uv run crates/frontdoor/tests/live/results.py 127.0.0.1 8085 http
 uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy /tmp/front-door-adversarial
 ```
 
+`crates/frontdoor/tests/drivers.rs` needs no account either. It starts a front door that answers
+from a local mirror, with a local stand-in for Snowflake behind it, and drives Snowflake's Python
+connector and JDBC driver through it in both result formats: login, plain and prepared statements,
+zero-row schema probes, `SHOW`, `DESCRIBE` and `INFORMATION_SCHEMA` queries, `ALTER SESSION`, and
+Arrow and pandas fetches. The stand-in refuses to run any read of the mirrored table, so a read
+the mirror does not answer fails in the driver. CI runs it; locally it needs
+[uv](https://docs.astral.sh/uv/), Java 17 or later and network access to PyPI and Maven Central:
+
+```sh
+cargo test -p superheavy-frontdoor --test drivers -- --ignored
+```
+
+Metabase, dbt and the drivers' own test suites run against a real account; see
+`conformance/README.md`.
+
 `crates/frontdoor/tests/budget.py` needs no account: it runs a front door against a local
 stand-in and checks that a client holding its bodies back delays no other client and that memory
 stays within the budgets above.

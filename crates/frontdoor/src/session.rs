@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use superheavy_core::{ObjectPath, ObjectStore, PutMode, StoreError};
 
-use crate::protocol::{LoginResponse, QueryResponse};
+use crate::protocol::{LoginResponse, QueryResponse, RESULT_NEUTRAL};
 use crate::statement::{Kind, SecondaryRoles, Statement};
 
 /// Snowflake's id for a session, as its login response reports it.
@@ -102,7 +102,7 @@ pub struct Session {
     #[serde(default)]
     pub parameters_unknown: bool,
     /// Parameters the client set or unset whose values Snowflake's responses do not report,
-    /// such as WEEK_START or QUERY_TAG.
+    /// such as WEEK_START.
     pub unreported_parameters: BTreeSet<String>,
     pub transaction: Transaction,
     pub pins: BTreeSet<Pin>,
@@ -410,7 +410,9 @@ impl Session {
             Kind::AlterSession { parameters } => self.unreported_parameters.extend(
                 parameters
                     .iter()
-                    .filter(|p| !self.parameters.contains_key(*p))
+                    .filter(|p| {
+                        !self.parameters.contains_key(*p) && !RESULT_NEUTRAL.contains(&p.as_str())
+                    })
                     .cloned(),
             ),
             _ => {}
@@ -786,5 +788,36 @@ mod tests {
         });
         assert!(!s.polled("q", &replay));
         assert_eq!(s.context.schema.as_deref(), Some("OTHER"));
+    }
+
+    #[test]
+    fn only_a_parameter_that_can_change_a_result_blocks_serving() {
+        let mut s = session();
+        run(
+            &mut s,
+            "alter session set query_tag = 'nightly'",
+            Outcome::Succeeded,
+            None,
+        );
+        run(
+            &mut s,
+            "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
+            Outcome::Succeeded,
+            None,
+        );
+        run(
+            &mut s,
+            "alter session unset query_tag",
+            Outcome::Succeeded,
+            None,
+        );
+        assert_eq!(s.serving_block(), None);
+        run(
+            &mut s,
+            "alter session set query_tag = 'x' week_start = 1",
+            Outcome::Succeeded,
+            None,
+        );
+        assert_eq!(s.serving_block(), Some("parameters_unknown"));
     }
 }
