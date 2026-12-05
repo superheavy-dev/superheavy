@@ -371,6 +371,61 @@ fn a_mirror_chosen_after_a_shifting_tier_limit_still_clears_the_two_x_gate() {
     );
 }
 
+/// The gate is per family. A family that pays off only because another pays better is not served,
+/// even when the mirror as a whole clears twice its cost.
+#[test]
+fn the_two_x_gate_is_per_family_not_per_mirror() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    let mut weak = family(
+        "weak",
+        "TINY",
+        1.95 * 40.4 / 3600.0 * 100.0,
+        0.0,
+        Vec::new(),
+    );
+    weak.family.credits = 1.95 * 40.4 / 3600.0 * 100.0;
+    inputs.families.push(weak);
+    let mut wide = family(
+        "wide",
+        "LARGE",
+        2.10 * (499.8 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    wide.family.tables.insert(t("STATIC"));
+    wide.family.tables.insert(t("STATIC2"));
+    inputs.families.push(wide);
+    inputs.families.push(family(
+        "strong",
+        "BONUS",
+        2.08 * 40.4 / 3600.0 * 200.0,
+        0.0,
+        Vec::new(),
+    ));
+    inputs.table_bytes.extend([
+        (t("TINY"), 100_000_000),
+        (t("LARGE"), 499_800_000_000),
+        (t("STATIC"), 100_000_000),
+        (t("STATIC2"), 100_000_000),
+        (t("BONUS"), 100_000_000),
+    ]);
+    inputs
+        .table_writes
+        .extend([(t("TINY"), 100), (t("LARGE"), 1), (t("BONUS"), 200)]);
+
+    let plan = plan(&inputs);
+    assert!(
+        !plan.served_hashes.contains("weak"),
+        "{:?} serves {:?}",
+        plan.tables,
+        plan.served_hashes
+    );
+}
+
 #[test]
 fn a_table_the_plan_does_not_mirror_does_not_share_a_resume() {
     let fixture = || {

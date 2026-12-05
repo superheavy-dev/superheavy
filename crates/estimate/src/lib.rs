@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use superheavy_core::TableRef;
 use superheavy_core::rightsizing::{self, Assessment};
 use superheavy_core::selection::{
-    CostModel, FamilyDecision, Policy, STOP_RATIO, Selection, TableFacts, select,
+    CostModel, FamilyChoice, FamilyDecision, Policy, STOP_RATIO, Selection, TableFacts, select,
 };
 use superheavy_snowflake::account_usage::{
     DayCredits, Exclusion, Lookback, Metering, ReadFamily, Workload,
@@ -276,7 +276,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
     } else {
         candidates
             .iter()
-            .filter(|(_, s)| saved_ratio(s, inputs) >= STOP_RATIO)
+            .filter(|(_, s)| keeps_gate(s, inputs))
             .max_by(|a, b| net_savings(&a.1, inputs).total_cmp(&net_savings(&b.1, inputs)))
             .or_else(|| candidates.iter().min_by_key(|(sharing, _)| *sharing))
             .map(|(_, s)| s.clone())
@@ -396,16 +396,45 @@ fn net_savings(selection: &Selection, inputs: &Inputs) -> f64 {
     (saved - paid) * inputs.price.usd
 }
 
-/// What a selection's kept families save over what keeping them costs, both repriced at the size
-/// of the mirror it keeps. The gate a family passes was judged at another size, so the candidate
-/// is only worth serving if it still clears the same gate here.
-fn saved_ratio(selection: &Selection, inputs: &Inputs) -> f64 {
-    let (saved, paid) = saved_and_paid(selection, inputs);
-    if paid <= 0.0 {
-        f64::INFINITY
-    } else {
-        saved / paid
+/// Whether every family a selection keeps still saves at least twice what its own tables cost,
+/// priced at the size of the mirror it keeps. `select` judged each family at the size it was
+/// pricing for, so a mirror chosen at another size has to clear the same gate again, family by
+/// family: a family that pays off only because another one pays better is not worth serving.
+fn keeps_gate(selection: &Selection, inputs: &Inputs) -> bool {
+    let (kept, _) = fit(selection, &inputs.table_bytes);
+    let model = cost_model(inputs.price, mirrored_tables(selection, &kept).len());
+    let mut picked: Vec<(usize, &FamilyChoice)> = selection
+        .families
+        .iter()
+        .filter(|f| kept.contains(f.id.as_str()))
+        .filter_map(|f| match f.decision {
+            FamilyDecision::Picked { order, .. } => Some((order, f)),
+            _ => None,
+        })
+        .collect();
+    picked.sort_by_key(|(order, _)| *order);
+    let mut priced: BTreeSet<TableRef> = BTreeSet::new();
+    for (_, family) in picked {
+        let cost: f64 = family
+            .tables
+            .iter()
+            .filter(|table| !priced.contains(*table))
+            .filter_map(|table| {
+                let bytes = *inputs.table_bytes.get(table)?;
+                let writes = inputs.table_writes.get(table).copied().unwrap_or(0) as f64;
+                Some(
+                    model
+                        .sync_estimate(bytes, writes / inputs.lookback.days)
+                        .credits_per_day,
+                )
+            })
+            .sum();
+        if cost > 0.0 && family.credits_per_day / cost < STOP_RATIO {
+            return false;
+        }
+        priced.extend(family.tables.iter().cloned());
     }
+    true
 }
 
 /// Cloud-services credits a day the sync daemon spends mirroring TABLES in SCHEMAS with
