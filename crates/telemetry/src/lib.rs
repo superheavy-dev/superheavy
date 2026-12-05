@@ -31,6 +31,7 @@ const SCHEMA_VERSION: u16 = 1;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const SEND_VARIABLE: &str = "SUPERHEAVY_TELEMETRY_SEND";
 const SEND_ARGUMENT: &str = "--superheavy-telemetry-send";
+const ROOT_VARIABLE: &str = "SUPERHEAVY_TELEMETRY_SEND_ROOT";
 const SETTINGS_FILE: &str = "telemetry.toml";
 const SENT_FILE: &str = "telemetry-sent.jsonl";
 const KEPT_BATCHES: usize = 10;
@@ -65,6 +66,7 @@ pub enum Event {
     Estimate(Estimate),
     SyncPlan(SyncPlan),
     SyncApprove(SyncApprove),
+    SyncHeartbeat(SyncHeartbeat),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -127,6 +129,22 @@ pub struct SyncPlan {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SyncApprove {
     pub tables: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SyncHeartbeat {
+    pub reason: Beat,
+    pub uptime_s: u64,
+    pub tables: u64,
+}
+
+/// Why a running `sync run` sends a heartbeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Beat {
+    Start,
+    Daily,
+    Stop,
 }
 
 /// Why telemetry is on or off.
@@ -204,11 +222,31 @@ fn settings_directory(env: Env) -> Option<PathBuf> {
 }
 
 fn read_settings(path: &Path) -> Result<Settings, ()> {
-    match std::fs::read_to_string(path) {
+    match read_file(path) {
         Ok(text) => toml::from_str(&text).map_err(|_| ()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(_) => Err(()),
     }
+}
+
+/// The text of the regular file at PATH. Anything else, such as a FIFO, is an error rather than an
+/// open that waits for a writer.
+fn read_file(path: &Path) -> std::io::Result<String> {
+    let mut file = open(std::fs::OpenOptions::new().read(true), path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Opens PATH without waiting on a FIFO: a FIFO with no writer opens for reading at once, and one
+/// with no reader fails to open for writing.
+fn open(options: &mut std::fs::OpenOptions, path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NONBLOCK);
+    options.open(path)
 }
 
 fn write_settings(path: &Path, settings: &Settings) -> std::io::Result<()> {
@@ -227,7 +265,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&temporary)?.write_all(bytes)?;
+    let mut file = open(&mut options, &temporary)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    file.write_all(bytes)?;
     std::fs::rename(&temporary, path)
 }
 
@@ -254,11 +296,16 @@ fn update_settings(
     }
     let mut lock = path.as_os_str().to_owned();
     lock.push(".lock");
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(PathBuf::from(lock))?;
+    let lock = open(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false),
+        &PathBuf::from(lock),
+    )?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     lock.lock()?;
     let settings = change(read_settings(path));
     if let Some(settings) = &settings {
@@ -311,6 +358,21 @@ struct Sender {
     debug: bool,
     tty: bool,
     agent: &'static str,
+    root: Option<PathBuf>,
+}
+
+impl Sender {
+    fn new(env: Env, install_id: String, root: Option<&Path>) -> Sender {
+        Sender {
+            install_id,
+            session_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            endpoint: set(env, "SUPERHEAVY_TELEMETRY_ENDPOINT").unwrap_or(ENDPOINT.into()),
+            debug: set(env, "SUPERHEAVY_TELEMETRY_DEBUG").is_some_and(|v| !falsy(&v)),
+            tty: std::io::stderr().is_terminal(),
+            agent: agent(env),
+            root: root.map(Path::to_path_buf),
+        }
+    }
 }
 
 /// The telemetry of one process: the events it records and where they go.
@@ -327,7 +389,16 @@ impl Telemetry {
     /// On the first run it prints the notice to stderr, stores a random install id and sends
     /// nothing.
     pub fn start(product: Product) -> Telemetry {
-        Self::start_in(product, &process_env, &mut std::io::stderr())
+        Self::start_in(product, None, &process_env, &mut std::io::stderr())
+    }
+
+    /// [Telemetry::start] for a process that keeps its state in ROOT, such as `sync run`. The
+    /// install id and whether the notice was shown are kept in ROOT/telemetry.toml, so that a
+    /// container whose home directory does not persist keeps one install id. `enabled = false`
+    /// in that file or in the user's settings file turns it off. Nothing is written while ROOT
+    /// does not exist, and nothing is sent from that run.
+    pub fn start_in_root(product: Product, root: &Path) -> Telemetry {
+        Self::start_in(product, Some(root), &process_env, &mut std::io::stderr())
     }
 
     /// Telemetry that records and sends nothing.
@@ -340,8 +411,13 @@ impl Telemetry {
         }
     }
 
-    fn start_in(product: Product, env: Env, stderr: &mut dyn Write) -> Telemetry {
-        let mode = Self::mode(env, stderr);
+    fn start_in(
+        product: Product,
+        root: Option<&Path>,
+        env: Env,
+        stderr: &mut dyn Write,
+    ) -> Telemetry {
+        let mode = Self::mode(env, root, stderr);
         Telemetry {
             product,
             mode,
@@ -350,44 +426,51 @@ impl Telemetry {
         }
     }
 
-    fn mode(env: Env, stderr: &mut dyn Write) -> Mode {
-        if environment_off(env).is_some() {
+    fn mode(env: Env, root: Option<&Path>, stderr: &mut dyn Write) -> Mode {
+        if sendable(env, root).is_none() {
             return Mode::Off;
         }
-        let Some(directory) = settings_directory(env) else {
+        let Some(path) = root
+            .map(Path::to_path_buf)
+            .or_else(|| settings_directory(env))
+            .map(|directory| directory.join(SETTINGS_FILE))
+        else {
             return Mode::Off;
         };
-        let path = directory.join(SETTINGS_FILE);
         let Ok(settings) = read_settings(&path) else {
             return Mode::Off;
         };
-        match (settings.enabled, valid_id(&settings.install_id)) {
-            (Some(false), _) => Mode::Off,
-            (_, Some(install_id)) if settings.notice_shown => Mode::On(Sender {
-                install_id,
-                session_id: uuid::Uuid::new_v4().hyphenated().to_string(),
-                endpoint: set(env, "SUPERHEAVY_TELEMETRY_ENDPOINT").unwrap_or(ENDPOINT.into()),
-                debug: set(env, "SUPERHEAVY_TELEMETRY_DEBUG").is_some_and(|v| !falsy(&v)),
-                tty: std::io::stderr().is_terminal(),
-                agent: agent(env),
-            }),
-            _ => {
-                let first_run = update_settings(&path, |read| {
-                    let mut settings = read.ok().filter(|s| s.enabled != Some(false))?;
-                    settings.notice_shown = true;
-                    settings.install_id = Some(
-                        valid_id(&settings.install_id)
-                            .unwrap_or_else(|| uuid::Uuid::new_v4().hyphenated().to_string()),
-                    );
-                    Some(settings)
-                });
-                if !matches!(first_run, Ok(Some(_))) {
-                    return Mode::Off;
-                }
-                let _ = writeln!(stderr, "{}", notice());
-                Mode::Notice
-            }
+        if let Some(install_id) = valid_id(&settings.install_id)
+            && settings.notice_shown
+        {
+            return Mode::On(Sender::new(env, install_id, root));
         }
+        if root.is_some_and(|root| !root.is_dir()) {
+            return Mode::Off;
+        }
+        let seen = root
+            .and_then(|_| settings_directory(env))
+            .and_then(|directory| read_settings(&directory.join(SETTINGS_FILE)).ok())
+            .filter(|settings| settings.notice_shown)
+            .and_then(|settings| valid_id(&settings.install_id));
+        let first_run = update_settings(&path, |read| {
+            let mut settings = read.ok().filter(|s| s.enabled != Some(false))?;
+            settings.notice_shown = true;
+            settings.install_id = Some(
+                valid_id(&settings.install_id)
+                    .or_else(|| seen.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().hyphenated().to_string()),
+            );
+            Some(settings)
+        });
+        let Ok(Some(settings)) = first_run else {
+            return Mode::Off;
+        };
+        if let Some(install_id) = seen.and(valid_id(&settings.install_id)) {
+            return Mode::On(Sender::new(env, install_id, root));
+        }
+        let _ = writeln!(stderr, "{}", notice());
+        Mode::Notice
     }
 
     /// Milliseconds since [Telemetry::start].
@@ -407,23 +490,25 @@ impl Telemetry {
     }
 
     /// Hands EVENTS to a detached copy of this binary that sends them, so the caller never waits
-    /// on the network. That copy sends nothing when the environment or the settings file has
-    /// turned telemetry off since [Telemetry::start].
+    /// on the network. Nothing is sent when the environment or a settings file has turned
+    /// telemetry off since [Telemetry::start]: this checks before handing them over, and that copy
+    /// checks again just before it posts.
     pub fn send(&self, events: &[Event]) {
-        let Some((sender, body)) = self.outgoing(events) else {
+        let Some((sender, body)) = self.outgoing(&process_env, events) else {
             return;
         };
         if sender.debug {
             eprintln!("telemetry (not sent): {body}");
             return;
         }
-        let _ = spawn_sender(&sender.endpoint, body.as_bytes());
+        let _ = spawn_sender(&sender.endpoint, sender.root.as_deref(), body.as_bytes());
     }
 
-    fn outgoing(&self, events: &[Event]) -> Option<(&Sender, String)> {
+    fn outgoing(&self, env: Env, events: &[Event]) -> Option<(&Sender, String)> {
         let Mode::On(sender) = &self.mode else {
             return None;
         };
+        sendable(env, sender.root.as_deref())?;
         Some((sender, self.batch(sender, events)?))
     }
 
@@ -490,7 +575,7 @@ fn notice() -> String {
 }
 
 fn remember(path: &Path, body: &str) {
-    let mut lines: Vec<String> = std::fs::read_to_string(path)
+    let mut lines: Vec<String> = read_file(path)
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
@@ -500,19 +585,56 @@ fn remember(path: &Path, body: &str) {
     let _ = write_private(path, (lines[keep..].join("\n") + "\n").as_bytes());
 }
 
-fn spawn_sender(endpoint: &str, body: &[u8]) -> std::io::Result<()> {
-    let mut child = std::process::Command::new(std::env::current_exe()?)
+fn spawn_sender(endpoint: &str, root: Option<&Path>, body: &[u8]) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
         .arg(SEND_ARGUMENT)
         .env(SEND_VARIABLE, endpoint)
-        .stdin(Stdio::piped())
+        .env_remove(ROOT_VARIABLE);
+    if let Some(root) = root {
+        command.env(ROOT_VARIABLE, root);
+    }
+    let mut stdin = scratch_file(&std::env::temp_dir(), root)?;
+    stdin.write_all(body)?;
+    hand_off(&mut command, stdin, start_thread).map(drop)
+}
+
+/// An unlinked file in TEMPORARY, or in FALLBACK when TEMPORARY cannot hold one, such as a
+/// read-only root filesystem in a container.
+fn scratch_file(temporary: &Path, fallback: Option<&Path>) -> std::io::Result<std::fs::File> {
+    tempfile::tempfile_in(temporary).or_else(|e| fallback.map_or(Err(e), tempfile::tempfile_in))
+}
+
+type Reaper = Box<dyn FnOnce() + Send>;
+
+fn start_thread(reaper: Reaper) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(reaper).map(drop)
+}
+
+/// Starts COMMAND reading STDIN, a regular file holding the batch, from its start without
+/// waiting on it: no write can wait for the child to read, and START runs the thread that reaps
+/// the child before the child exists, so a child is never left unreaped. Returns its id.
+fn hand_off(
+    command: &mut std::process::Command,
+    mut stdin: std::fs::File,
+    start: impl FnOnce(Reaper) -> std::io::Result<()>,
+) -> std::io::Result<u32> {
+    use std::io::{Seek, SeekFrom};
+    stdin.seek(SeekFrom::Start(0))?;
+    let (give, take) = std::sync::mpsc::channel::<std::process::Child>();
+    start(Box::new(move || {
+        if let Ok(mut child) = take.recv() {
+            let _ = child.wait();
+        }
+    }))?;
+    let child = command
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("no stdin"))?
-        .write_all(body)
+    let id = child.id();
+    let _ = give.send(child);
+    Ok(id)
 }
 
 /// Whether the collector accepted BODY.
@@ -545,10 +667,11 @@ pub fn serve_sender() {
     let Some(endpoint) = std::env::var(SEND_VARIABLE).ok() else {
         return;
     };
+    let root = std::env::var_os(ROOT_VARIABLE).map(PathBuf::from);
     let mut body = Vec::new();
     let read = std::io::stdin().take(1 << 20).read_to_end(&mut body);
     if read.is_ok()
-        && let Some((history, batch)) = deliverable(&process_env, &body)
+        && let Some((history, batch)) = deliverable(&process_env, root.as_deref(), &body)
         && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -559,24 +682,37 @@ pub fn serve_sender() {
     std::process::exit(0);
 }
 
-/// Where to record BODY once it is sent and the batch to send, written out again from the parsed
-/// BODY so that nothing outside the validated fields goes on the wire, when it may be sent now:
-/// the environment and the settings file still leave telemetry on, and BODY matches the schema.
-fn deliverable(env: Env, body: &[u8]) -> Option<(PathBuf, String)> {
+/// The directory that keeps the batches sent, when the environment and every settings file that
+/// applies leave telemetry on: the user's, and ROOT's for a process that keeps its state there.
+fn sendable(env: Env, root: Option<&Path>) -> Option<PathBuf> {
     if environment_off(env).is_some() {
         return None;
     }
-    let directory = settings_directory(env)?;
-    let on = matches!(
-        read_settings(&directory.join(SETTINGS_FILE)),
-        Ok(Settings {
-            enabled: None | Some(true),
-            ..
-        })
-    );
+    let user = settings_directory(env);
+    let root = root.map(Path::to_path_buf);
+    let history = user.clone().or_else(|| root.clone())?;
+    let on = |directory: &PathBuf| {
+        matches!(
+            read_settings(&directory.join(SETTINGS_FILE)),
+            Ok(Settings {
+                enabled: None | Some(true),
+                ..
+            })
+        )
+    };
+    user.iter().chain(&root).all(on).then_some(history)
+}
+
+/// Where to record BODY once it is sent and the batch to send, written out again from the parsed
+/// BODY so that nothing outside the validated fields goes on the wire, when it may be sent now:
+/// [sendable] still holds for ROOT, and BODY matches the schema.
+fn deliverable(env: Env, root: Option<&Path>, body: &[u8]) -> Option<(PathBuf, String)> {
+    let directory = sendable(env, root)?;
     serde_json::from_slice::<UniqueKeys>(body).ok()?;
     let batch: Value = serde_json::from_slice(body).ok()?;
-    (on && validate(&batch).is_ok()).then(|| (directory.join(SENT_FILE), batch.to_string()))
+    validate(&batch)
+        .is_ok()
+        .then(|| (directory.join(SENT_FILE), batch.to_string()))
 }
 
 /// JSON in which no object repeats a key.
@@ -667,7 +803,10 @@ pub fn error_kind(error: &(dyn std::error::Error + 'static)) -> String {
                 None => "http_other".into(),
             },
             Error::Statement { code, .. } => format!("statement:{}", code_or_other(code)),
-            Error::Response { status, .. } => format!("response:{status}"),
+            Error::Response { status, .. } if (100..=999).contains(status) => {
+                format!("response:{status}")
+            }
+            Error::Response { .. } => "response:other".into(),
         };
     }
     if let Some(e) = error.downcast_ref::<std::io::Error>() {
@@ -891,7 +1030,7 @@ fn command_in(args: &[String], env: Env, out: &mut dyn Write) -> ExitCode {
         "status" => describe(env, &path, out),
         "enable" => change(true).and_then(|()| describe(env, &path, out)),
         "disable" => change(false).and_then(|()| describe(env, &path, out)),
-        "show" => match std::fs::read_to_string(directory.join(SENT_FILE)) {
+        "show" => match read_file(&directory.join(SENT_FILE)) {
             Ok(text) => out.write_all(text.as_bytes()),
             Err(_) => writeln!(out, "Nothing has been sent from this user account."),
         },

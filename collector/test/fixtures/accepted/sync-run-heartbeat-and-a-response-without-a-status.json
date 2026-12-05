@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "install_id": "9b2f7c1e-3d4a-4b5c-8d6e-7f8091a2b3c4",
+  "session_id": "4f0c2a51-8e7d-4c3b-9a1f-2d6e5b7c8a90",
+  "product": "sync",
+  "version": "0.0.0",
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu_count": 8,
+  "tty": false,
+  "agent": "none",
+  "events": [
+    {
+      "event": "command",
+      "command": "sync_run",
+      "flags": [
+        "root"
+      ],
+      "duration_ms": 86400000,
+      "exit": "failed",
+      "error_kind": "response:other"
+    },
+    {
+      "event": "sync_heartbeat",
+      "reason": "stop",
+      "uptime_s": 86400,
+      "tables": 3
+    }
+  ]
+}

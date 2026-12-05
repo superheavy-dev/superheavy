@@ -1843,6 +1843,7 @@ mod tests {
             },
             Duration::from_secs(60),
             || Ok(stop),
+            |_| {},
         );
         tokio::time::timeout(Duration::from_secs(20), daemon)
             .await
