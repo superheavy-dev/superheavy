@@ -160,13 +160,14 @@ somewhere between 0 and 30 seconds after `AUTO_SUSPEND`. The range is the least 
 compute over that whole interval, found exactly at the delays where runs merge or reach the resume
 minimum rather than by sampling.
 
-**Warehouse right-sizing.** The report names each warehouse that bills less once its served reads
-move: it suspends when every query on it moves off, shrinks when the work left keeps fewer clusters
+**Warehouse right-sizing.** The report names each warehouse expected to bill less once its served
+reads move: it suspends when every query on it moves off, shrinks when the work left keeps fewer clusters
 running at its peak, and splits when the served reads leave and it runs only for the rest. Each
 line gives the credits and dollars a month it saves, the same range as its line under Warehouses.
-A warehouse that also runs writes or other queries is never listed as suspending, and one whose
+A warehouse is listed when it saves at the expected suspend delay, so the low end of its range can
+still be below zero. A warehouse that also runs writes or other queries is never listed as suspending, and one whose
 other work keeps it running, that would cost more, or that the replay cannot model is not listed.
-Nothing on a listed warehouse needs changing. The CSV and `--json` output carry the same figures in
+The CSV and `--json` output carry the same figures in
 the `rightsizing` section.
 
 **Net range.** The low end takes the least avoided warehouse time, counts no cloud-services saving,

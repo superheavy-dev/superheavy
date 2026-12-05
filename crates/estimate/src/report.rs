@@ -369,14 +369,14 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
             format!("{name}.avoided_compute_low_credits"),
             a.avoided_compute_low,
             "credits",
-            "least of metered x (1 - replay_rest / replay_all) over suspend delays 0, 15 and 30 s",
+            "least over suspend delays from AUTO_SUSPEND to AUTO_SUSPEND + 30 s of min(metered_compute, replay_all - replay_rest), taken where runs merge or reach the 60 s resume minimum",
         ));
         rows.push(row(
             "warehouse",
             format!("{name}.avoided_compute_high_credits"),
             a.avoided_compute_high,
             "credits",
-            "most of metered x (1 - replay_rest / replay_all) over suspend delays 0, 15 and 30 s",
+            "most over suspend delays from AUTO_SUSPEND to AUTO_SUSPEND + 30 s of min(metered_compute, replay_all - replay_rest), taken where runs merge or reach the 60 s resume minimum",
         ));
         if let Some(tune) = a.tune {
             rows.push(row(
@@ -927,11 +927,11 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
         }
         let _ = writeln!(
             out,
-            "   Each saving reaches the bill as the warehouse runs without the served reads; no setting"
+            "   Estimates: each range spans Snowflake's 0 to 30 s suspend delay, so its low end can be below"
         );
         let _ = writeln!(
             out,
-            "   needs changing. Warehouses not listed keep billing as now."
+            "   zero. Warehouses not listed save nothing from the move or cost more; see Warehouses."
         );
     }
 

@@ -1395,3 +1395,64 @@ fn an_account_where_no_warehouse_saves_gets_no_right_sizing() {
             .any(|r| r.section == "rightsizing")
     );
 }
+
+#[test]
+fn right_sizing_is_an_estimate_and_never_calls_a_costlier_warehouse_unchanged() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let mut bridged = Vec::new();
+    for cycle in 0..60 {
+        let t = cycle * 52;
+        bridged.push(at(1, t, t + 5, false));
+        bridged.push(at(1, t + 25, t + 27, true));
+    }
+    let mut account = mixed_account();
+    account.push(Warehouse {
+        auto_suspend: AutoSuspend::Seconds(30),
+        ..warehouse("BRIDGE_WH", 10.0, bridged)
+    });
+    let e = estimate(&inputs, &plan, &account);
+    assert!(
+        e.warehouses
+            .iter()
+            .any(|a| a.name == "BRIDGE_WH" && a.verdict == Verdict::CostsMore)
+    );
+    let report = text(&inputs, &plan, &e);
+    let section = rightsizing_section(&report);
+    assert!(!section.contains("BRIDGE_WH"), "{section}");
+    assert!(!section.contains("billing as now"), "{section}");
+    assert!(section.contains("Estimates:"), "{section}");
+    assert!(section.contains("can be below"), "{section}");
+    assert!(
+        section.contains("or cost more; see Warehouses"),
+        "{section}"
+    );
+}
+
+#[test]
+fn the_savings_formulas_describe_the_capped_replay_difference() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(
+        &inputs,
+        &plan,
+        &[warehouse("SOLO_WH", 1.0, vec![at(1, 0, 10, true)])],
+    );
+    let rows = rows(&inputs, &plan, &e);
+    let find = |item: &str| rows.iter().find(|r| r.item == item).expect(item);
+    let low = find("SOLO_WH.avoided_compute_low_credits");
+    approx(low.value, 70.0 / 3600.0);
+    for row in [low, find("SOLO_WH.avoided_compute_high_credits")] {
+        assert!(
+            row.formula
+                .contains("min(metered_compute, replay_all - replay_rest)"),
+            "{}",
+            row.formula
+        );
+        assert!(!row.formula.contains("metered x"), "{}", row.formula);
+    }
+    approx(
+        find("SOLO_WH.suspend_saves_low_credits_per_month").value,
+        70.0 / 3600.0 * MONTHS,
+    );
+}
