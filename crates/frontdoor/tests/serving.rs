@@ -916,17 +916,97 @@ async fn a_limit_that_may_have_cut_rows_goes_live() {
     let client = Client::login(&door).await;
     client.warm().await;
     live_because(&client.query(cut).await, "limit_reached");
-    live_because(&client.query(exact).await, "limit_reached");
-    let answer = client.query(whole).await;
-    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
-    let mut rows: Vec<String> = answer.json["data"]["rowset"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r[0].as_str().unwrap().to_owned())
-        .collect();
-    rows.sort();
-    assert_eq!(rows, ["EAST", "NORTH", "WEST", "WEST"]);
+    for sql in [whole, exact] {
+        let answer = client.query(sql).await;
+        assert!(
+            mirrored(&answer),
+            "{sql}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        let mut rows: Vec<String> = answer.json["data"]["rowset"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[0].as_str().unwrap().to_owned())
+            .collect();
+        rows.sort();
+        assert_eq!(rows, ["EAST", "NORTH", "WEST", "WEST"], "{sql}");
+        assert_eq!(snowflake.ran(sql), 0, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limit_and_fetch_are_served_only_when_they_cut_no_rows() {
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
+    let region = json!([column("REGION", "text", None)]);
+    let total = json!([column("TOTAL", "fixed", Some((18, 0)))]);
+    let three = "region <> 'NORTH'";
+    let two = "region = 'WEST'";
+    let served = vec![
+        (
+            "select count(*) as total from orders fetch next 1 rows only".to_owned(),
+            total.clone(),
+            json!([["4"]]),
+        ),
+        (
+            "select count(*) as total from orders limit 1".to_owned(),
+            total.clone(),
+            json!([["4"]]),
+        ),
+        (
+            format!("select region from orders where {two} order by region fetch next 2 rows only"),
+            region.clone(),
+            json!([["WEST"], ["WEST"]]),
+        ),
+        (
+            format!("select region from orders where {two} order by region limit 2"),
+            region.clone(),
+            json!([["WEST"], ["WEST"]]),
+        ),
+        (
+            "select region from orders order by region fetch 10".to_owned(),
+            region.clone(),
+            json!([["EAST"], ["NORTH"], ["WEST"], ["WEST"]]),
+        ),
+        (
+            "select region from orders where region = 'SOUTH' fetch next 0 rows only".to_owned(),
+            region.clone(),
+            json!([]),
+        ),
+    ];
+    let cut = [
+        format!("select region from orders where {three} order by region fetch next 2 rows only"),
+        format!("select region from orders where {three} order by region limit 2"),
+        "select region from orders fetch next 0 rows only".to_owned(),
+        "select region from orders limit 0".to_owned(),
+    ];
+    for (sql, rowtype, _) in &served {
+        snowflake.describes(sql, rowtype.clone());
+    }
+    for sql in &cut {
+        snowflake.describes(sql, region.clone());
+    }
+    let offset = "select region from orders order by region offset 0 rows fetch next 10 rows only";
+    snowflake.describes(offset, region.clone());
+    let client = Client::login(&door).await;
+    client.warm().await;
+    for (sql, _, rows) in &served {
+        let answer = client.query(sql).await;
+        assert!(
+            mirrored(&answer),
+            "{sql}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        assert_eq!(answer.json["data"]["rowset"], *rows, "{sql}");
+        assert_eq!(snowflake.ran(sql), 0, "{sql}");
+    }
+    for sql in &cut {
+        live_because(&client.query(sql).await, "limit_reached");
+        assert_eq!(snowflake.ran(sql), 1, "{sql}");
+    }
+    live_because(&client.query(offset).await, "unsupported:OFFSET");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2238,4 +2318,162 @@ async fn toggling_the_bypass_under_concurrent_queries_never_mixes_answers() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     toggler.await.unwrap();
     assert!(total.0 > 0 && total.1 > 0, "{total:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row_limit_attacks_never_serve_cut_rows() {
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
+    let region = json!([column("REGION", "text", None)]);
+    let all4 = vec!["EAST", "NORTH", "WEST", "WEST"];
+    let cut: Vec<&str> = vec![
+        "select region from orders order by region limit 3",
+        "select top 3 region from orders order by region",
+        "select region from orders order by region fetch first 3 rows only",
+        "select region from orders order by region fetch first 3 row only",
+        "select region from orders fetch 3",
+        "select region from orders order by region fetch next 3 rows with ties",
+        "select region from orders order by region fetch first 50 percent rows only",
+        "select region from (select region from orders order by region limit 3)",
+        "select region from (select region from orders order by region limit 3) limit 10",
+        "select region from (select top 3 region from orders order by region)",
+        "with c as (select region from orders order by region limit 3) select region from c",
+        "with c as (select region from orders order by region limit 3) select region from c limit 10",
+        "with c as (select region from orders) select region from c order by region limit 3",
+        "select region from orders union all select region from orders order by 1 limit 7",
+        "select region from orders union all select region from orders limit 7",
+        "select region from orders union all select region from orders fetch first 7 rows only",
+        "select region from orders limit 3 offset 0",
+        "select region from orders limit -0",
+        "select region from orders limit (3)",
+        "select region from orders limit 3.0",
+        "select region from orders limit '3'",
+        "select top 0 region from orders",
+        "select region from orders limit 0",
+        "select region from orders fetch first 0 rows only",
+        "select region from orders limit 1+1",
+        "select region from orders fetch first 1+1 rows only",
+        "select region from orders where region in (select region from orders limit 1) limit 10",
+        "select region from orders where id = (select max(id) from orders limit 1) limit 10",
+        "select region from orders limit 3 -- trailing",
+        "select region from orders limit /* c */ 3",
+        "select region from orders limit 3;",
+        "select region from orders limit 03",
+        "select region from orders order by region limit 2 fetch next 3 rows only",
+        "select top 3 region from orders limit 3",
+        "select region from orders order by region nulls last limit 3",
+    ];
+    let paren: Vec<&str> = vec![
+        "(select region from orders order by region) limit 3",
+        "(select region from orders order by region limit 3)",
+        "(select region from orders order by region) fetch first 3 rows only",
+        "(select region from orders limit 1) union all (select region from orders limit 1)",
+        "(select region from orders limit 1) union all (select region from orders limit 1) limit 5",
+    ];
+    let maybe: Vec<&str> = vec![
+        "select region from orders limit null",
+        "select region from orders limit all",
+        "select region from orders order by region limit 4611686018427387903",
+        "select region from orders order by region limit 4611686018427387902",
+        "select region from orders limit 4611686018427387904",
+        "select region from orders limit 18446744073709551615",
+        "select region from orders limit 18446744073709551616",
+        "select top 4611686018427387903 region from orders",
+        "select region from orders fetch first 4611686018427387903 rows only",
+    ];
+    let whole: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "select region from orders order by region limit 4",
+            all4.clone(),
+        ),
+        (
+            "select region from orders order by region fetch first 4 rows only",
+            all4.clone(),
+        ),
+        ("select region from orders fetch 4", all4.clone()),
+        (
+            "select top 4 region from orders order by region",
+            all4.clone(),
+        ),
+        (
+            "select region from orders order by region limit 5",
+            all4.clone(),
+        ),
+        (
+            "select region from orders group by region order by region fetch first 3 rows only",
+            vec!["EAST", "NORTH", "WEST"],
+        ),
+        (
+            "with c as (select region from orders) select region from c order by region limit 4",
+            all4.clone(),
+        ),
+        (
+            "select region from orders union all select region from orders order by 1 limit 8",
+            vec![
+                "EAST", "EAST", "NORTH", "NORTH", "WEST", "WEST", "WEST", "WEST",
+            ],
+        ),
+    ];
+    for sql in cut
+        .iter()
+        .chain(&paren)
+        .chain(&maybe)
+        .chain(whole.iter().map(|(s, _)| s))
+    {
+        snowflake.describes(sql, region.clone());
+    }
+    let sorted = |a: &Answer| {
+        let mut rows: Vec<String> = a.json["data"]["rowset"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[0].as_str().unwrap().to_owned())
+            .collect();
+        rows.sort();
+        rows
+    };
+    let mut bad = Vec::new();
+    for round in 0..2 {
+        for sql in &cut {
+            let client = Client::login(&door).await;
+            client.warm().await;
+            let a = client.query(sql).await;
+            if mirrored(&a) {
+                bad.push(format!(
+                    "r{round} served a cut: {sql} -> {}",
+                    a.json["data"]["rowset"]
+                ));
+            }
+        }
+        for sql in &maybe {
+            let client = Client::login(&door).await;
+            client.warm().await;
+            let a = client.query(sql).await;
+            if mirrored(&a) && sorted(&a) != all4 {
+                bad.push(format!("r{round} wrong: {sql} -> {:?}", sorted(&a)));
+            }
+        }
+        for (sql, want) in &whole {
+            let client = Client::login(&door).await;
+            client.warm().await;
+            let a = client.query(sql).await;
+            if !mirrored(&a) || &sorted(&a) != want {
+                bad.push(format!(
+                    "r{round} whole not served exactly: {sql} -> {:?} {:?}",
+                    a.source, a.json["data"]["rowset"]
+                ));
+            }
+        }
+    }
+    for sql in &paren {
+        let client = Client::login(&door).await;
+        client.warm().await;
+        let a = client.query(sql).await;
+        if mirrored(&a) {
+            bad.push(format!(
+                "served a cut: {sql} -> {}",
+                a.json["data"]["rowset"]
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }

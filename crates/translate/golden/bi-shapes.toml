@@ -121,7 +121,7 @@ rows = []
 name = "fetch-that-cuts-ties"
 sql = "SELECT id FROM orders ORDER BY amount DESC FETCH NEXT 1 ROWS ONLY"
 expect = "recorded"
-documented = "either 1 or 2; the translation raises instead of picking one"
+documented = "either 1 or 2; the router serves it only when the query has no more rows than the FETCH"
 
 [case.snowflake]
 version = "10.43.102"

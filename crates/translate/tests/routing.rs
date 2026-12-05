@@ -137,6 +137,77 @@ fn admission_needs_every_construct_of_the_statement() {
 }
 
 #[test]
+fn fetch_translates_to_the_limit_it_spells() {
+    let sql = |t: &superheavy_translate::Translation| {
+        t.outcome.as_ref().unwrap().unproven_sql().to_owned()
+    };
+    let limit = sql(&run("select id from orders order by id limit 2"));
+    for fetch in [
+        "select id from orders order by id fetch next 2 rows only",
+        "select id from orders order by id fetch first 2 row only",
+    ] {
+        assert_eq!(sql(&run(fetch)), limit, "{fetch}");
+    }
+}
+
+#[test]
+fn a_served_row_limit_reads_one_row_more_in_a_single_statement() {
+    let unproven = |q: &str| run(q).outcome.unwrap().unproven_sql().to_owned();
+    let served = |q: &str| Allowlist::shipped().admit(&run(q)).unwrap();
+    for (sql, one_more, n) in [
+        (
+            "select id from orders order by id limit 2",
+            "select id from orders order by id limit 3",
+            2,
+        ),
+        (
+            "select id from orders order by id fetch next 2 rows only",
+            "select id from orders order by id limit 3",
+            2,
+        ),
+        (
+            "select sum(amount) as total from orders fetch next 1 rows only",
+            "select sum(amount) as total from orders limit 2",
+            1,
+        ),
+        (
+            "select top 2 id from orders order by id",
+            "select id from orders order by id limit 3",
+            2,
+        ),
+        (
+            "select id from orders order by id limit 0",
+            "select id from orders order by id limit 1",
+            0,
+        ),
+    ] {
+        let servable = served(sql);
+        assert_eq!(servable.sql(), unproven(sql), "{sql}");
+        assert_eq!(servable.run_sql(), unproven(one_more), "{sql}");
+        assert_eq!(servable.row_limit(), Some(n), "{sql}");
+    }
+    let plain = "select id from orders where amount > 10 order by id";
+    assert_eq!(served(plain).run_sql(), unproven(plain));
+    assert_eq!(served(plain).row_limit(), None);
+}
+
+#[test]
+fn fetch_forms_without_a_plain_row_count_are_refused() {
+    for fetch in [
+        "select id from orders order by id fetch next 1 rows with ties",
+        "select id from orders order by id fetch first (2) rows only",
+        "select id from orders order by id fetch first 10 percent rows only",
+        "select id from orders order by id limit 3 fetch next 2 rows only",
+        "select id from orders order by id offset 1 rows fetch next 2 rows only",
+        "select count(*) from (select id from orders order by id fetch next 2 rows only)",
+        "select id from orders union all select id from orders order by 1 fetch next 2 rows only",
+        "select id from orders order by id fetch next 4611686018427387904 rows only",
+    ] {
+        assert!(run(fetch).outcome.is_err(), "{fetch}");
+    }
+}
+
+#[test]
 fn unqualified_names_follow_the_search_path() {
     let staging = Session::new(Some(Ident("SALES".into())), Some(Ident("STAGING".into())));
     let translation = translate("select id from orders", &staging, &retail());

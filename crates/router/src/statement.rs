@@ -18,7 +18,7 @@ pub(crate) fn normalized(sql: &str) -> Option<String> {
     one(sql).map(|s| s.to_string())
 }
 
-/// The row count the outermost LIMIT or TOP of a SELECT asks for.
+/// The row count the outermost LIMIT, FETCH or TOP of a SELECT asks for.
 pub(crate) fn top_limit(sql: &str) -> Option<u64> {
     let Some(Statement::Query(query)) = one(sql) else {
         return None;
@@ -32,6 +32,12 @@ fn limit_of(query: &Query) -> Option<u64> {
     }) = &query.limit_clause
     {
         return integer(limit);
+    }
+    if let Some(fetch) = &query.fetch {
+        return match &fetch.quantity {
+            Some(quantity) if !fetch.percent => integer(quantity),
+            _ => None,
+        };
     }
     match query.body.as_ref() {
         SetExpr::Select(select) => match select.top.as_ref()?.quantity.as_ref()? {
@@ -132,6 +138,30 @@ mod tests {
     fn the_outermost_limit_or_top_is_read() {
         assert_eq!(top_limit("select a from t limit 10"), Some(10));
         assert_eq!(top_limit("select top 3 a from t"), Some(3));
+        assert_eq!(
+            top_limit("select a from t order by a fetch next 500 rows only"),
+            Some(500)
+        );
+        assert_eq!(
+            top_limit("select a from t order by a fetch first 1 row only"),
+            Some(1)
+        );
+        assert_eq!(
+            top_limit("select a from t order by a offset 0 rows fetch next 2 rows only"),
+            Some(2)
+        );
+        assert_eq!(
+            top_limit("select a from t order by a fetch next 1 rows with ties"),
+            Some(1)
+        );
+        assert_eq!(
+            top_limit("select a from t order by a fetch first 10 percent rows only"),
+            None
+        );
+        assert_eq!(
+            top_limit("select * from (select a from t fetch next 5 rows only) order by a"),
+            None
+        );
         assert_eq!(top_limit("select a from t order by a"), None);
         assert_eq!(
             top_limit("select * from (select a from t limit 5) order by a"),

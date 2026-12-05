@@ -64,7 +64,7 @@ impl fmt::Display for Construct {
 /// DuckDB can give as Snowflake does; the router answers such a statement from Snowflake.
 pub const UNANSWERABLE: &str = "superheavy: no DuckDB answer";
 
-const FETCH_MAX: i64 = 1 << 62;
+const LIMIT_MAX: i64 = 1 << 62;
 
 /// Why a statement cannot be answered from the mirror.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,8 +112,17 @@ pub struct OutputColumn {
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub(crate) sql: String,
+    pub(crate) probe: Option<Probe>,
     pub(crate) constructs: BTreeSet<Construct>,
     pub(crate) output: Vec<OutputColumn>,
+}
+
+/// The statement with its outermost row limit raised by one, so a result longer than the
+/// limit shows that the limit cut rows.
+#[derive(Clone, Debug)]
+pub(crate) struct Probe {
+    pub(crate) sql: String,
+    pub(crate) row_limit: u64,
 }
 
 impl Candidate {
@@ -171,6 +180,7 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         next: 0,
         views: Vec::new(),
         query_depth: 0,
+        probe: None,
     };
     let bound = binder.query(query, Naming::Output);
     let columns = if binder.complete {
@@ -187,6 +197,7 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
     let outcome = if refusals.is_empty() {
         Ok(Candidate {
             sql: bound.sql,
+            probe: binder.probe,
             constructs: binder.constructs.into_iter().map(Construct).collect(),
             output: bound
                 .cols
@@ -334,6 +345,7 @@ struct Binder<'a> {
     next: usize,
     views: Vec<TableRef>,
     query_depth: usize,
+    probe: Option<Probe>,
 }
 
 const MAX_VIEW_DEPTH: usize = 16;
@@ -868,8 +880,8 @@ impl Binder<'_> {
             SetExpr::Select(select) => {
                 let (sql, cols, top) = self.select(select, naming, order.map(|v| v.as_slice()));
                 if let Some(top) = top {
-                    if limit.is_empty() {
-                        limit = top;
+                    if limit.is_none() {
+                        limit = Some(top);
                     } else {
                         self.refuse("TOP with LIMIT");
                     }
@@ -893,25 +905,34 @@ impl Binder<'_> {
         let fetch = query
             .fetch
             .as_ref()
-            .map(|f| self.fetch(f, &limit, over_select));
-        sql.push_str(&limit);
-        if let Some(Some(n)) = fetch {
-            sql = format!(
-                "{sql} LIMIT (SELECT CASE WHEN count(*) > {n} THEN error('{UNANSWERABLE}: FETCH {n} ROWS cuts rows the ORDER BY may not fix') ELSE {n} END FROM ({sql} LIMIT {}))",
-                n + 1
-            );
+            .and_then(|f| self.fetch(f, limit, over_select));
+        let rows = limit.or(fetch);
+        let probe = rows
+            .filter(|_| self.query_depth == 1)
+            .map(|n| format!("{sql} LIMIT {}", n + 1));
+        if let Some(n) = rows {
+            sql.push_str(&format!(" LIMIT {n}"));
         }
         self.ctx.ctes.pop();
-        if !with.is_empty() {
-            sql = format!("WITH {} {sql}", with.join(", "));
+        let with = if with.is_empty() {
+            String::new()
+        } else {
+            format!("WITH {} ", with.join(", "))
+        };
+        if let (Some(probe), Some(n)) = (probe, rows) {
+            self.probe = Some(Probe {
+                sql: format!("{with}{probe}"),
+                row_limit: n as u64,
+            });
         }
-        Bound { sql, cols }
+        Bound {
+            sql: format!("{with}{sql}"),
+            cols,
+        }
     }
 
-    fn limit(&mut self, query: &ast::Query) -> String {
-        let Some(clause) = &query.limit_clause else {
-            return String::new();
-        };
+    fn limit(&mut self, query: &ast::Query) -> Option<i64> {
+        let clause = query.limit_clause.as_ref()?;
         let ast::LimitClause::LimitOffset {
             limit,
             offset,
@@ -919,46 +940,45 @@ impl Binder<'_> {
         } = clause
         else {
             self.refuse("LIMIT form");
-            return String::new();
+            return None;
         };
         if !limit_by.is_empty() {
             self.refuse("LIMIT BY");
         }
-        let mut sql = String::new();
-        if let Some(limit) = limit {
-            match integer_literal(limit) {
-                Some(n) if n >= 0 => {
+        let rows = limit
+            .as_ref()
+            .and_then(|limit| match integer_literal(limit) {
+                Some(n) if (0..LIMIT_MAX).contains(&n) => {
                     self.limit_construct();
-                    sql.push_str(&format!(" LIMIT {n}"));
+                    Some(n)
                 }
                 _ => {
                     self.refuse("LIMIT expression");
                     self.complete = false;
+                    None
                 }
-            }
-        }
+            });
         if let Some(offset) = offset {
             if integer_literal(&offset.value).is_none() {
                 self.complete = false;
             }
             self.refuse("OFFSET");
         }
-        sql
+        rows
     }
 
-    /// The row count of a FETCH this query can answer. Snowflake picks rows among ties at the
-    /// cut, so the DuckDB statement raises [UNANSWERABLE] whenever FETCH drops a row.
-    fn fetch(&mut self, fetch: &ast::Fetch, limit: &str, over_select: bool) -> Option<i64> {
+    /// The row count of a FETCH this query can answer, served as a LIMIT.
+    fn fetch(&mut self, fetch: &ast::Fetch, limit: Option<i64>, over_select: bool) -> Option<i64> {
         let n = fetch.quantity.as_ref().and_then(integer_literal);
         if n.is_none() {
             self.complete = false;
         }
         match n {
             Some(n)
-                if (0..FETCH_MAX).contains(&n)
+                if (0..LIMIT_MAX).contains(&n)
                     && !fetch.with_ties
                     && !fetch.percent
-                    && limit.is_empty()
+                    && limit.is_none()
                     && over_select
                     && self.query_depth == 1 =>
             {
@@ -1150,7 +1170,7 @@ impl Binder<'_> {
         select: &ast::Select,
         naming: Naming,
         order: Option<&[ast::OrderByExpr]>,
-    ) -> (String, Vec<OutCol>, Option<String>) {
+    ) -> (String, Vec<OutCol>, Option<i64>) {
         if select.into.is_some()
             || !select.lateral_views.is_empty()
             || select.prewhere.is_some()
@@ -1401,21 +1421,21 @@ impl Binder<'_> {
             }
         }
 
-        let top = select.top.as_ref().map(|top| {
+        let top = select.top.as_ref().and_then(|top| {
             let n = match &top.quantity {
                 Some(ast::TopQuantity::Constant(n)) => Some(*n as i64),
                 Some(ast::TopQuantity::Expr(e)) => integer_literal(e),
                 None => None,
             };
             match n {
-                Some(n) if !top.percent && !top.with_ties && n >= 0 => {
+                Some(n) if !top.percent && !top.with_ties && (0..LIMIT_MAX).contains(&n) => {
                     self.limit_construct();
-                    format!(" LIMIT {n}")
+                    Some(n)
                 }
                 _ => {
                     self.refuse("TOP form");
                     self.complete = false;
-                    String::new()
+                    None
                 }
             }
         });
