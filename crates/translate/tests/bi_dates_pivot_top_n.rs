@@ -89,6 +89,63 @@ fn the_current_time_is_refused_where_it_reaches_below_a_day() {
     }
 }
 
+const DAY_BUCKET: &str = "DATE_TRUNC('day', CURRENT_TIMESTAMP())";
+
+const NTZ_9_COLUMN: &str = "CAST(created_at AS TIMESTAMP_NTZ(9))";
+
+fn translated(sql: &str) -> bool {
+    translate(sql, &session(), &catalog()).outcome.is_ok()
+}
+
+#[test]
+fn convert_timezone_over_a_current_timestamp_day_bucket_is_refused() {
+    for shape in [
+        "SELECT id FROM orders WHERE created_at >= CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', {x})",
+        "SELECT id FROM orders WHERE created_at >= CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', DATEADD(day, -7, {x}))",
+        "SELECT id FROM orders WHERE created_at >= CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', CAST({x} AS TIMESTAMP_NTZ))",
+        "SELECT id FROM orders WHERE created_at >= CONVERT_TIMEZONE('UTC', 'UTC', DATE_TRUNC('month', {x}))",
+    ] {
+        let control = shape.replace("{x}", NTZ_9_COLUMN);
+        assert!(translated(&control), "control refused: {control}");
+        let sql = shape.replace("{x}", DAY_BUCKET);
+        assert!(!translated(&sql), "translated: {sql}");
+    }
+    for sql in [
+        "SELECT id FROM orders WHERE created_at >= DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', CURRENT_TIMESTAMP()))",
+        "SELECT id FROM orders WHERE created_at >= DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', CAST(CURRENT_TIMESTAMP() AS TIMESTAMP_NTZ)))",
+    ] {
+        assert!(!translated(sql), "translated: {sql}");
+    }
+}
+
+#[test]
+fn a_current_timestamp_day_bucket_reaches_only_date_level_operations() {
+    for sql in [
+        "SELECT id FROM orders WHERE created_at >= DATEADD(day, -1, DATE_TRUNC('month', CURRENT_TIMESTAMP()))",
+        "SELECT id FROM orders WHERE created_at >= DATE_TRUNC('month', DATE_TRUNC('day', CURRENT_TIMESTAMP()))",
+        "SELECT id FROM orders WHERE ordered_on < DATEADD(day, 1, DATE_TRUNC('day', CURRENT_TIMESTAMP()))",
+    ] {
+        assert!(served(sql, &session()), "not served: {sql}");
+    }
+    for shape in [
+        "SELECT id FROM orders WHERE created_at >= DATEADD(hour, -3, {x})",
+        "SELECT id FROM orders WHERE created_at >= DATEADD(minute, 90, {x})",
+        "SELECT id FROM orders WHERE created_at >= DATEADD(second, 1, {x})",
+        "SELECT id FROM orders WHERE created_at >= DATE_TRUNC('hour', {x})",
+        "SELECT id FROM orders WHERE created_at >= DATE_TRUNC('minute', {x})",
+        "SELECT id FROM orders WHERE DATEDIFF(hour, CAST(created_at AS TIMESTAMP_NTZ(9)), {x}) < 5",
+        "SELECT id FROM orders WHERE YEAR({x}) = 2026",
+        "SELECT id FROM orders WHERE COALESCE(CAST(created_at AS TIMESTAMP_NTZ(9)), {x}) >= created_at",
+        "SELECT id FROM orders WHERE IFF(id > 1, CAST(created_at AS TIMESTAMP_NTZ(9)), {x}) >= created_at",
+        "SELECT id FROM orders ORDER BY DATEADD(hour, id, {x})",
+    ] {
+        let control = shape.replace("{x}", NTZ_9_COLUMN);
+        assert!(translated(&control), "control refused: {control}");
+        let sql = shape.replace("{x}", DAY_BUCKET);
+        assert!(!translated(&sql), "translated: {sql}");
+    }
+}
+
 #[test]
 fn the_current_time_is_refused_without_the_session_clock() {
     let mut session = session();
