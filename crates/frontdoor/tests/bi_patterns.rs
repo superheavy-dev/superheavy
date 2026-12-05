@@ -79,14 +79,14 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Sigma,
         shape: "KPI, DATEADD relative to CURRENT_DATE",
         sql: "select sum(AMOUNT) REVENUE from SALES.PUBLIC.ORDERS where ORDERED_ON >= dateadd(day, -30, current_date())",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "sigma-top-n-qualify",
         tool: Tool::Sigma,
         shape: "QUALIFY ROW_NUMBER top N per group",
         sql: "select REGION, ID, AMOUNT from SALES.PUBLIC.ORDERS qualify row_number() over (partition by REGION order by AMOUNT desc) <= 5 order by REGION, AMOUNT desc limit 25001",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "sigma-count-distinct",
@@ -149,14 +149,14 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Looker,
         shape: "CONVERT_TIMEZONE query time zone",
         sql: "SELECT\n    (DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', CAST(orders.\"CREATED_AT\"  AS TIMESTAMP_NTZ)))) AS \"orders.created_date\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nGROUP BY\n    1\nORDER BY\n    1 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "looker-relative-filter",
         tool: Tool::Looker,
         shape: "last-N-days filter on CURRENT_TIMESTAMP",
         sql: "SELECT\n    orders.\"STATUS\"  AS \"orders.status\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nWHERE ((( orders.\"CREATED_AT\"  ) >= ((DATEADD('day', -29, DATE_TRUNC('day', CURRENT_TIMESTAMP())))) AND ( orders.\"CREATED_AT\"  ) < ((DATEADD('day', 30, DATEADD('day', -29, DATE_TRUNC('day', CURRENT_TIMESTAMP())))))))\nGROUP BY\n    1\nORDER BY\n    2 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "looker-symmetric-aggregate",
@@ -205,7 +205,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Metabase,
         shape: "date_trunc(\"day\", CAST AS timestamp), relative range on current_timestamp()",
         sql: "SELECT date_trunc(\"day\", CAST(\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" AS timestamp)) AS \"ORDERED_ON\", count(*) AS \"count\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" WHERE (\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" >= date_trunc(\"day\", CAST(dateadd(day, -30, CAST(current_timestamp() AS timestamp)) AS timestamp)) AND \"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" < date_trunc(\"day\", CAST(current_timestamp() AS timestamp))) GROUP BY date_trunc(\"day\", CAST(\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" AS timestamp)) ORDER BY date_trunc(\"day\", CAST(\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" AS timestamp)) DESC",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "metabase-bind-range",
@@ -317,14 +317,14 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Hex,
         shape: "QUALIFY latest row per key",
         sql: "select customer_id, id, amount from orders qualify row_number() over (partition by customer_id order by created_at desc) = 1 order by customer_id",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "hex-pivot-operator",
         tool: Tool::Hex,
         shape: "PIVOT operator",
         sql: "select * from (select region, status, amount from orders) pivot (sum(amount) for region in ('WEST', 'EAST', 'NORTH')) as p order by status",
-        expected: Route::Unsupported,
+        expected: Route::Served,
     },
     Pattern {
         id: "hex-flatten",
@@ -445,7 +445,8 @@ fn catalog() -> MemoryCatalog {
 }
 
 fn route(sql: &str) -> (Actual, String) {
-    let session = Session::new(Some(ident("SALES")), Some(ident("PUBLIC")));
+    let mut session = Session::new(Some(ident("SALES")), Some(ident("PUBLIC")));
+    session.now = Some("2026-03-09 10:30:00".into());
     let translation = translate(sql, &session, &catalog());
     let refusals = match Allowlist::shipped().admit(&translation) {
         Ok(_) => return (Actual::Served, "served".into()),

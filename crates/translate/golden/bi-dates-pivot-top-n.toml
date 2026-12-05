@@ -1,0 +1,507 @@
+area = "BI relative dates, time zone conversion, PIVOT and top-N QUALIFY"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/functions/current_timestamp",
+    "https://docs.snowflake.com/en/sql-reference/functions/current_date",
+    "https://docs.snowflake.com/en/sql-reference/functions/convert_timezone",
+    "https://docs.snowflake.com/en/sql-reference/constructs/pivot",
+    "https://docs.snowflake.com/en/sql-reference/functions/row_number",
+    "https://docs.snowflake.com/en/sql-reference/constructs/qualify",
+]
+
+[[table]]
+name = "ORDERS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "CUSTOMER_ID", type = "NUMBER(38,0)" },
+    { name = "REGION", type = "VARCHAR" },
+    { name = "STATUS", type = "VARCHAR" },
+    { name = "AMOUNT", type = "NUMBER(12,2)" },
+    { name = "ORDERED_ON", type = "DATE" },
+    { name = "CREATED_AT", type = "TIMESTAMP_NTZ(6)" },
+]
+rows = [
+    ["1", "101", "WEST", "open", "120.00", "2026-03-07", "2026-03-08 09:59:59.000000"],
+    ["2", "101", "WEST", "closed", "80.00", "2026-03-08", "2026-03-08 10:00:00.000000"],
+    ["3", "102", "WEST", "open", "80.00", "2026-03-08", "2026-03-08 07:59:59.999999"],
+    ["4", "102", "EAST", "open", "200.00", "2026-02-10", "2026-03-08 08:00:00.000000"],
+    ["5", "103", "EAST", "closed", "50.00", "2026-02-07", "2026-11-01 08:59:59.000000"],
+    ["6", "103", "EAST", "open", "50.00", "2026-02-06", "2026-11-01 09:00:00.000000"],
+    ["7", "104", "NORTH", "open", "\\N", "2026-03-01", "2026-03-01 12:00:00.000000"],
+    ["8", "104", "NORTH", "closed", "75.50", "2026-03-09", "2026-03-01 12:00:00.000000"],
+    ["9", "105", "\\N", "open", "30.00", "2026-01-01", "\\N"],
+    ["10", "105", "SOUTH", "pending", "10.00", "2025-12-31", "2025-12-31 23:00:00.000000"],
+    ["11", "106", "SOUTH", "pending", "15.00", "2026-03-08", "2026-03-09 07:59:59.000000"],
+    ["12", "106", "WEST", "open", "120.00", "2026-03-08", "2026-03-09 08:00:00.000000"],
+    ["13", "107", "EAST", "closed", "200.00", "2026-03-09", "2026-03-09 06:59:59.000000"],
+    ["14", "108", "NORTH", "open", "60.00", "2026-02-08", "2026-02-07 23:30:00.000000"],
+    ["15", "108", "NORTH", "closed", "61.00", "2026-02-07", "2026-02-08 00:00:00.000000"],
+]
+
+[[table]]
+name = "EVENTS"
+columns = [
+    { name = "ID", type = "NUMBER(38,0)" },
+    { name = "AT", type = "TIMESTAMP_NTZ(6)" },
+]
+rows = [
+    ["1", "1969-07-20 20:17:40.000000"],
+    ["2", "2026-07-04 12:00:00.000000"],
+]
+
+[[case]]
+name = "row-number-top-n-ties-inside-the-cut"
+sql = "SELECT region, id, amount FROM orders QUALIFY ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC) <= 2"
+expect = "recorded"
+documented = "positions 1 and 2 of WEST and EAST are tied rows that both fall inside the cut, and NULL amounts sort first descending"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:47Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["ID", "NUMBER(38,0)"], ["AMOUNT", "NUMBER(12,2)"]]
+rows = [
+    ["EAST", "4", "200.00"],
+    ["EAST", "13", "200.00"],
+    ["NORTH", "7", "\\N"],
+    ["NORTH", "8", "75.50"],
+    ["SOUTH", "11", "15.00"],
+    ["SOUTH", "10", "10.00"],
+    ["WEST", "1", "120.00"],
+    ["WEST", "12", "120.00"],
+    ["\\N", "9", "30.00"],
+]
+[[case]]
+name = "row-number-top-n-cut-through-ties"
+sql = "SELECT region, id FROM orders QUALIFY ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC) <= 1"
+expect = "recorded"
+documented = "WEST holds two rows tied on the highest amount, so Snowflake may return either"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:47Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["ID", "NUMBER(38,0)"]]
+rows = [
+    ["EAST", "4"],
+    ["NORTH", "7"],
+    ["SOUTH", "11"],
+    ["WEST", "1"],
+    ["\\N", "9"],
+]
+[[case]]
+name = "row-number-latest-per-key"
+sql = "SELECT customer_id, id FROM orders WHERE id <> 8 QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY created_at DESC) = 1"
+expect = "recorded"
+documented = "a NULL CREATED_AT sorts first descending"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:47Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CUSTOMER_ID", "NUMBER(38,0)"], ["ID", "NUMBER(38,0)"]]
+rows = [
+    ["104", "7"],
+    ["106", "12"],
+    ["101", "2"],
+    ["108", "15"],
+    ["102", "4"],
+    ["107", "13"],
+    ["105", "9"],
+    ["103", "6"],
+]
+[[case]]
+name = "row-number-latest-per-key-tied"
+sql = "SELECT customer_id, id FROM orders QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY created_at DESC) = 1"
+expect = "recorded"
+documented = "customer 104 has two rows with the same latest CREATED_AT"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CUSTOMER_ID", "NUMBER(38,0)"], ["ID", "NUMBER(38,0)"]]
+rows = [
+    ["102", "4"],
+    ["108", "15"],
+    ["105", "9"],
+    ["107", "13"],
+    ["104", "7"],
+    ["106", "12"],
+    ["101", "2"],
+    ["103", "6"],
+]
+[[case]]
+name = "row-number-equals-a-later-position"
+sql = "SELECT region, id FROM orders QUALIFY ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount, id) = 2"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["ID", "NUMBER(38,0)"]]
+rows = [
+    ["EAST", "6"],
+    ["NORTH", "15"],
+    ["SOUTH", "11"],
+    ["WEST", "3"],
+]
+[[case]]
+name = "row-number-reversed-and-greater"
+sql = "SELECT region, id FROM orders QUALIFY 2 < ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC NULLS LAST, id)"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["ID", "NUMBER(38,0)"]]
+rows = [
+    ["EAST", "5"],
+    ["EAST", "6"],
+    ["NORTH", "14"],
+    ["NORTH", "7"],
+    ["WEST", "2"],
+    ["WEST", "3"],
+]
+[[case]]
+name = "row-number-top-n-in-a-cte"
+sql = "WITH q AS (SELECT region, id, amount FROM orders QUALIFY ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC) <= 2) SELECT region, COUNT(*) AS n, SUM(amount) AS total FROM q GROUP BY region"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REGION", "VARCHAR"], ["N", "NUMBER(18,0)"], ["TOTAL", "NUMBER(24,2)"]]
+rows = [
+    ["EAST", "2", "400.00"],
+    ["NORTH", "2", "75.50"],
+    ["SOUTH", "2", "25.00"],
+    ["WEST", "2", "240.00"],
+    ["\\N", "1", "30.00"],
+]
+[[case]]
+name = "row-number-first-under-default-null-ordering"
+sql = "SELECT id FROM orders WHERE region = 'NORTH' QUALIFY ROW_NUMBER() OVER (ORDER BY amount DESC) = 1"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["7"],
+]
+[[case]]
+name = "row-number-first-under-nulls-first"
+sql = "SELECT id FROM orders WHERE region = 'NORTH' QUALIFY ROW_NUMBER() OVER (ORDER BY amount DESC) = 1"
+expect = "recorded"
+session = { DEFAULT_NULL_ORDERING = "FIRST" }
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["8"],
+]
+[[case]]
+name = "pivot-sum"
+sql = "SELECT * FROM (SELECT region, status, amount FROM orders) PIVOT (SUM(amount) FOR region IN ('WEST', 'EAST', 'NORTH')) AS p ORDER BY status"
+expect = "recorded"
+ordered = true
+documented = "the pending status only has SOUTH rows; the remaining columns of the input are the grouping keys"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["STATUS", "VARCHAR"], ["'WEST'", "NUMBER(24,2)"], ["'EAST'", "NUMBER(24,2)"], ["'NORTH'", "NUMBER(24,2)"]]
+rows = [
+    ["closed", "80.00", "250.00", "136.50"],
+    ["open", "320.00", "250.00", "60.00"],
+    ["pending", "\\N", "\\N", "\\N"],
+]
+[[case]]
+name = "pivot-count-without-alias"
+sql = "SELECT * FROM (SELECT region, status, id FROM orders) PIVOT (COUNT(id) FOR region IN ('WEST', 'EAST')) ORDER BY status"
+expect = "recorded"
+ordered = true
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["STATUS", "VARCHAR"], ["'WEST'", "NUMBER(18,0)"], ["'EAST'", "NUMBER(18,0)"]]
+rows = [
+    ["closed", "1", "2"],
+    ["open", "3", "2"],
+    ["pending", "0", "0"],
+]
+[[case]]
+name = "pivot-avg"
+sql = "SELECT * FROM (SELECT region, status, amount FROM orders) PIVOT (AVG(amount) FOR region IN ('EAST', 'NORTH')) AS p"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["STATUS", "VARCHAR"], ["'EAST'", "NUMBER(30,8)"], ["'NORTH'", "NUMBER(30,8)"]]
+rows = [
+    ["open", "125.00000000", "60.00000000"],
+    ["closed", "125.00000000", "68.25000000"],
+    ["pending", "\\N", "\\N"],
+]
+[[case]]
+name = "pivot-max-lowercase-values"
+sql = "SELECT * FROM (SELECT customer_id, status, amount FROM orders WHERE customer_id < 105) PIVOT (MAX(amount) FOR status IN ('open', 'closed')) AS p"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CUSTOMER_ID", "NUMBER(38,0)"], ["'open'", "NUMBER(12,2)"], ["'closed'", "NUMBER(12,2)"]]
+rows = [
+    ["101", "120.00", "80.00"],
+    ["102", "200.00", "\\N"],
+    ["103", "50.00", "50.00"],
+    ["104", "\\N", "75.50"],
+]
+[[case]]
+name = "pivot-named-columns"
+sql = "SELECT status, \"'EAST'\" AS east FROM (SELECT region, status, amount FROM orders) PIVOT (SUM(amount) FOR region IN ('WEST', 'EAST')) AS p WHERE status <> 'pending'"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["STATUS", "VARCHAR"], ["EAST", "NUMBER(24,2)"]]
+rows = [
+    ["open", "250.00"],
+    ["closed", "250.00"],
+]
+[[case]]
+name = "convert-timezone-day-bucket"
+sql = "SELECT DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', CAST(created_at AS TIMESTAMP_NTZ))) AS d, COUNT(*) AS n FROM orders GROUP BY 1 ORDER BY 1 DESC"
+expect = "recorded"
+ordered = true
+documented = "rows sit on both sides of the 2026 daylight-saving changes and of local midnight"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["D", "TIMESTAMP_NTZ(9)"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["\\N", "1"],
+    ["2026-11-01 00:00:00.000000000", "2"],
+    ["2026-03-09 00:00:00.000000000", "2"],
+    ["2026-03-08 00:00:00.000000000", "4"],
+    ["2026-03-07 00:00:00.000000000", "1"],
+    ["2026-03-01 00:00:00.000000000", "2"],
+    ["2026-02-07 00:00:00.000000000", "2"],
+    ["2025-12-31 00:00:00.000000000", "1"],
+]
+[[case]]
+name = "convert-timezone-values"
+sql = "SELECT id, CONVERT_TIMEZONE('UTC', 'America/New_York', created_at) AS ny, CONVERT_TIMEZONE('UTC', 'Europe/London', created_at) AS london, CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', created_at) AS tokyo, CONVERT_TIMEZONE('UTC', 'Australia/Sydney', created_at) AS sydney, CONVERT_TIMEZONE('UTC', 'UTC', created_at) AS utc FROM orders"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["NY", "TIMESTAMP_NTZ(9)"], ["LONDON", "TIMESTAMP_NTZ(9)"], ["TOKYO", "TIMESTAMP_NTZ(9)"], ["SYDNEY", "TIMESTAMP_NTZ(9)"], ["UTC", "TIMESTAMP_NTZ(9)"]]
+rows = [
+    ["1", "2026-03-08 05:59:59.000000000", "2026-03-08 09:59:59.000000000", "2026-03-08 18:59:59.000000000", "2026-03-08 20:59:59.000000000", "2026-03-08 09:59:59.000000000"],
+    ["2", "2026-03-08 06:00:00.000000000", "2026-03-08 10:00:00.000000000", "2026-03-08 19:00:00.000000000", "2026-03-08 21:00:00.000000000", "2026-03-08 10:00:00.000000000"],
+    ["3", "2026-03-08 03:59:59.999999000", "2026-03-08 07:59:59.999999000", "2026-03-08 16:59:59.999999000", "2026-03-08 18:59:59.999999000", "2026-03-08 07:59:59.999999000"],
+    ["4", "2026-03-08 04:00:00.000000000", "2026-03-08 08:00:00.000000000", "2026-03-08 17:00:00.000000000", "2026-03-08 19:00:00.000000000", "2026-03-08 08:00:00.000000000"],
+    ["5", "2026-11-01 03:59:59.000000000", "2026-11-01 08:59:59.000000000", "2026-11-01 17:59:59.000000000", "2026-11-01 19:59:59.000000000", "2026-11-01 08:59:59.000000000"],
+    ["6", "2026-11-01 04:00:00.000000000", "2026-11-01 09:00:00.000000000", "2026-11-01 18:00:00.000000000", "2026-11-01 20:00:00.000000000", "2026-11-01 09:00:00.000000000"],
+    ["7", "2026-03-01 07:00:00.000000000", "2026-03-01 12:00:00.000000000", "2026-03-01 21:00:00.000000000", "2026-03-01 23:00:00.000000000", "2026-03-01 12:00:00.000000000"],
+    ["8", "2026-03-01 07:00:00.000000000", "2026-03-01 12:00:00.000000000", "2026-03-01 21:00:00.000000000", "2026-03-01 23:00:00.000000000", "2026-03-01 12:00:00.000000000"],
+    ["9", "\\N", "\\N", "\\N", "\\N", "\\N"],
+    ["10", "2025-12-31 18:00:00.000000000", "2025-12-31 23:00:00.000000000", "2026-01-01 08:00:00.000000000", "2026-01-01 10:00:00.000000000", "2025-12-31 23:00:00.000000000"],
+    ["11", "2026-03-09 03:59:59.000000000", "2026-03-09 07:59:59.000000000", "2026-03-09 16:59:59.000000000", "2026-03-09 18:59:59.000000000", "2026-03-09 07:59:59.000000000"],
+    ["12", "2026-03-09 04:00:00.000000000", "2026-03-09 08:00:00.000000000", "2026-03-09 17:00:00.000000000", "2026-03-09 19:00:00.000000000", "2026-03-09 08:00:00.000000000"],
+    ["13", "2026-03-09 02:59:59.000000000", "2026-03-09 06:59:59.000000000", "2026-03-09 15:59:59.000000000", "2026-03-09 17:59:59.000000000", "2026-03-09 06:59:59.000000000"],
+    ["14", "2026-02-07 18:30:00.000000000", "2026-02-07 23:30:00.000000000", "2026-02-08 08:30:00.000000000", "2026-02-08 10:30:00.000000000", "2026-02-07 23:30:00.000000000"],
+    ["15", "2026-02-07 19:00:00.000000000", "2026-02-08 00:00:00.000000000", "2026-02-08 09:00:00.000000000", "2026-02-08 11:00:00.000000000", "2026-02-08 00:00:00.000000000"],
+]
+[[case]]
+name = "convert-timezone-before-1970"
+sql = "SELECT id, CONVERT_TIMEZONE('UTC', 'America/Chicago', at) AS chicago FROM events"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["CHICAGO", "TIMESTAMP_NTZ(9)"]]
+rows = [
+    ["1", "1969-07-20 15:17:40.000000000"],
+    ["2", "2026-07-04 07:00:00.000000000"],
+]
+[[case]]
+name = "date-compared-with-timestamp"
+sql = "SELECT id FROM orders WHERE ordered_on >= created_at"
+expect = "recorded"
+documented = "a DATE compares as midnight of its day"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["8"],
+    ["14"],
+]
+[[case]]
+name = "current-date-relative-filter"
+sql = "SELECT SUM(amount) AS revenue FROM orders WHERE ordered_on >= DATEADD(day, -30, CURRENT_DATE())"
+expect = "recorded"
+session = { TIMEZONE = "America/Los_Angeles" }
+now = "2026-03-09 00:30:00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["REVENUE", "NUMBER(24,2)"]]
+rows = [
+    ["1061.50"],
+]
+[[case]]
+name = "current-date-in-the-select-list"
+sql = "SELECT CURRENT_DATE() AS today, COUNT(*) AS n FROM orders WHERE ordered_on < CURRENT_DATE()"
+expect = "recorded"
+session = { TIMEZONE = "America/Los_Angeles" }
+now = "2026-03-09 00:30:00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:50Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["TODAY", "DATE"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["2026-03-09", "13"],
+]
+[[case]]
+name = "current-date-month-bucket"
+sql = "SELECT COUNT(*) AS n FROM orders WHERE ordered_on >= DATEADD(month, -1, DATE_TRUNC('month', CURRENT_DATE()))"
+expect = "recorded"
+session = { TIMEZONE = "America/Los_Angeles" }
+now = "2026-03-09 00:30:00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:50Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["N", "NUMBER(18,0)"]]
+rows = [
+    ["13"],
+]
+[[case]]
+name = "current-timestamp-last-30-days-across-daylight-saving"
+sql = "SELECT status, COUNT(*) AS n FROM orders WHERE created_at >= DATEADD('day', -29, DATE_TRUNC('day', CURRENT_TIMESTAMP())) AND created_at < DATEADD('day', 30, DATEADD('day', -29, DATE_TRUNC('day', CURRENT_TIMESTAMP()))) GROUP BY 1 ORDER BY 2 DESC, 1"
+expect = "recorded"
+ordered = true
+session = { TIMEZONE = "America/Los_Angeles" }
+now = "2026-03-09 00:30:00"
+documented = "29 days before a day after the spring-forward change starts at local midnight in standard time"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:50Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["STATUS", "VARCHAR"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["open", "5"],
+    ["closed", "4"],
+    ["pending", "1"],
+]
+[[case]]
+name = "current-timestamp-last-30-days-utc"
+sql = "SELECT status, COUNT(*) AS n FROM orders WHERE created_at >= DATEADD('day', -29, DATE_TRUNC('day', CURRENT_TIMESTAMP())) AND created_at < DATEADD('day', 30, DATEADD('day', -29, DATE_TRUNC('day', CURRENT_TIMESTAMP()))) GROUP BY 1 ORDER BY 2 DESC, 1"
+expect = "recorded"
+ordered = true
+session = { TIMEZONE = "UTC" }
+now = "2026-03-09 07:45:00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:51Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["STATUS", "VARCHAR"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["open", "5"],
+    ["closed", "4"],
+    ["pending", "1"],
+]
+[[case]]
+name = "current-timestamp-cast-day-range"
+sql = "SELECT DATE_TRUNC('day', CAST(ordered_on AS TIMESTAMP)) AS d, COUNT(*) AS n FROM orders WHERE (ordered_on >= DATE_TRUNC('day', CAST(DATEADD(day, -30, CAST(CURRENT_TIMESTAMP() AS TIMESTAMP)) AS TIMESTAMP)) AND ordered_on < DATE_TRUNC('day', CAST(CURRENT_TIMESTAMP() AS TIMESTAMP))) GROUP BY DATE_TRUNC('day', CAST(ordered_on AS TIMESTAMP)) ORDER BY DATE_TRUNC('day', CAST(ordered_on AS TIMESTAMP)) DESC"
+expect = "recorded"
+ordered = true
+session = { TIMEZONE = "America/Los_Angeles" }
+now = "2026-03-09 00:30:00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:51Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["D", "TIMESTAMP_NTZ(9)"], ["N", "NUMBER(18,0)"]]
+rows = [
+    ["2026-03-08 00:00:00.000000000", "4"],
+    ["2026-03-07 00:00:00.000000000", "1"],
+    ["2026-03-01 00:00:00.000000000", "1"],
+    ["2026-02-10 00:00:00.000000000", "1"],
+    ["2026-02-08 00:00:00.000000000", "1"],
+    ["2026-02-07 00:00:00.000000000", "2"],
+]
+[[case]]
+name = "current-timestamp-day-bucket-london"
+sql = "SELECT id FROM orders WHERE created_at >= DATEADD('day', -21, DATE_TRUNC('day', CURRENT_TIMESTAMP()))"
+expect = "recorded"
+session = { TIMEZONE = "Europe/London" }
+now = "2026-03-29 00:30:00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:51Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+    ["3"],
+    ["4"],
+    ["5"],
+    ["6"],
+    ["11"],
+    ["12"],
+    ["13"],
+]
+[[case]]
+name = "current-timestamp-month-bucket"
+sql = "SELECT COUNT(*) AS n FROM orders WHERE created_at >= DATE_TRUNC('month', CURRENT_TIMESTAMP())"
+expect = "recorded"
+session = { TIMEZONE = "America/New_York" }
+now = "2026-03-09 03:30:00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T16:24:51Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["N", "NUMBER(18,0)"]]
+rows = [
+    ["11"],
+]

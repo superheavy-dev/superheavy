@@ -3722,6 +3722,7 @@ dependencies = [
  "arrow-ipc",
  "base64",
  "futures-util",
+ "jiff",
  "serde",
  "serde_json",
  "sha2 0.11.3",

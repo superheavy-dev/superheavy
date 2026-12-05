@@ -181,6 +181,7 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         views: Vec::new(),
         query_depth: 0,
         probe: None,
+        day_bucket: 0,
     };
     let bound = binder.query(query, Naming::Output);
     let columns = if binder.complete {
@@ -346,7 +347,27 @@ struct Binder<'a> {
     views: Vec<TableRef>,
     query_depth: usize,
     probe: Option<Probe>,
+    day_bucket: usize,
 }
+
+/// IANA time zones whose offsets and daylight-saving rules have not changed since 2008, so
+/// Snowflake's and DuckDB's time zone data agree on them, and whose daylight-saving changes
+/// never fall at a local midnight.
+pub const STABLE_TIME_ZONES: &[&str] = &[
+    "UTC",
+    "America/Los_Angeles",
+    "America/Denver",
+    "America/Phoenix",
+    "America/Chicago",
+    "America/New_York",
+    "Europe/London",
+    "Europe/Berlin",
+    "Europe/Paris",
+    "Asia/Tokyo",
+    "Asia/Singapore",
+    "Asia/Kolkata",
+    "Australia/Sydney",
+];
 
 const MAX_VIEW_DEPTH: usize = 16;
 const RUNTIME_ERRORS: [&str; 2] = ["Division by zero", "Boolean value is not recognized"];
@@ -573,6 +594,76 @@ fn date_trunc_part(name: &str) -> Option<&'static str> {
         "hour" | "h" | "hh" | "hr" | "hours" | "hrs" => "hour",
         _ => return None,
     })
+}
+
+/// Whether `expr` is CURRENT_TIMESTAMP moved only by whole days, months or years and cast to
+/// TIMESTAMP_NTZ, so a day-or-coarser DATE_TRUNC of it depends only on the session's date.
+fn now_chain(expr: &Expr) -> bool {
+    let named = |f: &ast::Function, names: &[&str]| {
+        matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(ident)]
+            if ident.quote_style.is_none()
+                && names.iter().any(|n| ident.value.eq_ignore_ascii_case(n)))
+    };
+    match expr {
+        Expr::Nested(inner) => now_chain(inner),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type,
+            format: None,
+        } => {
+            matches!(
+                data_type.to_string().to_ascii_uppercase().as_str(),
+                "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMPNTZ" | "DATETIME"
+            ) && now_chain(expr)
+        }
+        Expr::Function(f)
+            if f.over.is_none()
+                && f.filter.is_none()
+                && f.within_group.is_empty()
+                && matches!(f.parameters, FunctionArguments::None) =>
+        {
+            match &f.args {
+                FunctionArguments::None => named(f, &["CURRENT_TIMESTAMP"]),
+                FunctionArguments::List(list)
+                    if list.clauses.is_empty() && list.duplicate_treatment.is_none() =>
+                {
+                    let args: Option<Vec<&Expr>> = list
+                        .args
+                        .iter()
+                        .map(|a| match a {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                            _ => None,
+                        })
+                        .collect();
+                    match args.as_deref() {
+                        Some([]) => named(f, &["CURRENT_TIMESTAMP"]),
+                        Some([part, n, inner]) if named(f, &["DATEADD", "TIMESTAMPADD"]) => {
+                            let part = match part {
+                                Expr::Identifier(ident) if ident.quote_style.is_none() => {
+                                    Some(ident.value.to_ascii_lowercase())
+                                }
+                                other => string_value(other).map(str::to_ascii_lowercase),
+                            };
+                            let whole = part.is_some_and(|p| {
+                                [
+                                    "year", "years", "y", "yy", "yyyy", "month", "months", "mm",
+                                    "mon", "day", "days", "d", "dd",
+                                ]
+                                .contains(&p.as_str())
+                            });
+                            whole
+                                && integer_literal(n).is_some_and(|n| n.abs() <= 3660)
+                                && now_chain(inner)
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 fn integer_literal(expr: &Expr) -> Option<i64> {
@@ -1396,7 +1487,9 @@ impl Binder<'_> {
             sql.push_str(&format!(" HAVING {guard}"));
         }
         if let Some(qualify) = &select.qualify {
-            let e = self.expr(qualify);
+            let e = self
+                .row_number_cut(qualify)
+                .unwrap_or_else(|| self.expr(qualify));
             self.require_boolean(&e, "QUALIFY");
             self.construct("clause:QUALIFY");
             sql.push_str(&format!(" QUALIFY {}", e.sql));
@@ -1479,6 +1572,83 @@ impl Binder<'_> {
         if let Some(name) = name {
             self.frame().aliases.push((name.clone(), e.clone(), index));
         }
+    }
+
+    /// A QUALIFY that keeps the rows a ROW_NUMBER comparison with an integer selects. Snowflake
+    /// numbers tied rows in an arbitrary order, so the kept rows are the ones Snowflake returns
+    /// only when no group of rows tied in the window order holds positions on both sides of
+    /// the cut; the translation raises [UNANSWERABLE] when one does.
+    fn row_number_cut(&mut self, qualify: &Expr) -> Option<E> {
+        let Expr::BinaryOp { left, op, right } = qualify else {
+            return None;
+        };
+        let (call, op, n) = match (&**left, &**right) {
+            (Expr::Function(f), other) => (f, op.clone(), integer_literal(other)?),
+            (other, Expr::Function(f)) => {
+                let flipped = match op {
+                    BinaryOperator::Lt => BinaryOperator::Gt,
+                    BinaryOperator::LtEq => BinaryOperator::GtEq,
+                    BinaryOperator::Gt => BinaryOperator::Lt,
+                    BinaryOperator::GtEq => BinaryOperator::LtEq,
+                    other => other.clone(),
+                };
+                (f, flipped, integer_literal(other)?)
+            }
+            _ => return None,
+        };
+        let is_row_number = matches!(
+            call.name.0.as_slice(),
+            [ObjectNamePart::Identifier(ident)]
+                if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("ROW_NUMBER")
+        );
+        let no_args = match &call.args {
+            FunctionArguments::None => true,
+            FunctionArguments::List(list) => {
+                list.args.is_empty()
+                    && list.clauses.is_empty()
+                    && list.duplicate_treatment.is_none()
+            }
+            FunctionArguments::Subquery(_) => false,
+        };
+        let Some(WindowType::WindowSpec(spec)) = &call.over else {
+            return None;
+        };
+        if !is_row_number
+            || !no_args
+            || call.uses_odbc_syntax
+            || !matches!(call.parameters, FunctionArguments::None)
+            || !call.within_group.is_empty()
+            || call.filter.is_some()
+            || call.null_treatment.is_some()
+            || spec.order_by.is_empty()
+            || spec.window_frame.is_some()
+        {
+            return None;
+        }
+        let (last, keep) = match op {
+            BinaryOperator::Eq => (n, format!("= {n}")),
+            BinaryOperator::LtEq => (n, format!("<= {n}")),
+            BinaryOperator::Lt => (n.checked_sub(1)?, format!("< {n}")),
+            BinaryOperator::Gt => (n, format!("> {n}")),
+            BinaryOperator::GtEq => (n.checked_sub(1)?, format!(">= {n}")),
+            _ => return None,
+        };
+        let (window, _) = self.window(spec, true);
+        let over = format!(" OVER ({window})");
+        self.construct("qualify:ROW_NUMBER() OVER cut");
+        let straddles = if op == BinaryOperator::Eq {
+            format!(
+                "rank(){over} <= {last} AND count(*){over} >= {last} AND count(*){over} > rank(){over}"
+            )
+        } else {
+            format!("rank(){over} <= {last} AND count(*){over} > {last}")
+        };
+        Some(E {
+            sql: format!(
+                "(CASE WHEN {straddles} THEN error('{UNANSWERABLE}: ROW_NUMBER cuts through tied rows') ELSE row_number(){over} {keep} END)"
+            ),
+            ty: Ty::Of(SqlType::Boolean),
+        })
     }
 
     fn require_boolean(&mut self, e: &E, clause: &str) {
@@ -1798,12 +1968,149 @@ impl Binder<'_> {
                 self.construct("from:derived");
                 self.push_derived(format!("({})", bound.sql), alias_name, None, cols)
             }
+            TableFactor::Pivot {
+                table,
+                aggregate_functions,
+                value_column,
+                value_source,
+                default_on_null,
+                alias,
+            } => match self.pivot_query(table, aggregate_functions, value_column, value_source) {
+                Some(query) if default_on_null.is_none() => {
+                    let saved = std::mem::take(&mut self.ctx.frames);
+                    let bound = self.query(&query, Naming::Positional);
+                    self.ctx.frames = saved;
+                    let cols = match alias {
+                        Some(alias) => self.rename(bound.cols, &alias.columns),
+                        None => bound.cols,
+                    };
+                    let alias_name = alias.as_ref().map(|a| self.fold(&a.name));
+                    self.construct("from:PIVOT");
+                    self.push_derived(format!("({})", bound.sql), alias_name, None, cols)
+                }
+                _ => {
+                    self.refuse("PIVOT");
+                    self.complete = false;
+                    self.placeholder_rel(alias)
+                }
+            },
             _ => {
                 self.refuse("table function or other FROM item");
                 self.complete = false;
                 self.placeholder_rel(&None)
             }
         }
+    }
+
+    /// A PIVOT of one aggregate of a column over a list of string literals, as the query
+    /// Snowflake defines it to be: grouped by every other column of the input, with one
+    /// aggregate per listed value, named as the value's literal is written.
+    fn pivot_query(
+        &mut self,
+        table: &TableFactor,
+        aggregates: &[ast::ExprWithAlias],
+        value_column: &[Expr],
+        source: &ast::PivotValueSource,
+    ) -> Option<ast::Query> {
+        if self.session.quoted_identifiers_ignore_case {
+            return None;
+        }
+        let ([aggregate], [Expr::Identifier(pivot)]) = (aggregates, value_column) else {
+            return None;
+        };
+        let Expr::Function(function) = &aggregate.expr else {
+            return None;
+        };
+        let agg = match function.name.0.as_slice() {
+            [ObjectNamePart::Identifier(ident)] if ident.quote_style.is_none() => {
+                ident.value.to_ascii_uppercase()
+            }
+            _ => return None,
+        };
+        let FunctionArguments::List(list) = &function.args else {
+            return None;
+        };
+        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(measure)))] =
+            list.args.as_slice()
+        else {
+            return None;
+        };
+        let ast::PivotValueSource::List(values) = source else {
+            return None;
+        };
+        let values: Option<Vec<&str>> = values
+            .iter()
+            .map(|v| match v.alias {
+                None => string_value(&v.expr),
+                Some(_) => None,
+            })
+            .collect();
+        let values = values?;
+        let distinct: BTreeSet<&str> = values.iter().copied().collect();
+        if aggregate.alias.is_some()
+            || !matches!(agg.as_str(), "SUM" | "MIN" | "MAX" | "AVG" | "COUNT")
+            || list.duplicate_treatment.is_some()
+            || !list.clauses.is_empty()
+            || function.over.is_some()
+            || function.filter.is_some()
+            || !function.within_group.is_empty()
+            || !matches!(function.parameters, FunctionArguments::None)
+            || values.is_empty()
+            || distinct.len() != values.len()
+            || values.iter().any(|v| v.contains(['"', '\\', '\'']))
+        {
+            return None;
+        }
+        let (pivot, measure) = (self.fold(pivot), self.fold(measure));
+        self.ctx.frames.push(Frame::default());
+        self.factor(table);
+        let frame = self.ctx.frames.pop().expect("pushed above");
+        let [rel] = frame.rels.as_slice() else {
+            return None;
+        };
+        let names: Option<Vec<Ident>> = rel.cols.iter().map(|c| c.name.clone()).collect();
+        let names = names?;
+        if !names.contains(&pivot) || !names.contains(&measure) || pivot == measure {
+            return None;
+        }
+        let others: Vec<String> = names
+            .iter()
+            .filter(|n| **n != pivot && **n != measure)
+            .map(|n| quote(&n.0))
+            .collect();
+        if others.is_empty() {
+            return None;
+        }
+        let aggregates: Vec<String> = values
+            .iter()
+            .map(|v| {
+                let literal = string_literal(v);
+                format!(
+                    "{agg}(CASE WHEN {} = {literal} THEN {} END) AS {}",
+                    quote(&pivot.0),
+                    quote(&measure.0),
+                    quote(&literal)
+                )
+            })
+            .collect();
+        let sql = format!(
+            "SELECT {others}, {aggregates} FROM pivot_input GROUP BY {others}",
+            others = others.join(", "),
+            aggregates = aggregates.join(", "),
+        );
+        let Statement::Query(mut query) =
+            Parser::parse_sql(&SnowflakeDialect {}, &sql).ok()?.pop()?
+        else {
+            return None;
+        };
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            return None;
+        };
+        let [from] = select.from.as_mut_slice() else {
+            return None;
+        };
+        from.relation = table.clone();
+        Some(*query)
     }
 
     fn placeholder_rel(&mut self, alias: &Option<ast::TableAlias>) -> String {
@@ -2691,7 +2998,12 @@ impl Binder<'_> {
         if a.ty == Ty::Refused || b.ty == Ty::Refused {
             return;
         }
-        if comparable(a.ty, b.ty) {
+        let date_and_timestamp = matches!(
+            (a.ty, b.ty),
+            (Ty::Of(SqlType::Date), Ty::Of(SqlType::TimestampNtz { .. }))
+                | (Ty::Of(SqlType::TimestampNtz { .. }), Ty::Of(SqlType::Date))
+        );
+        if comparable(a.ty, b.ty) || date_and_timestamp {
             self.construct(format!("op:{what}({},{})", ty_class(a.ty), ty_class(b.ty)));
         } else {
             self.refuse(format!("op:{what}({},{})", ty_class(a.ty), ty_class(b.ty)));
@@ -2944,6 +3256,9 @@ impl Binder<'_> {
             _ => None,
         };
         let display = name.clone().unwrap_or_else(|| function.name.to_string());
+        if let Some(e) = self.current_time(name.as_deref(), function) {
+            return e;
+        }
         if name.as_deref() == Some("IDENTIFIER") {
             self.complete = false;
         }
@@ -3039,7 +3354,15 @@ impl Binder<'_> {
             },
             _ => part,
         };
+        let day_bucket = name.as_deref() == Some("DATE_TRUNC")
+            && matches!(
+                part.as_deref(),
+                Some("year" | "quarter" | "month" | "week" | "day")
+            )
+            && matches!(args.as_slice(), [arg] if now_chain(arg));
+        self.day_bucket += usize::from(day_bucket);
         let bound: Vec<E> = args.iter().map(|a| self.expr(a)).collect();
+        self.day_bucket -= usize::from(day_bucket);
         let over = match &function.over {
             None => None,
             Some(WindowType::WindowSpec(spec)) => {
@@ -3183,6 +3506,61 @@ impl Binder<'_> {
             parts.push(sql);
         }
         (parts.join(" "), ordered_rows.then_some(order_keys))
+    }
+
+    /// CURRENT_DATE, and CURRENT_TIMESTAMP inside a day-or-coarser DATE_TRUNC, as literals of
+    /// the session's wall clock. Snowflake's CURRENT_TIMESTAMP is a TIMESTAMP_LTZ; it is read
+    /// here as its wall clock in the session's time zone, which a projection would show with
+    /// a different type, so it is translated only outside the select list.
+    fn current_time(&mut self, name: Option<&str>, function: &ast::Function) -> Option<E> {
+        let name = name.filter(|n| matches!(*n, "CURRENT_DATE" | "CURRENT_TIMESTAMP"))?;
+        let bare = match &function.args {
+            FunctionArguments::None => true,
+            FunctionArguments::List(list) => {
+                list.args.is_empty()
+                    && list.clauses.is_empty()
+                    && list.duplicate_treatment.is_none()
+            }
+            FunctionArguments::Subquery(_) => false,
+        } && function.over.is_none()
+            && function.filter.is_none()
+            && function.within_group.is_empty()
+            && function.null_treatment.is_none()
+            && !function.uses_odbc_syntax
+            && matches!(function.parameters, FunctionArguments::None);
+        let now = self.session.now.clone().filter(|now| {
+            let b = now.as_bytes();
+            b.len() == 19
+                && b.iter().enumerate().all(|(i, c)| match i {
+                    4 | 7 => *c == b'-',
+                    10 => *c == b' ',
+                    13 | 16 => *c == b':',
+                    _ => c.is_ascii_digit(),
+                })
+        });
+        let in_projection =
+            self.ctx.frames.last().and_then(|f| f.clause) == Some(Clause::Projection);
+        let e = match (name, now) {
+            ("CURRENT_DATE", Some(now)) if bare => {
+                self.construct("fn:CURRENT_DATE()");
+                E {
+                    sql: format!("DATE '{}'", &now[..10]),
+                    ty: Ty::Of(SqlType::Date),
+                }
+            }
+            ("CURRENT_TIMESTAMP", Some(now)) if bare && self.day_bucket > 0 && !in_projection => {
+                self.construct("fn:CURRENT_TIMESTAMP() in a day bucket");
+                E {
+                    sql: format!("TIMESTAMP '{now}'"),
+                    ty: Ty::Of(SqlType::TimestampNtz { precision: 9 }),
+                }
+            }
+            _ => {
+                self.refuse(format!("function:{name}()"));
+                E::refused()
+            }
+        };
+        Some(e)
     }
 
     fn window_key(&mut self, sql: String) -> String {
@@ -3406,6 +3784,20 @@ impl Binder<'_> {
                 format!("extract({} FROM {})", name.to_ascii_lowercase(), sql(0)),
                 Ty::Of(INTEGER),
             ),
+            ("CONVERT_TIMEZONE", 3)
+                if matches!(ty(2), Some(Ty::Of(TimestampNtz { .. })))
+                    && string_value(raw[0]) == Some("UTC")
+                    && string_value(raw[1]).is_some_and(|z| STABLE_TIME_ZONES.contains(&z)) =>
+            {
+                let zone = string_value(raw[1])?;
+                let v = sql(2);
+                e(
+                    format!(
+                        "(CASE WHEN {v} < TIMESTAMP '1970-01-01' OR {v} >= TIMESTAMP '2038-01-01' THEN error('{UNANSWERABLE}: CONVERT_TIMEZONE outside 1970 to 2037') ELSE timezone('{zone}', timezone('UTC', {v})) END)"
+                    ),
+                    Ty::Of(TimestampNtz { precision: 9 }),
+                )
+            }
             ("DATE_TRUNC", 1) if temporal(ty(0)) => {
                 let part = part?;
                 let date = ty(0)? == Ty::Of(Date);

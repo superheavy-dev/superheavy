@@ -85,6 +85,11 @@ pub struct Session {
     /// WEEK_START: 0 (Snowflake's default) and 1 start weeks on Monday, 2 to 7 on Tuesday to
     /// Sunday.
     pub week_start: u8,
+    /// The session's wall clock now in its TIMEZONE, `YYYY-MM-DD HH:MM:SS`, when it is known to
+    /// be on the same day as the instant Snowflake would evaluate CURRENT_DATE at. CURRENT_DATE
+    /// and day-or-coarser DATE_TRUNC buckets of CURRENT_TIMESTAMP are translated only while it
+    /// is set.
+    pub now: Option<String>,
 }
 
 impl Session {
@@ -108,6 +113,7 @@ impl Session {
             quoted_identifiers_ignore_case: false,
             timestamp_mapping: TimestampMapping::Ntz,
             week_start: 0,
+            now: None,
         }
     }
 }

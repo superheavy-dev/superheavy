@@ -13,6 +13,7 @@ arrow-array.workspace = true
 arrow-ipc = { version = "60.2.0", default-features = false }
 base64.workspace = true
 futures-util = "0.3"
+jiff = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

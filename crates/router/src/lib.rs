@@ -87,8 +87,6 @@ const METADATA_CACHE_BYTES: usize = 32 << 20;
 const METADATA_CACHE_ENTRIES: usize = 4096;
 const SMALL_CACHE_ENTRIES: usize = 16_384;
 
-const DEFAULT_TIME_ZONE: &str = "America/Los_Angeles";
-
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The source whose mirrored tables this router serves.
@@ -220,10 +218,16 @@ pub trait Worker: Sync {
     ) -> impl Future<Output = Result<Vec<RecordBatch>, String>> + Send;
 }
 
-/// An upper bound on the source's clock now.
+/// Bounds on the source's clock now.
 pub trait SourceClock: Sync {
-    /// `None` when no bound is known yet; nothing is served then.
+    /// An upper bound; `None` when no bound is known yet, and nothing is served then.
     fn now(&self) -> Option<SourceInstant>;
+
+    /// A lower bound; `None` when none is known, and nothing that reads the source's clock is
+    /// served then.
+    fn earliest(&self) -> Option<SourceInstant> {
+        None
+    }
 }
 
 /// What the router did with a statement.
@@ -493,10 +497,11 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             return Err(format!("session_parameter:{name}"));
         }
         let now = self.clock.now().ok_or("source_clock_unknown")?;
+        let earliest = self.clock.earliest();
         let normalized = statement::normalized(sql).ok_or("unsupported:parse")?;
 
         let first = Names::new(self.view().names.clone());
-        let session = params::session(cx.database, cx.schema, &parameters);
+        let session = params::session(cx.database, cx.schema, &parameters, earliest, now);
         let translation = translate(sql, &session, &first);
         self.admit(&translation)?;
         let tables = first.resolved();
@@ -540,7 +545,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             );
         }
         let second = Names::new(Arc::new(defs));
-        let session = params::session(cx.database, cx.schema, &parameters);
+        let session = params::session(cx.database, cx.schema, &parameters, earliest, now);
         let translation = translate(sql, &session, &second);
         let servable = self.admit(&translation)?;
         if servable.row_limit() != statement::top_limit(sql) {
@@ -649,7 +654,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             .parameters
             .get("TIMEZONE")
             .and_then(Json::as_str)
-            .unwrap_or(DEFAULT_TIME_ZONE);
+            .unwrap_or(params::DEFAULT_TIME_ZONE);
         let batches = self
             .worker
             .run(time_zone, servable.run_sql(), &pins)
