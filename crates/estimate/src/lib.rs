@@ -38,12 +38,13 @@ pub const UNLOAD_BYTES_PER_MINUTE: f64 = 11e9;
 /// suspension about every 30 seconds, so a resume bills this tail whether or not more work is
 /// waiting, and work that arrives inside it costs no second resume.
 pub const AUTO_SUSPEND_SECONDS: f64 = 60.0;
-/// Billed seconds one copy adds beyond its own unload: while the warehouse waits, the daemon
-/// writes Parquet locally, verifies the objects and reads the copy's metadata. Fitted at 10.4 s
-/// a copy over the 25 resume cycles of a measured churn run.
+/// The daemon's own work a copy brings while the warehouse waits: writing Parquet locally,
+/// verifying the objects and reading the copy's metadata. Fitted at 10.4 s a copy over the 25
+/// resume cycles of a measured churn run.
 pub const COPY_IDLE_SECONDS: f64 = 10.4;
-/// Copies that share one resume when a job writes the mirrored tables together, the mean
-/// occupancy of a resume in the same measured run (7.8 copies over 11 churning tables).
+/// Copies that share one resume when a job writes the mirrored tables together: the mean
+/// occupancy of a resume in the same measured run (7.8 copies over 11 churning tables, one resume
+/// carrying eleven). A cap on what the estimate will assume, not a limit of the warehouse.
 pub const COPIES_PER_CYCLE: usize = 8;
 /// How often Superheavy polls a mirrored table for changes.
 pub const POLL_INTERVAL_SECONDS: f64 = 60.0;
@@ -183,16 +184,19 @@ pub struct Plan {
     pub daemon_cloud_services_per_day: f64,
 }
 
-/// Billed seconds a copy carries beyond its own unload time: its own stretch of the daemon's
-/// work, plus its share of the warehouse's auto-suspend tail across the copies that share the
-/// resume. One resume carries at most [COPIES_PER_CYCLE] copies.
+/// The least a copy bills beyond its own unload time: its own stretch of the daemon's work, plus
+/// its share of the warehouse's auto-suspend tail across the copies that share the resume. A copy
+/// bills its unload time or this floor, whichever is longer, so the smaller of the two durations
+/// is the one the estimate leaves out. Eight is the model's cap on the copies a resume carries,
+/// from the mean occupancy of a measured resume, not a limit of the warehouse; one resume was
+/// seen carrying eleven. Zero tables share one copy.
 pub fn copy_overhead_seconds(tables: usize) -> f64 {
     let sharing = tables.clamp(1, COPIES_PER_CYCLE) as f64;
     COPY_IDLE_SECONDS + AUTO_SUSPEND_SECONDS / sharing
 }
 
-/// The sync cost model for a mirror of TABLES tables. A copy bills its own unload time or, if
-/// longer, its share of the resume it moved in.
+/// The sync cost model for a mirror of TABLES tables, the ones the estimate would copy. A copy
+/// bills its own unload time or, if longer, its share of the resume it moved in.
 pub fn cost_model(price: CreditPrice, tables: usize) -> CostModel {
     CostModel {
         credit_price_usd: price.usd,
@@ -203,9 +207,20 @@ pub fn cost_model(price: CreditPrice, tables: usize) -> CostModel {
     }
 }
 
+/// What the net range's low end charges the sync cost at: every copy on its own, paying a whole
+/// resume instead of sharing one. That is the most the sharing assumption can be wrong by, so the
+/// low end covers a mirror whose tables are copied one at a time.
+pub fn solo_resume_factor() -> f64 {
+    copy_overhead_seconds(1) / copy_overhead_seconds(COPIES_PER_CYCLE)
+}
+
 /// Picks the reads to serve: families with no exclusion whose tables are listed and carry no
 /// policy, picked by the table selection while they remove at least twice their sync cost,
 /// until the mirror would outgrow the largest priced tier.
+///
+/// The copies that share a resume are the tables the plan would mirror, so the selection runs
+/// again with the share its own picks imply until the mirror it prices is the mirror it picks.
+/// A blocked or unpicked table never shares a resume, and never moves another table's price.
 pub fn plan(inputs: &Inputs) -> Plan {
     let tables: BTreeSet<&TableRef> = inputs
         .families
@@ -233,14 +248,20 @@ pub fn plan(inputs: &Inputs) -> Plan {
             family
         })
         .collect();
-    let model = cost_model(inputs.price, facts.len());
-    let selection = select(
-        &families,
-        &facts,
-        &Default::default(),
-        &model,
-        inputs.lookback.days,
-    );
+    let lists = Default::default();
+    let mut mirrored = facts.len();
+    let mut rounds = facts.len() + 1;
+    let selection = loop {
+        let model = cost_model(inputs.price, mirrored);
+        let selection = select(&families, &facts, &lists, &model, inputs.lookback.days);
+        let (kept, _) = fit(&selection, &inputs.table_bytes);
+        let picked = mirrored_tables(&selection, &kept).len();
+        if picked == mirrored || rounds == 0 {
+            break selection;
+        }
+        mirrored = picked;
+        rounds -= 1;
+    };
     let (kept, too_large) = fit(&selection, &inputs.table_bytes);
 
     let mut shares: BTreeMap<Share, f64> = BTreeMap::new();
@@ -262,12 +283,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
             served_cloud_services += read.cloud_services;
         }
     }
-    let tables: BTreeSet<TableRef> = selection
-        .families
-        .iter()
-        .filter(|f| kept.contains(f.id.as_str()))
-        .flat_map(|f| f.tables.iter().cloned())
-        .collect();
+    let tables = mirrored_tables(&selection, &kept);
     let hot_set_bytes = tables
         .iter()
         .map(|t| inputs.table_bytes.get(t).copied().unwrap_or(0))
@@ -313,6 +329,16 @@ pub fn plan(inputs: &Inputs) -> Plan {
         hot_set_bytes,
         sync_credits_per_day,
     }
+}
+
+/// The tables the plan would mirror: every table of a picked family that fits in the priced tier.
+fn mirrored_tables(selection: &Selection, kept: &BTreeSet<&str>) -> BTreeSet<TableRef> {
+    selection
+        .families
+        .iter()
+        .filter(|f| kept.contains(f.id.as_str()))
+        .flat_map(|f| f.tables.iter().cloned())
+        .collect()
 }
 
 /// Cloud-services credits a day the sync daemon spends mirroring TABLES in SCHEMAS with
@@ -530,14 +556,14 @@ impl Estimate {
     }
 
     /// Snowflake credits saved a month. The low end takes the least avoided compute, counts no
-    /// cloud-services saving but every cloud-services increase, and doubles sync for copies
-    /// that run at half the measured unload rate. The high end takes the most avoided compute
-    /// and the modelled cloud services and sync.
+    /// cloud-services saving but every cloud-services increase, and charges the sync cost as if
+    /// every copy paid a resume of its own ([solo_resume_factor]). The high end takes the most
+    /// avoided compute and the modelled cloud services and sync.
     pub fn snowflake_saved_credits_per_month(&self) -> Range {
         Range {
             low: self
                 .per_month(self.avoided_compute_range.low - self.cloud_services_increase_bound)
-                - 2.0 * self.sync_credits_per_month,
+                - solo_resume_factor() * self.sync_credits_per_month,
             high: self.per_month(self.avoided_compute_range.high + self.cloud_services_saved)
                 - self.sync_credits_per_month,
         }

@@ -8,6 +8,7 @@ use crate::{
     COPY_IDLE_SECONDS, COPY_METADATA_CREDITS, DAYS_PER_MONTH, Estimate, Inputs, POLL_CREDITS,
     POLL_CREDITS_PER_EXTRA_SCHEMA, POLL_CREDITS_PER_TABLE, POLL_INTERVAL_SECONDS, Plan, Range,
     SHORT_LOOKBACK_DAYS, Share, Tier, UNLOAD_BYTES_PER_MINUTE, billed_cloud_services, partial_day,
+    solo_resume_factor,
 };
 
 const TOP: usize = 10;
@@ -381,7 +382,7 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         row("savings", "cloud_services_saved_credits_per_month", estimate.per_month(estimate.cloud_services_saved), "credits/month", "(billed cloud services before - after) x months_per_lookback; after = sum over days of max(0, cloud services x (1 - served share) + daemon cloud services - 0.1 x (warehouse compute x (1 - avoided share) + sync))"),
         row("savings", "cloud_services_increase_bound_credits_per_month", estimate.per_month(estimate.cloud_services_increase_bound), "credits/month", "sum over UTC days, each bounded on its own, of the cloud-services rise if that day lost min(removed, its compute) and gained the daemon cloud services, where removed is the metered compute of every modelled warehouse with served reads (a bound on what their removal takes off before any it adds elsewhere), x months_per_lookback"),
         row("savings", "sync_credits_per_month", estimate.sync_credits_per_month, "credits/month", format!("sync_credits_per_day x {DAYS_PER_MONTH}")),
-        row("savings", "snowflake_saved_low_credits_per_month", saved.low, "credits/month", "avoided_compute_low - cloud_services_increase_bound - 2 x sync"),
+        row("savings", "snowflake_saved_low_credits_per_month", saved.low, "credits/month", format!("avoided_compute_low - cloud_services_increase_bound - {:.2} x sync, every copy paying a whole resume at the low end", solo_resume_factor())),
         row("savings", "snowflake_saved_high_credits_per_month", saved.high, "credits/month", "avoided_compute_high + cloud_services_saved - sync"),
         row("savings", "infrastructure_usd_per_month", estimate.infrastructure_usd_per_month, "USD/month", "(2 x instance + load balancer) x 730 h + hot_set_gb x S3 price, us-east-1 on demand"),
         row("savings", "net_low_usd_per_month", net.low, "USD/month", "snowflake_saved_low x credit_price - infrastructure"),
@@ -740,11 +741,12 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
         ),
         (
             format!(
-                "Minus sync ({:.1} credits of full copies, doubled at the low end)",
-                estimate.sync_credits_per_month + 0.0
+                "Minus sync ({:.1} credits of full copies, {:.1} times at the low end)",
+                estimate.sync_credits_per_month + 0.0,
+                solo_resume_factor()
             ),
             usd_range(Range {
-                low: -2.0 * sync,
+                low: -solo_resume_factor() * sync,
                 high: -sync,
             }),
         ),

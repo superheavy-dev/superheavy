@@ -161,7 +161,8 @@ compute over that whole interval, found exactly at the delays where runs merge o
 minimum rather than by sampling.
 
 **Net range.** The low end takes the least avoided warehouse time, counts no cloud-services saving,
-and doubles the sync cost. It also subtracts the largest rise in billed cloud services that the
+and charges the sync cost as if every copy paid a resume of its own, 3.9 times the shared price. It also
+subtracts the largest rise in billed cloud services that the
 removed compute could cause: the 10% daily allowance shrinks with each day's compute, so each UTC
 day is bounded on its own as if it lost the whole metered compute of every warehouse the served
 reads run on (a bound on what their removal takes off before any it adds elsewhere), and the days
@@ -183,11 +184,14 @@ at 9.1 to 11.9 GB a minute on two SF10 tables; the estimate uses 11 GB a minute.
 warehouse bills from its first statement until Snowflake suspends it, so a resume carries its
 whole `AUTO_SUSPEND` tail and the seconds the daemon spends on S3 and local work while the
 warehouse waits. A copy therefore bills its unload time, or its share of those fixed seconds if
-longer, at one credit an hour. The fixed seconds are shared across the tables that changed
-together, which is the pattern a job writing several tables leaves: in a measured run of 196
-copies over 25 resumes, 7.8 copies shared each resume and 10.4 of the 17.9 fixed seconds a copy
-were the daemon's own work. Tables changed one at a time each pay the whole tail, which the net
-range's doubled sync cost at the low end covers.
+longer, at one credit an hour. The fixed seconds are shared across the tables the mirror holds,
+which is the pattern a job writing several tables leaves: in a measured run of 196 copies over 25
+resumes, 7.8 copies shared each resume and 10.4 of the 17.9 fixed seconds a copy were the daemon's
+own work. The share is a floor, not a total: a copy that unloads for longer than its share bills
+that unload time and not the tail on top of it. A single mirrored table bills the whole tail, 70.4
+seconds a copy, four times what eight tables pay. The low end of the net range charges the sync
+cost as if every copy paid a resume of its own, which covers a mirror whose tables are copied one
+at a time.
 
 ## Worked example
 
@@ -201,11 +205,12 @@ An illustration with round numbers, not an account's real figures. Credits cost 
 3. **Cloud services.** Fewer queries lower cloud services by 10 credits at the high end. The low end
    counts no saving, and checks the daily 10% allowance: this account's cloud services stay under it
    on every day even if all the avoided compute came off one day, so the low end adds no rise.
-4. **Minus sync.** Keeping the copies current costs 15 credits a month, doubled to 30 at the low end.
-   Snowflake saving: 320 - 30 = 290 credits ($870) to 360 + 10 - 15 = 355 credits ($1,065).
+4. **Minus sync.** Keeping the copies current costs 15 credits a month; the low end charges it at 3.9
+   times, 59 credits. Snowflake saving: 320 - 59 = 261 credits ($783) to 360 + 10 - 15 = 355 credits
+   ($1,065).
 5. **Minus infrastructure.** Two c8gd.xlarge instances and a load balancer cost
    (2 x $0.196 + $0.0225) x 730 h = $303, plus 120 GB in S3 at $0.023, for $305 a month.
-6. **Net per month:** $870 - $305 = **$565** to $1,065 - $305 = **$760**.
+6. **Net per month:** $783 - $305 = **$478** to $1,065 - $305 = **$760**.
 
 The CSV holds every one of these steps with its formula, for example:
 
@@ -283,7 +288,7 @@ All dollar figures are per month unless marked.
    Served reads, attributed compute                                                   $0
    Gross: warehouse time that stops (0.0 to 0.0 X-Small hours)                  $0 to $0
    Cloud services saved, net of polling and allowance                           $0 to $0
-   Minus sync (0.0 credits of full copies, doubled at the low end)              $0 to $0
+   Minus sync (0.0 credits of full copies, 3.9 times at the low end)            $0 to $0
    Minus infrastructure (no deployment needed)                                        $0
    Net                                                                          $0 to $0
    Mirroring 0 tables. Infrastructure uses AWS us-east-1 on-demand prices and leaves out the

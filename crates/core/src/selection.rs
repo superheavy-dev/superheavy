@@ -64,7 +64,8 @@ pub struct Lists {
     pub exclude: BTreeSet<TableRef>,
 }
 
-/// Each copy resumes a dedicated warehouse.
+/// What one copy of a table costs. Copies keep a sync warehouse up; those that arrive while it is
+/// still up share the resume it already billed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CostModel {
     pub credit_price_usd: f64,

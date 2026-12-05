@@ -1,7 +1,7 @@
 use superheavy_core::selection::CostModel;
 use superheavy_estimate::{
     AUTO_SUSPEND_SECONDS, COPIES_PER_CYCLE, COPY_IDLE_SECONDS, CreditPrice, copy_overhead_seconds,
-    cost_model,
+    cost_model, solo_resume_factor,
 };
 
 const GB: u64 = 1_000_000_000;
@@ -17,7 +17,7 @@ fn approx(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-9, "{a} != {b}");
 }
 
-/// One resume for one table bills the whole auto-suspend tail and the daemon's own idle time.
+/// A copy alone bills the whole auto-suspend tail and the daemon's own idle time.
 #[test]
 fn a_copy_alone_pays_the_whole_tail() {
     approx(AUTO_SUSPEND_SECONDS + COPY_IDLE_SECONDS, 70.4);
@@ -30,7 +30,7 @@ fn a_copy_alone_pays_the_whole_tail() {
     approx(estimate.credits_per_day, 24.0 * 70.4 / 3600.0);
 }
 
-/// The tail is shared across the copies a resume carries, ten of them at most.
+/// The tail is shared across the copies a resume carries, eight of them at most.
 #[test]
 fn copies_share_the_tail_up_to_the_copies_a_resume_carries() {
     approx(copy_overhead_seconds(2), 40.4);
@@ -38,6 +38,20 @@ fn copies_share_the_tail_up_to_the_copies_a_resume_carries() {
     approx(copy_overhead_seconds(COPIES_PER_CYCLE), 17.9);
     approx(copy_overhead_seconds(11), 17.9);
     approx(copy_overhead_seconds(500), 17.9);
+    approx(copy_overhead_seconds(usize::MAX), 17.9);
+}
+
+/// The low end of the net range charges the sync cost as if every copy paid a resume of its own,
+/// which is the most the sharing assumption can be wrong by, and it covers a table copied alone.
+#[test]
+fn the_low_end_charges_a_resume_for_every_copy() {
+    assert!(2.0 * copy_overhead_seconds(COPIES_PER_CYCLE) < copy_overhead_seconds(1));
+    for tables in 1..=COPIES_PER_CYCLE {
+        assert!(
+            solo_resume_factor() * copy_overhead_seconds(tables) >= copy_overhead_seconds(1),
+            "{tables} tables"
+        );
+    }
 }
 
 /// A copy longer than its share of the cycle bills its own unload time.
@@ -78,6 +92,25 @@ fn copies_are_capped_by_the_poll_interval() {
     );
 }
 
+/// The model stays finite over the widest inputs its fields admit.
+#[test]
+fn the_model_is_finite_at_the_widest_inputs() {
+    let wide = cost_model(price(), usize::MAX).sync_estimate(u64::MAX, f64::MAX);
+    for value in [
+        wide.copies_per_day,
+        wide.billed_seconds_per_copy,
+        wide.credits_per_copy,
+        wide.credits_per_day,
+    ] {
+        assert!(value.is_finite() && value > 0.0, "{wide:?}");
+    }
+    approx(wide.credits_per_day, 24.0);
+    approx(
+        cost_model(price(), 1).sync_estimate(0, 0.0).credits_per_day,
+        0.0,
+    );
+}
+
 /// 11 tables wrote 197 times over 4.55 hours while the sync warehouse metered 3560.5 seconds of
 /// uptime. Pricing those copies per resume has to land near the metered total; pricing each copy
 /// as its own resume does not.
@@ -90,10 +123,6 @@ fn the_metered_churn_run_is_priced_within_five_percent() {
     const METERED_SECONDS: f64 = 3_560.5;
 
     let metered = METERED_SECONDS / HOURS * 24.0 / 3600.0;
-    let copies_per_day: f64 = COPIES.iter().sum::<f64>() * 24.0 / HOURS;
-    let per_copy_seconds = COPY_IDLE_SECONDS + AUTO_SUSPEND_SECONDS / COPIES_PER_CYCLE as f64;
-    let predicted = copies_per_day * per_copy_seconds / 3600.0;
-
     let model = cost_model(price(), COPIES.len());
     let priced: f64 = COPIES
         .iter()
@@ -103,10 +132,9 @@ fn the_metered_churn_run_is_priced_within_five_percent() {
                 .credits_per_day
         })
         .sum();
-    approx(priced, predicted);
     assert!(
-        (predicted - metered).abs() / metered < 0.05,
-        "{predicted} vs {metered}"
+        (priced - metered).abs() / metered < 0.05,
+        "{priced} vs {metered}"
     );
 
     let per_copy = CostModel {
