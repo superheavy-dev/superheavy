@@ -23,7 +23,7 @@ pub use access_log::{
     warehouse_credits_per_hour,
 };
 pub use classes::{
-    CLASS_PART, ClassCopies, ClassCopy, ClassKey, CurrentRole, class_table, class_version,
+    CLASS_PART, ClassCopies, ClassCopy, ClassKey, CurrentRole, Loss, class_table, class_version,
 };
 pub use constructs::unsupported_constructs;
 pub use oauth::sign_in_with_browser;

@@ -135,6 +135,7 @@ impl Live {
     }
 
     async fn rows(&self, staged: &StagedCopy) -> Vec<Vec<Value>> {
+        self.source.round_staged().await;
         staged_rows(self.source.store(), staged).await
     }
 
@@ -148,11 +149,12 @@ async fn copy_staged<S: ObjectStore + Send + Sync>(
     table: &TableRef,
     staging: &str,
 ) -> StagedCopy {
-    match source
+    let outcome = source
         .full_copy(table, &ObjectPath(staging.into()))
         .await
-        .unwrap_or_else(|e| panic!("{table:?}: {e}"))
-    {
+        .unwrap_or_else(|e| panic!("{table:?}: {e}"));
+    source.round_staged().await;
+    match outcome {
         CopyOutcome::Staged(staged) => staged,
         other => panic!("{table:?}: {other:?}"),
     }

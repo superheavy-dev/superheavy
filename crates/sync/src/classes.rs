@@ -3,13 +3,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value as Json, json};
-use superheavy_core::policy::{Classification, PolicyStates, RowAccess, TablePolicies};
+use superheavy_core::policy::{
+    Classification, MappingTable, PolicyStates, RowAccess, TablePolicies,
+};
 use superheavy_core::{
     Catalog, CopyOutcome, FileCatalog, Ident, ObjectPath, ObjectStore, Observed, Poll,
-    SourceAdapter, TableRef,
+    SourceAdapter, SourceInstant, SourceVersion, TableRef,
 };
 use superheavy_snowflake::{
-    CLASS_PART, ClassKey, Client, PolicyPoller, SnowflakeSource, SourceError, class_table,
+    CLASS_PART, ClassKey, Client, Loss, PolicyPoller, SnowflakeSource, SourceError, class_table,
     class_version,
 };
 
@@ -27,15 +29,25 @@ pub(crate) struct Serving {
 /// The daemon's source: Snowflake, where each approved table under a row access policy whose
 /// body depends only on role context also stands for one table per class of the serve-as
 /// roles, named by [`class_table`]. A class table's version is the [`class_version`] of its
-/// table's, so a poll confirms its copy only while the table, the policy body, its mapping
-/// tables and the class are all unchanged.
+/// table's, so a poll confirms its copy only while the table, the policy body and the class are
+/// unchanged; every poll also reads the change tokens of the mapping tables the policy reads, and
+/// a token the policy cycle did not record makes the class table changed.
 pub(crate) struct DaemonSource<S> {
     source: SnowflakeSource<S>,
     store: S,
     serve_as: Vec<Ident>,
     warehouse: Option<Warehouse>,
     known: Mutex<BTreeMap<TableRef, Class>>,
+    losses: Mutex<Losses>,
     report: Box<dyn Fn(Json) + Send + Sync>,
+}
+
+/// Each class table's hold on its table's census loss: a class copy claims the loss when it
+/// begins and settles it for its class alone when it commits.
+#[derive(Default)]
+struct Losses {
+    claimed: BTreeMap<TableRef, Loss>,
+    settled: BTreeMap<TableRef, Loss>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +80,7 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             serve_as,
             warehouse,
             known: Mutex::default(),
+            losses: Mutex::default(),
             report: Box::new(report),
         }
     }
@@ -77,9 +90,10 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
     }
 
     /// Reads the classes of every approved table under a role-only row access policy. A table
-    /// whose policies or classes cannot be read keeps the class tables it had; a stored class
-    /// table of an approved table is retired once its table's policies are read and no
-    /// current class names it.
+    /// whose policies or classes cannot be read has no class table polled or copied until they
+    /// can, so no poll confirms a class it could not check, and none is retired; a stored class
+    /// table of an approved table is retired once its table's policies and classes are read and
+    /// no current class names it.
     pub(crate) async fn refresh(&self, approved: &[TableRef]) -> Refresh {
         let stored: Vec<TableRef> = match FileCatalog::new(self.store.clone()).tables().await {
             Ok(tables) => tables.into_iter().filter_map(|(_, t)| t.ok()).collect(),
@@ -88,7 +102,6 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
                 Vec::new()
             }
         };
-        let previous: BTreeMap<TableRef, Class> = self.known.lock().expect("lock poisoned").clone();
         let mut refresh = Refresh {
             derived: BTreeMap::new(),
             retired: Vec::new(),
@@ -99,11 +112,6 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
                 Err(e) => {
                     if let Some(e) = e {
                         self.error(Some(table), &e);
-                    }
-                    for (class, held) in &previous {
-                        if held.table == *table {
-                            refresh.derived.insert(class.clone(), table.clone());
-                        }
                     }
                     continue;
                 }
@@ -205,6 +213,27 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
             .into_iter()
             .map(|p| (p.table.clone(), p))
             .collect();
+        let mappings: Vec<MappingTable> = classes
+            .iter()
+            .flatten()
+            .flat_map(|c| mapping_tables(&c.access))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let after = polls.values().map(|p| p.observed_at).max();
+        let unchanged: Option<BTreeMap<MappingTable, bool>> = match after {
+            Some(after) if !mappings.is_empty() => {
+                match self.source.mappings_unchanged(&mappings, after).await {
+                    Ok(unchanged) => Some(mappings.into_iter().zip(unchanged).collect()),
+                    Err(e) => {
+                        self.error(None, &e.to_string());
+                        None
+                    }
+                }
+            }
+            _ => Some(BTreeMap::new()),
+        };
         tables
             .iter()
             .zip(classes)
@@ -216,15 +245,30 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
                 let Some(class) = class else {
                     return Ok(poll.clone());
                 };
+                let moved = unchanged.as_ref().map(|unchanged| {
+                    mapping_tables(&class.access)
+                        .iter()
+                        .any(|m| unchanged.get(m) != Some(&true))
+                });
                 Ok(Poll {
                     table: table.clone(),
+                    confirms: poll.confirms && moved == Some(false),
                     observed: match &poll.observed {
-                        Observed::Present { version, .. } => Observed::Present {
-                            version: class_version(version, &class.key),
-                            rows: None,
-                        },
+                        Observed::Present { version, .. } => {
+                            let version = class_version(version, &class.key);
+                            Observed::Present {
+                                version: match moved {
+                                    Some(true) => SourceVersion::new(
+                                        [version.as_bytes(), MAPPING_MOVED].concat(),
+                                    ),
+                                    _ => version,
+                                },
+                                rows: None,
+                            }
+                        }
                         Observed::Missing => Observed::Missing,
                     },
+                    lost_since: self.lost_since(table, &class),
                     ..poll.clone()
                 })
             })
@@ -245,23 +289,38 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
                 reason: "the row access policy changed since its classes were read".into(),
             });
         }
-        let copied = self
-            .source
-            .class_copies(&class.table, std::slice::from_ref(&class.role), |_| {
-                staging.clone()
-            })
-            .await?
-            .pop()
-            .ok_or_else(|| SourceError::Unexpected("a class copy returned no class".into()))?;
-        if copied.key != class.key {
-            return Err(SourceError::ClassChanged(class.role));
+        let claimed = self.source.loss(&class.table);
+        if let Some(loss) = claimed {
+            self.losses
+                .lock()
+                .expect("lock poisoned")
+                .claimed
+                .insert(table.clone(), loss);
         }
-        Ok(copied.copy?.outcome)
+        let mut outcome = self.class_copy(&class, staging).await;
+        match &mut outcome {
+            Ok(CopyOutcome::Staged(staged)) => staged.lost_since = claimed.map(|l| l.since),
+            _ => {
+                self.losses
+                    .lock()
+                    .expect("lock poisoned")
+                    .claimed
+                    .remove(table);
+            }
+        }
+        outcome
     }
 
     fn copy_ended(&self, table: &TableRef, committed: bool) {
         if self.class(table).is_none() {
             self.source.copy_ended(table, committed);
+            return;
+        }
+        let mut losses = self.losses.lock().expect("lock poisoned");
+        if let Some(loss) = losses.claimed.remove(table)
+            && committed
+        {
+            losses.settled.insert(table.clone(), loss);
         }
     }
 
@@ -271,6 +330,48 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
         {
             (self.report)(event);
         }
+        self.source.round_staged().await;
+    }
+}
+
+impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
+    async fn class_copy(
+        &self,
+        class: &Class,
+        staging: &ObjectPath,
+    ) -> Result<CopyOutcome, SourceError> {
+        let copied = self
+            .source
+            .class_copies(&class.table, std::slice::from_ref(&class.role), |_| {
+                staging.clone()
+            })
+            .await?
+            .pop()
+            .ok_or_else(|| SourceError::Unexpected("a class copy returned no class".into()))?;
+        if copied.key != class.key {
+            return Err(SourceError::ClassChanged(class.role.clone()));
+        }
+        Ok(copied.copy?.outcome)
+    }
+
+    /// The loss of `class`'s table, until a copy of `table` that began after the census raised
+    /// it commits, except while such a copy runs.
+    fn lost_since(&self, table: &TableRef, class: &Class) -> Option<SourceInstant> {
+        let loss = self.source.loss(&class.table)?;
+        let losses = self.losses.lock().expect("lock poisoned");
+        (losses.claimed.get(table) != Some(&loss) && losses.settled.get(table) != Some(&loss))
+            .then_some(loss.since)
+    }
+}
+
+/// Appended to a class version while a mapping table its policy reads holds another change token
+/// than the policy cycle recorded, so the class copy counts as changed.
+const MAPPING_MOVED: &[u8] = b"/mapping-moved";
+
+fn mapping_tables(access: &RowAccess) -> &[MappingTable] {
+    match &access.classification {
+        Classification::RoleOnly { mapping_tables, .. } => mapping_tables,
+        Classification::Unclassifiable { .. } => &[],
     }
 }
 

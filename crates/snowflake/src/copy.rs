@@ -8,7 +8,7 @@ use superheavy_core::{
 use crate::classes::{ClassKey, ClassSession};
 use crate::siblings::{self, Census, Standing};
 use crate::source::{SnowflakeSource, SourceError, case_stable, quote, server_now};
-use crate::stage::{Unloaded, parse_unloaded};
+use crate::stage::{Landing, Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
 
@@ -28,6 +28,25 @@ impl Drop for HeldLoss<'_> {
         }
         if let Some(census) = self.census.lock().expect("census lock").as_mut() {
             siblings::settle(census, &self.path, false);
+        }
+    }
+}
+
+/// A copy's files on an internal stage, left for the round's `round_staged`: it downloads those
+/// of a copy that staged and only removes the others.
+struct HeldLanding<'a> {
+    landings: &'a Mutex<Vec<(Landing, bool)>>,
+    landing: Option<Landing>,
+    keep: bool,
+}
+
+impl Drop for HeldLanding<'_> {
+    fn drop(&mut self) {
+        if let Some(landing) = self.landing.take() {
+            self.landings
+                .lock()
+                .expect("landings lock")
+                .push((landing, self.keep));
         }
     }
 }
@@ -169,22 +188,27 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let unloaded = self
             .unload(&columns, &from, &prefix, staging, session.as_ref())
             .await;
-        let landed = match &unloaded {
+        let located = match &unloaded {
             Ok((files, _)) => {
                 self.stage
-                    .land(
-                        &self.client,
-                        &self.http,
-                        &self.store,
-                        &prefix,
-                        files,
-                        staging,
-                    )
+                    .locate(&self.client, &self.store, &prefix, files, staging)
                     .await
             }
-            Err(_) => Ok(Vec::new()),
+            Err(_) => Ok((Vec::new(), None)),
         };
-        let cleared = self.stage.clear(&self.client, &prefix).await;
+        let (landed, landing) = match located {
+            Ok((paths, landing)) => (Ok(paths), landing),
+            Err(e) => (Err(e), None),
+        };
+        let cleared = match landing {
+            Some(_) => Ok(()),
+            None => self.stage.clear(&self.client, &prefix).await,
+        };
+        let mut held = HeldLanding {
+            landings: &self.landings,
+            landing,
+            keep: false,
+        };
         if check_case {
             self.require_case_sensitive_identifiers().await?;
         }
@@ -228,6 +252,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 after.facts.table.rows
             )));
         }
+        held.keep = true;
         Ok((
             CopyOutcome::Staged(StagedCopy {
                 lost_since: None,
