@@ -29,7 +29,7 @@ pub(crate) struct FileCache {
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
-    used: u64,
+    used: u128,
     tick: u64,
 }
 
@@ -81,7 +81,7 @@ impl Drop for Lease {
             if entry.leases == 0 && !entry.ready {
                 let bytes = entry.bytes;
                 state.entries.remove(&self.name);
-                state.used -= bytes;
+                state.used -= u128::from(bytes);
             }
         }
         self.cache.evict(&mut state);
@@ -108,7 +108,7 @@ impl FileCache {
         let mut state = State::default();
         for (_, name, bytes) in found {
             state.tick += 1;
-            state.used += bytes;
+            state.used += u128::from(bytes);
             let last_used = state.tick;
             state.entries.insert(
                 name,
@@ -292,10 +292,10 @@ impl FileCache {
             }
             let stale = entry.bytes;
             state.entries.remove(name);
-            state.used -= stale;
+            state.used -= u128::from(stale);
             remove(&self.dir.join(name));
         }
-        state.used += bytes;
+        state.used += u128::from(bytes);
         let gate = Arc::<tokio::sync::Mutex<()>>::default();
         let published = watch::Sender::new(false);
         let download = Download {
@@ -319,7 +319,7 @@ impl FileCache {
     }
 
     fn evict(&self, state: &mut State) {
-        while state.used > self.budget {
+        while state.used > u128::from(self.budget) {
             let Some(name) = state
                 .entries
                 .iter()
@@ -330,7 +330,7 @@ impl FileCache {
                 break;
             };
             let entry = state.entries.remove(&name).expect("just found");
-            state.used -= entry.bytes;
+            state.used -= u128::from(entry.bytes);
             remove(&self.dir.join(&name));
         }
     }

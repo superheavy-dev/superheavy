@@ -97,23 +97,23 @@ impl ObjectCache {
             }
         };
         let shared = flight.cell.as_ref().expect("taken only on drop");
-        let contents = shared
-            .contents
-            .get_or_try_init(|| async {
-                let timed_out = || Error::GetTimedOut {
-                    path: path.clone(),
-                    after: GET_TIMEOUT,
-                };
+        let timed_out = || Error::GetTimedOut {
+            path: path.clone(),
+            after: GET_TIMEOUT,
+        };
+        let contents = tokio::time::timeout_at(
+            shared.deadline,
+            shared.contents.get_or_try_init(|| async {
                 if Instant::now() >= shared.deadline {
                     return Err(timed_out());
                 }
-                let object = tokio::time::timeout_at(shared.deadline, store.get(path))
-                    .await
-                    .map_err(|_| timed_out())??;
+                let object = store.get(path).await?;
                 Ok::<_, Error>(Arc::from(object.bytes))
-            })
-            .await?
-            .clone();
+            }),
+        )
+        .await
+        .map_err(|_| timed_out())??
+        .clone();
         self.keep(path, &contents);
         drop(flight);
         Ok(contents)
