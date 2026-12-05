@@ -1067,6 +1067,7 @@
               "session:parameters_unknown",
               "session:pinned",
               "session:request_options",
+              "session:result_cache_off",
               "session:statement_pending",
               "session:transaction",
               "session:unconfirmed",

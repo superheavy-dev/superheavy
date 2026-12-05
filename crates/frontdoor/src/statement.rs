@@ -197,10 +197,11 @@ fn session_parameters(tokens: &[Token]) -> Option<Vec<String>> {
         "UNSET" => rest
             .iter()
             .filter_map(|t| match t {
-                Token::Word(name) => Some(name.to_string()),
-                _ => None,
+                Token::Word(name) => Some(Some(name.to_string())),
+                Token::Comma | Token::Semicolon => None,
+                _ => Some(None),
             })
-            .collect(),
+            .collect::<Option<_>>()?,
         _ => return None,
     };
     (!names.is_empty()).then_some(names)
@@ -353,6 +354,7 @@ mod tests {
         for unknown in [
             "alter session set query_tag = 'x', \"WEEK_START\" = 1",
             "alter session set = 1",
+            "alter session unset query_tag, \"WEEK_START\"",
         ] {
             assert_eq!(k(unknown), Kind::Unknown, "{unknown}");
         }

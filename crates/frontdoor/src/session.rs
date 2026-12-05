@@ -360,6 +360,8 @@ impl Session {
             "context_unknown"
         } else if self.parameters_unknown || !self.unreported_parameters.is_empty() {
             "parameters_unknown"
+        } else if self.result_cache_off() {
+            "result_cache_off"
         } else if !self.pending.is_empty() || self.rest_changes_in_flight > 0 {
             "statement_pending"
         } else if self.unconfirmed.is_some() {
@@ -367,6 +369,14 @@ impl Session {
         } else {
             return None;
         })
+    }
+
+    fn result_cache_off(&self) -> bool {
+        match self.parameters.get("USE_CACHED_RESULT") {
+            Some(Json::Bool(on)) => !on,
+            Some(Json::String(on)) => on.eq_ignore_ascii_case("false"),
+            _ => false,
+        }
     }
 
     fn failed(&mut self, kind: &Kind, code: Option<&str>) {
@@ -835,5 +845,37 @@ mod tests {
         s.answered(&statement.kind, &reported, 0);
         assert_eq!(s.serving_block(), None);
         assert_eq!(s.parameters["TIMEZONE"], Json::String("UTC".into()));
+    }
+
+    #[test]
+    fn a_session_that_turns_the_result_cache_off_is_never_served() {
+        let sql = "ALTER SESSION SET USE_CACHED_RESULT = FALSE";
+        let mut s = session();
+        let statement = classify(sql);
+        s.sent(&statement, false);
+        let mut reported = answer(Outcome::Succeeded, None);
+        reported
+            .parameters
+            .insert("USE_CACHED_RESULT".into(), Json::Bool(false));
+        s.answered(&statement.kind, &reported, 0);
+        assert_eq!(s.serving_block(), Some("result_cache_off"));
+
+        for off in [Json::Bool(false), Json::String("false".into())] {
+            let login = LoginResponse {
+                session: SessionId("1".into()),
+                token: "t".into(),
+                context: Context::default(),
+                parameters: BTreeMap::from([
+                    ("AUTOCOMMIT".into(), Json::Bool(true)),
+                    ("USE_CACHED_RESULT".into(), off),
+                ]),
+            };
+            let s = Session::from_login(SessionId("1".into()), None, &login);
+            assert_eq!(s.serving_block(), Some("result_cache_off"));
+        }
+        let mut s = session();
+        s.parameters
+            .insert("USE_CACHED_RESULT".into(), Json::Bool(true));
+        assert_eq!(s.serving_block(), None);
     }
 }

@@ -122,6 +122,12 @@ public class JdbcProbe {
                 mirrored(tag + ": rows after ALTER SESSION", rs);
                 check(tag + ": rows after ALTER SESSION", rows(rs), ROWS);
             }
+            statement.execute("alter session set use_cached_result = false");
+            try (ResultSet rs = statement.executeQuery("select count(*) from trips")) {
+                check(tag + ": count with the result cache off", "answered", "refused by the stand-in");
+            } catch (SQLException e) {
+                check(tag + ": count with the result cache off sent to Snowflake", e.getErrorCode(), 2003);
+            }
         }
     }
 

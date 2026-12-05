@@ -439,6 +439,9 @@ impl Snowflake {
                 .formats
                 .insert(token.into(), format.to_ascii_lowercase());
         }
+        if upper.starts_with("ALTER SESSION SET USE_CACHED_RESULT = FALSE") {
+            reported.push(json!({"name": "USE_CACHED_RESULT", "value": false}));
+        }
         if upper.starts_with("SELECT CURRENT_ROLE()") {
             return self.rows(token, &query_id, &["C0"], &[vec!["ANALYST"]]);
         }
