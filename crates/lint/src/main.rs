@@ -86,7 +86,8 @@ struct Source {
 
 fn check(root: &Path, target: &Path) -> Result<Vec<Violation>, String> {
     let mut files = Vec::new();
-    rust_files(root, &mut files)?;
+    let skip = std::fs::canonicalize(target).unwrap_or_default();
+    rust_files(root, &skip, &mut files)?;
     let mut sources = Vec::new();
     for path in files {
         let text =
@@ -118,7 +119,7 @@ fn check(root: &Path, target: &Path) -> Result<Vec<Violation>, String> {
     Ok(violations)
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn rust_files(dir: &Path, target: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut entries = std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -127,11 +128,14 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     entries.sort();
     for path in entries {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with('.') || name == "target" {
+        if name.starts_with('.')
+            || name == "target"
+            || std::fs::canonicalize(&path).is_ok_and(|path| path == target)
+        {
             continue;
         }
         if path.is_dir() {
-            rust_files(&path, out)?;
+            rust_files(&path, target, out)?;
         } else if name.ends_with(".rs") {
             out.push(path);
         }
@@ -337,6 +341,10 @@ mod tests {
     }
 
     fn lint(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+        lint_into(name, "target", 1, files)
+    }
+
+    fn lint_into(name: &str, target: &str, runs: usize, files: &[(&str, &str)]) -> Vec<String> {
         let root =
             std::env::temp_dir().join(format!("superheavy-lint-{}-{name}", std::process::id()));
         let manifests = [
@@ -354,7 +362,13 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        let violations = check(&root, &root.join("target"));
+        let mut violations = Ok(Vec::new());
+        for _ in 0..runs {
+            violations = check(&root, &root.join(target));
+            if violations.is_err() {
+                break;
+            }
+        }
         std::fs::remove_dir_all(&root).unwrap();
         violations
             .unwrap()
@@ -460,8 +474,22 @@ mod tests {
     }
 
     #[test]
-    fn accepts_docs_behind_a_cargo_feature() {
-        let lib = "#[cfg(feature = \"extra\")]\n/// Extra contract.\npub fn extra() {}\n";
+    fn runs_again_with_a_target_directory_inside_the_workspace() {
+        let lib = "//! Crate contract.\n/// A contract.\npub fn f() {}\nfn g() {}\n";
+        assert_eq!(
+            lint_into(
+                "artifacts",
+                "artifacts",
+                2,
+                &[("crates/demo/src/lib.rs", lib)]
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn accepts_docs_behind_a_cargo_feature_or_its_absence() {
+        let lib = "#[cfg(feature = \"extra\")]\n/// Extra contract.\npub fn extra() {}\n#[cfg(not(feature = \"extra\"))]\n/// Plain contract.\npub fn plain() {}\n";
         assert_eq!(
             lint("feature", &[("crates/demo/src/lib.rs", lib)]),
             Vec::<String>::new()

@@ -42,7 +42,10 @@ pub fn public(
     if copy.exists() {
         std::fs::remove_dir_all(&copy).map_err(|e| format!("{}: {e}", copy.display()))?;
     }
-    copy_tree(root, &copy, target)?;
+    std::fs::create_dir_all(&copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+    let canonical =
+        std::fs::canonicalize(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    copy_tree(root, &copy, &canonical)?;
     let mut owners = HashMap::new();
     for (file, source) in sources.iter().enumerate() {
         if !in_library(&source.relative) {
@@ -62,29 +65,49 @@ pub fn public(
         let path = copy.join(&source.relative);
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    let report = compile(&copy, target)?;
+    let public = classify(&copy, target, sources, &sites, &owners);
+    std::fs::remove_dir_all(&copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+    public
+}
+
+fn classify(
+    copy: &Path,
+    target: &Path,
+    sources: &[Source],
+    sites: &[(usize, usize)],
+    owners: &HashMap<usize, Owner>,
+) -> Result<HashSet<(usize, usize)>, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let features = member_features(&cargo, &copy.join("Cargo.toml"))?;
+    let mut configurations = vec![String::new()];
+    if !features.is_empty() {
+        configurations.push(features);
+    }
     let mut public = HashSet::new();
-    for (id, &(file, index)) in sites.iter().enumerate() {
-        if !report.compiled.contains(&id) {
-            continue;
-        }
-        let path = slash(&sources[file].relative);
-        let on_api = if inner(&sources[file].comments[index]) {
-            report.modules.contains(&id)
-        } else {
-            owners.get(&id).is_some_and(|owner| {
-                let at = (path.clone(), owner.start.line, owner.start.column + 1);
-                report.missing.contains(&at)
-                    || (owner.public
-                        && !report.unreachable.iter().any(|(file, line, column)| {
-                            *file == path
-                                && (*line, column - 1) >= (owner.start.line, owner.start.column)
-                                && (*line, column - 1) <= (owner.end.line, owner.end.column)
-                        }))
-            })
-        };
-        if on_api {
-            public.insert((file, index));
+    for features in configurations {
+        let report = compile(&cargo, copy, target, &features)?;
+        for (id, &(file, index)) in sites.iter().enumerate() {
+            if !report.compiled.contains(&id) {
+                continue;
+            }
+            let path = slash(&sources[file].relative);
+            let on_api = if inner(&sources[file].comments[index]) {
+                report.modules.contains(&id)
+            } else {
+                owners.get(&id).is_some_and(|owner| {
+                    let at = (path.clone(), owner.start.line, owner.start.column + 1);
+                    report.missing.contains(&at)
+                        || (owner.public
+                            && !report.unreachable.iter().any(|(file, line, column)| {
+                                *file == path
+                                    && (*line, column - 1) >= (owner.start.line, owner.start.column)
+                                    && (*line, column - 1) <= (owner.end.line, owner.end.column)
+                            }))
+                })
+            };
+            if on_api {
+                public.insert((file, index));
+            }
         }
     }
     Ok(public)
@@ -112,7 +135,7 @@ fn copy_tree(from: &Path, to: &Path, target: &Path) -> Result<(), String> {
         if (name.starts_with('.') && name != ".cargo")
             || name == "target"
             || name == "node_modules"
-            || path == target
+            || std::fs::canonicalize(&path).is_ok_and(|path| path == target)
         {
             continue;
         }
@@ -336,11 +359,9 @@ fn member_features(cargo: &OsStr, manifest: &Path) -> Result<String, String> {
     Ok(features.join(","))
 }
 
-fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+fn compile(cargo: &OsStr, copy: &Path, target: &Path, features: &str) -> Result<Report, String> {
     let manifest = copy.join("Cargo.toml");
-    let features = member_features(&cargo, &manifest)?;
-    let mut command = Command::new(&cargo);
+    let mut command = Command::new(cargo);
     command.args([
         "check",
         "--workspace",
