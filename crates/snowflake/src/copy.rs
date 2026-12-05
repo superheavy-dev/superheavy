@@ -147,7 +147,11 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         };
         let session = serve_as
             .zip(tests.as_ref())
-            .map(|(role, tests)| ClassSession { role, tests });
+            .map(|(role, tests)| ClassSession {
+                role,
+                tests,
+                database: path[0],
+            });
         let columns = match copied.mirror_columns() {
             Ok(columns) => columns,
             Err(reasons) => {

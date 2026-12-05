@@ -248,13 +248,13 @@ impl Mirror {
     ) {
         self.policy_state(
             target,
-            TablePolicies::Read(ReadPolicies {
+            TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 0,
                 columns: policy_columns(table),
                 excluded: excluded.iter().map(|c| Ident((*c).into())).collect(),
                 live: BTreeSet::new(),
                 row_access,
-            }),
+            })),
         )
         .await;
     }
@@ -298,7 +298,10 @@ struct FakeState {
     rowtypes: HashMap<String, Json>,
     refused: HashSet<String>,
     held: BTreeSet<String>,
+    /// (database, database role) pairs the session's roles hold.
+    held_database_roles: BTreeSet<(String, String)>,
     current_role: String,
+    current_database: Option<String>,
     session_parameters: Vec<(String, String)>,
     received: Vec<Received>,
 }
@@ -318,7 +321,9 @@ impl Snowflake {
             rowtypes: HashMap::new(),
             refused: HashSet::new(),
             held: BTreeSet::new(),
+            held_database_roles: BTreeSet::new(),
             current_role: "ANALYST".into(),
+            current_database: Some("SALES".into()),
             session_parameters: vec![
                 ("DEFAULT_NULL_ORDERING".into(), "LAST".into()),
                 ("DATE_INPUT_FORMAT".into(), "AUTO".into()),
@@ -356,7 +361,7 @@ impl Snowflake {
                     "sessionId": 41,
                     "parameters": state.login_parameters,
                     "sessionInfo": {
-                        "databaseName": "SALES",
+                        "databaseName": state.current_database,
                         "schemaName": "PUBLIC",
                         "warehouseName": "WH",
                         "roleName": state.current_role,
@@ -372,7 +377,7 @@ impl Snowflake {
             describe_only,
         });
         let names = json!({
-            "finalDatabaseName": "SALES",
+            "finalDatabaseName": state.current_database,
             "finalSchemaName": "PUBLIC",
             "finalWarehouseName": "WH",
             "finalRoleName": state.current_role,
@@ -400,14 +405,27 @@ impl Snowflake {
             return json!({"success": true, "code": null, "data": data});
         }
         if let Some(probe) = sql.strip_prefix("SELECT CURRENT_ROLE()") {
+            let (roles, database_roles) = probe
+                .split_once(", CURRENT_DATABASE()")
+                .map_or((probe, None), |(r, d)| (r, Some(d)));
+            let held = |yes: bool| json!(if yes { "TRUE" } else { "FALSE" });
             let mut row = vec![json!(state.current_role)];
-            for test in probe.split("IS_ROLE_IN_SESSION('").skip(1) {
+            for test in roles.split("IS_ROLE_IN_SESSION('").skip(1) {
                 let role = test.split('\'').next().unwrap();
-                row.push(json!(if state.held.contains(role) {
-                    "TRUE"
-                } else {
-                    "FALSE"
-                }));
+                row.push(held(state.held.contains(role)));
+            }
+            if let Some(database_roles) = database_roles {
+                row.push(json!(state.current_database));
+                for test in database_roles
+                    .split("IS_DATABASE_ROLE_IN_SESSION('")
+                    .skip(1)
+                {
+                    let role = test.split('\'').next().unwrap();
+                    let current = state.current_database.clone();
+                    row.push(held(current.is_some_and(|d| {
+                        state.held_database_roles.contains(&(d, role.to_string()))
+                    })));
+                }
             }
             let rowtype: Vec<Json> = (0..row.len())
                 .map(|i| column(&format!("C{i}"), "text", None))
@@ -1041,6 +1059,7 @@ fn region_policy(body_hash: &str) -> RowAccess {
         },
         body_hash: body_hash.into(),
         classification: Classification::RoleOnly {
+            database_roles: Default::default(),
             roles: BTreeSet::from(["WEST_READER".to_string()]),
             tests_current_role: false,
             mapping_tables: vec![],
@@ -1052,6 +1071,7 @@ fn key(west: bool) -> ClassKey {
     ClassKey {
         in_session: BTreeMap::from([("WEST_READER".to_string(), west)]),
         current_role: CurrentRole::Untested,
+        database_roles_in_session: Default::default(),
     }
 }
 
@@ -1202,6 +1222,223 @@ async fn a_row_access_policy_change_withdraws_its_class_copies_at_once() {
         &client.query(ROW_ACCESS).await,
         "policy_unknown:SALES.PUBLIC.ORDERS",
     );
+}
+
+fn database_role_policy() -> RowAccess {
+    let mut policy = region_policy("d1");
+    policy.classification = Classification::RoleOnly {
+        roles: BTreeSet::from(["WEST_READER".to_string()]),
+        database_roles: BTreeSet::from(["EAST_ANALYST".to_string()]),
+        tests_current_role: false,
+        mapping_tables: vec![],
+    };
+    policy
+}
+
+fn database_role_key(west: bool, east: bool) -> ClassKey {
+    ClassKey {
+        in_session: BTreeMap::from([("WEST_READER".to_string(), west)]),
+        current_role: CurrentRole::Untested,
+        database_roles_in_session: BTreeMap::from([("EAST_ANALYST".to_string(), east)]),
+    }
+}
+
+/// ORDERS under a policy that tests the account role WEST_READER and the database role
+/// SALES.EAST_ANALYST, with one copy per class: WEST_READER sees the WEST rows, EAST_ANALYST
+/// the EAST rows.
+async fn database_role_access() -> (tempfile::TempDir, Mirror, Snowflake, Door) {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::new();
+    let o = table_ref("ORDERS");
+    let policy = database_role_policy();
+    let classes = [
+        (
+            true,
+            true,
+            vec![(1, "WEST", 1050), (2, "EAST", 2025), (3, "WEST", 500)],
+        ),
+        (true, false, vec![(1, "WEST", 1050), (3, "WEST", 500)]),
+        (false, true, vec![(2, "EAST", 2025)]),
+        (false, false, vec![]),
+    ];
+    for (west, east, rows) in classes {
+        mirror
+            .copy(
+                &class_table(&o, &policy, &database_role_key(west, east)),
+                &orders(&rows),
+                at(-20),
+                format!("{west}-{east}").as_bytes(),
+            )
+            .await;
+    }
+    mirror
+        .policies(&o, &standard_orders(), &[], Some(policy))
+        .await;
+    let snowflake = Snowflake::new("json");
+    snowflake.describes(
+        ROW_ACCESS,
+        json!([
+            column("ID", "fixed", Some((38, 0))),
+            column("REGION", "text", None)
+        ]),
+    );
+    snowflake.describes(
+        QUALIFIED,
+        json!([
+            column("ID", "fixed", Some((38, 0))),
+            column("REGION", "text", None)
+        ]),
+    );
+    let addr = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, addr, "").await;
+    (dir, mirror, snowflake, door)
+}
+
+const QUALIFIED: &str = "select id, region from sales.public.orders order by id";
+
+fn probes(snowflake: &Snowflake) -> usize {
+    snowflake
+        .received()
+        .iter()
+        .filter(|r| r.sql.starts_with("SELECT CURRENT_ROLE()"))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_role_session_in_the_tables_database_is_served_its_own_class() {
+    let cases: [(bool, bool, Json); 4] = [
+        (
+            true,
+            true,
+            json!([["1", "WEST"], ["2", "EAST"], ["3", "WEST"]]),
+        ),
+        (true, false, json!([["1", "WEST"], ["3", "WEST"]])),
+        (false, true, json!([["2", "EAST"]])),
+        (false, false, json!([])),
+    ];
+    for (west, east, rows) in cases {
+        let (_dir, _mirror, snowflake, door) = database_role_access().await;
+        {
+            let mut state = snowflake.0.lock().unwrap();
+            if west {
+                state.held.insert("WEST_READER".into());
+            }
+            if east {
+                state
+                    .held_database_roles
+                    .insert(("SALES".into(), "EAST_ANALYST".into()));
+            }
+        }
+        let client = Client::login(&door).await;
+        client.warm().await;
+        let answer = client.query(ROW_ACCESS).await;
+        assert!(
+            mirrored(&answer),
+            "{west} {east}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        assert_eq!(answer.json["data"]["rowset"], rows, "{west} {east}");
+        let served: Vec<Json> = audit(&door)
+            .into_iter()
+            .filter(|e| e.get("class_keys").is_some())
+            .collect();
+        assert_eq!(
+            served[0]["class_keys"],
+            json!([format!(
+                r#"{{"in_session":{{"WEST_READER":{west}}},"current_role":{{"kind":"untested"}},"database_roles_in_session":{{"EAST_ANALYST":{east}}}}}"#
+            )])
+        );
+        assert_probe(&snowflake);
+    }
+}
+
+fn assert_probe(snowflake: &Snowflake) {
+    let probe = snowflake
+        .received()
+        .into_iter()
+        .find(|r| r.sql.starts_with("SELECT CURRENT_ROLE()"))
+        .unwrap();
+    assert_eq!(
+        probe.sql,
+        "SELECT CURRENT_ROLE(), IFF(IS_ROLE_IN_SESSION('WEST_READER'), 'TRUE', 'FALSE'), \
+         CURRENT_DATABASE(), IFF(IS_DATABASE_ROLE_IN_SESSION('EAST_ANALYST'), 'TRUE', 'FALSE')"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_role_session_in_another_database_goes_live_without_a_probe() {
+    let (_dir, _mirror, snowflake, door) = database_role_access().await;
+    {
+        let mut state = snowflake.0.lock().unwrap();
+        state.current_database = Some("MARKETING".into());
+        state
+            .held_database_roles
+            .insert(("MARKETING".into(), "EAST_ANALYST".into()));
+    }
+    let client = Client::login(&door).await;
+    client.warm().await;
+    live_because(
+        &client.query(QUALIFIED).await,
+        "class_database:SALES.PUBLIC.ORDERS",
+    );
+    assert_eq!(probes(&snowflake), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_role_session_without_a_current_database_goes_live_without_a_probe() {
+    let (_dir, _mirror, snowflake, door) = database_role_access().await;
+    {
+        let mut state = snowflake.0.lock().unwrap();
+        state.current_database = None;
+        state.held.insert("WEST_READER".into());
+    }
+    let client = Client::login(&door).await;
+    client.warm().await;
+    live_because(
+        &client.query(QUALIFIED).await,
+        "class_database:SALES.PUBLIC.ORDERS",
+    );
+    assert_eq!(probes(&snowflake), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_class_key_probed_in_the_tables_database_is_not_reused_after_the_database_changes() {
+    let (_dir, _mirror, snowflake, door) = database_role_access().await;
+    snowflake
+        .0
+        .lock()
+        .unwrap()
+        .held_database_roles
+        .insert(("SALES".into(), "EAST_ANALYST".into()));
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let answer = client.query(QUALIFIED).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(answer.json["data"]["rowset"], json!([["2", "EAST"]]));
+
+    snowflake.0.lock().unwrap().current_database = Some("MARKETING".into());
+    client.warm().await;
+    live_because(
+        &client.query(QUALIFIED).await,
+        "class_database:SALES.PUBLIC.ORDERS",
+    );
+
+    snowflake.0.lock().unwrap().current_database = Some("SALES".into());
+    client.warm().await;
+    let answer = client.query(QUALIFIED).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(answer.json["data"]["rowset"], json!([["2", "EAST"]]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_that_reports_another_current_database_sends_the_statement_live() {
+    let (_dir, _mirror, snowflake, door) = database_role_access().await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    snowflake.0.lock().unwrap().current_database = Some("MARKETING".into());
+    live_because(&client.query(QUALIFIED).await, "context_mismatch");
+    assert_eq!(probes(&snowflake), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

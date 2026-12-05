@@ -76,7 +76,7 @@ impl View {
         let mut names = Definitions::new();
         for entry in view.tables.values() {
             let policies = match &entry.policies {
-                Some(TablePolicies::Read(p)) => Some(p),
+                Some(TablePolicies::Read(p)) => Some(&**p),
                 _ => None,
             };
             let copy = entry.copy.as_ref().map(|(_, c)| c.as_slice());

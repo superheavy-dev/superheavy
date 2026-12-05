@@ -93,6 +93,7 @@ async fn rejects_shared_mapping(census_contains_mapping: bool) {
     let t = table("M2_ADAPTER", "A");
     let (source, _) = class_source_with_mapping_sibling(
         live_hierarchy,
+        |_, _, _| false,
         class_state(&t, false, "7", "h1"),
         true,
         census_contains_mapping,
@@ -195,6 +196,7 @@ fn class_versions_differ_for_every_key_and_version() {
                 let key = ClassKey {
                     in_session: in_session.clone(),
                     current_role: current.clone(),
+                    database_roles_in_session: Default::default(),
                 };
                 seen.insert(class_version(version, &key).as_bytes().to_vec());
                 count += 1;

@@ -64,10 +64,12 @@ impl Policies {
         let tests = match &row_access.classification {
             Classification::RoleOnly {
                 roles,
+                database_roles,
                 tests_current_role,
                 mapping_tables,
             } => RoleTests {
                 roles: roles.clone(),
+                database_roles: database_roles.clone(),
                 tests_current_role: *tests_current_role,
                 mapping_tables: mapping_tables.clone(),
             },
@@ -87,6 +89,8 @@ impl Policies {
 pub(crate) struct RoleTests {
     /// Roles(P).
     pub roles: BTreeSet<String>,
+    /// The database roles in Roles(P).
+    pub database_roles: BTreeSet<String>,
     pub tests_current_role: bool,
     /// The tables the body reads, at the versions Roles(P) was read from.
     pub mapping_tables: Vec<MappingTable>,

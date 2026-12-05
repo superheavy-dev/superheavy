@@ -209,13 +209,13 @@ impl PolicyPoller {
                     Ok(attached) => attached,
                     Err(e) => return unknown(e.clone()),
                 };
-                TablePolicies::Read(ReadPolicies {
+                TablePolicies::Read(Box::new(ReadPolicies {
                     created_on,
                     columns,
                     excluded: attached.excluded.clone(),
                     live: attached.live.clone(),
                     row_access: attached.row_access.as_ref().map(|p| row_access[p].clone()),
-                })
+                }))
             })
             .collect())
     }
@@ -472,6 +472,7 @@ impl PolicyPoller {
                     },
                     Ok(role_only) => Classification::RoleOnly {
                         roles: role_only.roles().clone(),
+                        database_roles: role_only.database_roles().clone(),
                         tests_current_role: role_only.tests_current_role(),
                         mapping_tables: mappings.versions,
                     },
@@ -556,7 +557,7 @@ impl PolicyPoller {
             let (_, before) = read_tokens(&self.client, at, &[path])
                 .await
                 .map_err(source_why)?;
-            for column in body.role_columns().iter().filter(|c| c.table == *table) {
+            for column in body.name_columns().iter().filter(|c| c.table == *table) {
                 let sql = format!("SELECT DISTINCT {} FROM {qualified}", quote(&column.column));
                 let rows = self
                     .client

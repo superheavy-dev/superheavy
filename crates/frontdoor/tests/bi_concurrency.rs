@@ -187,6 +187,7 @@ fn policy(tenants: usize) -> RowAccess {
         },
         body_hash: "tenant-policy".into(),
         classification: Classification::RoleOnly {
+            database_roles: Default::default(),
             roles: (0..tenants).map(role).collect(),
             tests_current_role: false,
             mapping_tables: vec![],
@@ -198,6 +199,7 @@ fn class_key(tenants: usize, tenant: usize) -> ClassKey {
     ClassKey {
         in_session: (0..tenants).map(|t| (role(t), t == tenant)).collect(),
         current_role: CurrentRole::Untested,
+        database_roles_in_session: Default::default(),
     }
 }
 
@@ -240,7 +242,7 @@ impl Mirror {
                 table: orders,
                 read_from: at(-10),
                 read_until: at(-9),
-                policies: TablePolicies::Read(ReadPolicies {
+                policies: TablePolicies::Read(Box::new(ReadPolicies {
                     created_on: 0,
                     columns: shape
                         .columns
@@ -250,7 +252,7 @@ impl Mirror {
                     excluded: BTreeSet::new(),
                     live: BTreeSet::new(),
                     row_access: Some(access),
-                }),
+                })),
             })
             .await
             .unwrap();

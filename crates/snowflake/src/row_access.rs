@@ -33,6 +33,8 @@ pub type TableColumns = BTreeMap<Ident, String>;
 pub struct RoleOnlyBody {
     literal_roles: BTreeSet<String>,
     role_columns: BTreeSet<MappingColumn>,
+    literal_database_roles: BTreeSet<String>,
+    database_role_columns: BTreeSet<MappingColumn>,
     columns: BTreeSet<MappingColumn>,
     mapping_tables: BTreeSet<TableRef>,
     tests_current_role: bool,
@@ -46,6 +48,7 @@ pub struct RoleOnlyBody {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleOnly {
     roles: BTreeSet<String>,
+    database_roles: BTreeSet<String>,
     mapping_tables: BTreeSet<TableRef>,
     tests_current_role: bool,
 }
@@ -63,6 +66,27 @@ impl RoleOnlyBody {
         &self.role_columns
     }
 
+    /// The database role names the body passes to IS_DATABASE_ROLE_IN_SESSION as string
+    /// literals, exactly as written.
+    pub fn literal_database_roles(&self) -> &BTreeSet<String> {
+        &self.literal_database_roles
+    }
+
+    /// The mapping-table columns whose values the body passes to IS_DATABASE_ROLE_IN_SESSION.
+    /// Every value they hold is a database role the body can test.
+    pub fn database_role_columns(&self) -> &BTreeSet<MappingColumn> {
+        &self.database_role_columns
+    }
+
+    /// Every mapping-table column whose values name a role or a database role the body tests:
+    /// the columns whose values [`RoleOnlyBody::confirm`] needs.
+    pub fn name_columns(&self) -> BTreeSet<MappingColumn> {
+        self.role_columns
+            .union(&self.database_role_columns)
+            .cloned()
+            .collect()
+    }
+
     /// Every table the body reads, with names resolved against the policy's database and
     /// schema. The classification holds only while each one is a plain table that carries no
     /// policy, the protected table included; the caller checks that, because the body cannot
@@ -78,10 +102,11 @@ impl RoleOnlyBody {
     }
 
     /// Checks the body against the columns of every mapping table, as DESCRIBE TABLE lists
-    /// them, and computes Roles(P) from the values read from each role column. It rejects a
-    /// missing table, column or role-column value, a column of any type other than text,
-    /// number or boolean (a collation included), a comparison between different types, and a
-    /// signature argument that a column of an enclosing mapping table could shadow.
+    /// them, and computes Roles(P) from the values read from each role and database-role
+    /// column. It rejects a missing table, column or role-column value, a column of any type
+    /// other than text, number or boolean (a collation included), a comparison between
+    /// different types, a signature argument that a column of an enclosing mapping table could
+    /// shadow, and a qualified database role name.
     pub fn confirm(
         &self,
         tables: &BTreeMap<TableRef, TableColumns>,
@@ -133,19 +158,32 @@ impl RoleOnlyBody {
                 return reject(format!("compares {left:?} with {right:?}"));
             }
         }
+        let values = |columns: &BTreeSet<MappingColumn>| -> Result<Vec<String>, Rejection> {
+            let mut found = Vec::new();
+            for column in columns {
+                let Some(values) = role_values.get(column) else {
+                    return Err(Rejection::Unclassifiable(format!(
+                        "no values given for {}.{}",
+                        dotted(&column.table),
+                        column.column.0
+                    )));
+                };
+                found.extend(values.iter().cloned());
+            }
+            Ok(found)
+        };
         let mut roles = self.literal_roles.clone();
-        for column in &self.role_columns {
-            let Some(values) = role_values.get(column) else {
-                return reject(format!(
-                    "no values given for {}.{}",
-                    dotted(&column.table),
-                    column.column.0
-                ));
-            };
-            roles.extend(values.iter().cloned());
+        roles.extend(values(&self.role_columns)?);
+        let mut database_roles = self.literal_database_roles.clone();
+        database_roles.extend(values(&self.database_role_columns)?);
+        if let Some(qualified) = database_roles.iter().find(|r| !relative_database_role(r)) {
+            return reject(format!(
+                "database role {qualified:?} is not a relative name"
+            ));
         }
         Ok(RoleOnly {
             roles,
+            database_roles,
             mapping_tables: self.mapping_tables.clone(),
             tests_current_role: self.tests_current_role,
         })
@@ -156,6 +194,13 @@ impl RoleOnly {
     /// Roles(P): every role name the body can test, exactly as written or stored.
     pub fn roles(&self) -> &BTreeSet<String> {
         &self.roles
+    }
+
+    /// The database roles in Roles(P): every name the body can pass to
+    /// IS_DATABASE_ROLE_IN_SESSION, exactly as written or stored. Snowflake resolves each one
+    /// against the protected table's database.
+    pub fn database_roles(&self) -> &BTreeSet<String> {
+        &self.database_roles
     }
 
     /// Every table the body reads; a change to any of them changes the rows of every class.
@@ -187,11 +232,13 @@ pub enum Rejection {
 ///
 /// Signature arguments must be text, number or boolean, with upper-case names that Snowflake
 /// cannot read as a function called without parentheses. The body is role-only when it is
-/// built only from those arguments, literals, CURRENT_ROLE(), IS_ROLE_IN_SESSION, AND, OR,
+/// built only from those arguments, literals, CURRENT_ROLE(), IS_ROLE_IN_SESSION,
+/// IS_DATABASE_ROLE_IN_SESSION, AND, OR,
 /// NOT, comparisons, the IS tests, IN, CASE, COALESCE, and EXISTS or IN subqueries that select
 /// one value from plain tables with at most a WHERE clause made of the same. Every comparison
 /// is between values of one type, so no implicit conversion can depend on a session
-/// parameter. IS_ROLE_IN_SESSION takes a string literal or a mapping-table column.
+/// parameter. IS_ROLE_IN_SESSION and IS_DATABASE_ROLE_IN_SESSION take a string literal or a
+/// mapping-table column; a database role literal is a relative name, never qualified.
 /// CURRENT_ROLE() is only compared for equality, directly, through IN or as a CASE operand,
 /// with string literals or mapping-table columns, so that every role outside Roles(P) sees the
 /// same rows. A column inside a nested subquery is named with its table's alias. The body has
@@ -294,6 +341,8 @@ fn classify_body(
         found: RoleOnlyBody {
             literal_roles: BTreeSet::new(),
             role_columns: BTreeSet::new(),
+            literal_database_roles: BTreeSet::new(),
+            database_role_columns: BTreeSet::new(),
             columns: BTreeSet::new(),
             mapping_tables: BTreeSet::new(),
             tests_current_role: false,
@@ -531,7 +580,7 @@ impl Walk<'_> {
         self.same(left.ty, right.ty);
         match (left.kind, right.kind) {
             (Kind::CurrentRole, Kind::Role(role)) | (Kind::Role(role), Kind::CurrentRole) => {
-                self.record(role);
+                self.record(role, false);
                 Ok(())
             }
             (Kind::CurrentRole, _) | (_, Kind::CurrentRole) => Err(
@@ -542,10 +591,13 @@ impl Walk<'_> {
         }
     }
 
-    fn record(&mut self, role: RoleName) {
-        match role {
-            RoleName::Literal(name) => self.found.literal_roles.insert(name),
-            RoleName::Column(column) => self.found.role_columns.insert(column),
+    fn record(&mut self, role: RoleName, database: bool) {
+        let found = &mut self.found;
+        match (role, database) {
+            (RoleName::Literal(name), false) => found.literal_roles.insert(name),
+            (RoleName::Column(column), false) => found.role_columns.insert(column),
+            (RoleName::Literal(name), true) => found.literal_database_roles.insert(name),
+            (RoleName::Column(column), true) => found.database_role_columns.insert(column),
         };
     }
 
@@ -589,15 +641,21 @@ impl Walk<'_> {
                     ty: Ty::Known(Class::Text),
                 })
             }
-            ("IS_ROLE_IN_SESSION", [role]) => {
+            (function @ ("IS_ROLE_IN_SESSION" | "IS_DATABASE_ROLE_IN_SESSION"), [role]) => {
+                let database = function == "IS_DATABASE_ROLE_IN_SESSION";
                 let term = self.term(role, scopes)?;
                 let Kind::Role(name) = term.kind else {
                     return Err(format!(
-                        "IS_ROLE_IN_SESSION({role}) on something other than a role literal or a mapping column"
+                        "{function}({role}) on something other than a role literal or a mapping column"
                     ));
                 };
+                if let (true, RoleName::Literal(literal)) = (database, &name)
+                    && !relative_database_role(literal)
+                {
+                    return Err(format!("{function}({role}) on a qualified name"));
+                }
                 self.same(term.ty, Ty::Known(Class::Text));
-                self.record(name);
+                self.record(name, database);
                 Ok(Term::other(Class::Boolean))
             }
             ("COALESCE", [_, ..]) => {
@@ -840,6 +898,10 @@ fn type_class(data_type: &str) -> Option<Class> {
         "BOOLEAN" if rest.is_none() => Some(Class::Boolean),
         _ => None,
     }
+}
+
+fn relative_database_role(name: &str) -> bool {
+    !name.contains('.')
 }
 
 fn plain_column_name(name: &str) -> bool {

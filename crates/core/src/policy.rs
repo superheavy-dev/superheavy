@@ -27,7 +27,7 @@ pub enum TablePolicies {
     Unknown {
         reason: String,
     },
-    Read(ReadPolicies),
+    Read(Box<ReadPolicies>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +68,10 @@ pub enum Classification {
     RoleOnly {
         /// Roles(P): every role name the body can test.
         roles: BTreeSet<String>,
+        /// The database roles in Roles(P), which Snowflake resolves against the protected
+        /// table's database.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        database_roles: BTreeSet<String>,
         /// Whether the body calls CURRENT_ROLE(), so a session's class key includes its
         /// current role.
         tests_current_role: bool,
@@ -181,13 +185,13 @@ mod tests {
             table: table(),
             read_from: SourceInstant(at),
             read_until: SourceInstant(at + 1),
-            policies: TablePolicies::Read(ReadPolicies {
+            policies: TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 0,
                 columns: vec![(Ident("ID".into()), "NUMBER(38,0)".into())],
                 excluded: BTreeSet::new(),
                 live: BTreeSet::new(),
                 row_access: None,
-            }),
+            })),
         }
     }
 

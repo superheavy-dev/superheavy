@@ -21,6 +21,12 @@ const POISONS: &[&str] = &[
     "INVOKER_ROLE() = 'ANALYST'",
     "IS_GRANTED_TO_INVOKER_ROLE('ANALYST')",
     "IS_DATABASE_ROLE_IN_SESSION('DB.ANALYST')",
+    "IS_DATABASE_ROLE_IN_SESSION(region)",
+    "IS_DATABASE_ROLE_IN_SESSION(CURRENT_ROLE())",
+    "IS_DATABASE_ROLE_IN_SESSION('A', 'B')",
+    "\"IS_DATABASE_ROLE_IN_SESSION\"('A')",
+    "IS_APPLICATION_ROLE_IN_SESSION('A')",
+    "EXISTS (SELECT 1 FROM M9 WHERE IS_DATABASE_ROLE_IN_SESSION(UPPER(M9.role_name)))",
     "is_allowed(region)",
     "sec.is_allowed(region)",
     "db.sec.allowed_regions() = region",
@@ -181,6 +187,8 @@ const STANDALONE_POISONS: &[&str] = &[
 struct Expectation {
     roles: BTreeSet<String>,
     role_columns: BTreeSet<MappingColumn>,
+    database_roles: BTreeSet<String>,
+    database_role_columns: BTreeSet<MappingColumn>,
     tables: BTreeSet<TableRef>,
     current_role: bool,
 }
@@ -239,6 +247,8 @@ impl Generator {
             expected: Expectation {
                 roles: BTreeSet::new(),
                 role_columns: BTreeSet::new(),
+                database_roles: BTreeSet::new(),
+                database_role_columns: BTreeSet::new(),
                 tables: BTreeSet::new(),
                 current_role: false,
             },
@@ -265,13 +275,35 @@ impl Generator {
         (name, format!("gen{}", self.aliases))
     }
 
+    fn database_role(&mut self) -> String {
+        let role = format!("D{}", self.rng.random_range(0..10));
+        self.expected.database_roles.insert(role.clone());
+        role
+    }
+
+    fn database_role_mapping(&mut self) -> (String, String) {
+        let (t, g) = self.mapping(false);
+        self.expected.database_role_columns.insert(MappingColumn {
+            table: table(&t),
+            column: Ident("ROLE_NAME".into()),
+        });
+        (t, g)
+    }
+
     fn current_role(&mut self) -> &'static str {
         self.expected.current_role = true;
         "CURRENT_ROLE()"
     }
 
     fn leaf(&mut self, in_subquery: bool) -> String {
-        let text = match self.rng.random_range(0..15) {
+        let text = match self.rng.random_range(0..17) {
+            15 => format!("IS_DATABASE_ROLE_IN_SESSION('{}')", self.database_role()),
+            16 => {
+                let (t, g) = self.database_role_mapping();
+                format!(
+                    "EXISTS (SELECT 1 FROM {t} {g} WHERE {g}.region_name = region AND IS_DATABASE_ROLE_IN_SESSION({g}.role_name))"
+                )
+            }
             0 => format!("IS_ROLE_IN_SESSION('{}')", self.role()),
             1 => format!("{} = '{}'", self.current_role(), self.role()),
             2 => format!("'{}' <> {}", self.role(), self.current_role()),
@@ -397,7 +429,7 @@ fn run(body: &str) -> Result<(RoleOnlyBody, RoleOnly), Rejection> {
         .filter_map(|t| Some((t.clone(), described(t)?)))
         .collect();
     let values = classified
-        .role_columns()
+        .name_columns()
         .iter()
         .map(|c| (c.clone(), BTreeSet::from([ROLE_VALUE.to_string()])))
         .collect();
@@ -448,6 +480,25 @@ fn whitelisted_bodies_are_role_only_with_exactly_the_roles_they_test() {
             "seed {seed}: {body}"
         );
         assert_eq!(role_only.roles(), &roles, "seed {seed}: {body}");
+        let mut database_roles = expected.database_roles.clone();
+        if !expected.database_role_columns.is_empty() {
+            database_roles.insert(ROLE_VALUE.into());
+        }
+        assert_eq!(
+            classified.literal_database_roles(),
+            &expected.database_roles,
+            "seed {seed}: {body}"
+        );
+        assert_eq!(
+            classified.database_role_columns(),
+            &expected.database_role_columns,
+            "seed {seed}: {body}"
+        );
+        assert_eq!(
+            role_only.database_roles(),
+            &database_roles,
+            "seed {seed}: {body}"
+        );
         assert_eq!(
             role_only.mapping_tables(),
             &expected.tables,
