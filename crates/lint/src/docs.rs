@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
@@ -310,19 +311,52 @@ struct Report {
     unreachable: Vec<(String, usize, usize)>,
 }
 
-fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+fn member_features(cargo: &OsStr, manifest: &Path) -> Result<String, String> {
     let output = Command::new(cargo)
         .args([
-            "check",
-            "--workspace",
-            "--lib",
-            "--all-features",
-            "--quiet",
-            "--message-format=json",
+            "metadata",
+            "--no-deps",
+            "--format-version=1",
+            "--manifest-path",
         ])
+        .arg(manifest)
+        .output()
+        .map_err(|e| format!("cannot run cargo metadata: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    let metadata: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("cannot read cargo metadata: {e}"))?;
+    let mut features = Vec::new();
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        let name = package["name"].as_str().unwrap_or("");
+        for feature in package["features"].as_object().into_iter().flatten() {
+            if feature.0 != "default" {
+                features.push(format!("{name}/{}", feature.0));
+            }
+        }
+    }
+    Ok(features.join(","))
+}
+
+fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let manifest = copy.join("Cargo.toml");
+    let features = member_features(&cargo, &manifest)?;
+    let mut command = Command::new(&cargo);
+    command.args([
+        "check",
+        "--workspace",
+        "--lib",
+        "--quiet",
+        "--message-format=json",
+    ]);
+    if !features.is_empty() {
+        command.arg("--features").arg(features);
+    }
+    let output = command
         .arg("--manifest-path")
-        .arg(copy.join("Cargo.toml"))
+        .arg(&manifest)
         .env("CARGO_TARGET_DIR", target)
         .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
