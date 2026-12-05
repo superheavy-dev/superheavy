@@ -45,6 +45,14 @@ public class JdbcProbe {
         check(name + ": answered from the mirror", !id.startsWith("01c0ffee"), true);
     }
 
+    static List<String> ids(ResultSet rs) throws SQLException {
+        List<String> out = new ArrayList<>();
+        while (rs.next()) {
+            out.add(rs.getBigDecimal(1).toPlainString());
+        }
+        return out;
+    }
+
     static String cell(Object value) {
         return value == null ? "null" : value.toString();
     }
@@ -121,6 +129,44 @@ public class JdbcProbe {
             try (ResultSet rs = statement.executeQuery(ALL)) {
                 mirrored(tag + ": rows after ALTER SESSION", rs);
                 check(tag + ": rows after ALTER SESSION", rows(rs), ROWS);
+            }
+            try (PreparedStatement prepared = connection.prepareStatement(
+                    "select id, city from trips where id = ? order by id")) {
+                prepared.setLong(1, 2);
+                try (ResultSet rs = prepared.executeQuery()) {
+                    mirrored(tag + ": bound statement", rs);
+                    rs.next();
+                    check(tag + ": bound statement row", rs.getString(2), "Chicago");
+                    check(tag + ": bound statement row count", rs.next(), false);
+                }
+            }
+            try (PreparedStatement prepared = connection.prepareStatement(
+                    "select id from trips where city = ? or city = ? or id = ? order by id")) {
+                prepared.setString(1, "it's");
+                prepared.setString(2, "São Paulo");
+                prepared.setInt(3, 1);
+                try (ResultSet rs = prepared.executeQuery()) {
+                    mirrored(tag + ": statement bound with text", rs);
+                    check(tag + ": statement bound with text ids", ids(rs), List.of("1", "3"));
+                }
+            }
+            try (PreparedStatement prepared = connection.prepareStatement(
+                    "select id from trips where day >= ? and id <= ? order by id")) {
+                prepared.setDate(1, java.sql.Date.valueOf("2026-12-01"));
+                prepared.setInt(2, 10);
+                try (ResultSet rs = prepared.executeQuery()) {
+                    mirrored(tag + ": statement bound with a DATE", rs);
+                    check(tag + ": statement bound with a DATE ids", ids(rs), List.of("2", "3"));
+                }
+            }
+            try (PreparedStatement prepared = connection.prepareStatement(
+                    "select id from trips where started < ? order by id")) {
+                prepared.setTimestamp(1, java.sql.Timestamp.valueOf("2026-11-30 08:15:00.123457"));
+                try (ResultSet rs = prepared.executeQuery()) {
+                    check(tag + ": TIMESTAMP_LTZ bind", "answered", "refused by the stand-in");
+                }
+            } catch (SQLException e) {
+                check(tag + ": TIMESTAMP_LTZ bind sent to Snowflake", e.getErrorCode(), 2003);
             }
             statement.execute("alter session set use_cached_result = false");
             try (ResultSet rs = statement.executeQuery("select count(*) from trips")) {

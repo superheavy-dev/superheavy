@@ -378,30 +378,41 @@ pub struct QueryRequest<'a> {
 }
 
 impl QueryRequest<'_> {
-    /// Whether the request asks for something beyond running its text as it stands: bind
-    /// values or a stage holding them, a describe-only answer, or statement parameters other than ones in
-    /// [`RESULT_NEUTRAL`].
+    /// Whether the request asks for something beyond running its text with its bind values in
+    /// place: a stage holding bind values, a describe-only answer, or statement parameters other
+    /// than ones in [`RESULT_NEUTRAL`].
     pub fn qualified(&self) -> bool {
-        let parameters = self.parameters.is_some_and(|raw| {
+        self.describe_only || self.bind_stage.is_some() || self.parameterized()
+    }
+
+    /// The bind values sent inline with the statement, when there are any.
+    pub fn bindings(&self) -> Option<&RawValue> {
+        self.bindings.filter(|raw| given(Some(raw)))
+    }
+
+    fn parameterized(&self) -> bool {
+        self.parameters.is_some_and(|raw| {
             raw.get().trim() != "null"
                 && !serde_json::from_str::<BTreeMap<String, &RawValue>>(raw.get()).is_ok_and(|p| {
                     p.keys()
                         .all(|k| RESULT_NEUTRAL.contains(&k.to_ascii_uppercase().as_str()))
                 })
-        });
-        self.describe_only || given(self.bindings) || self.bind_stage.is_some() || parameters
+        })
     }
 
-    /// What, beyond its text, keeps the request off the mirror, as telemetry names it.
+    /// What, beyond its text, keeps the request off the mirror, as telemetry names it: an option
+    /// [`QueryRequest::qualified`] reports, or else bind values that could not be put into the text.
     pub fn option(&self) -> &'static str {
-        if given(self.bindings) || self.bind_stage.is_some() {
+        if self.bind_stage.is_some() {
             "bind_var"
         } else if self.async_exec {
             "async_exec"
         } else if self.describe_only {
             "describe_only"
-        } else {
+        } else if self.parameterized() {
             "statement_parameters"
+        } else {
+            "bind_var"
         }
     }
 }
@@ -414,7 +425,7 @@ fn given(raw: Option<&RawValue>) -> bool {
 /// it, whether a client sets them for its session or sends them with one statement
 /// (https://docs.snowflake.com/en/sql-reference/parameters): QUERY_TAG labels statements in
 /// Snowflake's query history. Snowflake's JDBC driver sends NEW_SQL_FORMAT with every statement; it decides
-/// how Snowflake reads bind values staged for the statement, and a statement with bind values
+/// how Snowflake reads bind values staged for the statement, and a statement with staged bind values
 /// is never answered from the mirror.
 pub const RESULT_NEUTRAL: &[&str] = &["QUERY_TAG", "NEW_SQL_FORMAT"];
 
@@ -736,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn only_bindings_describe_only_or_a_result_changing_parameter_qualify_a_request() {
+    fn only_a_bind_stage_describe_only_or_a_result_changing_parameter_qualify_a_request() {
         let qualified = |body: &str| {
             serde_json::from_str::<QueryRequest>(body)
                 .unwrap()
@@ -748,11 +759,11 @@ mod tests {
             r#"{"sqlText": "select 1", "bindings": {}, "parameters": null}"#,
             r#"{"sqlText": "select 1", "parameters": {"NEW_SQL_FORMAT": false}}"#,
             r#"{"sqlText": "select 1", "parameters": {"query_tag": "x", "NEW_SQL_FORMAT": false}}"#,
+            r#"{"sqlText": "select ?", "bindings": {"1": {"type": "FIXED", "value": "1"}}}"#,
         ] {
             assert!(!qualified(plain), "{plain}");
         }
         for options in [
-            r#"{"sqlText": "select ?", "bindings": {"1": {"type": "FIXED", "value": "1"}}}"#,
             r#"{"sqlText": "select 1", "describeOnly": true}"#,
             r#"{"sqlText": "insert into t values (?)", "bindStage": "@stage/b", "parameters": {"NEW_SQL_FORMAT": true}}"#,
             r#"{"sqlText": "select 1", "parameters": {"NEW_SQL_FORMAT": false, "WEEK_START": 1}}"#,

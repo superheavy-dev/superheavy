@@ -173,15 +173,34 @@ def session(result_format):
                   ["New York", "Chicago", "São Paulo"])
 
 
+def bound(name, cursor, sql, params, want):
+    cursor.execute(sql, params)
+    mirrored(name, cursor)
+    check(f"{name}: rows", cursor.fetchall(), want)
+
+
 def qmark_binding():
     with connect("JSON", paramstyle="qmark") as connection:
         cursor = connection.cursor()
         cursor.execute("select current_version()")
+        bound("qmark binding", cursor, "select id, city from trips where id = ? order by id",
+              (2,), [(2, "Chicago")])
+        bound("qmark binding of text with a quote", cursor,
+              "select id from trips where city = ? or city = ? order by id",
+              ("it's", "São Paulo"), [(3,)])
+        bound("qmark binding of a DATE", cursor,
+              "select id from trips where day >= ? and id <= ? order by id",
+              (datetime.date(2026, 12, 1), 10), [(2,), (3,)])
         try:
-            cursor.execute("select id, city from trips where id = ? order by id", (2,))
-            check("qmark binding: sent to Snowflake", "answered", "refused by the stand-in")
+            cursor.execute("select id from trips where city = ?", (b"\x00",))
+            check("qmark binding of BINARY: sent to Snowflake", "answered", "refused by the stand-in")
         except snowflake.connector.errors.ProgrammingError as e:
-            check("qmark binding: sent to Snowflake", e.sfqid.startswith("01c0ffee"), True)
+            check("qmark binding of BINARY: sent to Snowflake", e.sfqid.startswith("01c0ffee"), True)
+    with connect("JSON", paramstyle="numeric") as connection:
+        cursor = connection.cursor()
+        cursor.execute("select current_version()")
+        bound("numeric binding", cursor, "select id from trips where id = :2 or id = :1 order by id",
+              (1, 3), [(1,), (3,)])
 
 
 def format_switch():
