@@ -371,19 +371,40 @@ async fn credential_process(files: EnvConfigFiles) -> Option<String> {
 }
 
 /// A profile's `credential_process`, run with `sh -c` and parsed as the AWS CLI does. The
-/// process is killed when its fetch is dropped, such as on a timeout; the AWS SDK's own
-/// provider leaves it running.
+/// process and everything it started in its process group are killed when its fetch is
+/// dropped, such as on a timeout; the AWS SDK's own provider leaves them running, and `sh`
+/// does not always exec the command, so killing `sh` alone would leave the command running.
 #[derive(Debug)]
 struct CredentialProcess(String);
 
+struct KillGroup(rustix::process::Pid);
+
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
+    }
+}
+
 impl CredentialProcess {
     async fn run(&self) -> Result<Credentials, String> {
-        let output = tokio::process::Command::new("sh")
+        let child = tokio::process::Command::new("sh")
             .args(["-c", &self.0])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
-            .output()
-            .await
+            .spawn()
             .map_err(|e| format!("credential_process could not start: {e}"))?;
+        let group = child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(i32::try_from(id).ok()?))
+            .map(KillGroup);
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("credential_process could not be read: {e}"))?;
+        std::mem::forget(group);
         if !output.status.success() {
             return Err(format!(
                 "credential_process failed with {}: {}",
@@ -1157,7 +1178,7 @@ mod tests {
     async fn a_credential_process_that_times_out_is_killed() {
         let dir = tempfile::tempdir().unwrap();
         let pid = dir.path().join("pid");
-        let command = format!("echo $$ > '{}'; exec sleep 30", pid.display());
+        let command = format!("sleep 30 & echo $! > '{}'; wait", pid.display());
         let renewing = Renewing::new(
             SharedCredentialsProvider::new(CredentialProcess(command)),
             Timing {
