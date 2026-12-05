@@ -597,6 +597,7 @@ const SESSION_BLOCKS: &[&str] = &[
     "parameters_unknown",
     "pinned",
     "request_options",
+    "result_cache_off",
     "statement_pending",
     "transaction",
     "unconfirmed",

@@ -13,7 +13,7 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use superheavy_core::{ObjectPath, ObjectStore, PutMode, StoreError};
 
-use crate::protocol::{LoginResponse, QueryResponse};
+use crate::protocol::{LoginResponse, QueryResponse, RESULT_NEUTRAL};
 use crate::statement::{Kind, SecondaryRoles, Statement};
 
 /// Snowflake's id for a session, as its login response reports it.
@@ -102,7 +102,7 @@ pub struct Session {
     #[serde(default)]
     pub parameters_unknown: bool,
     /// Parameters the client set or unset whose values Snowflake's responses do not report,
-    /// such as WEEK_START or QUERY_TAG.
+    /// such as WEEK_START.
     pub unreported_parameters: BTreeSet<String>,
     pub transaction: Transaction,
     pub pins: BTreeSet<Pin>,
@@ -257,7 +257,7 @@ impl Session {
                 }
                 None => self.unanswered(),
             },
-            Outcome::Succeeded => self.completed(kind),
+            Outcome::Succeeded => self.completed(kind, &response.parameters),
             Outcome::Failed => self.failed(kind, response.code.as_deref()),
             Outcome::Rejected => {}
         }
@@ -284,7 +284,7 @@ impl Session {
             self.observe(response);
         }
         match response.outcome {
-            Outcome::Succeeded => self.completed(&kind),
+            Outcome::Succeeded => self.completed(&kind, &response.parameters),
             Outcome::Failed => self.failed(&kind, response.code.as_deref()),
             Outcome::Running | Outcome::Rejected => unreachable!("checked above"),
         }
@@ -360,6 +360,8 @@ impl Session {
             "context_unknown"
         } else if self.parameters_unknown || !self.unreported_parameters.is_empty() {
             "parameters_unknown"
+        } else if self.result_cache_off() {
+            "result_cache_off"
         } else if !self.pending.is_empty() || self.rest_changes_in_flight > 0 {
             "statement_pending"
         } else if self.unconfirmed.is_some() {
@@ -367,6 +369,14 @@ impl Session {
         } else {
             return None;
         })
+    }
+
+    fn result_cache_off(&self) -> bool {
+        match self.parameters.get("USE_CACHED_RESULT") {
+            Some(Json::Bool(on)) => !on,
+            Some(Json::String(on)) => on.eq_ignore_ascii_case("false"),
+            _ => false,
+        }
     }
 
     fn failed(&mut self, kind: &Kind, code: Option<&str>) {
@@ -385,7 +395,7 @@ impl Session {
         }
     }
 
-    fn completed(&mut self, kind: &Kind) {
+    fn completed(&mut self, kind: &Kind, reported: &BTreeMap<String, Json>) {
         self.transaction = match kind {
             Kind::Begin => Transaction::Open,
             Kind::Commit | Kind::Rollback => Transaction::Closed,
@@ -410,7 +420,7 @@ impl Session {
             Kind::AlterSession { parameters } => self.unreported_parameters.extend(
                 parameters
                     .iter()
-                    .filter(|p| !self.parameters.contains_key(*p))
+                    .filter(|p| !reported.contains_key(*p) && !RESULT_NEUTRAL.contains(&p.as_str()))
                     .cloned(),
             ),
             _ => {}
@@ -786,5 +796,86 @@ mod tests {
         });
         assert!(!s.polled("q", &replay));
         assert_eq!(s.context.schema.as_deref(), Some("OTHER"));
+    }
+
+    #[test]
+    fn only_a_parameter_that_can_change_a_result_blocks_serving() {
+        let mut s = session();
+        run(
+            &mut s,
+            "alter session set query_tag = 'nightly'",
+            Outcome::Succeeded,
+            None,
+        );
+        run(
+            &mut s,
+            "alter session unset query_tag",
+            Outcome::Succeeded,
+            None,
+        );
+        assert_eq!(s.serving_block(), None);
+        for sql in [
+            "alter session set query_tag = 'x' week_start = 1",
+            "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
+        ] {
+            let mut s = session();
+            run(&mut s, sql, Outcome::Succeeded, None);
+            assert_eq!(s.serving_block(), Some("parameters_unknown"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_set_parameter_is_known_only_when_the_answer_reports_it() {
+        let sql = "alter session set query_tag = 'a,b', timezone = 'UTC'";
+        let mut s = session();
+        s.parameters.insert(
+            "TIMEZONE".into(),
+            Json::String("America/Los_Angeles".into()),
+        );
+        run(&mut s, sql, Outcome::Succeeded, None);
+        assert_eq!(s.serving_block(), Some("parameters_unknown"));
+
+        let mut s = session();
+        let statement = classify(sql);
+        s.sent(&statement, false);
+        let mut reported = answer(Outcome::Succeeded, None);
+        reported
+            .parameters
+            .insert("TIMEZONE".into(), Json::String("UTC".into()));
+        s.answered(&statement.kind, &reported, 0);
+        assert_eq!(s.serving_block(), None);
+        assert_eq!(s.parameters["TIMEZONE"], Json::String("UTC".into()));
+    }
+
+    #[test]
+    fn a_session_that_turns_the_result_cache_off_is_never_served() {
+        let sql = "ALTER SESSION SET USE_CACHED_RESULT = FALSE";
+        let mut s = session();
+        let statement = classify(sql);
+        s.sent(&statement, false);
+        let mut reported = answer(Outcome::Succeeded, None);
+        reported
+            .parameters
+            .insert("USE_CACHED_RESULT".into(), Json::Bool(false));
+        s.answered(&statement.kind, &reported, 0);
+        assert_eq!(s.serving_block(), Some("result_cache_off"));
+
+        for off in [Json::Bool(false), Json::String("false".into())] {
+            let login = LoginResponse {
+                session: SessionId("1".into()),
+                token: "t".into(),
+                context: Context::default(),
+                parameters: BTreeMap::from([
+                    ("AUTOCOMMIT".into(), Json::Bool(true)),
+                    ("USE_CACHED_RESULT".into(), off),
+                ]),
+            };
+            let s = Session::from_login(SessionId("1".into()), None, &login);
+            assert_eq!(s.serving_block(), Some("result_cache_off"));
+        }
+        let mut s = session();
+        s.parameters
+            .insert("USE_CACHED_RESULT".into(), Json::Bool(true));
+        assert_eq!(s.serving_block(), None);
     }
 }
