@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Warehouse};
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
-use superheavy_estimate::report::{csv, json, rows, statements, text};
+use superheavy_estimate::html::{escape, html};
+use superheavy_estimate::report::{csv, json, rows, statements, text, usd};
 use superheavy_estimate::{
     Commitment, CreditPrice, Inputs, Share, estimate, plan, solo_resume_factor,
 };
@@ -1679,4 +1680,167 @@ fn the_savings_formulas_describe_the_capped_replay_difference() {
         find("SOLO_WH.suspend_saves_low_credits_per_month").value,
         70.0 / 3600.0 * MONTHS,
     );
+}
+
+#[test]
+fn reads_are_counted_in_the_share_that_answers_them() {
+    let plan = plan(&inputs(None));
+    assert_eq!(
+        plan.queries,
+        BTreeMap::from([
+            (Share::Policy, 10),
+            (Share::NotBaseTable, 10),
+            (Share::Construct, 10),
+            (Share::Served, 10),
+        ])
+    );
+}
+
+#[test]
+fn escaping_leaves_no_markup() {
+    assert_eq!(
+        escape(r#"<a href="x" title='y'>&amp;</a>"#),
+        "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;amp;&lt;/a&gt;"
+    );
+    assert_eq!(escape("US East (N. Virginia)"), "US East (N. Virginia)");
+}
+
+fn html_report(region: &str, csv: Option<&str>) -> (String, superheavy_estimate::Estimate) {
+    let mut inputs = inputs(None);
+    inputs.region = region.into();
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    (html(&inputs, &plan, &e, csv), e)
+}
+
+#[test]
+fn the_html_report_loads_nothing_and_runs_nothing() {
+    let (page, _) = html_report("AWS_US_EAST_1", Some("superheavy-estimate.csv"));
+    assert!(
+        page.starts_with("<!doctype html>\n<html lang=\"en\">"),
+        "{page}"
+    );
+    assert!(page.trim_end().ends_with("</html>"), "{page}");
+    assert!(page.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+    ));
+    let lower = page.to_lowercase();
+    for fetches in [
+        "<script",
+        "<link",
+        "<img",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<svg",
+        "src=",
+        "href=",
+        "url(",
+        "@import",
+        "http:",
+        "https:",
+        "//",
+        "javascript:",
+    ] {
+        let at = lower.find(fetches);
+        assert!(
+            at.is_none(),
+            "{fetches:?} at {:?}",
+            at.map(|i| &page[i.saturating_sub(40)..(i + 40).min(page.len())])
+        );
+    }
+    for tag in page.split('<').skip(1) {
+        let tag = tag.split('>').next().unwrap_or_default();
+        for attribute in tag.split_whitespace().skip(1) {
+            assert!(!attribute.to_lowercase().starts_with("on"), "<{tag}>");
+        }
+    }
+    for (open, close) in [
+        ("<html", "</html>"),
+        ("<head>", "</head>"),
+        ("<body>", "</body>"),
+        ("<main>", "</main>"),
+        ("<section", "</section>"),
+        ("<table>", "</table>"),
+        ("<tr>", "</tr>"),
+        ("<td", "</td>"),
+        ("<ol>", "</ol>"),
+        ("<li>", "</li>"),
+        ("<p", "</p>"),
+    ] {
+        assert_eq!(
+            page.matches(open).count(),
+            page.matches(close).count(),
+            "{open}"
+        );
+    }
+}
+
+#[test]
+fn the_html_report_escapes_what_the_account_names() {
+    let hostile = "<img src=x onerror=alert(1)>&\"'";
+    let (page, _) = html_report(hostile, Some("<b>out.csv</b>"));
+    assert!(!page.contains(hostile));
+    assert!(!page.contains("<img"));
+    assert!(!page.contains("<b>"));
+    assert!(page.contains("Region &lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;."));
+    assert!(page.contains("Every figure and its formula: &lt;b&gt;out.csv&lt;/b&gt;."));
+}
+
+#[test]
+fn the_html_report_shows_net_savings_a_month_and_a_year_and_where_reads_go() {
+    let (page, e) = html_report("AWS_US_EAST_1", None);
+    let net = e.net_usd_per_month(3.0);
+    let month = format!("{} to {}", usd(net.low), usd(net.high));
+    let year = format!("{} to {}", usd(net.low * 12.0), usd(net.high * 12.0));
+    assert!(
+        page.contains(&format!(
+            "<div><span>A month</span><strong>{month}</strong></div>\n<div><span>A year</span><strong>{year}</strong></div>"
+        )),
+        "{page}"
+    );
+    assert!(page.contains(&format!(
+        "<tfoot><tr><td>Net</td><td class=\"num\">{month}</td><td class=\"num\">{year}</td></tr></tfoot>"
+    )));
+    assert!(page.contains(
+        "Cloud services: saved, or at the low end the lost daily allowance and sync polling"
+    ));
+    assert!(page.contains("Infrastructure in your cloud (2 x c8gd.xlarge, 10.0 GB mirror"));
+    assert!(page.contains("Superheavy answers 71% of read spend (25% of reads) from the mirror."));
+    assert!(page.contains("style=\"width: 71.4%\""));
+    assert!(page.contains("The mirror takes 152 reads a month, 0.2 an hour on average"));
+    assert!(page.contains("7 successful SELECTs were answered by the result cache"));
+    let fallbacks = &page[page.find("<section id=\"fallbacks\">").expect("fallbacks")..];
+    let order: Vec<usize> = [
+        "reads a view or other non-table object",
+        "uses a construct outside the allowlist",
+        "touches a table or data under a row or column policy",
+        "<h3>Constructs outside the allowlist",
+        "<li><span>window function</span>",
+    ]
+    .iter()
+    .map(|item| fallbacks.find(item).unwrap_or_else(|| panic!("{item}")))
+    .collect();
+    assert!(order.is_sorted(), "{order:?}");
+    assert!(
+        !fallbacks[..fallbacks.find("</section>").expect("end")]
+            .contains("eligible and recommended")
+    );
+    assert!(!page.contains("Every figure and its formula"));
+}
+
+#[test]
+fn the_html_report_holds_no_sql_text_or_literals_and_names_no_udf() {
+    let mut inputs = inputs(None);
+    inputs.families[2]
+        .exclusions
+        .push(Exclusion::Construct("function ACME_SCORE".into()));
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let page = html(&inputs, &plan, &e, None);
+    assert!(!page.contains("4111"));
+    assert!(!page.to_lowercase().contains("from orders"));
+    assert!(!page.to_lowercase().contains("rank("));
+    assert!(!page.contains("ACME_SCORE"));
+    assert!(page.contains("<li><span>function other</span>"));
 }

@@ -57,6 +57,33 @@ the end of each period can stay open until its 2-minute deadline. Clients from m
 that keep sending at the minimum rate can still fill the slots and the small-body memory, and
 other clients get 503 while they do.
 
+## Dashboard
+
+With a `[ui]` table, the front door serves a read-only dashboard over plain HTTP:
+
+```toml
+[ui]
+listen = "127.0.0.1:8086"
+# Optional: the CSV `superheavy estimate` wrote, for its savings range.
+estimate = "superheavy-estimate.csv"
+```
+
+The page at `/` shows, for the driver statements the mirror's router decided on since the front
+door started, how many were answered from the mirror and how many sent to Snowflake, the hit rate
+and the ten most frequent reasons they went to Snowflake. SQL API requests are not counted, and a
+front door without a `[mirror]` table counts nothing. It also shows whether the bypass is on, the estimate's net savings range, and each mirrored table's state, row count, copy
+time and the latest time it was confirmed equal to Snowflake. `/api/status` returns the same as
+JSON. Reasons are keys from the fixed list in `TELEMETRY.md`, so neither carries SQL text,
+literals, user-defined function names, credentials, client addresses or store locations; table
+names are shown. The page loads only its own script and style sheet from the front door.
+
+The dashboard accepts loopback clients and the networks in `clients.allow`, and answers only
+requests whose `Host` is an IP address or `localhost`, so a web page under another name cannot read
+it through a browser; open it as `http://<address>:<port>/`. It serves one request per
+connection, closes any connection still open 10 seconds after it was accepted, and holds at most
+64 connections at once. It reads the mirror's catalog and the estimate file at most once every
+10 seconds and gives up on the catalog after 5 seconds.
+
 ## Live checks against Snowflake
 
 These checks need a Snowflake account, so they run by hand, not in CI. Set `SNOWFLAKE_ACCOUNT`,

@@ -36,6 +36,12 @@ use serde::Deserialize;
 /// tolerance_seconds = 300
 /// [mirror.tolerances]
 /// "SALES.PUBLIC.ORDERS" = 120
+///
+/// # Optional: a read-only dashboard over plain HTTP, for loopback and [clients] allow.
+/// [ui]
+/// listen = "127.0.0.1:8086"
+/// # Optional: the CSV `superheavy estimate` wrote, for its savings range.
+/// estimate = "superheavy-estimate.csv"
 /// `@
 ///
 /// Relative paths are relative to the configuration file.
@@ -54,6 +60,17 @@ pub struct Config {
     pub clients: Clients,
     pub tls: Option<Tls>,
     pub mirror: Option<Mirror>,
+    pub ui: Option<Ui>,
+}
+
+/// The dashboard: a page and `/api/status`, which carry counts, reason keys from a fixed list,
+/// whether the bypass is on, the mirrored tables' freshness and the estimate's savings range,
+/// and never SQL, literals, credentials or client addresses.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ui {
+    pub listen: SocketAddr,
+    pub estimate: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +137,9 @@ impl Config {
         let resolve = |p: &mut PathBuf| *p = base.join(&*p);
         resolve(&mut config.audit_log);
         config.session_store.as_mut().map(resolve);
+        if let Some(ui) = &mut config.ui {
+            ui.estimate.as_mut().map(resolve);
+        }
         if let Some(tls) = &mut config.tls {
             resolve(&mut tls.certificate);
             resolve(&mut tls.private_key);

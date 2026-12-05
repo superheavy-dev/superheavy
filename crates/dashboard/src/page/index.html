@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Superheavy front door</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+<header>
+<h1>Superheavy front door</h1>
+<p class="meta"><span id="version"></span> <span id="uptime"></span> <span id="updated"></span></p>
+<p id="error" class="warning" hidden>The front door does not answer. The figures below are from the last answer.</p>
+</header>
+
+<section>
+<div class="cards">
+<div class="card"><span>Answered from the mirror</span><strong id="mirror">-</strong></div>
+<div class="card"><span>Sent to Snowflake</span><strong id="snowflake">-</strong></div>
+<div class="card"><span>Hit rate</span><strong id="hit-rate">-</strong></div>
+<div class="card"><span>Bypass</span><strong id="bypass">-</strong></div>
+</div>
+<div class="bar" aria-hidden="true"><div id="hit-bar" class="served"></div></div>
+<p id="counts-note" class="note"></p>
+</section>
+
+<section>
+<h2>Estimated net savings</h2>
+<p id="savings">-</p>
+</section>
+
+<section>
+<h2>Top reasons queries go to Snowflake</h2>
+<table>
+<thead><tr><th>Reason</th><th class="num">Queries</th><th class="num">Share</th></tr></thead>
+<tbody id="fallbacks"></tbody>
+</table>
+<p id="no-fallbacks" class="note" hidden>No routed statement has gone to Snowflake since the front door started.</p>
+</section>
+
+<section>
+<h2>Mirrored tables</h2>
+<table>
+<thead><tr><th>Table</th><th>State</th><th class="num">Rows</th><th>Copied</th><th>Last confirmed equal</th><th>Changed at source</th></tr></thead>
+<tbody id="tables"></tbody>
+</table>
+<p id="tables-note" class="note"></p>
+</section>
+
+<footer>
+<p>Read-only. Times are Snowflake's clock, in UTC. Refreshes every 5 seconds.</p>
+</footer>
+</main>
+</body>
+</html>

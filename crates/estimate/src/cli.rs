@@ -17,7 +17,8 @@ use superheavy_snowflake::{
 
 use crate::connection::{self, Auth, Settings};
 use crate::{
-    Commitment, CreditPrice, DAYS_PER_MONTH, Inputs, LIST_CREDIT_PRICE_USD, estimate, plan, report,
+    Commitment, CreditPrice, DAYS_PER_MONTH, Inputs, LIST_CREDIT_PRICE_USD, estimate, html, plan,
+    report,
 };
 
 const QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"estimate"}"#;
@@ -51,6 +52,9 @@ pub struct EstimateArgs {
     /// CSV file for every figure and its formula [default: superheavy-estimate.csv; none with --json]
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// HTML file for a report that opens offline in any browser
+    #[arg(long, value_name = "PATH")]
+    pub html: Option<PathBuf>,
     /// Print the figures as JSON on stdout instead of the report
     #[arg(long)]
     pub json: bool,
@@ -388,12 +392,21 @@ pub async fn run(
     if let Some(out) = &out {
         std::fs::write(out, report::csv(&rows))?;
     }
+    if let Some(path) = &args.html {
+        let csv = out.as_ref().map(|out| out.display().to_string());
+        std::fs::write(path, html::html(&inputs, &plan, &estimate, csv.as_deref()))?;
+    }
     if args.json {
         println!("{}", report::json(&rows));
         return Ok(());
     }
 
     print!("{}", report::text(&inputs, &plan, &estimate));
+    let html_note = args
+        .html
+        .as_ref()
+        .map(|path| format!(". Report: {}", path.display()))
+        .unwrap_or_default();
     let out = out
         .expect("a CSV path without --json")
         .display()
@@ -405,12 +418,12 @@ pub async fn run(
                 .map_or(0.0, |r| r.value)
         };
         cliclack::outro(format!(
-            "Net savings {} to {} a month. Every figure and its formula: {out}",
+            "Net savings {} to {} a month. Every figure and its formula: {out}{html_note}",
             report::usd(value("net_low_usd_per_month")),
             report::usd(value("net_high_usd_per_month")),
         ))?;
     } else {
-        println!("\nEvery figure and its formula: {out}");
+        println!("\nEvery figure and its formula: {out}{html_note}");
     }
     Ok(())
 }

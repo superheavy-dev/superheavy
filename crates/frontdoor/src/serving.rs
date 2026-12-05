@@ -154,8 +154,9 @@ pub enum Error {
     Config(String),
 }
 
-pub async fn router(mirror: &Mirror) -> Result<MirrorRouter, Error> {
-    let store = match mirror.store.strip_prefix("s3://") {
+/// The mirror's object store, as the configuration names it.
+pub async fn store(mirror: &Mirror) -> Result<MirrorStore, Error> {
+    Ok(match mirror.store.strip_prefix("s3://") {
         Some(location) => {
             let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
             MirrorStore::S3(
@@ -168,7 +169,11 @@ pub async fn router(mirror: &Mirror) -> Result<MirrorRouter, Error> {
             DirectoryStore::open(Path::new(&mirror.store))
                 .map_err(|e| Error::Store(mirror.store.clone(), e.to_string()))?,
         ),
-    };
+    })
+}
+
+pub async fn router(mirror: &Mirror) -> Result<MirrorRouter, Error> {
+    let store = store(mirror).await?;
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let engine = DuckDbEngine::open(
         FileCatalog::new(store.clone()),

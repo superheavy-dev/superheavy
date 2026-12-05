@@ -19,6 +19,7 @@ use superheavy_snowflake::account_usage::{
 
 pub mod cli;
 pub mod connection;
+pub mod html;
 pub mod report;
 pub mod telemetry;
 
@@ -170,6 +171,8 @@ pub struct Inputs {
 pub struct Plan {
     /// Attributed compute credits of the reads in each share over the lookback.
     pub shares: BTreeMap<Share, f64>,
+    /// Successful reads in each share over the lookback.
+    pub queries: BTreeMap<Share, u64>,
     /// Attributed compute credits of the reads using each construct outside the allowlist.
     pub constructs: BTreeMap<String, f64>,
     /// Parameterised hashes whose every family is served.
@@ -302,12 +305,14 @@ pub fn plan(inputs: &Inputs) -> Plan {
     };
 
     let mut shares: BTreeMap<Share, f64> = BTreeMap::new();
+    let mut queries: BTreeMap<Share, u64> = BTreeMap::new();
     let mut constructs: BTreeMap<String, f64> = BTreeMap::new();
     let mut hash_served: BTreeMap<&str, bool> = BTreeMap::new();
     let mut served_cloud_services = 0.0;
     for (read, choice) in inputs.families.iter().zip(&selection.families) {
         let share = share(read, &choice.decision, &kept, &too_large, &selection);
         *shares.entry(share).or_default() += read.family.credits;
+        *queries.entry(share).or_default() += read.family.queries;
         for exclusion in &read.exclusions {
             if let Exclusion::Construct(name) = exclusion {
                 *constructs.entry(name.clone()).or_default() += read.family.credits;
@@ -343,6 +348,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
             copies_per_day,
         ),
         shares,
+        queries,
         constructs,
         served_hashes: hash_served
             .into_iter()
