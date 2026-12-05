@@ -13,7 +13,7 @@ pub use engine::Engine;
 pub use source::{CopyOutcome, Ineligible, Observed, Poll, SourceAdapter, StagedCopy};
 pub use state::{
     CommitRefused, CommittedCopy, CopyInProgress, CopyOwner, Observation, PollRecord, Reading,
-    Sighting, TableState,
+    Sighting, TableState, Unanswered,
 };
 pub use store::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
 pub use table::{

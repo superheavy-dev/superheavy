@@ -12,9 +12,13 @@
 //! adapter answers for a derived table as for a table of its own.
 //!
 //! A poll that fails or goes unanswered past the poll timeout may still have read the source,
-//! so every table counts as changed from the send of the last answered poll and is copied again.
-//! A controller that takes over publishes its records with the replaced poller's in-flight mark
-//! until a poll timeout after its first publish, then gives up on those polls the same way.
+//! so every table counts as changed from the send of the last answered poll. A controller that
+//! takes over publishes its records with the replaced poller's in-flight mark until a poll
+//! timeout after its first publish, then gives up on those polls the same way. When the adapter
+//! limits how long the source runs a poll statement, the next answered poll bounds those reads
+//! at its [`Poll::requested_at`] plus that limit, and a table nothing else changed is not copied
+//! again: a later read of its copy's version clears the change, and a read of another version
+//! makes it a change to copy (see [`TableState::observe`]).
 //!
 //! Besides the catalog, the controller writes these objects:
 //! - `_superheavy/staging/<key>/<attempt>/`: a copy attempt's staged files, deleted once the
@@ -194,7 +198,7 @@ pub enum Event {
         held_since: Option<i64>,
         tables: Vec<PolledTable>,
     },
-    /// Every approved table counts as changed from `since` and is copied again.
+    /// Every approved table counts as changed from `since`.
     Lost {
         source: String,
         since: i64,
@@ -327,6 +331,8 @@ struct Poller {
     deposed: bool,
     last_sent: Option<SourceInstant>,
     hold: Option<Hold>,
+    /// Polls were given up on since the last poll that bounded their reads was sent.
+    unbounded: bool,
 }
 
 struct Hold {
@@ -391,6 +397,7 @@ where
                 deposed: false,
                 last_sent,
                 hold,
+                unbounded: false,
             }),
             copier: tokio::sync::Mutex::new(()),
             published: Mutex::default(),
@@ -534,22 +541,26 @@ where
 
         let tables: Vec<TableRef> = self.tables().into_iter().map(|(t, _)| t).collect();
         let sent = poller.last_sent.unwrap_or(SourceInstant(i64::MIN));
+        let bounding = std::mem::take(&mut poller.unbounded);
         let polls = match tokio::time::timeout(self.config.poll_timeout, self.adapter.poll(&tables))
             .await
         {
             Ok(Ok(polls)) => polls,
             Ok(Err(e)) => {
+                poller.unbounded = true;
                 self.lose(sent, latest.as_ref(), LostReason::PollFailed)
                     .await?;
                 return Err(ControllerError::Poll(e.into()));
             }
             Err(_) => {
+                poller.unbounded = true;
                 self.lose(sent, latest.as_ref(), LostReason::PollTimedOut)
                     .await?;
                 return Err(ControllerError::PollTimedOut);
             }
         };
         let Some(requested_at) = polls.first().map(|p| p.requested_at) else {
+            poller.unbounded = bounding;
             return Ok(());
         };
         if polls.len() != tables.len()
@@ -558,21 +569,36 @@ where
                 .zip(&tables)
                 .any(|(p, t)| p.table != *t || p.requested_at != requested_at)
         {
+            poller.unbounded = true;
             self.lose(sent, latest.as_ref(), LostReason::UnexpectedPoll)
                 .await?;
             return Err(ControllerError::UnexpectedPoll);
         }
         poller.last_sent = Some(requested_at);
+        let ended_by = self
+            .adapter
+            .poll_statement_limit()
+            .filter(|_| bounding)
+            .map(|limit| {
+                SourceInstant(
+                    requested_at
+                        .0
+                        .saturating_add(i64::try_from(limit.as_nanos()).unwrap_or(i64::MAX)),
+                )
+            });
         let mut failed = None;
         let mut unreadable = BTreeSet::new();
         for poll in &polls {
-            match self.apply(poll, latest.as_ref()).await {
+            match self.apply(poll, latest.as_ref(), ended_by).await {
                 Ok(()) => {}
                 Err(e @ ControllerError::Catalog(CatalogError::Corrupt { .. })) => {
                     unreadable.insert(poll.table.clone());
                     failed.get_or_insert(e);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    poller.unbounded |= bounding;
+                    return Err(e);
+                }
             }
         }
         let polls: Vec<&Poll> = polls
@@ -602,6 +628,7 @@ where
         }) = poller.hold
             && tokio::time::Instant::now() >= until
         {
+            poller.unbounded = true;
             self.lose(mark, latest.as_ref(), LostReason::Takeover)
                 .await?;
             poller.hold = None;
@@ -807,15 +834,25 @@ where
         }
     }
 
-    async fn apply(&self, poll: &Poll, latest: Option<&PollRecord>) -> Result<(), ControllerError> {
+    /// Stores what `poll` saw of its table, after bounding the reads of polls given up on at
+    /// `ended_by`, if given (see [`TableState::end_unanswered`]).
+    async fn apply(
+        &self,
+        poll: &Poll,
+        latest: Option<&PollRecord>,
+        ended_by: Option<SourceInstant>,
+    ) -> Result<(), ControllerError> {
         loop {
             let Some((mut state, token)) = self.catalog.load(&poll.table).await? else {
                 return Ok(());
             };
             let committed = state.copy.as_ref().map(|copy| copy.mirror.snapshot);
+            let bounded =
+                ended_by.is_some_and(|by| state.end_unanswered(by) == Observation::Changed);
             let checked = self.poll_guard(&mut state, poll);
             let fired = checked.as_ref().filter(|(_, fired)| *fired);
-            if state.observe(poll, latest) == Observation::Unchanged && fired.is_none() {
+            let observed = state.observe(poll, latest);
+            if observed == Observation::Unchanged && !bounded && fired.is_none() {
                 self.report_check(checked);
                 return Ok(());
             }
@@ -853,7 +890,9 @@ where
         Ok(())
     }
 
-    /// Gives up on `table` from `sent` as [`TableState::lose`] does, and stores that.
+    /// Gives up on `table` from `sent` as [`TableState::lose`] does, or as
+    /// [`TableState::lose_bounded`] does when the adapter limits its poll statements, and stores
+    /// that.
     async fn lose_table(
         &self,
         table: &TableRef,
@@ -866,7 +905,11 @@ where
                 Ok(None) | Err(CatalogError::Corrupt { .. }) => return Ok(()),
                 Err(e) => return Err(e.into()),
             };
-            if state.lose(sent, latest) == Observation::Unchanged {
+            let lost = match self.adapter.poll_statement_limit() {
+                Some(_) => state.lose_bounded(sent, latest),
+                None => state.lose(sent, latest),
+            };
+            if lost == Observation::Unchanged {
                 return Ok(());
             }
             match self.catalog.commit(&state, Some(&token)).await {

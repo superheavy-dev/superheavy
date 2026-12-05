@@ -16,6 +16,9 @@ pub(crate) const TOKENS_PER_SELECT: usize = 100;
 const SHOW_LIMIT: usize = 10_000;
 pub(crate) const DOES_NOT_EXIST: [&str; 2] = ["002003", "002043"];
 const SERVER_NOW: &str = "DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
+/// How long Snowflake runs any statement that reads table versions before cancelling it, in whole
+/// seconds.
+const POLL_STATEMENT_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -58,6 +61,15 @@ pub enum SourceError {
          tables sharing a created_on is incomplete"
     )]
     IncompleteCensus { listing: String },
+    /// SHOW DATABASES HISTORY or SHOW SCHEMAS HISTORY failed at every sibling check since
+    /// `since`, nanoseconds since the Unix epoch on the source's clock. Until a check lists them,
+    /// polls give up on every table and no copy starts, since the next check would give up on
+    /// it again.
+    #[error(
+        "the account's databases and schemas could not be listed at any sibling check since \
+         {since}, so no table is confirmed or copied until one can: {failure}"
+    )]
+    ContainersUnlisted { since: i64, failure: String },
     /// A statement on the connection given with [`SnowflakeSource::with_census_client`] failed.
     /// Snowflake's message can name that connection's role, so only its code is kept.
     #[error("the census connection could not {operation}: {failure}")]
@@ -95,6 +107,10 @@ pub enum SourceError {
 /// [`SnowflakeSource::with_census_client`]. A narrower role leaves this window open.
 pub struct SnowflakeSource<S> {
     pub(crate) client: Client,
+    /// `client` with every statement limited to `poll_statement_limit`, for the statements that
+    /// read table versions.
+    pub(crate) poll_client: Client,
+    poll_statement_limit: Duration,
     census_client: Option<Client>,
     source: SourceId,
     pub(crate) store: S,
@@ -167,6 +183,8 @@ impl<S> SnowflakeSource<S> {
     /// Reads the tables of `source`, whose paths are database, schema and table names.
     pub fn new(client: Client, source: SourceId, store: S, stage: Stage) -> Self {
         Self {
+            poll_client: client.clone().with_statement_timeout(POLL_STATEMENT_LIMIT),
+            poll_statement_limit: POLL_STATEMENT_LIMIT,
             client,
             census_client: None,
             source,
@@ -209,6 +227,18 @@ impl<S> SnowflakeSource<S> {
         Ok(self)
     }
 
+    /// Has Snowflake cancel each statement that reads table versions after `seconds` instead of
+    /// [`POLL_STATEMENT_LIMIT`], for tests that cannot wait that long.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn with_poll_statement_limit(mut self, seconds: u64) -> Self {
+        self.poll_statement_limit = Duration::from_secs(seconds);
+        self.poll_client = self
+            .client
+            .clone()
+            .with_statement_timeout(self.poll_statement_limit);
+        self
+    }
+
     /// Lists the account for sibling checks through `client` instead of the connection that
     /// reads the tables. A check that names a table with a lowercase letter fails while
     /// QUOTED_IDENTIFIERS_IGNORE_CASE is TRUE for `client`.
@@ -237,12 +267,12 @@ impl<S> SnowflakeSource<S> {
         let check_case = !case_stable(paths.iter().flatten().copied());
         let requested_at = if check_case {
             tokio::try_join!(
-                server_now(&self.client),
+                server_now(&self.poll_client),
                 self.require_case_sensitive_identifiers()
             )?
             .0
         } else {
-            server_now(&self.client).await?
+            server_now(&self.poll_client).await?
         };
         let mut schemas: BTreeMap<(&Ident, &Ident), BTreeSet<&Ident>> = BTreeMap::new();
         for table in tables {
@@ -253,7 +283,9 @@ impl<S> SnowflakeSource<S> {
         let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
         let mut tokens: HashMap<[&Ident; 3], (SourceInstant, String)> = HashMap::new();
         for batch in present.chunks(TOKENS_PER_SELECT) {
-            let (batch, (at, read)) = match read_tokens(&self.client, requested_at, batch).await {
+            let (batch, (at, read)) = match read_tokens(&self.poll_client, requested_at, batch)
+                .await
+            {
                 Err(SourceError::Snowflake(crate::Error::Statement { code, .. }))
                     if DOES_NOT_EXIST.contains(&code.as_str()) =>
                 {
@@ -271,7 +303,7 @@ impl<S> SnowflakeSource<S> {
                     if remaining.is_empty() {
                         continue;
                     }
-                    let read = read_tokens(&self.client, requested_at, &remaining).await?;
+                    let read = read_tokens(&self.poll_client, requested_at, &remaining).await?;
                     (remaining, read)
                 }
                 read => (batch.to_vec(), read?),
@@ -369,21 +401,36 @@ impl<S> SnowflakeSource<S> {
     }
 
     /// Checks the account for tables cloned together with any of `tables`. Polls confirm a
-    /// table only within one interval after this check, so it must run on that clock.
+    /// table only within one interval after this check, so it must run on that clock. A check
+    /// that lists the tables but not every database and schema still stores what it found, and
+    /// returns [`SourceError::ContainersUnlisted`].
     pub async fn check_siblings(&self, tables: &[TableRef]) -> Result<(), SourceError> {
         let paths: Vec<[Ident; 3]> = tables
             .iter()
             .map(|t| self.path(t).map(|p| p.map(Clone::clone)))
             .collect::<Result<_, _>>()?;
         let mut census = self.sibling_census(&paths).await?;
-        census.containers = account_containers(self.census_client(), async || {
+        let listing = account_containers(self.census_client(), async || {
             self.require_case_sensitive_census().await
-        })
-        .await
-        .ok();
-        let raised: Vec<[Ident; 3]> = {
+        });
+        match self
+            .on_census_client("list the account's databases and schemas", listing)
+            .await
+        {
+            Ok(containers) => census.containers = Some(containers),
+            Err(e) => census.unlisted = Some((census.at, e.to_string())),
+        }
+        let (raised, unlisted): (Vec<[Ident; 3]>, _) = {
             let mut stored = self.census.lock().expect("census lock");
-            siblings::follow(stored.take(), &mut census);
+            let previous = stored.take();
+            if let (Some((since, _)), Some((first, _))) = (
+                &mut census.unlisted,
+                previous.as_ref().and_then(|p| p.unlisted.as_ref()),
+            ) {
+                *since = *first;
+            }
+            let unlisted = census.unlisted.clone();
+            siblings::follow(previous, &mut census);
             let raised = census
                 .lost
                 .iter()
@@ -391,13 +438,29 @@ impl<S> SnowflakeSource<S> {
                 .map(|(path, _)| path.clone())
                 .collect();
             *stored = Some(census);
-            raised
+            (raised, unlisted)
         };
         let mut counts = self.counts.lock().expect("counts lock");
         for path in raised {
             counts.lose(path);
         }
-        Ok(())
+        match unlisted {
+            Some((since, failure)) => Err(SourceError::ContainersUnlisted {
+                since: since.0,
+                failure,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The error of the last sibling check when it could not list every database and schema.
+    pub(crate) fn containers_unlisted(&self) -> Option<SourceError> {
+        let census = self.census.lock().expect("census lock");
+        let (since, failure) = census.as_ref()?.unlisted.clone()?;
+        Some(SourceError::ContainersUnlisted {
+            since: since.0,
+            failure,
+        })
     }
 
     pub(crate) async fn sibling_census(&self, paths: &[[Ident; 3]]) -> Result<Census, SourceError> {
@@ -494,7 +557,7 @@ impl<S> SnowflakeSource<S> {
         let mut from = String::new();
         loop {
             let show = format!("SHOW TABLES IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}{from}");
-            let page = match self.client.query_rows(&show, &[]).await {
+            let page = match self.poll_client.query_rows(&show, &[]).await {
                 Err(crate::Error::Statement { code, .. })
                     if DOES_NOT_EXIST.contains(&code.as_str()) =>
                 {
@@ -528,7 +591,7 @@ impl<S> SnowflakeSource<S> {
             [table] => add(self.show_columns(&in_table(&table.name)).await?)?,
             _ => {
                 let all = self
-                    .client
+                    .poll_client
                     .query_rows(&format!("SHOW COLUMNS IN SCHEMA {qualified}"), &[])
                     .await?;
                 if all.rows.len() < SHOW_LIMIT {
@@ -573,11 +636,11 @@ impl<S> SnowflakeSource<S> {
     }
 
     pub(crate) async fn require_case_sensitive_identifiers(&self) -> Result<(), SourceError> {
-        case_sensitive_identifiers(&self.client).await
+        case_sensitive_identifiers(&self.poll_client).await
     }
 
     async fn show_columns(&self, sql: &str) -> Result<Rows, SourceError> {
-        let result = self.client.query_rows(sql, &[]).await?;
+        let result = self.poll_client.query_rows(sql, &[]).await?;
         if result.rows.len() >= SHOW_LIMIT {
             return Err(SourceError::Unexpected(format!(
                 "{sql} returned {} rows, the most SHOW returns",
@@ -1066,6 +1129,10 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
         self.copy(table, staging).await
+    }
+
+    fn poll_statement_limit(&self) -> Option<Duration> {
+        Some(self.poll_statement_limit)
     }
 
     /// A committed copy settles the loss it carried in [`StagedCopy::lost_since`]; after any
@@ -2318,6 +2385,7 @@ mod tests {
             at: SourceInstant(1000),
             tables: HashMap::new(),
             containers: None,
+            unlisted: None,
             generation: 1,
             lost: HashMap::from([(
                 a.path.clone().try_into().unwrap(),
@@ -2385,6 +2453,7 @@ mod tests {
             at: SourceInstant(1000),
             tables: HashMap::new(),
             containers: None,
+            unlisted: None,
             generation: 1,
             lost: HashMap::from([(
                 path.clone(),
@@ -3664,7 +3733,14 @@ mod tests {
             "the first check has nothing to compare"
         );
         *containers.lock().unwrap() = after;
-        source.check_siblings(a_only).await.unwrap();
+        let checked = source.check_siblings(a_only).await;
+        assert!(
+            matches!(
+                checked,
+                Ok(()) | Err(SourceError::ContainersUnlisted { .. })
+            ),
+            "{checked:?}"
+        );
         source.poll(a_only).await.unwrap().remove(0).lost_since
     }
 
@@ -3865,6 +3941,143 @@ mod tests {
     async fn a_failed_container_listing_counts_as_an_undrop() {
         let after = (baseline().0, Err("000606".to_string()));
         assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    fn statements(requests: &crate::fake::Requests) -> usize {
+        requests.lock().unwrap().len()
+    }
+
+    /// Container history fails at three checks in a row, for databases and then for schemas, and
+    /// lists again at the fourth. Polls give up on A from the last check that listed them
+    /// throughout, no copy sends a statement until history lists again, and then one copy
+    /// settles the loss.
+    #[tokio::test]
+    async fn container_history_that_keeps_failing_holds_copies_without_a_statement_until_it_lists()
+    {
+        let account = one_table_account("A", false);
+        *account.containers.lock().unwrap() = baseline();
+        let containers = account.containers.clone();
+        let (source, requests) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        let staging = ObjectPath("staging".into());
+        source.check_siblings(a_only).await.unwrap();
+        assert_eq!(source.poll(a_only).await.unwrap()[0].lost_since, None);
+        let Ok(CopyOutcome::Staged(_)) = source.full_copy(&a, &staging).await else {
+            panic!("a copy stages while history lists");
+        };
+        SourceAdapter::copy_ended(&source, &a, true);
+
+        let mut unlisted_since = None;
+        for failing in [
+            (Err("000606".to_string()), baseline().1),
+            (baseline().0, Err("000606".to_string())),
+            (Err("000606".to_string()), Err("000606".to_string())),
+        ] {
+            *containers.lock().unwrap() = failing;
+            let checked = source.check_siblings(a_only).await;
+            let Err(SourceError::ContainersUnlisted { since, failure }) = &checked else {
+                panic!("{checked:?}");
+            };
+            assert!(failure.contains("000606"), "{failure}");
+            assert_eq!(*unlisted_since.get_or_insert(*since), *since, "one streak");
+            let polled = source.poll(a_only).await.unwrap().remove(0);
+            assert_eq!(polled.lost_since, Some(SourceInstant(1_000)), "{polled:?}");
+            let sent = statements(&requests);
+            let held = source.full_copy(&a, &staging).await;
+            assert!(
+                matches!(&held, Err(SourceError::ContainersUnlisted { since, .. }) if Some(*since) == unlisted_since),
+                "{held:?}"
+            );
+            assert_eq!(statements(&requests), sent, "a held copy sends nothing");
+        }
+
+        *containers.lock().unwrap() = baseline();
+        source.check_siblings(a_only).await.unwrap();
+        let polled = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(polled.lost_since, Some(SourceInstant(1_000)));
+        let Ok(CopyOutcome::Staged(recopy)) = source.full_copy(&a, &staging).await else {
+            panic!("copies resume once history lists");
+        };
+        assert_eq!(recopy.lost_since, Some(SourceInstant(1_000)));
+        SourceAdapter::copy_ended(&source, &a, true);
+        source.check_siblings(a_only).await.unwrap();
+        let settled = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(settled.lost_since, None, "{settled:?}");
+        assert!(settled.confirms);
+    }
+
+    /// A census connection's failure can name its role, so only the code is kept.
+    #[tokio::test]
+    async fn a_failed_container_listing_on_the_census_connection_keeps_only_the_code() {
+        let account = one_table_account("A", false);
+        let listed = account.account_tables.clone();
+        let (source, _) = source(account).await;
+        let (census, _) = crate::fake::fake_account(move |sql| {
+            if sql == CASE {
+                Ok(rows(
+                    &["key", "value"],
+                    &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", "false"]],
+                ))
+            } else if sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000" {
+                Ok(listed.clone())
+            } else {
+                Err("003001 Insufficient privileges for role SECRET_ROLE".into())
+            }
+        })
+        .await;
+        let source = source.with_census_client(census);
+        let a = table("M2_ADAPTER", "A");
+        let checked = source.check_siblings(std::slice::from_ref(&a)).await;
+        let Err(SourceError::ContainersUnlisted { failure, .. }) = &checked else {
+            panic!("{checked:?}");
+        };
+        assert!(failure.contains("003001"), "{failure}");
+        assert!(!failure.contains("SECRET_ROLE"), "{failure}");
+    }
+
+    /// Every statement a poll sends, the class mapping reads included, asks Snowflake to cancel
+    /// it at the limit the source reports; a copy's unload keeps the longer default.
+    #[tokio::test]
+    async fn poll_statements_carry_the_limit_the_source_reports() {
+        let (source, _) = source(one_table_account("A", false)).await;
+        assert_eq!(
+            SourceAdapter::poll_statement_limit(&source),
+            Some(Duration::from_secs(120))
+        );
+        let (client, _, timeouts) =
+            crate::fake::fake_account_timed(|sql| Err(format!("002003 {sql}"))).await;
+        let limited = SnowflakeSource::new(
+            client,
+            SourceId("s".into()),
+            superheavy_store::MemoryStore::default(),
+            Stage {
+                database: Ident("D".into()),
+                schema: Ident("S".into()),
+                name: Ident("STAGE".into()),
+                kind: crate::StageKind::Internal,
+            },
+        );
+        let _ = limited.poll(&[table("M2_ADAPTER", "A")]).await;
+        let _ = limited
+            .mappings_unchanged(
+                &[superheavy_core::policy::MappingTable {
+                    table: table("M2_ADAPTER", "M"),
+                    created_on: 0,
+                    change_token: "7".into(),
+                }],
+                SourceInstant(1),
+            )
+            .await;
+        let _ = limited.client.query("SELECT 1", &[]).await;
+        let sent = timeouts.lock().unwrap().clone();
+        let (polled, other) = sent.split_at(sent.len() - 1);
+        assert!(polled.len() >= 2, "{sent:?}");
+        assert!(
+            polled.iter().all(|(_, timeout)| *timeout == 120),
+            "{sent:?}"
+        );
+        assert_eq!(other, [("SELECT 1".to_string(), 600)]);
     }
 
     #[tokio::test]

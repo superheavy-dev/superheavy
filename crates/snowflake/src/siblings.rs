@@ -41,6 +41,9 @@ pub(crate) struct Census {
     /// Every database and schema listed after the tables, or `None` when that listing failed or
     /// was incomplete.
     pub containers: Option<Vec<Container>>,
+    /// When this check could not list every database and schema: the instant of the first of
+    /// the checks in a row up to it that could not, and why this one could not.
+    pub unlisted: Option<(SourceInstant, String)>,
     /// Counts the checks since a start.
     pub generation: u64,
     /// Tables that may have become other data unseen since a check, until a copy of them stages.
@@ -155,6 +158,7 @@ pub(crate) fn census(
         at,
         tables,
         containers: None,
+        unlisted: None,
         generation: 0,
         lost: HashMap::new(),
     }
@@ -504,6 +508,7 @@ mod tests {
             at: SourceInstant(1_000),
             tables: HashMap::new(),
             containers: None,
+            unlisted: None,
             generation: 0,
             lost: HashMap::new(),
         };

@@ -97,6 +97,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         serve_as: Option<&Ident>,
         staging: &ObjectPath,
     ) -> Result<(CopyOutcome, Option<ClassKey>), SourceError> {
+        if let Some(unlisted) = self.containers_unlisted() {
+            return Err(unlisted);
+        }
         let path = self.path(table)?;
         let owned = path.map(Clone::clone);
         let checked = self.sibling_census(std::slice::from_ref(&owned)).await?;

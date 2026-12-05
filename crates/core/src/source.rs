@@ -5,7 +5,9 @@ use crate::{Ident, MirrorColumn, ObjectPath, SourceInstant, SourceVersion, Table
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Poll {
     pub table: TableRef,
-    /// When the poll was sent. Only scheduling uses it.
+    /// A source instant the source took after the poll was sent and before any of its reads.
+    /// Scheduling uses it, and so does bounding the reads of polls given up on before it (see
+    /// [`SourceAdapter::poll_statement_limit`]).
     pub requested_at: SourceInstant,
     /// The source instant taken inside the statement that read the version: the instant
     /// `observed` describes.
@@ -15,7 +17,8 @@ pub struct Poll {
     pub observed: Observed,
     /// An instant after which the table may have become other data without its version
     /// changing, as when another table holding the same version appears. The table counts as
-    /// changed from there, as for a poll sent then that never answered. An adapter reports it
+    /// changed from there, as for a poll sent then that never answered, but no read of the
+    /// version clears it: only a copy does. An adapter reports it
     /// on every poll until a copy of the table that began after the adapter found the loss
     /// commits, except while such a copy runs, so
     /// a poll that is never applied does not drop it; applying it again is idempotent.
@@ -107,6 +110,15 @@ pub trait SourceAdapter {
         staging: &ObjectPath,
     ) -> impl Future<Output = Result<CopyOutcome, Self::Error>> + Send;
 
+    /// The longest the source runs any statement [`SourceAdapter::poll`] sends, counting all
+    /// the time the statement takes on the source from when it receives it, or `None` when the
+    /// source sets no such limit. With a limit, every read of a poll given up on has ended by the
+    /// [`Poll::requested_at`] of any poll sent afterwards plus the limit, provided each statement
+    /// of the poll given up on reached the source before that later poll's first one.
+    fn poll_statement_limit(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Reports that the attempt that called [`SourceAdapter::full_copy`] for `table` ended,
     /// and whether its copy committed. A copy is running until then.
     fn copy_ended(&self, _table: &TableRef, _committed: bool) {}
@@ -136,6 +148,10 @@ impl<T: SourceAdapter + Sync> SourceAdapter for &T {
         staging: &ObjectPath,
     ) -> impl Future<Output = Result<CopyOutcome, Self::Error>> + Send {
         (**self).full_copy(table, staging)
+    }
+
+    fn poll_statement_limit(&self) -> Option<std::time::Duration> {
+        (**self).poll_statement_limit()
     }
 
     fn copy_ended(&self, table: &TableRef, committed: bool) {

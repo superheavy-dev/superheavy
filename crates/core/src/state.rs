@@ -25,6 +25,24 @@ pub struct TableState {
     /// The latest time a write to the table passed through Superheavy and returned. A copy
     /// that read the source before it is never served.
     pub write_fence: Option<SourceInstant>,
+    /// Set while `changed_at` comes only from polls given up on with
+    /// [`TableState::lose_bounded`]:
+    /// no read saw another version than `copy`'s and no other loss was found since the copy.
+    pub unanswered: Option<Unanswered>,
+    /// The instants from a cleared [`Unanswered`] change's `since` up to, not including, the
+    /// read that cleared it. No confirmation inside is claimed.
+    pub unclaimed: Option<(SourceInstant, SourceInstant)>,
+}
+
+/// Polls given up on that are the only reason a table counts as changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unanswered {
+    /// The table counts as changed from here; no read of those polls fell before it.
+    pub since: SourceInstant,
+    /// A source instant by which the source had ended every statement of those polls, known
+    /// once a poll sent after they were given up on answered (see
+    /// [`TableState::end_unanswered`]).
+    pub ended_by: Option<SourceInstant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +170,7 @@ impl PollRecord {
         copy: &CommittedCopy,
         table: &TableRef,
         before: Option<SourceInstant>,
+        unclaimed: Option<(SourceInstant, SourceInstant)>,
     ) -> Option<SourceInstant> {
         let version = copy.source_version.as_ref()?;
         self.confirmed
@@ -163,9 +182,14 @@ impl PollRecord {
                     && s.version.as_ref() == Some(version)
                     && self.in_flight_since.is_none_or(|c| s.at < c)
                     && before.is_none_or(|b| s.at < b)
+                    && claimable(unclaimed, s.at)
             })
             .map(|s| s.at)
     }
+}
+
+fn claimable(unclaimed: Option<(SourceInstant, SourceInstant)>, at: SourceInstant) -> bool {
+    unclaimed.is_none_or(|(from, to)| at < from || at >= to)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +242,8 @@ impl TableState {
             copying: None,
             changed_at: None,
             write_fence: None,
+            unanswered: None,
+            unclaimed: None,
         }
     }
 
@@ -236,8 +262,8 @@ impl TableState {
         equal_at.extend(
             copy.confirmed_at
                 .into_iter()
-                .chain(latest.and_then(|r| r.confirmation(copy, &self.table, None)))
-                .filter(|t| until.is_none_or(|u| *t < u)),
+                .chain(latest.and_then(|r| r.confirmation(copy, &self.table, None, self.unclaimed)))
+                .filter(|t| until.is_none_or(|u| *t < u) && claimable(self.unclaimed, *t)),
         );
         Watermark::Copied {
             source_version: copy.source_version.clone(),
@@ -256,13 +282,19 @@ impl TableState {
 
     /// Applies one poll of this table, by the instant it read the table rather than the order
     /// polls arrive in, and gives up on the table from the poll's `lost_since` as
-    /// [`TableState::lose`] does. `latest` is the source's last published poll record, which
-    /// this poll's record will replace.
+    /// [`TableState::lose`] does, except that no later read clears that loss. `latest` is the
+    /// source's last published poll record, which this poll's record will replace.
+    ///
+    /// A read that may confirm, sees the copy's version and was taken after the
+    /// [`Unanswered::ended_by`] of a change that only unanswered polls raised clears that change:
+    /// every read of those polls came before it, so a version they saw in between is a round trip
+    /// to another version and back that no read saw, as [`crate::Watermark`] allows. The
+    /// instants from the change up to that read stay unclaimed.
     pub fn observe(&mut self, poll: &Poll, latest: Option<&PollRecord>) -> Observation {
         debug_assert_eq!(poll.table, self.table);
         let lost = poll
             .lost_since
-            .is_some_and(|since| self.lose(since, latest) == Observation::Changed);
+            .is_some_and(|since| self.lose_from(since, latest, false));
         let sighting = Sighting {
             at: poll.observed_at,
             version: match &poll.observed {
@@ -281,8 +313,65 @@ impl TableState {
             changed = true;
         }
         changed |= self.keep(latest);
-        changed |= self.apply(&sighting, latest);
+        changed |= self.see(&sighting, latest);
+        changed |= self.clear_unanswered(&sighting);
         self.changed(changed)
+    }
+
+    /// Records that the source had ended every statement of the polls given up on so far by
+    /// `by`, a source instant: a later read of the copy's version can then clear the change
+    /// they raised (see [`TableState::observe`]). Call it with the [`Poll::requested_at`] of a
+    /// poll sent after the last [`TableState::lose_bounded`] plus the longest the source runs a
+    /// poll statement ([`crate::SourceAdapter::poll_statement_limit`]).
+    pub fn end_unanswered(&mut self, by: SourceInstant) -> Observation {
+        let changed = match &mut self.unanswered {
+            Some(unanswered) if unanswered.ended_by.is_none() => {
+                unanswered.ended_by = Some(by);
+                true
+            }
+            _ => false,
+        };
+        self.changed(changed)
+    }
+
+    fn see(&mut self, sighting: &Sighting, replaced: Option<&PollRecord>) -> bool {
+        let mut changed = self.apply(sighting, replaced);
+        let other = self.copy.as_ref().is_some_and(|copy| {
+            sighting.at > copy.opened_at
+                && (copy.source_version.is_none() || sighting.version != copy.source_version)
+        });
+        if other && self.unanswered.take().is_some() {
+            changed = true;
+        }
+        changed
+    }
+
+    fn clear_unanswered(&mut self, sighting: &Sighting) -> bool {
+        let (
+            Some(Unanswered {
+                since,
+                ended_by: Some(ended_by),
+            }),
+            Some(copy),
+        ) = (self.unanswered, &self.copy)
+        else {
+            return false;
+        };
+        if !sighting.confirms
+            || sighting.at <= ended_by
+            || sighting.at <= copy.read_at
+            || copy.source_version.is_none()
+            || sighting.version != copy.source_version
+        {
+            return false;
+        }
+        self.unclaimed = Some(match self.unclaimed {
+            Some((from, _)) => (from.min(since), sighting.at),
+            None => (since, sighting.at),
+        });
+        self.changed_at = None;
+        self.unanswered = None;
+        true
     }
 
     fn keep(&mut self, replaced: Option<&PollRecord>) -> bool {
@@ -297,7 +386,10 @@ impl TableState {
         let kept = copy
             .confirmed_at
             .into_iter()
-            .chain(replaced.and_then(|r| r.confirmation(copy, &self.table, Some(until))))
+            .chain(
+                replaced
+                    .and_then(|r| r.confirmation(copy, &self.table, Some(until), self.unclaimed)),
+            )
             .max();
         let changed = kept != copy.confirmed_at;
         copy.confirmed_at = kept;
@@ -308,13 +400,49 @@ impl TableState {
     /// another version at any instant after `sent`, so the table counts as changed from
     /// there. `latest` is as for [`TableState::observe`].
     pub fn lose(&mut self, sent: SourceInstant, latest: Option<&PollRecord>) -> Observation {
+        let changed = self.lose_from(sent, latest, false);
+        self.changed(changed)
+    }
+
+    /// Gives up on a poll as [`TableState::lose`] does, for a source that ends every statement
+    /// of a poll within a known limit. The table is not copied again while only such polls
+    /// changed it: once [`TableState::end_unanswered`] bounds their reads, a later read of the
+    /// copy's version clears the change (see [`TableState::observe`]), and a read of another
+    /// version makes it a change to copy.
+    pub fn lose_bounded(
+        &mut self,
+        sent: SourceInstant,
+        latest: Option<&PollRecord>,
+    ) -> Observation {
+        let changed = self.lose_from(sent, latest, true);
+        self.changed(changed)
+    }
+
+    fn lose_from(
+        &mut self,
+        sent: SourceInstant,
+        latest: Option<&PollRecord>,
+        unanswered: bool,
+    ) -> bool {
         let mut changed = false;
         if let Some(copying) = &mut self.copying {
             copying.lost_since = Some(copying.lost_since.map_or(sent, |l| l.min(sent)));
             changed = true;
         }
+        let before = self.changed_at;
         changed |= self.lose_copy(sent, latest);
-        self.changed(changed)
+        let marked = match (self.changed_at, before, self.unanswered) {
+            (Some(since), None, _) | (Some(since), Some(_), Some(_)) if unanswered => {
+                Some(Unanswered {
+                    since,
+                    ended_by: None,
+                })
+            }
+            _ => None,
+        };
+        changed |= marked != self.unanswered;
+        self.unanswered = marked;
+        changed
     }
 
     /// Gives up on the committed copy from `since`, as [`TableState::lose`] does, but not on
@@ -325,7 +453,10 @@ impl TableState {
         since: SourceInstant,
         latest: Option<&PollRecord>,
     ) -> Observation {
-        let changed = self.lose_copy(since, latest);
+        let mut changed = self.lose_copy(since, latest);
+        if self.changed_at.is_some() && self.unanswered.take().is_some() {
+            changed = true;
+        }
         self.changed(changed)
     }
 
@@ -360,12 +491,14 @@ impl TableState {
         {
             return false;
         }
-        copy.confirmed_at = copy
-            .confirmed_at
-            .into_iter()
-            .chain(replaced.and_then(|r| r.confirmation(copy, &self.table, Some(sighting.at))))
-            .filter(|t| *t < sighting.at)
-            .max();
+        copy.confirmed_at =
+            copy.confirmed_at
+                .into_iter()
+                .chain(replaced.and_then(|r| {
+                    r.confirmation(copy, &self.table, Some(sighting.at), self.unclaimed)
+                }))
+                .filter(|t| *t < sighting.at)
+                .max();
         self.changed_at = Some(sighting.at);
         true
     }
@@ -394,7 +527,7 @@ impl TableState {
     pub fn open_copy(&mut self, opened: Sighting) -> Result<(), CommitRefused> {
         let copying = self.copying.as_mut().ok_or(CommitRefused::NotBegun)?;
         copying.opened = Some(opened.clone());
-        self.apply(&opened, None);
+        self.see(&opened, None);
         self.revision += 1;
         Ok(())
     }
@@ -453,6 +586,8 @@ impl TableState {
             confirmed_at: None,
         });
         self.changed_at = changed;
+        self.unanswered = None;
+        self.unclaimed = None;
         self.revision += 1;
         Ok(())
     }
@@ -463,8 +598,12 @@ impl TableState {
         self.revision += 1;
     }
 
+    /// Whether the table needs a new copy: it has none, it changed for a reason other than
+    /// unanswered polls alone, or a write passed through Superheavy after the copy's read.
     pub fn needs_copy(&self) -> bool {
-        self.copy.is_none() || self.changed_at.is_some() || self.fenced()
+        self.copy.is_none()
+            || (self.changed_at.is_some() && self.unanswered.is_none())
+            || self.fenced()
     }
 }
 
@@ -908,6 +1047,189 @@ mod tests {
         copy(&mut state, &staged((39, 2), 40, (45, 2)));
         assert_eq!(state.changed_at, None);
         assert_eq!(equal_at(&state, None), vec![40]);
+    }
+
+    fn lost_at_40_bounded_at_100() -> TableState {
+        let mut state = committed(10, 1, 1, 20);
+        let at30 = record(30, Some(1));
+        state.observe(&poll(30, Some(1)), None);
+        assert_eq!(
+            state.lose_bounded(SourceInstant(40), Some(&at30)),
+            Observation::Changed
+        );
+        assert_eq!(state.changed_at, Some(SourceInstant(40)));
+        assert_eq!(
+            state.end_unanswered(SourceInstant(100)),
+            Observation::Changed
+        );
+        assert_eq!(
+            state.end_unanswered(SourceInstant(200)),
+            Observation::Unchanged
+        );
+        state
+    }
+
+    #[test]
+    fn a_lost_poll_alone_is_not_copied_and_a_read_of_the_version_after_its_bound_clears_it() {
+        let mut state = committed(10, 1, 1, 20);
+        let at30 = record(30, Some(1));
+        state.observe(&poll(30, Some(1)), None);
+        state.lose_bounded(SourceInstant(40), Some(&at30));
+        assert!(!state.needs_copy());
+        assert_eq!(equal_at(&state, Some(&record(50, Some(1)))), vec![10, 30]);
+        assert_eq!(
+            state.observe(&poll(50, Some(1)), Some(&at30)),
+            Observation::Unchanged
+        );
+        assert_eq!(state.changed_at, Some(SourceInstant(40)));
+
+        let mut state = lost_at_40_bounded_at_100();
+        let revision = state.revision;
+        assert_eq!(
+            state.observe(&poll(110, Some(1)), Some(&record(90, Some(1)))),
+            Observation::Changed
+        );
+        assert!(state.revision > revision);
+        assert_eq!(state.changed_at, None);
+        assert_eq!(state.unanswered, None);
+        assert!(!state.needs_copy());
+        assert_eq!(
+            equal_at(&state, Some(&record(110, Some(1)))),
+            vec![10, 30, 110]
+        );
+        assert_eq!(equal_at(&state, Some(&record(90, Some(1)))), vec![10, 30]);
+        assert_eq!(equal_at(&state, Some(&record(40, Some(1)))), vec![10, 30]);
+        assert_eq!(
+            equal_at(&state, Some(&record(39, Some(1)))),
+            vec![10, 30, 39]
+        );
+    }
+
+    #[test]
+    fn no_read_at_or_before_the_bound_of_a_lost_poll_clears_it() {
+        for at in [45, 90, 100] {
+            let mut state = lost_at_40_bounded_at_100();
+            assert_eq!(
+                state.observe(&poll(at, Some(1)), None),
+                Observation::Unchanged,
+                "{at}"
+            );
+            assert_eq!(state.changed_at, Some(SourceInstant(40)), "{at}");
+            assert_eq!(
+                equal_at(&state, Some(&record(at, Some(1)))),
+                vec![10, 30],
+                "{at}"
+            );
+        }
+        let mut unbounded = committed(10, 1, 1, 20);
+        unbounded.lose_bounded(SourceInstant(40), None);
+        unbounded.observe(&poll(1000, Some(1)), None);
+        assert_eq!(unbounded.changed_at, Some(SourceInstant(40)));
+    }
+
+    #[test]
+    fn a_read_after_the_bound_that_may_not_confirm_does_not_clear_a_lost_poll() {
+        let mut state = lost_at_40_bounded_at_100();
+        let mut unconfirmed = poll(110, Some(1));
+        unconfirmed.confirms = false;
+        assert_eq!(state.observe(&unconfirmed, None), Observation::Unchanged);
+        assert_eq!(state.changed_at, Some(SourceInstant(40)));
+    }
+
+    #[test]
+    fn another_version_after_a_lost_poll_is_a_change_to_copy() {
+        for (at, version) in [(110, Some(2)), (60, Some(2)), (120, None), (35, Some(2))] {
+            let mut state = lost_at_40_bounded_at_100();
+            assert_eq!(
+                state.observe(&poll(at, version), None),
+                Observation::Changed,
+                "{at}"
+            );
+            assert_eq!(state.unanswered, None, "{at}");
+            assert!(state.needs_copy(), "{at}");
+            state.observe(&poll(130, Some(1)), None);
+            assert!(state.changed_at.is_some(), "{at}");
+            assert!(state.needs_copy(), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_change_seen_before_a_lost_poll_is_still_copied() {
+        let mut state = committed(10, 1, 1, 20);
+        state.observe(&poll(50, Some(2)), None);
+        state.lose_bounded(SourceInstant(40), None);
+        assert_eq!(state.changed_at, Some(SourceInstant(40)));
+        assert_eq!(state.unanswered, None);
+        state.end_unanswered(SourceInstant(100));
+        state.observe(&poll(110, Some(1)), None);
+        assert!(state.needs_copy());
+    }
+
+    #[test]
+    fn a_poll_lost_after_the_bound_was_set_needs_a_new_bound() {
+        let mut state = lost_at_40_bounded_at_100();
+        assert_eq!(
+            state.lose_bounded(SourceInstant(105), None),
+            Observation::Changed
+        );
+        assert_eq!(
+            state.unanswered,
+            Some(Unanswered {
+                since: SourceInstant(40),
+                ended_by: None
+            })
+        );
+        state.observe(&poll(110, Some(1)), None);
+        assert_eq!(state.changed_at, Some(SourceInstant(40)));
+        state.end_unanswered(SourceInstant(200));
+        state.observe(&poll(210, Some(1)), None);
+        assert_eq!(state.changed_at, None);
+        assert_eq!(
+            state.unclaimed,
+            Some((SourceInstant(40), SourceInstant(210)))
+        );
+    }
+
+    #[test]
+    fn a_loss_the_source_found_is_never_cleared_by_a_read() {
+        let mut state = committed(10, 1, 1, 20);
+        let mut found = poll(30, Some(1));
+        found.lost_since = Some(SourceInstant(25));
+        state.observe(&found, None);
+        assert_eq!(state.unanswered, None);
+        assert_eq!(
+            state.end_unanswered(SourceInstant(40)),
+            Observation::Unchanged
+        );
+        state.observe(&poll(50, Some(1)), None);
+        assert!(state.needs_copy());
+
+        let mut state = lost_at_40_bounded_at_100();
+        state.lose_committed(SourceInstant(60), None);
+        assert_eq!(state.unanswered, None);
+        state.observe(&poll(110, Some(1)), None);
+        assert!(state.needs_copy());
+
+        let mut state = lost_at_40_bounded_at_100();
+        let mut found = poll(105, Some(1));
+        found.lost_since = Some(SourceInstant(60));
+        state.observe(&found, None);
+        state.observe(&poll(110, Some(1)), None);
+        assert!(state.needs_copy());
+    }
+
+    #[test]
+    fn a_new_copy_ends_what_a_lost_poll_left() {
+        let mut state = lost_at_40_bounded_at_100();
+        state.observe(&poll(110, Some(1)), None);
+        assert!(state.unclaimed.is_some());
+        copy(&mut state, &staged((119, 1), 120, (125, 1)));
+        assert_eq!(state.unclaimed, None);
+        assert_eq!(state.unanswered, None);
+        assert_eq!(
+            equal_at(&state, Some(&record(130, Some(1)))),
+            vec![120, 130]
+        );
     }
 
     #[test]

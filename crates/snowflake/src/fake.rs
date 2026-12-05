@@ -15,9 +15,14 @@ type Answer = dyn Fn(&str) -> Result<Rows, String> + Send + Sync;
 /// Every statement a fake account received, in order, with its bindings inlined.
 pub type Requests = Arc<Mutex<Vec<String>>>;
 
+/// Every request a fake account received, in order, as its statement text and the timeout in
+/// seconds it asked Snowflake to cancel it at.
+pub type Timeouts = Arc<Mutex<Vec<(String, u64)>>>;
+
 struct State {
     answer: Box<Answer>,
     requests: Requests,
+    timeouts: Timeouts,
     results: Mutex<HashMap<String, Json>>,
 }
 
@@ -27,12 +32,22 @@ struct State {
 pub async fn fake_account(
     answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
 ) -> (Client, Requests) {
+    let (client, requests, _) = fake_account_timed(answer).await;
+    (client, requests)
+}
+
+/// Like [`fake_account`], and also returns the timeout of every request.
+pub async fn fake_account_timed(
+    answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
+) -> (Client, Requests, Timeouts) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Requests::default();
+    let timeouts = Timeouts::default();
     let state = Arc::new(State {
         answer: Box::new(answer),
         requests: requests.clone(),
+        timeouts: timeouts.clone(),
         results: Mutex::default(),
     });
     tokio::spawn(async move {
@@ -55,7 +70,7 @@ pub async fn fake_account(
         .unwrap()
         .with_query_tag("test")
         .with_base_url(url);
-    (client, requests)
+    (client, requests, timeouts)
 }
 
 async fn serve(stream: TcpStream, state: Arc<State>) {
@@ -100,6 +115,11 @@ fn respond(state: &State, request_line: &str, body: &[u8]) -> (&'static str, Jso
     assert!(request_line.starts_with("POST "), "{request_line}");
     let body: Json = serde_json::from_slice(body).unwrap();
     let mut statement = body["statement"].as_str().unwrap().to_string();
+    state
+        .timeouts
+        .lock()
+        .unwrap()
+        .push((statement.clone(), body["timeout"].as_u64().unwrap()));
     let bindings = body["bindings"].as_object().unwrap();
     for i in 1..=bindings.len() {
         let value = bindings[&i.to_string()]["value"].as_str().unwrap();

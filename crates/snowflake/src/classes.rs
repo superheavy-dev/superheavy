@@ -267,7 +267,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             .chunks(TOKENS_PER_SELECT)
             .zip(paths.chunks(TOKENS_PER_SELECT))
         {
-            let tokens = match read_tokens(&self.client, after, paths).await {
+            let tokens = match read_tokens(&self.poll_client, after, paths).await {
                 Ok((_, tokens)) => tokens.into_iter().map(Some).collect(),
                 Err(SourceError::Snowflake(crate::Error::Statement { code, .. }))
                     if DOES_NOT_EXIST.contains(&code.as_str()) =>
@@ -275,7 +275,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                     let mut tokens = Vec::with_capacity(paths.len());
                     for path in paths {
                         tokens.push(
-                            match read_tokens(&self.client, after, std::slice::from_ref(path)).await
+                            match read_tokens(&self.poll_client, after, std::slice::from_ref(path))
+                                .await
                             {
                                 Ok((_, mut token)) => token.pop(),
                                 Err(SourceError::Snowflake(crate::Error::Statement {
