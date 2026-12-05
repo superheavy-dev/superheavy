@@ -271,25 +271,28 @@ pub fn plan(inputs: &Inputs) -> Plan {
             break;
         }
     }
-    let (selection, priced) = if converged {
-        (candidates.pop().map(|(_, s)| s).expect("a candidate"), true)
-    } else {
-        match candidates
+    let clearing = || {
+        candidates
             .iter()
             .filter(|(_, s)| keeps_gate(s, inputs))
             .max_by(|a, b| net_savings(&a.1, inputs).total_cmp(&net_savings(&b.1, inputs)))
-        {
-            Some((_, s)) => (s.clone(), true),
-            None => (
+            .map(|(_, s)| s.clone())
+    };
+    let (selection, priced) =
+        if converged && keeps_gate(&candidates[candidates.len() - 1].1, inputs) {
+            (candidates.pop().map(|(_, s)| s).expect("a candidate"), true)
+        } else if let Some(selection) = clearing() {
+            (selection, true)
+        } else {
+            (
                 candidates
                     .into_iter()
                     .max_by(|a, b| net_savings(&a.1, inputs).total_cmp(&net_savings(&b.1, inputs)))
                     .map(|(_, s)| s)
                     .expect("a candidate"),
                 false,
-            ),
-        }
-    };
+            )
+        };
     let (kept, too_large) = if priced {
         fit(&selection, &inputs.table_bytes)
     } else {

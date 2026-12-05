@@ -486,6 +486,46 @@ fn a_fallback_that_cannot_clear_the_gate_serves_nothing() {
     );
 }
 
+/// A selection that settles on a size it prices itself has converged, not passed the gate. It
+/// still has to clear twice its own sync cost.
+#[test]
+fn a_converged_plan_still_clears_the_gate() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    let mut wide = family(
+        "wide",
+        "LARGE",
+        2.10 * (249.9 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    wide.family.tables.insert(t("LARGE2"));
+    inputs.families.push(wide);
+    let mut oversize = family("oversize", "LARGE2", 100.0, 0.0, Vec::new());
+    oversize.family.tables.extend([t("LARGE"), t("OVERSIZE")]);
+    inputs.families.push(oversize);
+    inputs.table_bytes.extend([
+        (t("LARGE"), 249_900_000_000),
+        (t("LARGE2"), 250_000_000_000),
+        (t("OVERSIZE"), 500_000_000_000),
+    ]);
+    inputs
+        .table_writes
+        .extend([(t("LARGE"), 1), (t("LARGE2"), 1)]);
+
+    let plan = plan(&inputs);
+    let served = plan.shares.get(&Share::Served).copied().unwrap_or(0.0) / inputs.lookback.days;
+    assert!(
+        served >= 2.0 * plan.sync_credits_per_day,
+        "{:?} serves {served} credits/day against {} of sync",
+        plan.tables,
+        plan.sync_credits_per_day
+    );
+}
+
 /// A family with credits to spare must not buy the plan a fake sync price that keeps a dependent
 /// family served. With no candidate clearing the gate, the mirror is empty and every family is
 /// classified as below the ratio.
