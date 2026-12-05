@@ -33,6 +33,9 @@ fn cases() -> Vec<(&'static str, &'static str, Sf)> {
     let ids_1_12 = ids(&[
         "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
     ]);
+    let all = [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+    ];
     vec![
         (
             "C01 NULL then key + LIMIT",
@@ -442,6 +445,131 @@ fn cases() -> Vec<(&'static str, &'static str, Sf)> {
             "C31 text key under nulls-first-free DESC position mix",
             "SELECT city, id FROM sales ORDER BY 'x' DESC, 2 DESC LIMIT 1",
             Ordered(vec![vec!["Mexico City", "12"]]),
+        ),
+        (
+            "N01 window ORDER BY ('x')",
+            "SELECT id, RANK() OVER (ORDER BY ('x')) AS r FROM sales",
+            Unordered(all.iter().map(|i| vec![*i, "1"]).collect()),
+        ),
+        (
+            "N02 window ORDER BY $$x$$",
+            "SELECT id, RANK() OVER (ORDER BY $$x$$) AS r FROM sales",
+            Unordered(all.iter().map(|i| vec![*i, "1"]).collect()),
+        ),
+        (
+            "N03 window PARTITION BY NULL",
+            "SELECT id, RANK() OVER (PARTITION BY NULL ORDER BY id) AS r FROM sales",
+            Unordered(all.iter().map(|i| vec![*i, *i]).collect()),
+        ),
+        (
+            "N04 alias of id%qty in window ORDER BY",
+            "SELECT id, (id % qty) AS v, RANK() OVER (ORDER BY v) AS r FROM sales",
+            Error(DivisionByZero),
+        ),
+        (
+            "N05 alias of id%qty, zero row filtered",
+            "SELECT id, (id % qty) AS v, RANK() OVER (ORDER BY v) AS r FROM sales WHERE qty > 0",
+            Unordered(vec![
+                vec!["7", "0", "1"],
+                vec!["10", "0", "1"],
+                vec!["1", "1", "3"],
+                vec!["3", "1", "3"],
+                vec!["11", "2", "5"],
+                vec!["9", "4", "6"],
+                vec!["5", "5", "7"],
+            ]),
+        ),
+        (
+            "N06 alias of bool cast in PARTITION BY",
+            "SELECT id, CAST(flag_text AS BOOLEAN) AS b, RANK() OVER (PARTITION BY b ORDER BY id) AS r FROM sales",
+            Error(Conversion),
+        ),
+        (
+            "N07 guard text inside a user literal, PARTITION BY",
+            "SELECT id, RANK() OVER (PARTITION BY city || 'error(''Division by zero'')' ORDER BY id) AS r FROM sales WHERE city = 'Boston'",
+            Unordered(vec![vec!["1", "1"], vec!["11", "2"]]),
+        ),
+        (
+            "N08 guard text inside a dollar literal, ORDER BY",
+            "SELECT id, DENSE_RANK() OVER (ORDER BY city || $$error('Division by zero')$$) AS r FROM sales WHERE city = 'Boston'",
+            Unordered(vec![vec!["1", "1"], vec!["11", "1"]]),
+        ),
+        (
+            "N09 guard text inside a literal, ORDER BY, two cities",
+            "SELECT id, DENSE_RANK() OVER (ORDER BY CONCAT(city, 'error(''Boolean value is not recognized'')')) AS r FROM sales WHERE city = 'Boston' OR city = 'boston'",
+            Unordered(vec![vec!["1", "1"], vec!["11", "1"], vec!["8", "2"]]),
+        ),
+        (
+            "N10 guard text as a quoted alias",
+            "SELECT RANK() OVER (ORDER BY \"error('Division by zero')\") AS r FROM (SELECT id AS \"error('Division by zero')\" FROM sales)",
+            Unordered(all.iter().map(|i| vec![*i]).collect()),
+        ),
+        (
+            "N11 AVG in window ORDER BY",
+            "SELECT store_id, RANK() OVER (ORDER BY AVG(price)) AS r FROM sales GROUP BY store_id",
+            Unordered(vec![
+                vec!["1", "1"],
+                vec!["5", "2"],
+                vec!["3", "3"],
+                vec!["\\N", "4"],
+                vec!["4", "5"],
+                vec!["2", "6"],
+            ]),
+        ),
+        (
+            "N12 doubly nested NULL",
+            "SELECT id FROM sales ORDER BY ((NULL)), id DESC LIMIT 2",
+            Ordered(ids(&["12", "11"])),
+        ),
+        (
+            "N13 hex binary literal",
+            "SELECT id FROM sales ORDER BY X'AB', id LIMIT 1",
+            Ordered(ids(&["1"])),
+        ),
+        (
+            "N14 national string literal",
+            "SELECT id FROM sales ORDER BY N'x', id LIMIT 1",
+            Ordered(ids(&["1"])),
+        ),
+        (
+            "N15 FALSE literal",
+            "SELECT id FROM sales ORDER BY FALSE, id DESC LIMIT 1",
+            Ordered(ids(&["12"])),
+        ),
+        (
+            "N16 parenthesised position",
+            "SELECT id, -id AS n FROM sales ORDER BY (2) LIMIT 1",
+            Info,
+        ),
+        (
+            "N17 NOT TRUE",
+            "SELECT id FROM sales ORDER BY NOT TRUE, id LIMIT 1",
+            Ordered(ids(&["1"])),
+        ),
+        (
+            "N18 alias of score/divisor + top-level text",
+            "SELECT id, score / divisor AS v, DENSE_RANK() OVER (ORDER BY v) AS r FROM sales ORDER BY 'x', id LIMIT 2",
+            Count(2),
+        ),
+        (
+            "N19 alias of score/(qty-qty), QUALIFY",
+            "SELECT id, score / (qty - qty) AS v FROM sales QUALIFY DENSE_RANK() OVER (ORDER BY v) = 1",
+            Error(DivisionByZero),
+        ),
+        (
+            "N20 select-list division outside key still error()",
+            "SELECT id, score / (qty - qty) AS v FROM sales",
+            Error(DivisionByZero),
+        ),
+        (
+            "N21 constant key only + LIMIT + OFFSET",
+            "SELECT id FROM sales ORDER BY NULL LIMIT 3 OFFSET 2",
+            Count(3),
+        ),
+        (
+            "N22 NULL key with DISTINCT ON-like GROUP BY ALL",
+            "SELECT store_id FROM sales GROUP BY ALL ORDER BY NULL, store_id NULLS FIRST LIMIT 2",
+            Ordered(vec![vec!["\\N"], vec!["1"]]),
         ),
     ]
 }

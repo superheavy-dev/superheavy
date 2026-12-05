@@ -609,15 +609,35 @@ fn constant_sort_key(expr: &Expr) -> bool {
 }
 
 /// `sql` for a window PARTITION BY or ORDER BY key. DuckDB rejects a volatile function such as
-/// error() there, so each runtime error guard instead raises a conversion error that names the
-/// Snowflake error, which DuckDB treats as constant and evaluates only on the rows that reach it.
+/// error() there, so each runtime error guard outside a quoted name or literal instead raises a
+/// conversion error that names the Snowflake error, which DuckDB treats as constant and evaluates
+/// only on the rows that reach it.
 fn window_key(sql: String) -> String {
-    RUNTIME_ERRORS.iter().fold(sql, |sql, message| {
-        sql.replace(
-            &format!("error('{message}')"),
-            &format!("(CASE WHEN CAST('{message}' AS BOOLEAN) THEN NULL END)"),
-        )
-    })
+    let mut out = String::with_capacity(sql.len());
+    let mut quote = None;
+    let mut rest = sql.as_str();
+    while let Some(c) = rest.chars().next() {
+        if quote.is_none()
+            && let Some((message, tail)) = RUNTIME_ERRORS.iter().find_map(|m| {
+                rest.strip_prefix(&format!("error('{m}')"))
+                    .map(|tail| (m, tail))
+            })
+        {
+            out.push_str(&format!(
+                "(CASE WHEN CAST('{message}' AS BOOLEAN) THEN NULL END)"
+            ));
+            rest = tail;
+            continue;
+        }
+        match quote {
+            None if c == '\'' || c == '"' => quote = Some(c),
+            Some(q) if c == q => quote = None,
+            _ => {}
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// The select-list positions GROUP BY ALL stands for, every item without an aggregate.
