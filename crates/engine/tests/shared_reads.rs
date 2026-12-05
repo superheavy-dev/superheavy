@@ -132,6 +132,66 @@ mod cache {
             assert_eq!(cache.downloads.available_permits(), DOWNLOAD_MIB as usize);
         }
 
+        fn timed_out_after(result: &Result<Lease, Error>) -> Option<Duration> {
+            match result {
+                Err(Error::GetTimedOut { after, .. }) => Some(*after),
+                _ => None,
+            }
+        }
+
+        fn assert_released(cache: &FileCache) {
+            assert_eq!(cache.downloads.available_permits(), DOWNLOAD_MIB as usize);
+            let state = cache.state.lock().unwrap();
+            assert!(state.entries.is_empty());
+            assert_eq!(state.used, 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn hung_leader_and_hedges_all_time_out_and_release_their_entry() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(tmp.path().into(), 1 << 40).unwrap();
+            let store = Store(move |_| async move { std::future::pending().await });
+            let path = ObjectPath("hung.parquet".into());
+            let reader = || cache.fetch(&store, &path, 256 * MIB);
+            let mut leader = Box::pin(reader());
+            pending_once(leader.as_mut()).await;
+            let results = tokio::time::timeout(Duration::from_secs(3600), async {
+                tokio::join!(leader, reader(), reader(), reader())
+            })
+            .await
+            .expect("hung GETs must time out");
+            for result in [&results.0, &results.1, &results.2, &results.3] {
+                assert_eq!(timed_out_after(result), Some(Duration::from_secs(62)));
+            }
+            drop(results);
+            assert_released(&cache);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn hung_empty_file_get_times_out_at_the_base_deadline() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(tmp.path().into(), 1 << 40).unwrap();
+            let store = Store(move |_| async move { std::future::pending().await });
+            let path = ObjectPath("empty.parquet".into());
+            let result = cache.fetch(&store, &path, 0).await;
+            assert_eq!(timed_out_after(&result), Some(Duration::from_secs(30)));
+            drop(result);
+            assert_released(&cache);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_get_that_finishes_inside_its_deadline_succeeds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(tmp.path().into(), 1 << 40).unwrap();
+            let store = Store(move |_| async move {
+                tokio::time::sleep(Duration::from_secs(31)).await;
+                Ok(body(vec![1; (8 * MIB) as usize]))
+            });
+            let path = ObjectPath("slow.parquet".into());
+            let file = cache.fetch(&store, &path, 8 * MIB).await.unwrap();
+            assert_eq!(std::fs::metadata(file.path()).unwrap().len(), 8 * MIB);
+        }
+
         #[tokio::test]
         async fn cancelled_leaders_timer_must_not_hedge_its_queued_successor() {
             let tmp = tempfile::tempdir().unwrap();
