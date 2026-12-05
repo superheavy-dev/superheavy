@@ -274,13 +274,20 @@ pub fn plan(inputs: &Inputs) -> Plan {
     let selection = if converged {
         candidates.pop().map(|(_, s)| s).expect("a candidate")
     } else {
-        candidates
+        match candidates
             .iter()
             .filter(|(_, s)| keeps_gate(s, inputs))
             .max_by(|a, b| net_savings(&a.1, inputs).total_cmp(&net_savings(&b.1, inputs)))
-            .or_else(|| candidates.iter().min_by_key(|(sharing, _)| *sharing))
-            .map(|(_, s)| s.clone())
-            .expect("a candidate")
+        {
+            Some((_, s)) => s.clone(),
+            None => select(
+                &families,
+                &facts,
+                &lists,
+                &unpriceable(inputs),
+                inputs.lookback.days,
+            ),
+        }
     };
     let (kept, too_large) = fit(&selection, &inputs.table_bytes);
 
@@ -394,6 +401,15 @@ fn saved_and_paid(selection: &Selection, inputs: &Inputs) -> (f64, f64) {
 fn net_savings(selection: &Selection, inputs: &Inputs) -> f64 {
     let (saved, paid) = saved_and_paid(selection, inputs);
     (saved - paid) * inputs.price.usd
+}
+
+/// A sync price no family can pay: every copy would bill a whole day of warehouse. The plan uses
+/// it to serve nothing when no candidate clears the gate.
+fn unpriceable(inputs: &Inputs) -> CostModel {
+    CostModel {
+        resume_minimum_seconds: SECONDS_PER_DAY,
+        ..cost_model(inputs.price, 1)
+    }
 }
 
 /// Whether every family a selection keeps still saves at least twice what its own tables cost,
