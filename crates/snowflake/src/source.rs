@@ -3246,6 +3246,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_database_role_policy_stored_in_another_database_stages_no_class() {
+        use superheavy_core::policy::{Classification, TablePolicies};
+        let t = table("M2_ADAPTER", "A");
+        let mut state = class_state(&t, false, "7", "h1");
+        if let TablePolicies::Read(read) = &mut state.policies
+            && let Some(access) = read.row_access.as_mut()
+            && let Classification::RoleOnly { database_roles, .. } = &mut access.classification
+        {
+            *database_roles = BTreeSet::from(["EAST_ANALYST".to_string()]);
+            access.policy.path[0] = Ident("GOVERNANCE".into());
+        }
+        let (source, requests) =
+            class_source_with_mapping_sibling(regions, east_analysts, state, false, true).await;
+        let refused = source.class_copies(&t, &roles(&["BI_EAST"]), staging).await;
+        assert!(
+            matches!(&refused, Err(SourceError::Policies { reason, .. }) if reason.contains("outside the table's database")),
+            "{refused:?}"
+        );
+        assert_eq!(unload(&requests), None);
+    }
+
+    #[tokio::test]
     async fn class_copy_rejects_a_different_primary_role() {
         let t = table("M2_ADAPTER", "A");
         let (source, requests) = source(Account {

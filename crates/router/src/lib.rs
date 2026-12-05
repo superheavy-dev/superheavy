@@ -733,6 +733,9 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                         tests_current_role,
                         ..
                     } => {
+                        if !access.database_roles_resolve_in(table) {
+                            return Err(format!("class_database_scope:{name}"));
+                        }
                         let database = (!database_roles.is_empty())
                             .then(|| {
                                 table

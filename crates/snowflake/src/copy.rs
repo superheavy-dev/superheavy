@@ -141,7 +141,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 (policies.copied_facts(&before.facts).map_err(refused)?, None)
             }
             (Some(policies), Some(_)) => {
-                let (facts, tests) = policies.class_facts(&before.facts).map_err(refused)?;
+                let (facts, tests) = policies
+                    .class_facts(table, &before.facts)
+                    .map_err(refused)?;
                 (facts, Some(tests))
             }
         };

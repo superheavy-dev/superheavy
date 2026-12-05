@@ -52,15 +52,23 @@ impl Policies {
 
     /// The table as a class copy may unload it, and the role tests of its row access policy.
     /// Fails as [`Policies::copied_facts`] does, and when the table has no row access policy or
-    /// one whose body may depend on more than role context.
+    /// one whose body may depend on more than role context, and when it tests database roles
+    /// from a policy or a mapping table outside `table`'s database.
     pub(crate) fn class_facts(
         &self,
+        table: &TableRef,
         facts: &TableFacts,
     ) -> Result<(TableFacts, RoleTests), String> {
         let read = self.read.as_ref().map_err(Clone::clone)?;
         let Some(row_access) = &read.row_access else {
             return Err("the table has no row access policy".into());
         };
+        if !row_access.database_roles_resolve_in(table) {
+            return Err(format!(
+                "row access policy {} tests database roles but it or a table its body reads is outside the table's database",
+                dotted(&row_access.policy)
+            ));
+        }
         let tests = match &row_access.classification {
             Classification::RoleOnly {
                 roles,

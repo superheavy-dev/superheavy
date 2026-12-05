@@ -155,7 +155,10 @@ impl ClassSession<'_> {
         let (held, rest) = rest.split_at(self.tests.roles.len());
         let database_held = match rest {
             [] if self.tests.database_roles.is_empty() => &[][..],
-            [database, held @ ..] if held.len() == self.tests.database_roles.len() => {
+            [database, held @ ..]
+                if !self.tests.database_roles.is_empty()
+                    && held.len() == self.tests.database_roles.len() =>
+            {
                 if database.as_deref() != Some(self.database.0.as_str()) {
                     return Err(SourceError::Unexpected(format!(
                         "the session for serve-as role {:?} has current database {database:?}, not {:?}",
@@ -442,7 +445,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let policies = observed
             .policies
             .ok_or_else(|| refused("the source reads no policy states".into()))?;
-        let (_, tests) = policies.class_facts(&observed.facts).map_err(refused)?;
+        let (_, tests) = policies
+            .class_facts(table, &observed.facts)
+            .map_err(refused)?;
         Ok(tests)
     }
 }

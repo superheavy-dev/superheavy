@@ -82,6 +82,28 @@ pub enum Classification {
     Unclassifiable { reason: String },
 }
 
+impl RowAccess {
+    /// Whether every database role the policy tests is known to resolve in `table`'s
+    /// database: true when it tests none, or when the policy and every table its body reads
+    /// are in `table`'s database. Otherwise the table is served live.
+    pub fn database_roles_resolve_in(&self, table: &TableRef) -> bool {
+        let Classification::RoleOnly {
+            database_roles,
+            mapping_tables,
+            ..
+        } = &self.classification
+        else {
+            return true;
+        };
+        let database = table.path.first();
+        database_roles.is_empty()
+            || (self.policy.path.first() == database
+                && mapping_tables
+                    .iter()
+                    .all(|m| m.table.path.first() == database))
+    }
+}
+
 /// A table a row access policy body reads, and its version when the poller read its role
 /// names: a change to either value changes the rows of every class.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
