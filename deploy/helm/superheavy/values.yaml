@@ -1,0 +1,91 @@
+image:
+  repository: ghcr.io/superheavy-dev/superheavy
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# The Snowflake account every request is forwarded to and the mirror is copied from.
+snowflake:
+  # https://<org>-<account>.snowflakecomputing.com
+  url: ""
+
+# The S3 location the sync daemon writes and the front door reads.
+mirror:
+  # The account identifier the plan was made for, as `superheavy sync plan` prints it.
+  source: ""
+  bucket: ""
+  prefix: mirror
+  region: us-east-1
+  # How far behind Snowflake an answer may be, in seconds (at least 60).
+  toleranceSeconds: 300
+  # Freshness tolerances in seconds by DATABASE.SCHEMA.TABLE.
+  tolerances: {}
+
+frontDoor:
+  # One replica keeps every driver session on one front door. With more, clients reach the same
+  # replica through the Service's client-IP affinity.
+  replicaCount: 1
+  # Client networks allowed to reach Snowflake through the front door.
+  allow: []
+  # Load balancers that terminate TLS and name the client in X-Forwarded-For. Without TLS below,
+  # only these peers may connect.
+  trustedProxies: []
+  tls:
+    # A kubernetes.io/tls Secret for the front door's host name, such as one cert-manager issues.
+    secretName: ""
+  service:
+    type: ClusterIP
+    port: 443
+    annotations: {}
+  serviceAccount:
+    # IRSA: {eks.amazonaws.com/role-arn: <reader_role_arn from the Terraform module>}
+    annotations: {}
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      memory: 4Gi
+  # Local disk for cached data files and DuckDB spill.
+  workDir:
+    sizeLimit: 20Gi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+sync:
+  enabled: true
+  # The approved plan file, from `superheavy sync plan` and `superheavy sync approve`.
+  plan: ""
+  # Environment variables for `superheavy sync run` (SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER,
+  # SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA,
+  # SNOWFLAKE_STORAGE_INTEGRATION and the optional ones `superheavy sync --help` lists).
+  env: {}
+  # A Secret holding the Snowflake private key under the key rsa_key.p8.
+  privateKeySecret: ""
+  serviceAccount:
+    # IRSA: {eks.amazonaws.com/role-arn: <writer_role_arn from the Terraform module>}
+    annotations: {}
+  persistence:
+    size: 10Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+metrics:
+  serviceMonitor:
+    # Needs the Prometheus Operator CRDs.
+    enabled: false
+    interval: 30s
+    labels: {}

@@ -1,0 +1,35 @@
+groups:
+  - name: superheavy
+    rules:
+      - record: superheavy:statements:rate5m
+        expr: sum by (answered) (rate(superheavy_frontdoor_statements_total[5m]))
+      - record: superheavy:mirror_share:ratio_rate1h
+        expr: |
+          sum(rate(superheavy_frontdoor_statements_total{answered="mirror"}[1h]))
+            / sum(rate(superheavy_frontdoor_statements_total[1h]))
+      - alert: SuperheavyFrontDoorDown
+        expr: up{job="superheavy"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Front door {{ $labels.instance }} is not answering metrics scrapes.
+          description: Drivers pointed at this front door cannot reach Snowflake through it.
+      - alert: SuperheavyBypassOn
+        expr: max by (instance) (superheavy_frontdoor_bypass) == 1
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: Front door {{ $labels.instance }} has sent every query live to Snowflake for an hour.
+          description: Run `superheavy bypass off <config>` to serve from the mirror again.
+      - alert: SuperheavyMirrorShareLow
+        expr: |
+          superheavy:mirror_share:ratio_rate1h < 0.2
+            and sum(rate(superheavy_frontdoor_statements_total[1h])) > 0.01
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: Fewer than 20% of routed statements were answered from the mirror over the last hour.
+          description: Check the top reasons in superheavy_frontdoor_snowflake_statements_total; a stale or unapproved table shows up there.

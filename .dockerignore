@@ -1,0 +1,11 @@
+.git
+.github
+target
+conformance-runs
+**/__pycache__
+**/node_modules
+deploy
+docs
+packaging
+Dockerfile
+.dockerignore

@@ -1,0 +1,120 @@
+{{- if .Values.sync.enabled -}}
+{{- $sync := .Values.sync -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "superheavy.fullname" . }}-plan
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sync
+data:
+  superheavy-plan.json: {{ required "sync.plan must hold the approved plan file" $sync.plan | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "superheavy.fullname" . }}-sync
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sync
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $sync.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $sync.persistence.size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "superheavy.fullname" . }}-sync
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sync
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "superheavy.selector" . | nindent 6 }}
+      app.kubernetes.io/component: sync
+  template:
+    metadata:
+      labels:
+        {{- include "superheavy.selector" . | nindent 8 }}
+        app.kubernetes.io/component: sync
+      annotations:
+        checksum/plan: {{ $sync.plan | sha256sum }}
+        {{- with $sync.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "superheavy.fullname" . }}-sync
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "superheavy.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: sync
+          image: {{ include "superheavy.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [sync, run, --root, /var/lib/superheavy/sync, --plan, /etc/superheavy/plan/superheavy-plan.json]
+          env:
+            - name: HOME
+              value: /var/lib/superheavy
+            - name: AWS_REGION
+              value: {{ .Values.mirror.region | quote }}
+            - name: SUPERHEAVY_S3_BUCKET
+              value: {{ required "mirror.bucket is required" .Values.mirror.bucket | quote }}
+            - name: SUPERHEAVY_S3_PREFIX
+              value: {{ .Values.mirror.prefix | trimAll "/" | quote }}
+            - name: SNOWFLAKE_PRIVATE_KEY_PATH
+              value: /etc/superheavy/snowflake/rsa_key.p8
+            {{- range $name, $value := $sync.env }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          securityContext:
+            {{- include "superheavy.securityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml $sync.resources | nindent 12 }}
+          volumeMounts:
+            - name: plan
+              mountPath: /etc/superheavy/plan
+              readOnly: true
+            - name: snowflake-key
+              mountPath: /etc/superheavy/snowflake
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/superheavy
+      volumes:
+        - name: plan
+          configMap:
+            name: {{ include "superheavy.fullname" . }}-plan
+        - name: snowflake-key
+          secret:
+            secretName: {{ required "sync.privateKeySecret is required" $sync.privateKeySecret }}
+            defaultMode: 0400
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ include "superheavy.fullname" . }}-sync
+      {{- with $sync.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sync.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sync.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
