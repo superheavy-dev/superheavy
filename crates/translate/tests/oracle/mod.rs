@@ -129,6 +129,8 @@ pub fn error_class(message: &str) -> Option<ErrorClass> {
     } else if let Some(rest) = first.strip_prefix("Conversion Error: ") {
         if rest.ends_with("out of range!") || rest.starts_with("Could not cast value ") {
             Some(ErrorClass::Overflow)
+        } else if rest.starts_with("Could not convert string 'Division by zero' ") {
+            Some(ErrorClass::DivisionByZero)
         } else if rest.starts_with("Could not convert string ") {
             Some(ErrorClass::Conversion)
         } else {

@@ -137,15 +137,14 @@ fn the_null_sentinel_and_the_string_backslash_n_differ() {
 
 #[test]
 fn a_bind_time_rejection_is_not_a_runtime_error_class() {
-    let query = generator::query(SEEDS[0], 3360);
-    let t = translate(&query.sql, &query.variant.session(), &generator::catalog());
-    Allowlist::shipped().admit(&t).expect("admitted");
-    let candidate = t.outcome.expect("admitted");
-    let e = run_engine(&duckdb(), candidate.unproven_sql())
-        .err()
-        .expect("DuckDB rejects it");
+    let e = run_engine(
+        &duckdb(),
+        "SELECT rank() OVER (ORDER BY CASE WHEN \"DIVISOR\" = 0 THEN error('Division by zero') ELSE 1 END) AS \"R\" FROM fuzz_sales",
+    )
+    .err()
+    .expect("DuckDB rejects it");
     assert!(e.starts_with("Binder Error"), "{e}");
-    assert_eq!(error_class(&e), None, "{}: {e}", query.id);
+    assert_eq!(error_class(&e), None, "{e}");
 }
 
 #[test]
