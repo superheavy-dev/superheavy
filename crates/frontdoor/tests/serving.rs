@@ -1076,6 +1076,42 @@ async fn a_zero_row_limit_in_an_arrow_session_carries_snowflakes_column_types() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_mirrored_answer_carries_every_rowtype_field_snowflake_described() {
+    let golden: Json = serde_json::from_str(include_str!(
+        "../../snowflake/tests/recorded/results/empty.json"
+    ))
+    .unwrap();
+    let empty = "select id as n, 'x' as s from orders limit 0";
+    let one = "select id as n, 'x' as s from orders where id = 1";
+    for (format, rowset) in [("json", "rowset"), ("arrow", "rowsetBase64")] {
+        let (_dir, _mirror, snowflake, door) = setup(format).await;
+        let expected = &golden[format];
+        snowflake.describes(empty, expected["rowtype"].clone());
+        snowflake.describes(one, expected["rowtype"].clone());
+        let client = Client::login(&door).await;
+        client.warm().await;
+        for sql in [empty, one] {
+            let answer = client.query(sql).await;
+            assert!(
+                mirrored(&answer),
+                "{format} {sql}: {:?} {}",
+                answer.source,
+                answer.json
+            );
+            assert_eq!(snowflake.ran(sql), 0, "{format} {sql}");
+            assert_eq!(
+                answer.json["data"]["rowtype"], expected["rowtype"],
+                "{format} {sql}"
+            );
+        }
+        let data = &client.query(empty).await.json["data"];
+        for field in ["queryResultFormat", rowset, "total", "returned"] {
+            assert_eq!(data[field], expected[field], "{format} {field}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_zero_row_limit_never_skips_a_guard() {
     let (_dir, mirror, snowflake, door) = setup("json").await;
     let region = json!([column("REGION", "text", None)]);
