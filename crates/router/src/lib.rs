@@ -274,8 +274,8 @@ pub struct Router<S, W, C> {
     classes: Bounded<ClassKey>,
     parameters: Bounded<BTreeMap<String, String>>,
     metadata: Bounded<Vec<u8>>,
-    policy_states: Recent<TableRef, Option<Arc<PolicyState>>>,
-    readings: Recent<TableRef, Option<Arc<Reading>>>,
+    policy_states: Recent<TableRef, Arc<PolicyState>>,
+    readings: Recent<TableRef, Arc<Reading>>,
     writes: Mutex<Writes>,
 }
 

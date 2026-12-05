@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow_array::{ArrayRef, Decimal128Array, RecordBatch, StringArray};
@@ -28,6 +28,8 @@ struct Counting {
     inner: MemoryStore,
     gets: AtomicUsize,
     failing: AtomicBool,
+    hold_policy: AtomicBool,
+    release_policy: tokio::sync::Notify,
 }
 
 #[derive(Clone, Default)]
@@ -39,7 +41,13 @@ impl ObjectStore for Store {
         if self.0.failing.load(Ordering::SeqCst) {
             return Err(StoreError::Other("unreachable".into()));
         }
-        self.0.inner.get(path).await
+        let found = self.0.inner.get(path).await;
+        if path.0.starts_with("_superheavy/policies/")
+            && self.0.hold_policy.swap(false, Ordering::SeqCst)
+        {
+            self.0.release_policy.notified().await;
+        }
+        found
     }
 
     async fn put(
@@ -85,11 +93,12 @@ impl Worker for Engine {
     }
 }
 
-struct Clock;
+#[derive(Default)]
+struct Clock(AtomicI64);
 
 impl SourceClock for Clock {
     fn now(&self) -> Option<SourceInstant> {
-        Some(SourceInstant(NOW))
+        Some(SourceInstant(NOW + self.0.load(Ordering::SeqCst)))
     }
 }
 
@@ -235,7 +244,14 @@ async fn mirror(ttl: Duration) -> (Store, Router<Store, Engine, Clock>) {
 
     let mut config = Config::new(table.source.clone());
     config.state_ttl = ttl;
-    let router = Router::new(store.clone(), Engine, Clock, config, Allowlist::shipped()).unwrap();
+    let router = Router::new(
+        store.clone(),
+        Engine,
+        Clock::default(),
+        config,
+        Allowlist::shipped(),
+    )
+    .unwrap();
     router.refresh().await.unwrap();
     (store, router)
 }
@@ -360,5 +376,97 @@ async fn an_unreadable_state_fails_closed_and_is_not_kept() {
     router.privileges_changed();
     live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
     store.0.failing.store(false, Ordering::SeqCst);
+    served(&query(&router).await);
+}
+
+async fn pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
+    std::future::poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+async fn unknown(store: &Store) {
+    policies(
+        store,
+        TablePolicies::Unknown {
+            reason: "privilege test failed".into(),
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn statements_waiting_on_a_read_from_before_a_privilege_change_read_again() {
+    let (store, router) = mirror(STATE_TTL).await;
+    let before = gets(&store);
+    store.0.hold_policy.store(true, Ordering::SeqCst);
+    let mut leader = std::pin::pin!(query(&router));
+    let mut follower = std::pin::pin!(query(&router));
+    pending(leader.as_mut()).await;
+    pending(follower.as_mut()).await;
+    assert_eq!(gets(&store), before + 1);
+    unknown(&store).await;
+    router.privileges_changed();
+    live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
+    store.0.release_policy.notify_one();
+    let (leader, follower) = tokio::join!(leader, follower);
+    live_because(&leader, "policy_unknown:SALES.PUBLIC.ORDERS");
+    live_because(&follower, "policy_unknown:SALES.PUBLIC.ORDERS");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_ends_after_the_ttl_is_not_served() {
+    let (store, router) = mirror(STATE_TTL).await;
+    store.0.hold_policy.store(true, Ordering::SeqCst);
+    let mut leader = std::pin::pin!(query(&router));
+    pending(leader.as_mut()).await;
+    unknown(&store).await;
+    tokio::time::advance(STATE_TTL - Duration::from_millis(1)).await;
+    let mut follower = std::pin::pin!(query(&router));
+    pending(follower.as_mut()).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
+    store.0.release_policy.notify_one();
+    let (leader, follower) = tokio::join!(leader, follower);
+    live_because(&leader, "policy_unknown:SALES.PUBLIC.ORDERS");
+    live_because(&follower, "policy_unknown:SALES.PUBLIC.ORDERS");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_fence_in_the_store_is_honoured_once_the_ttl_passes() {
+    for ttl in [Duration::ZERO, STATE_TTL] {
+        let (store, router) = mirror(ttl).await;
+        served(&query(&router).await);
+        let catalog = FileCatalog::new(store);
+        let (mut state, token) = catalog.load(&orders()).await.unwrap().unwrap();
+        state.fence(at(0));
+        catalog.commit(&state, Some(&token)).await.unwrap();
+        if ttl.is_zero() {
+            live_because(&query(&router).await, "write_fence:SALES.PUBLIC.ORDERS");
+        }
+        tokio::time::advance(STATE_TTL).await;
+        live_because(&query(&router).await, "write_fence:SALES.PUBLIC.ORDERS");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reused_policy_state_is_still_aged_by_the_source_clock() {
+    let (store, router) = mirror(STATE_TTL).await;
+    served(&query(&router).await);
+    let before = gets(&store);
+    router.clock().0.store(140 * SECOND + 1, Ordering::SeqCst);
+    live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
+    assert_eq!(gets(&store), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_policy_state_is_not_reused() {
+    let (store, router) = mirror(STATE_TTL).await;
+    let key = ObjectPath(format!("_superheavy/policies/{}.json", orders().key()));
+    store.delete(&key).await.unwrap();
+    live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
+    policies(&store, servable()).await;
     served(&query(&router).await);
 }
