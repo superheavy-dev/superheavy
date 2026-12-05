@@ -120,6 +120,20 @@ async fn put(store: &S3Store, key: usize) -> Result<Duration, String> {
 #[ignore = "runs inside a child process started by the chain tests"]
 async fn child() {
     let case = std::env::var("CHAIN_CASE").unwrap();
+    if case == "signal" {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).unwrap();
+        let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+        tokio::select! {
+            put = async {
+                let store = S3Store::new("b", "mirror").await.unwrap();
+                put(&store, 0).await
+            } => panic!("the put ended before the signal: {put:?}"),
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        std::process::exit(0);
+    }
     let store = Arc::new(S3Store::new("b", "mirror").await.unwrap());
     put(&store, 0).await.unwrap();
     tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -338,6 +352,158 @@ async fn a_credential_process_still_running_at_shutdown_is_killed() {
     }
     let running: Vec<_> = pids.iter().filter(|pid| alive(pid)).collect();
     assert!(running.is_empty(), "still running: {running:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_process_a_role_is_assumed_from_is_killed_at_shutdown() {
+    let process = Process::answering_once();
+    let config = format!("{}{ASSUMES_PROCESS}", process.config);
+    let chain = Chain::new(
+        "shutdown",
+        "assumes-process",
+        &config,
+        Some(Arc::new(|| Some(assume_role("STSKEY0")))),
+    )
+    .await
+    .run()
+    .await;
+    assert_eq!(chain.sts_calls.load(Ordering::SeqCst), 1);
+    let pids = process.lines("pids");
+    assert_eq!(pids.len(), 2);
+    let left = left_over(&pids).await;
+    assert!(left.is_empty(), "left over: {left:?}");
+}
+
+const ASSUMES_PROCESS: &str = "[profile assumes-process]\nrole_arn = arn:aws:iam::123456789012:role/mirror\nsource_profile = process\n";
+
+fn present(pid: &str) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+}
+
+async fn left_over(pids: &[String]) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pids.iter().any(|pid| present(pid)) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pids.iter().filter(|pid| present(pid)).cloned().collect()
+}
+
+struct Hung {
+    dir: tempfile::TempDir,
+    config: String,
+}
+
+impl Hung {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("credentials.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ >> '{pids}'\nsh -c \"echo \\$\\$ >> '{pids}'; exec sleep 120\"\n",
+                pids = dir.path().join("pids").display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config = format!(
+            "[profile process]\ncredential_process = {}\n{ASSUMES_PROCESS}",
+            script.display()
+        );
+        Self { dir, config }
+    }
+
+    fn pids(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        for pid in self.pids() {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn signal(pid: u32, name: &str) {
+    assert!(
+        Command::new("kill")
+            .args([name, &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+async fn signalled_while_waiting_on_a_credential_process(profile: &str) {
+    for signals in [&["-INT"][..], &["-TERM"], &["-INT", "-TERM"]] {
+        let hung = Hung::new();
+        let mut chain = Chain::new("signal", profile, &hung.config, Some(Arc::new(|| None))).await;
+        let child = chain
+            .command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while hung.pids().len() < 2 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the credential_process never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = child.id();
+        if signals.len() > 1 {
+            signal(pid, "-STOP");
+        }
+        for name in signals {
+            signal(pid, name);
+        }
+        if signals.len() > 1 {
+            signal(pid, "-CONT");
+        }
+        let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{signals:?}: {:?}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let left = left_over(&hung.pids()).await;
+        assert!(left.is_empty(), "{profile} {signals:?}: left over {left:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_while_a_credential_process_runs_kills_it() {
+    signalled_while_waiting_on_a_credential_process("process").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_while_a_role_waits_on_its_credential_process_kills_it() {
+    signalled_while_waiting_on_a_credential_process("assumes-process").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
