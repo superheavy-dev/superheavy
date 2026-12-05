@@ -169,6 +169,10 @@ fn sync_run_keeps_one_install_id_in_its_root_without_a_home_directory() {
     assert_eq!(sent.len(), 1);
     let id = install_id(&sent[0]);
     assert!(kept.contains(&id), "{kept} does not hold {id}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !root.join("telemetry-sent.jsonl").exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
     assert!(root.join("telemetry-sent.jsonl").exists());
 
     let home = dir.path().join("fresh-home");

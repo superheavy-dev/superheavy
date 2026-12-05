@@ -991,6 +991,26 @@ fn a_fifo_at_a_settings_path_turns_it_off_without_waiting() {
     );
 }
 
+fn holding(body: &[u8]) -> std::fs::File {
+    let mut file = tempfile::tempfile().expect("temporary file");
+    file.write_all(body).expect("write");
+    file
+}
+
+#[test]
+fn the_batch_file_falls_back_to_the_root_when_the_temporary_directory_cannot_hold_it() {
+    let root = tempfile::tempdir().expect("root");
+    let missing = root.path().join("no-such-temporary-directory");
+    assert!(scratch_file(&missing, None).is_err());
+    let mut file = scratch_file(&missing, Some(root.path())).expect("a file in the root");
+    file.write_all(b"{}").expect("writable");
+    assert_eq!(
+        std::fs::read_dir(root.path()).expect("root").count(),
+        0,
+        "the file is unlinked"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_hand_off_never_waits_for_the_child_to_read_and_reaps_it() {
@@ -999,7 +1019,7 @@ fn a_hand_off_never_waits_for_the_child_to_read_and_reaps_it() {
     let started = Instant::now();
     let held = hand_off(
         std::process::Command::new("sleep").arg("30"),
-        &body,
+        holding(&body),
         start_thread,
     )
     .expect("handed off");
@@ -1032,7 +1052,7 @@ fn a_hand_off_never_waits_for_the_child_to_read_and_reaps_it() {
         std::process::Command::new("sh")
             .arg("-c")
             .arg(format!("wc -c > {}", out.display())),
-        &body,
+        holding(&body),
         start_thread,
     )
     .expect("handed off");
@@ -1050,7 +1070,7 @@ fn no_child_starts_when_its_reaper_cannot() {
     let marker = dir.path().join("started");
     let result = hand_off(
         std::process::Command::new("touch").arg(&marker),
-        b"{}",
+        holding(b"{}"),
         |_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
     );
     assert!(result.is_err());

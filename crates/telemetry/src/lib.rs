@@ -594,7 +594,15 @@ fn spawn_sender(endpoint: &str, root: Option<&Path>, body: &[u8]) -> std::io::Re
     if let Some(root) = root {
         command.env(ROOT_VARIABLE, root);
     }
-    hand_off(&mut command, body, start_thread).map(drop)
+    let mut stdin = scratch_file(&std::env::temp_dir(), root)?;
+    stdin.write_all(body)?;
+    hand_off(&mut command, stdin, start_thread).map(drop)
+}
+
+/// An unlinked file in TEMPORARY, or in FALLBACK when TEMPORARY cannot hold one, such as a
+/// read-only root filesystem in a container.
+fn scratch_file(temporary: &Path, fallback: Option<&Path>) -> std::io::Result<std::fs::File> {
+    tempfile::tempfile_in(temporary).or_else(|e| fallback.map_or(Err(e), tempfile::tempfile_in))
 }
 
 type Reaper = Box<dyn FnOnce() + Send>;
@@ -603,17 +611,15 @@ fn start_thread(reaper: Reaper) -> std::io::Result<()> {
     std::thread::Builder::new().spawn(reaper).map(drop)
 }
 
-/// Starts COMMAND with BODY as its stdin, without waiting on it. BODY goes through an unlinked
-/// temporary file, so no write can wait for the child to read, and START runs the thread that
-/// reaps the child before the child exists, so a child is never left unreaped. Returns its id.
+/// Starts COMMAND reading STDIN, a regular file holding the batch, from its start without
+/// waiting on it: no write can wait for the child to read, and START runs the thread that reaps
+/// the child before the child exists, so a child is never left unreaped. Returns its id.
 fn hand_off(
     command: &mut std::process::Command,
-    body: &[u8],
+    mut stdin: std::fs::File,
     start: impl FnOnce(Reaper) -> std::io::Result<()>,
 ) -> std::io::Result<u32> {
     use std::io::{Seek, SeekFrom};
-    let mut stdin = tempfile::tempfile()?;
-    stdin.write_all(body)?;
     stdin.seek(SeekFrom::Start(0))?;
     let (give, take) = std::sync::mpsc::channel::<std::process::Child>();
     start(Box::new(move || {
