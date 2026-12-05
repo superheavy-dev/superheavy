@@ -169,10 +169,20 @@ impl FileCache {
                 biased;
                 turn = gate.lock_owned() => Some(turn),
                 () = async {
-                    if started.wait_for(|fetching| *fetching).await.is_ok() {
-                        tokio::time::sleep(hedge).await;
-                    } else {
-                        std::future::pending::<()>().await;
+                    loop {
+                        if *started.borrow_and_update() {
+                            tokio::select! {
+                                biased;
+                                changed = started.changed() => {
+                                    if changed.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                                () = tokio::time::sleep(hedge) => return,
+                            }
+                        } else if started.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
                     }
                 } => None,
             };

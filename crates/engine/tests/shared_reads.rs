@@ -80,6 +80,49 @@ mod cache {
         }
 
         #[tokio::test]
+        async fn cancelled_leaders_timer_must_not_hedge_its_queued_successor() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(tmp.path().into(), MIB).unwrap();
+            let reserved = cache
+                .downloads
+                .clone()
+                .acquire_many_owned(511)
+                .await
+                .unwrap();
+            let calls = &AtomicUsize::new(0);
+            let store = Store(move |_| async move {
+                calls.fetch_add(1, SeqCst);
+                std::future::pending().await
+            });
+            let path = ObjectPath("shared.parquet".into());
+            let mut first = Box::pin(cache.fetch(&store, &path, 1));
+            pending_once(first.as_mut()).await;
+            let mut successor = Box::pin(cache.fetch(&store, &path, 1));
+            pending_once(successor.as_mut()).await;
+            let mut follower = Box::pin(cache.fetch(&store, &path, 1));
+            pending_once(follower.as_mut()).await;
+            let mut other = Box::pin(cache.downloads.clone().acquire_owned());
+            pending_once(other.as_mut()).await;
+            drop(first);
+            let other = other.await.unwrap();
+            pending_once(successor.as_mut()).await;
+            assert_eq!(cache.downloads.available_permits(), 0);
+            tokio::time::sleep(HEDGE_BASE + Duration::from_millis(50)).await;
+            pending_once(follower.as_mut()).await;
+            assert_eq!(calls.load(SeqCst), 1, "successor has not entered GET yet");
+            drop(other);
+            drop(reserved);
+            pending_once(successor.as_mut()).await;
+            assert_eq!(calls.load(SeqCst), 2, "successor just started its GET");
+            pending_once(follower.as_mut()).await;
+            assert_eq!(
+                calls.load(SeqCst),
+                2,
+                "the cancelled leader's expired clock started a second GET immediately after its successor"
+            );
+        }
+
+        #[tokio::test]
         async fn active_hedge_must_observe_primary_install() {
             let tmp = tempfile::tempdir().unwrap();
             let cache = FileCache::open(tmp.path().into(), MIB).unwrap();
