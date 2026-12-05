@@ -486,6 +486,66 @@ fn a_fallback_that_cannot_clear_the_gate_serves_nothing() {
     );
 }
 
+/// A family with credits to spare must not buy the plan a fake sync price that keeps a dependent
+/// family served. With no candidate clearing the gate, the mirror is empty and every family is
+/// classified as below the ratio.
+#[test]
+fn a_rich_family_does_not_price_past_the_gate() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    inputs.families.push(family(
+        "weak",
+        "TINY",
+        1.95 * 40.4 / 3600.0 * 100.0,
+        0.0,
+        Vec::new(),
+    ));
+    let mut wide = family(
+        "wide",
+        "LARGE",
+        2.10 * (249.9 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    wide.family.tables.insert(t("LARGE2"));
+    inputs.families.push(wide);
+    inputs.families.push(family(
+        "strong",
+        "BONUS",
+        120.0 * 40.4 / 3600.0 * 2.0,
+        0.0,
+        Vec::new(),
+    ));
+    let mut oversize = family("oversize", "LARGE2", 100.0, 0.0, Vec::new());
+    oversize.family.tables.extend([t("LARGE"), t("OVERSIZE")]);
+    inputs.families.push(oversize);
+    inputs.table_bytes.extend([
+        (t("LARGE"), 249_900_000_000),
+        (t("LARGE2"), 250_000_000_000),
+        (t("OVERSIZE"), 500_000_000_000),
+        (t("BONUS"), 100_000_000),
+        (t("TINY"), 100_000_000),
+    ]);
+    inputs.table_writes.extend([
+        (t("TINY"), 100),
+        (t("LARGE"), 1),
+        (t("LARGE2"), 1),
+        (t("BONUS"), 2),
+    ]);
+
+    let plan = plan(&inputs);
+    let served = plan.shares.get(&Share::Served).copied().unwrap_or(0.0) / inputs.lookback.days;
+    assert!(
+        served >= 2.0 * plan.sync_credits_per_day,
+        "{:?} serves {served} credits/day against {} of sync",
+        plan.tables,
+        plan.sync_credits_per_day
+    );
+}
+
 #[test]
 fn a_table_the_plan_does_not_mirror_does_not_share_a_resume() {
     let fixture = || {
