@@ -81,7 +81,7 @@ impl S3Store {
             );
             let chain = match process {
                 Some(Process::Direct(command)) => SharedCredentialsProvider::new(
-                    environment.or_else("CredentialProcess", CredentialProcess::new(command)),
+                    environment.or_else("CredentialProcess", CredentialProcess(command)),
                 ),
                 Some(Process::Source {
                     profile,
@@ -99,14 +99,12 @@ impl S3Store {
                     if let Some(timeout) = config.timeout_config() {
                         provider_config = provider_config.with_timeout_config(timeout.clone());
                     }
-                    let helpers = Helpers::default();
-                    let roles = assumed(&provider_config, profile, files, command, &helpers);
-                    SharedCredentialsProvider::new(OffRuntime(
-                        SharedCredentialsProvider::new(environment.or_else("Profile", roles)),
-                        helpers,
-                    ))
+                    let roles = assumed(&provider_config, profile, files, command);
+                    SharedCredentialsProvider::new(OffRuntime(SharedCredentialsProvider::new(
+                        environment.or_else("Profile", roles),
+                    )))
                 }
-                None => SharedCredentialsProvider::new(OffRuntime(chain, Helpers::default())),
+                None => SharedCredentialsProvider::new(OffRuntime(chain)),
             };
             builder = builder.with_credentials(Arc::new(Renewing::new(chain, TIMING)));
         }
@@ -354,31 +352,23 @@ async fn off_runtime<T: Send + 'static>(
     (&mut task.0).await
 }
 
-/// Runs the chain on [`AWS_RUNTIME`]. Dropping a fetch kills the process groups of the
-/// credential processes the chain is still waiting on before it returns, because the aborted
-/// task is dropped later on the other runtime, or never when the program exits first.
+/// Runs the chain on [`AWS_RUNTIME`]. The credential processes the chain starts belong to the
+/// fetch: dropping it kills their process groups and reaps them before the drop returns, because
+/// the aborted task is dropped later on the other runtime, or never when the program exits first.
 #[derive(Debug)]
-struct OffRuntime(SharedCredentialsProvider, Helpers);
+struct OffRuntime(SharedCredentialsProvider);
 
 impl ProvideCredentials for OffRuntime {
     fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
     where
         Self: 'a,
     {
-        struct KillOnDrop(Helpers);
-        impl Drop for KillOnDrop {
-            fn drop(&mut self) {
-                self.0.kill_all();
-            }
-        }
         let chain = self.0.clone();
-        let helpers = KillOnDrop(self.1.clone());
-        future::ProvideCredentials::new(async move {
-            let _helpers = helpers;
-            off_runtime(async move { chain.provide_credentials().await })
+        future::ProvideCredentials::new(Helpers::owning(|helpers| async move {
+            off_runtime(HELPERS.scope(helpers, async move { chain.provide_credentials().await }))
                 .await
                 .map_err(CredentialsError::provider_error)?
-        })
+        }))
     }
 }
 
@@ -405,19 +395,12 @@ fn assumed(
     profile: String,
     files: EnvConfigFiles,
     command: String,
-    helpers: &Helpers,
 ) -> ProfileFileCredentialsProvider {
     ProfileFileCredentialsProvider::builder()
         .configure(provider_config)
         .profile_files(files)
         .profile_name(profile)
-        .with_custom_provider(
-            MANAGED_SOURCE,
-            CredentialProcess {
-                command,
-                helpers: helpers.clone(),
-            },
-        )
+        .with_custom_provider(MANAGED_SOURCE, CredentialProcess(command))
         .build()
 }
 
@@ -501,29 +484,96 @@ async fn credential_process(
     })
 }
 
-/// The process groups of credential processes that are still running.
-#[derive(Debug, Clone, Default)]
-struct Helpers(Arc<std::sync::Mutex<Vec<rustix::process::Pid>>>);
+tokio::task_local! {
+    static HELPERS: Arc<Helpers>;
+}
+
+/// The credential processes one fetch started. Each group leader stays unreaped until the fetch
+/// ends, so its process group ID cannot be reused while a kill may still be sent to it.
+#[derive(Debug, Default)]
+struct Helpers(std::sync::Mutex<Started>);
+
+#[derive(Debug, Default)]
+struct Started {
+    ended: bool,
+    leaders: Vec<std::process::Child>,
+}
 
 impl Helpers {
-    fn groups(&self) -> std::sync::MutexGuard<'_, Vec<rustix::process::Pid>> {
+    fn started(&self) -> std::sync::MutexGuard<'_, Started> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn take(&self, group: rustix::process::Pid) -> bool {
-        let mut groups = self.groups();
-        let before = groups.len();
-        groups.retain(|running| *running != group);
-        groups.len() < before
+    /// Runs `work` with a fresh set of helpers, and ends them when `work` finishes or is dropped:
+    /// a helper still running then, and when dropped every process in each helper's group, is
+    /// killed, and each leader is reaped.
+    async fn owning<T, F: Future<Output = T>>(work: impl FnOnce(Arc<Helpers>) -> F) -> T {
+        struct Owner(Arc<Helpers>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.end(true);
+            }
+        }
+        let owner = Owner(Arc::default());
+        let done = work(Arc::clone(&owner.0)).await;
+        owner.0.end(false);
+        done
     }
 
-    fn kill_all(&self) {
-        for group in std::mem::take(&mut *self.groups()) {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    fn spawn(
+        &self,
+        command: &str,
+    ) -> Result<(u32, std::process::ChildStdout, std::process::ChildStderr), String> {
+        use std::os::unix::process::CommandExt as _;
+        let mut started = self.started();
+        if started.ended {
+            return Err("credential_process was not started: its fetch has ended".to_owned());
+        }
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", command])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("credential_process could not start: {e}"))?;
+        let pipes = child.stdout.take().zip(child.stderr.take());
+        let id = child.id();
+        started.leaders.push(child);
+        pipes
+            .map(|(stdout, stderr)| (id, stdout, stderr))
+            .ok_or_else(|| "credential_process has no output pipes".to_owned())
+    }
+
+    fn end(&self, kill: bool) {
+        let mut started = self.started();
+        started.ended = true;
+        for mut leader in std::mem::take(&mut started.leaders) {
+            let exited = exited(leader.id()).is_ok_and(|status| status.is_some());
+            if (kill || !exited)
+                && let Some(group) = i32::try_from(leader.id())
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = leader.wait();
         }
     }
+}
+
+fn exited(id: u32) -> std::io::Result<Option<rustix::process::WaitIdStatus>> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = i32::try_from(id)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| std::io::Error::other(format!("no process {id}")))?;
+    Ok(waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )?)
 }
 
 /// A profile's `credential_process`, run with `sh -c` and parsed as the AWS CLI does. The
@@ -531,67 +581,43 @@ impl Helpers {
 /// dropped, such as on a timeout; the AWS SDK's own provider leaves them running, and `sh`
 /// does not always exec the command, so killing `sh` alone would leave the command running.
 #[derive(Debug)]
-struct CredentialProcess {
-    command: String,
-    helpers: Helpers,
-}
-
-struct KillGroup {
-    group: rustix::process::Pid,
-    helpers: Helpers,
-}
-
-impl Drop for KillGroup {
-    fn drop(&mut self) {
-        if self.helpers.take(self.group) {
-            let _ = rustix::process::kill_process_group(self.group, rustix::process::Signal::KILL);
-        }
-    }
-}
+struct CredentialProcess(String);
 
 impl CredentialProcess {
-    fn new(command: String) -> Self {
-        Self {
-            command,
-            helpers: Helpers::default(),
-        }
-    }
-
-    async fn run(&self) -> Result<Credentials, String> {
-        let child = tokio::process::Command::new("sh")
-            .args(["-c", &self.command])
-            .process_group(0)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("credential_process could not start: {e}"))?;
-        let group = child
-            .id()
-            .and_then(|id| rustix::process::Pid::from_raw(i32::try_from(id).ok()?))
-            .map(|group| {
-                self.helpers.groups().push(group);
-                KillGroup {
-                    group,
-                    helpers: self.helpers.clone(),
-                }
-            });
-        let output = child
-            .wait_with_output()
-            .await
+    async fn run(&self, helpers: &Helpers) -> Result<Credentials, String> {
+        use tokio::io::AsyncReadExt as _;
+        let (id, stdout, stderr) = helpers.spawn(&self.0)?;
+        let read = |pipe: std::os::fd::OwnedFd| async move {
+            let mut output = Vec::new();
+            tokio::net::unix::pipe::Receiver::from_owned_fd(pipe)?
+                .read_to_end(&mut output)
+                .await?;
+            Ok::<_, std::io::Error>(output)
+        };
+        let (stdout, stderr) = tokio::try_join!(read(stdout.into()), read(stderr.into()))
             .map_err(|e| format!("credential_process could not be read: {e}"))?;
-        if let Some(group) = &group {
-            self.helpers.take(group.group);
-        }
-        if !output.status.success() {
+        let mut pause = Duration::from_millis(1);
+        let status = loop {
+            if let Some(status) =
+                exited(id).map_err(|e| format!("credential_process could not be waited on: {e}"))?
+            {
+                break status;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(100));
+        };
+        if status.exit_status() != Some(0) || !status.exited() {
+            let how = match (status.exit_status(), status.terminating_signal()) {
+                (Some(code), _) if status.exited() => format!("exit status: {code}"),
+                (_, Some(signal)) => format!("signal: {signal}"),
+                _ => format!("{status:?}"),
+            };
             return Err(format!(
-                "credential_process failed with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
+                "credential_process failed with {how}: {}",
+                String::from_utf8_lossy(&stderr).trim()
             ));
         }
-        process_credentials(&output.stdout)
+        process_credentials(&stdout)
     }
 }
 
@@ -601,7 +627,11 @@ impl ProvideCredentials for CredentialProcess {
         Self: 'a,
     {
         future::ProvideCredentials::new(async move {
-            self.run().await.map_err(CredentialsError::provider_error)
+            match HELPERS.try_with(Arc::clone) {
+                Ok(helpers) => self.run(&helpers).await,
+                Err(_) => Helpers::owning(|helpers| async move { self.run(&helpers).await }).await,
+            }
+            .map_err(CredentialsError::provider_error)
         })
     }
 }
@@ -1346,7 +1376,7 @@ mod tests {
             issued: Issued::default(),
         });
         let renewing = Renewing::new(
-            SharedCredentialsProvider::new(OffRuntime(sdk, Helpers::default())),
+            SharedCredentialsProvider::new(OffRuntime(sdk)),
             Timing {
                 early: Duration::from_secs(120),
                 ..TIMING
@@ -1414,7 +1444,7 @@ mod tests {
     async fn a_credential_process_that_times_out_is_killed_with_everything_it_started() {
         let dir = tempfile::tempdir().unwrap();
         let renewing = Renewing::new(
-            SharedCredentialsProvider::new(CredentialProcess::new(descendants_ignoring_term(
+            SharedCredentialsProvider::new(CredentialProcess(descendants_ignoring_term(
                 dir.path(),
             ))),
             Timing {
@@ -1433,7 +1463,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_credential_process_fetch_kills_everything_it_started() {
         let dir = tempfile::tempdir().unwrap();
-        let process = CredentialProcess::new(descendants_ignoring_term(dir.path()));
+        let process = CredentialProcess(descendants_ignoring_term(dir.path()));
         assert!(
             tokio::time::timeout(ms(500), process.provide_credentials())
                 .await
@@ -1454,7 +1484,7 @@ mod tests {
             hang = descendants_ignoring_term(dir.path()),
         );
         let renewing = Renewing::new(
-            SharedCredentialsProvider::new(CredentialProcess::new(command)),
+            SharedCredentialsProvider::new(CredentialProcess(command)),
             TIMING,
         );
         runtime.block_on(async {
@@ -1544,7 +1574,7 @@ mod tests {
         };
         for json in printed {
             let command = format!("printf '%s' '{json}'");
-            let ours = CredentialProcess::new(command.clone())
+            let ours = CredentialProcess(command.clone())
                 .provide_credentials()
                 .await
                 .map(|c| read(&c));
@@ -1891,7 +1921,7 @@ mod tests {
                     assert_eq!(ours, command, "{config}");
                     (
                         "direct",
-                        Some(CredentialProcess::new(ours).provide_credentials().await),
+                        Some(CredentialProcess(ours).provide_credentials().await),
                     )
                 }
                 Some(Process::Source {
@@ -1901,7 +1931,7 @@ mod tests {
                 }) => {
                     assert_eq!(profile, *selected, "{config}");
                     assert_eq!(ours, command, "{config}");
-                    let provider = assumed(&us_east_1(), profile, files, ours, &Helpers::default());
+                    let provider = assumed(&us_east_1(), profile, files, ours);
                     ("source", Some(provider.provide_credentials().await))
                 }
             };
@@ -1955,10 +1985,14 @@ mod tests {
     }
 
     async fn role_from_process(dir: &std::path::Path, command: &str) -> OffRuntime {
+        role_with_sts(dir, command, "http://127.0.0.1:9").await
+    }
+
+    async fn role_with_sts(dir: &std::path::Path, command: &str, sts: &str) -> OffRuntime {
         std::fs::write(
             dir.join("config"),
             format!(
-                "[profile app]\nrole_arn = arn:aws:iam::123456789012:role/app\nsource_profile = proc\nendpoint_url = http://127.0.0.1:9\n[profile proc]\ncredential_process = {command}\n"
+                "[profile app]\nrole_arn = arn:aws:iam::123456789012:role/app\nsource_profile = proc\nendpoint_url = {sts}\n[profile proc]\ncredential_process = {command}\n"
             ),
         )
         .unwrap();
@@ -1975,17 +2009,46 @@ mod tests {
         else {
             panic!("the role's credential_process is not run by Superheavy");
         };
-        let helpers = Helpers::default();
-        OffRuntime(
-            SharedCredentialsProvider::new(assumed(
-                &us_east_1(),
-                profile,
-                files,
-                command,
-                &helpers,
-            )),
-            helpers,
-        )
+        OffRuntime(SharedCredentialsProvider::new(assumed(
+            &us_east_1(),
+            profile,
+            files,
+            command,
+        )))
+    }
+
+    #[tokio::test]
+    async fn a_dropped_role_fetch_kills_what_its_finished_credential_process_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sts = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let asked = Arc::clone(&asked);
+            async move {
+                let mut unanswered = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    unanswered.push(socket);
+                    asked.notify_one();
+                }
+            }
+        });
+        let command = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! >> '{}'; printf '%s' '{{\"Version\":1,\"AccessKeyId\":\"PROC\",\"SecretAccessKey\":\"s\"}}'",
+            dir.path().join("pids").display()
+        );
+        let chain = role_with_sts(dir.path(), &command, &sts).await;
+        let mut fetch = chain.provide_credentials();
+        tokio::select! {
+            fetched = &mut fetch => panic!("{fetched:?}"),
+            () = asked.notified() => {}
+        }
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 1, "{pids:?}");
+        assert!(present(&pids[0]));
+        drop(fetch);
+        let left = left_over(&pids).await;
+        assert!(left.is_empty(), "left over: {left:?}");
     }
 
     #[tokio::test]
@@ -2044,7 +2107,85 @@ mod tests {
         });
         blocked.recv().unwrap();
         drop(fetch);
+        let leader = &pids(&dir)[0];
+        assert!(
+            !present(leader),
+            "{leader} is still there when the drop returns"
+        );
         std::process::exit(0);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs inside a child process started by a_fetch_dropped_while_it_starts_its_credential_process_leaves_nothing_running"]
+    async fn dropped_while_starting_child() {
+        let dir = std::path::PathBuf::from(std::env::var("HELPER_DIR").unwrap());
+        let mark = std::env::var("HELPER_MARK").unwrap();
+        let delay = Duration::from_micros(std::env::var("DROP_AFTER_US").unwrap().parse().unwrap());
+        AWS_RUNTIME.spawn(async {}).await.unwrap();
+        let chain = role_from_process(&dir, &format!("sleep 777.{mark}")).await;
+        let mut fetch = chain.provide_credentials();
+        let started = std::time::Instant::now();
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::pin::Pin::new(&mut fetch).poll(cx).is_pending()
+            ))
+            .await
+        );
+        while started.elapsed() < delay {
+            std::hint::spin_loop();
+        }
+        drop(fetch);
+        std::thread::sleep(Duration::from_millis(
+            std::env::var("LINGER_MS").unwrap().parse().unwrap(),
+        ));
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn a_fetch_dropped_while_it_starts_its_credential_process_leaves_nothing_running() {
+        let (runs, step) = if std::env::var_os("SUPERHEAVY_FULL_SWEEP").is_some() {
+            (1500, 2)
+        } else {
+            (300, 10)
+        };
+        let marked = format!("sleep 777.{}", std::process::id());
+        for run in 0..runs {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "s3::tests::dropped_while_starting_child",
+                    "--exact",
+                    "--ignored",
+                    "--test-threads",
+                    "1",
+                ])
+                .env("HELPER_DIR", dir.path())
+                .env("HELPER_MARK", format!("{}{run:05}", std::process::id()))
+                .env("DROP_AFTER_US", (run / 2 * step).to_string())
+                .env("LINGER_MS", if run % 2 == 0 { "0" } else { "20" })
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status:?}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let listed = std::process::Command::new("ps")
+            .args(["-axo", "pid=,command="])
+            .output()
+            .unwrap();
+        let left: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter(|line| line.contains(&marked))
+            .map(|line| line.trim().to_owned())
+            .collect();
+        for line in &left {
+            let pid = line.split_whitespace().next().unwrap();
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", pid])
+                .status();
+        }
+        assert!(left.is_empty(), "left running: {left:?}");
     }
 
     #[test]
@@ -2106,7 +2247,7 @@ mod tests {
     #[tokio::test]
     async fn a_credential_process_is_read_as_the_aws_cli_reads_it() {
         let printed = r#"{"version": 1, "accessKeyId": "AKIDPROC", "SecretAccessKey": "s", "SessionToken": "t", "Expiration": "2030-01-02T03:04:05Z"}"#;
-        let fresh = CredentialProcess::new(format!("printf '%s' '{printed}'"))
+        let fresh = CredentialProcess(format!("printf '%s' '{printed}'"))
             .provide_credentials()
             .await
             .unwrap();
@@ -2132,7 +2273,7 @@ mod tests {
                 "Expiration",
             ),
         ] {
-            let error = CredentialProcess::new(command.to_owned())
+            let error = CredentialProcess(command.to_owned())
                 .provide_credentials()
                 .await
                 .unwrap_err();
