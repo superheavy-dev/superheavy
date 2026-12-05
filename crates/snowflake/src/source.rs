@@ -4068,6 +4068,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_failing_from_the_first_check_holds_copies_and_keeps_the_loss() {
+        let account = one_table_account("A", false);
+        *account.containers.lock().unwrap() = (Err("000606".to_string()), baseline().1);
+        let containers = account.containers.clone();
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        let staging = ObjectPath("staging".into());
+        let checked = source.check_siblings(a_only).await;
+        assert!(
+            matches!(checked, Err(SourceError::ContainersUnlisted { .. })),
+            "{checked:?}"
+        );
+        let held = source.full_copy(&a, &staging).await;
+        assert!(
+            matches!(held, Err(SourceError::ContainersUnlisted { .. })),
+            "{held:?}"
+        );
+        let polled = source.poll(a_only).await.unwrap().remove(0);
+        assert!(!polled.confirms, "{polled:?}");
+        let second = source.check_siblings(a_only).await;
+        assert!(
+            matches!(second, Err(SourceError::ContainersUnlisted { .. })),
+            "{second:?}"
+        );
+        let polled2 = source.poll(a_only).await.unwrap().remove(0);
+        assert!(!polled2.confirms, "{polled2:?}");
+        assert!(polled2.lost_since.is_some(), "{polled2:?}");
+        *containers.lock().unwrap() = baseline();
+        source.check_siblings(a_only).await.unwrap();
+        let polled3 = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(polled3.lost_since, polled2.lost_since);
+    }
+
+    #[tokio::test]
     async fn a_copy_preparing_when_history_fails_must_not_unload() {
         let (started, waiting) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();

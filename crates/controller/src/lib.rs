@@ -886,19 +886,20 @@ where
             reason,
         });
         for (table, _) in self.tables() {
-            self.lose_table(&table, sent, latest).await?;
+            self.lose_table(&table, sent, latest, true).await?;
         }
         Ok(())
     }
 
-    /// Gives up on `table` from `sent` as [`TableState::lose`] does, or as
-    /// [`TableState::lose_bounded`] does when the adapter limits its poll statements, and stores
-    /// that.
+    /// Gives up on `table` from `sent` as [`TableState::lose`] does, or, for `unanswered` polls,
+    /// as [`TableState::lose_bounded`] does when the adapter limits its poll statements, and
+    /// stores that.
     async fn lose_table(
         &self,
         table: &TableRef,
         sent: SourceInstant,
         latest: Option<&PollRecord>,
+        unanswered: bool,
     ) -> Result<(), ControllerError> {
         loop {
             let (mut state, token) = match self.catalog.load(table).await {
@@ -907,8 +908,8 @@ where
                 Err(e) => return Err(e.into()),
             };
             let lost = match self.adapter.poll_statement_limit() {
-                Some(_) => state.lose_bounded(sent, latest, &self.publisher),
-                None => state.lose(sent, latest),
+                Some(_) if unanswered => state.lose_bounded(sent, latest, &self.publisher),
+                _ => state.lose(sent, latest),
             };
             if lost == Observation::Unchanged {
                 return Ok(());
@@ -1156,7 +1157,8 @@ where
             .await?
         else {
             if let Some(since) = staged.lost_since {
-                self.lose_table(table, since, latest.as_ref()).await?;
+                self.lose_table(table, since, latest.as_ref(), false)
+                    .await?;
             }
             record.result = CopyResult::Refused;
             return Ok(None);
