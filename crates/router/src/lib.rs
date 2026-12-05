@@ -2,8 +2,8 @@
 //! it and, when it may, answers it in Snowflake's result format; every other statement goes to
 //! Snowflake with the reason it could not be served.
 //!
-//! A statement is served only when all of these hold, in this order, and no cache is consulted
-//! before they do:
+//! A statement is served only when all of these hold, in this order, and no cache of answers is
+//! consulted before they do:
 //!
 //! 1. The session's parameters are ones the mirror answers under, and the parameters the
 //!    statement depends on are known.
@@ -12,7 +12,9 @@
 //! 3. Each table's policy state is current and leaves the table servable; the statement never
 //!    reads a column a masking or projection policy reaches. A table under a row access policy
 //!    is read only from the copy of the session's class K, which Snowflake reports for the
-//!    session's own token.
+//!    session's own token. The policy and copy states come from reads of the store that began
+//!    less than [`Config::state_ttl`] before and after the last GRANT, REVOKE or role change
+//!    that passed through this router.
 //! 4. Every table has a copy equal to Snowflake at one common instant, later than any write to
 //!    it this router saw, and no older than any table's freshness tolerance.
 //! 5. Snowflake accepts the statement as describe-only on the session's own token, in the
@@ -27,6 +29,7 @@ mod mirror;
 mod params;
 mod reply;
 mod statement;
+mod states;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -36,10 +39,10 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use base64::Engine as _;
 use serde_json::Value as Json;
-use superheavy_core::policy::{Classification, PolicyStates, ReadPolicies};
+use superheavy_core::policy::{Classification, PolicyState, PolicyStates, ReadPolicies};
 use superheavy_core::{
-    Catalog as _, FileCatalog, MirrorTable, ObjectStore, SnapshotId, SourceId, SourceInstant,
-    TableRef,
+    Catalog as _, FileCatalog, MirrorTable, ObjectStore, Reading, SnapshotId, SourceId,
+    SourceInstant, TableRef,
 };
 use superheavy_snowflake::{
     ClassKey, CurrentRole, RowType, arrow_rowset, class_table, json_rowset,
@@ -50,6 +53,7 @@ use crate::cache::{Bounded, Key};
 use crate::instant::{Pinned, common_instant};
 use crate::mirror::{Names, View};
 use crate::reply::{Described, Encoded, Names as ReplyNames};
+use crate::states::Recent;
 
 pub use crate::statement::{Written, written};
 
@@ -62,6 +66,11 @@ pub const DEFAULT_TOLERANCE: Duration = Duration::from_secs(300);
 
 /// How long a positive describe-only decision and a session's class key last.
 const AUTHORIZATION_TTL: Duration = Duration::from_secs(5);
+
+/// How long a table's policy state and copy state read from the store are reused by default. A
+/// policy change the poller records, such as a changed row access policy body, is then
+/// withdrawn within the same bound as a privilege revoked outside the front door.
+pub const STATE_TTL: Duration = AUTHORIZATION_TTL;
 
 /// How old a table's policy state may be when its copy is served: one missed policy cycle
 /// passes, a second sends the table live.
@@ -88,6 +97,9 @@ pub struct Config {
     /// Tolerances by table, keyed by the table's `DATABASE.SCHEMA.TABLE` path as Snowflake
     /// resolves it.
     pub tolerances: BTreeMap<String, Duration>,
+    /// How long a table's policy state and copy state read from the store serve statements;
+    /// zero reads both again for every statement.
+    pub state_ttl: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,6 +119,7 @@ impl Config {
             source,
             tolerance: DEFAULT_TOLERANCE,
             tolerances: BTreeMap::new(),
+            state_ttl: STATE_TTL,
         }
     }
 
@@ -261,6 +274,8 @@ pub struct Router<S, W, C> {
     classes: Bounded<ClassKey>,
     parameters: Bounded<BTreeMap<String, String>>,
     metadata: Bounded<Vec<u8>>,
+    policy_states: Recent<TableRef, Option<Arc<PolicyState>>>,
+    readings: Recent<TableRef, Option<Arc<Reading>>>,
     writes: Mutex<Writes>,
 }
 
@@ -274,7 +289,7 @@ struct Table {
     table: TableRef,
     policies: ReadPolicies,
     served: TableRef,
-    reading: superheavy_core::Reading,
+    reading: Arc<Reading>,
     copy: superheavy_core::CommittedCopy,
     class_key: Option<ClassKey>,
 }
@@ -295,6 +310,8 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 .collect::<Vec<_>>(),
         );
         Ok(Self {
+            policy_states: Recent::new(config.state_ttl, SMALL_CACHE_ENTRIES),
+            readings: Recent::new(config.state_ttl, SMALL_CACHE_ENTRIES),
             catalog: FileCatalog::new(store),
             worker,
             clock,
@@ -330,7 +347,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
 
     /// Reads which tables the mirror holds and their policies again. Result-cache entries of a
     /// table whose copies or policies changed are dropped, and any change drops the metadata
-    /// cache.
+    /// cache and every policy and copy state read before.
     pub async fn refresh(&self) -> Result<(), String> {
         let view = View::load(&self.catalog, &self.config.source, &|t| {
             self.worker.relation(t)
@@ -355,6 +372,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         if !changed.is_empty() {
             self.results.invalidate(&changed);
             self.metadata.clear();
+            self.forget_states();
         }
         *self.view.write().expect("not poisoned") = Arc::new(view);
         Ok(())
@@ -410,14 +428,20 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     }
 
     /// Forgets every decision that depends on privileges or role context: describe-only
-    /// decisions, class keys, session parameters and metadata answers. Called after a GRANT,
-    /// REVOKE or role change passed through the front door, so its effect is not hidden by a
-    /// cached decision.
+    /// decisions, class keys, session parameters, metadata answers and the policy and copy
+    /// states read from the store. Called after a GRANT, REVOKE or role change passed through
+    /// the front door, so its effect is not hidden by a cached decision.
     pub fn privileges_changed(&self) {
         self.authorized.clear();
         self.classes.clear();
         self.parameters.clear();
         self.metadata.clear();
+        self.forget_states();
+    }
+
+    fn forget_states(&self) {
+        self.policy_states.clear();
+        self.readings.clear();
     }
 
     fn written(&self, table: &TableRef) -> Option<SourceInstant> {
@@ -649,12 +673,18 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         upstream: &impl Upstream,
         ran: &mut bool,
     ) -> Result<Vec<Table>, String> {
-        let states = PolicyStates::new(self.catalog.store());
         let mut fresh = Vec::with_capacity(tables.len());
         for table in tables {
             let name = display(table);
-            let state = states
-                .read(table)
+            let state = self
+                .policy_states
+                .get(table, || async {
+                    PolicyStates::new(self.catalog.store())
+                        .read(table)
+                        .await
+                        .map(|s| s.map(Arc::new))
+                        .map_err(|e| e.to_string())
+                })
                 .await
                 .map_err(|_| format!("policy_unknown:{name}"))?
                 .ok_or_else(|| format!("policy_unknown:{name}"))?;
@@ -684,8 +714,14 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 },
             };
             let reading = self
-                .catalog
-                .reading(&served)
+                .readings
+                .get(&served, || async {
+                    self.catalog
+                        .reading(&served)
+                        .await
+                        .map(|r| r.map(Arc::new))
+                        .map_err(|e| e.to_string())
+                })
                 .await
                 .map_err(|_| format!("mirror_unreadable:{name}"))?
                 .ok_or_else(|| format!("unmirrored:{name}"))?;
