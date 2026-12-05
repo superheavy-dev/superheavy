@@ -78,14 +78,14 @@ fn classify(
     owners: &HashMap<usize, Owner>,
 ) -> Result<HashSet<(usize, usize)>, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let features = member_features(&cargo, &copy.join("Cargo.toml"))?;
+    let (features, libraries) = members(&cargo, &copy.join("Cargo.toml"))?;
     let mut configurations = vec![String::new()];
     if !features.is_empty() {
         configurations.push(features);
     }
     let mut public = HashSet::new();
     for features in configurations {
-        let report = compile(&cargo, copy, target, &features)?;
+        let report = compile(&cargo, copy, target, &features, &libraries)?;
         for (id, &(file, index)) in sites.iter().enumerate() {
             if !report.compiled.contains(&id) {
                 continue;
@@ -331,7 +331,7 @@ struct Report {
     unreachable: Vec<(String, usize, usize)>,
 }
 
-fn member_features(cargo: &OsStr, manifest: &Path) -> Result<String, String> {
+fn members(cargo: &OsStr, manifest: &Path) -> Result<(String, HashSet<String>), String> {
     let output = Command::new(cargo)
         .args([
             "metadata",
@@ -348,18 +348,50 @@ fn member_features(cargo: &OsStr, manifest: &Path) -> Result<String, String> {
     let metadata: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("cannot read cargo metadata: {e}"))?;
     let mut features = Vec::new();
+    let mut libraries = HashSet::new();
     for package in metadata["packages"].as_array().into_iter().flatten() {
         let name = package["name"].as_str().unwrap_or("");
+        if package["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|target| is_library(&target["kind"]))
+        {
+            libraries.insert(package["id"].as_str().unwrap_or("").to_string());
+        }
         for feature in package["features"].as_object().into_iter().flatten() {
             if feature.0 != "default" {
                 features.push(format!("{name}/{}", feature.0));
             }
         }
     }
-    Ok(features.join(","))
+    Ok((features.join(","), libraries))
 }
 
-fn compile(cargo: &OsStr, copy: &Path, target: &Path, features: &str) -> Result<Report, String> {
+fn is_library(kinds: &Value) -> bool {
+    kinds
+        .as_array()
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"))
+}
+
+fn is_independent(kinds: &Value) -> bool {
+    kinds.as_array().is_some_and(|kinds| {
+        !kinds.is_empty()
+            && kinds.iter().all(|kind| {
+                ["bin", "test", "bench", "example"]
+                    .iter()
+                    .any(|k| kind == k)
+            })
+    })
+}
+
+fn compile(
+    cargo: &OsStr,
+    copy: &Path,
+    target: &Path,
+    features: &str,
+    libraries: &HashSet<String>,
+) -> Result<Report, String> {
     let manifest = copy.join("Cargo.toml");
     let mut command = Command::new(cargo);
     command.args([
@@ -397,24 +429,32 @@ fn compile(cargo: &OsStr, copy: &Path, target: &Path, features: &str) -> Result<
     let mut report = Report::default();
     let mut errors = Vec::new();
     let mut outside = false;
+    let mut checked = HashSet::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        let kinds = &message["target"]["kind"];
+        if message["reason"] == "compiler-artifact"
+            && is_library(kinds)
+            && message["profile"]["test"] == false
+        {
+            checked.insert(message["package_id"].as_str().unwrap_or("").to_string());
+        }
         if message["reason"] != "compiler-message" {
             continue;
         }
         let diagnostic = &message["message"];
         let text = diagnostic["message"].as_str().unwrap_or("");
-        let library = message["target"]["kind"]
-            .as_array()
-            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"));
-        if !library {
-            outside |= diagnostic["level"] == "error";
+        if diagnostic["level"] == "error" && is_independent(kinds) {
+            outside = true;
             continue;
         }
         if diagnostic["level"] == "error" {
             errors.push(diagnostic["rendered"].as_str().unwrap_or(text).to_string());
+            continue;
+        }
+        if !is_library(kinds) {
             continue;
         }
         let Some(span) = diagnostic["spans"]
@@ -453,10 +493,12 @@ fn compile(cargo: &OsStr, copy: &Path, target: &Path, features: &str) -> Result<
             _ => {}
         }
     }
-    if !errors.is_empty() || (!output.status.success() && !outside) {
+    let unchecked = libraries.difference(&checked).count();
+    if !errors.is_empty() || unchecked > 0 || (!output.status.success() && !outside) {
         return Err(format!(
-            "the doc-visibility check could not compile the library crates in {}:\n{}",
+            "the doc-visibility check could not compile the library crates in {} ({unchecked} of {} not checked):\n{}",
             copy.display(),
+            libraries.len(),
             errors.join("\n")
         ));
     }

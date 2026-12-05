@@ -341,10 +341,15 @@ mod tests {
     }
 
     fn lint(name: &str, files: &[(&str, &str)]) -> Vec<String> {
-        lint_into(name, "target", 1, files)
+        lint_into(name, "target", 1, files).unwrap()
     }
 
-    fn lint_into(name: &str, target: &str, runs: usize, files: &[(&str, &str)]) -> Vec<String> {
+    fn lint_into(
+        name: &str,
+        target: &str,
+        runs: usize,
+        files: &[(&str, &str)],
+    ) -> Result<Vec<String>, String> {
         let root =
             std::env::temp_dir().join(format!("superheavy-lint-{}-{name}", std::process::id()));
         let manifests = [
@@ -370,11 +375,10 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&root).unwrap();
-        violations
-            .unwrap()
+        Ok(violations?
             .into_iter()
             .map(|v| format!("{}:{}", v.path.to_string_lossy().replace('\\', "/"), v.line))
-            .collect()
+            .collect())
     }
 
     #[test]
@@ -482,7 +486,8 @@ mod tests {
                 "artifacts",
                 2,
                 &[("crates/demo/src/lib.rs", lib)]
-            ),
+            )
+            .unwrap(),
             Vec::<String>::new()
         );
     }
@@ -502,6 +507,30 @@ mod tests {
                 ]
             ),
             ["crates/demo/src/cache.rs:3"]
+        );
+    }
+
+    #[test]
+    fn fails_when_a_build_script_stops_a_library_from_being_checked() {
+        let lib = "//! Crate contract.\nmod cache;\n/// Returns 42.\npub use cache::f;\n";
+        let cache = "pub fn f() -> u8 {\n    42\n}\n";
+        let build =
+            "mod cache {\n    include!(\"src/cache.rs\");\n}\nfn main() {\n    cache::f();\n}\n";
+        let result = lint_into(
+            "build-script",
+            "target",
+            1,
+            &[
+                ("crates/demo/src/lib.rs", lib),
+                ("crates/demo/src/cache.rs", cache),
+                ("crates/demo/build.rs", build),
+            ],
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.contains("could not compile the library crates")),
+            "{result:?}"
         );
     }
 
