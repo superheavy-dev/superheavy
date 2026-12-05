@@ -498,3 +498,97 @@ async fn a_data_file_verified_once_is_not_read_again_for_the_same_columns() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_manifest_or_data_file_uri_that_is_not_a_plain_key_is_refused_before_any_read() {
+    for edit in ["../data/", "./", "/"] {
+        let lake = lake().await;
+        let manifest = lake.manifest().await;
+        let data = lake
+            .store
+            .list(&ObjectPath(format!("{ROOT}/data/")))
+            .await
+            .unwrap();
+        let file = data[0].0.rsplit_once('/').unwrap().1;
+        let path = format!("{ROOT}/data/{edit}{file}");
+        let uri = lake.uri(&ObjectPath(path.clone()));
+        lake.rewrite(&manifest, |entry| {
+            let Avro::Record(fields) = entry else {
+                unreachable!()
+            };
+            let file = &mut fields.iter_mut().find(|(n, _)| n == "data_file").unwrap().1;
+            set(file, "file_path", Avro::String(uri.clone()));
+        })
+        .await;
+        assert!(
+            matches!(lake.adopt().await, Err(AdoptError::Invalid { .. })),
+            "{path}: {:?}",
+            lake.adopt().await
+        );
+    }
+
+    let lake = lake().await;
+    let manifest = lake.manifest().await;
+    let list = lake.manifest_list().await;
+    let manifest_file = manifest.0.rsplit_once('/').unwrap().1.to_owned();
+    let uri = lake.uri(&ObjectPath(format!(
+        "{ROOT}/metadata/../metadata/{manifest_file}"
+    )));
+    lake.rewrite(&list, |m| {
+        set(m, "manifest_path", Avro::String(uri.clone()))
+    })
+    .await;
+    assert!(
+        matches!(lake.adopt().await, Err(AdoptError::Invalid { .. })),
+        "{:?}",
+        lake.adopt().await
+    );
+}
+
+#[tokio::test]
+async fn a_data_file_a_later_snapshot_deleted_is_not_counted_or_read() {
+    let lake = lake().await;
+    let manifest = lake.manifest().await;
+    let data = lake
+        .store
+        .list(&ObjectPath(format!("{ROOT}/data/")))
+        .await
+        .unwrap();
+    let removed = ObjectPath(format!("{ROOT}/data/removed-by-a-rewrite.parquet"));
+    lake.store
+        .put(
+            &removed,
+            lake.store.get(&data[0]).await.unwrap().bytes,
+            PutMode::Create,
+        )
+        .await
+        .unwrap();
+    let bytes = lake.store.get(&manifest).await.unwrap().bytes;
+    let reader = Reader::new(&bytes[..]).unwrap();
+    let schema = reader.writer_schema().clone();
+    let live: Vec<Avro> = reader.map(Result::unwrap).collect();
+    let mut deleted = live[0].clone();
+    set(&mut deleted, "status", Avro::Int(2));
+    let Avro::Record(fields) = &mut deleted else {
+        unreachable!()
+    };
+    let file = &mut fields.iter_mut().find(|(n, _)| n == "data_file").unwrap().1;
+    set(file, "file_path", Avro::String(lake.uri(&removed)));
+    let mut writer = Writer::new(&schema, Vec::new()).unwrap();
+    for record in live.into_iter().chain([deleted]) {
+        writer.append_value(record).unwrap();
+    }
+    lake.store
+        .put(&manifest, writer.into_inner().unwrap(), PutMode::Overwrite)
+        .await
+        .unwrap();
+
+    let adopted = lake.adopt().await.unwrap();
+    assert_eq!(adopted.rows, u64::try_from(lake.table.rows.len()).unwrap());
+
+    lake.store
+        .put(&removed, b"not parquet".to_vec(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    assert!(lake.adopt().await.is_ok());
+}

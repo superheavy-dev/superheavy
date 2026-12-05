@@ -4051,10 +4051,10 @@ mod tests {
     }
 
     async fn lake_table(root: &Path) -> Snapshot {
-        lake_table_with_prior_name(root, false).await
+        lake_table_at(root, "lake/D/S/T.k1", false).await
     }
 
-    async fn lake_table_with_prior_name(root: &Path, prior_name: bool) -> Snapshot {
+    async fn lake_table_at(root: &Path, key: &str, prior_name: bool) -> Snapshot {
         let store = directory_store(root).unwrap();
         let staged = ObjectPath("lake-staging/0.parquet".into());
         let bytes = staged_file_with_prior_name(&ROWS, prior_name);
@@ -4099,7 +4099,7 @@ mod tests {
                 "VARCHAR",
             ));
         }
-        let lake = ObjectPath("lake/D/S/T.k1".into());
+        let lake = ObjectPath(key.into());
         let work = root.join("lake-work");
         std::fs::create_dir_all(&work).unwrap();
         write_snapshot(
@@ -4220,7 +4220,7 @@ mod tests {
     async fn adopted_iceberg_projects_parquet_by_field_id() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let lake = lake_table_with_prior_name(root, true).await;
+        let lake = lake_table_at(root, "lake/D/S/T.k1", true).await;
         let store = directory_store(root).unwrap();
         let mut metadata: serde_json::Value =
             serde_json::from_slice(&store.get(&lake.metadata).await.unwrap().bytes).unwrap();
@@ -4394,6 +4394,22 @@ mod tests {
         let knobs = iceberg_knobs(root, &lake.metadata);
         knobs.rows.store(4, Ordering::SeqCst);
         assert_refused_in_place(root, knobs).await;
+    }
+
+    #[tokio::test]
+    async fn an_iceberg_table_kept_under_keys_the_mirror_writes_is_refused_in_place() {
+        for key in ["mirror/D/S/T.k1", "_superheavy/D/S/T.k1"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let lake = lake_table_at(root, key, false).await;
+            assert_refused_in_place(root, iceberg_knobs(root, &lake.metadata)).await;
+            let refused = kind(&events(root), "in_place")[0]["refused"].clone();
+            assert_eq!(
+                refused,
+                json!("its files are under keys the mirror writes"),
+                "{key}"
+            );
+        }
     }
 
     #[tokio::test]
