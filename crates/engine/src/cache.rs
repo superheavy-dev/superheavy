@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use superheavy_core::{ObjectPath, ObjectStore};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::Error;
 
@@ -40,11 +40,12 @@ struct Entry {
     /// reader downloading it or waiting for another reader's download.
     ready: bool,
     gate: Arc<tokio::sync::Mutex<()>>,
+    published: watch::Sender<bool>,
 }
 
 enum Leased {
     Ready,
-    Download(Arc<tokio::sync::Mutex<()>>),
+    Download(Arc<tokio::sync::Mutex<()>>, watch::Receiver<bool>),
 }
 
 /// A cached file that is not evicted while the lease is held.
@@ -104,6 +105,7 @@ impl FileCache {
                     leases: 0,
                     ready: true,
                     gate: Arc::default(),
+                    published: watch::Sender::new(true),
                 },
             );
         }
@@ -133,28 +135,36 @@ impl FileCache {
             cache: self.clone(),
             name,
         };
-        let gate = match leased {
+        let (gate, published) = match leased {
             Leased::Ready => return Ok(lease),
-            Leased::Download(gate) => gate,
+            Leased::Download(gate, published) => (gate, published),
         };
         let hedge = HEDGE_BASE + Duration::from_secs(bytes / HEDGE_BYTES_PER_SEC);
-        let turn = tokio::time::timeout(hedge, gate.lock_owned()).await.ok();
-        if self.is_ready(&lease.name) {
-            return Ok(lease);
-        }
         let permits = u32::try_from(bytes.div_ceil(MIB))
             .unwrap_or(u32::MAX)
             .clamp(1, DOWNLOAD_MIB);
-        let permit = self
-            .downloads
-            .clone()
-            .acquire_many_owned(permits)
-            .await
-            .expect("never closed");
-        if self.is_ready(&lease.name) {
-            return Ok(lease);
-        }
-        let object = store.get(path).await?;
+        let download = async {
+            let turn = tokio::time::timeout(hedge, gate.lock_owned()).await.ok();
+            if *published.borrow() {
+                return Ok(None);
+            }
+            let permit = self
+                .downloads
+                .clone()
+                .acquire_many_owned(permits)
+                .await
+                .expect("never closed");
+            let object = store.get(path).await?;
+            Ok::<_, Error>(Some((object, permit, turn)))
+        };
+        let mut waiting = published.clone();
+        let (object, permit, turn) = tokio::select! {
+            downloaded = download => match downloaded? {
+                Some(downloaded) => downloaded,
+                None => return Ok(lease),
+            },
+            Ok(_) = waiting.wait_for(|published| *published) => return Ok(lease),
+        };
         let found = u64::try_from(object.bytes.len()).expect("fits in u64");
         if found != bytes {
             return Err(Error::FileSize {
@@ -195,17 +205,13 @@ impl FileCache {
         match state.entries.get_mut(name) {
             Some(entry) => {
                 entry.ready = true;
+                entry.published.send_replace(true);
                 entry.last_used = tick;
                 self.evict(&mut state);
             }
             None => remove(&path),
         }
         Ok(())
-    }
-
-    fn is_ready(&self, name: &str) -> bool {
-        let state = self.state.lock().expect("not poisoned");
-        state.entries.get(name).is_some_and(|e| e.ready)
     }
 
     /// Takes a lease on the entry for `name`, creating it if there is none, and says whether
@@ -221,7 +227,7 @@ impl FileCache {
                 return Ok(if entry.ready {
                     Leased::Ready
                 } else {
-                    Leased::Download(entry.gate.clone())
+                    Leased::Download(entry.gate.clone(), entry.published.subscribe())
                 });
             }
             if entry.leases > 0 {
@@ -238,6 +244,8 @@ impl FileCache {
         }
         state.used += bytes;
         let gate = Arc::<tokio::sync::Mutex<()>>::default();
+        let published = watch::Sender::new(false);
+        let receiver = published.subscribe();
         state.entries.insert(
             name.to_owned(),
             Entry {
@@ -246,9 +254,10 @@ impl FileCache {
                 leases: 1,
                 ready: false,
                 gate: gate.clone(),
+                published,
             },
         );
-        Ok(Leased::Download(gate))
+        Ok(Leased::Download(gate, receiver))
     }
 
     fn evict(&self, state: &mut State) {

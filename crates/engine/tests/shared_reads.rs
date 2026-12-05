@@ -49,7 +49,7 @@ mod cache {
 
     mod probes {
         use super::*;
-        use crate::{AtomicUsize, Notify, SeqCst, Store, body, pending_once};
+        use crate::{AtomicUsize, Duration, Notify, SeqCst, Store, body, pending_once};
         use superheavy_core::StoreError;
 
         #[tokio::test]
@@ -77,6 +77,42 @@ mod cache {
             assert_eq!(std::fs::read(file.path()).unwrap(), [7]);
             assert_eq!(calls.load(SeqCst), 2);
             assert_eq!(cache.downloads.available_permits(), DOWNLOAD_MIB as usize);
+        }
+
+        #[tokio::test]
+        async fn active_hedge_must_observe_primary_install() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(tmp.path().into(), MIB).unwrap();
+            let release_primary = &Notify::new();
+            let calls = &AtomicUsize::new(0);
+            let store = Store(move |_| async move {
+                match calls.fetch_add(1, SeqCst) {
+                    0 => {
+                        release_primary.notified().await;
+                        Ok(body(vec![7]))
+                    }
+                    _ => std::future::pending().await,
+                }
+            });
+            let path = ObjectPath("shared.parquet".into());
+            let mut leader = Box::pin(cache.fetch(&store, &path, 1));
+            pending_once(leader.as_mut()).await;
+            let mut follower = Box::pin(cache.fetch(&store, &path, 1));
+            pending_once(follower.as_mut()).await;
+            tokio::time::sleep(HEDGE_BASE + Duration::from_millis(50)).await;
+            pending_once(follower.as_mut()).await;
+            assert_eq!(calls.load(SeqCst), 2, "hedge must already be in GET");
+            release_primary.notify_one();
+            let installed = leader.await.unwrap();
+            assert_eq!(std::fs::read(installed.path()).unwrap(), [7]);
+            let fresh_reader = cache.fetch(&store, &path, 1).await.unwrap();
+            assert_eq!(std::fs::read(fresh_reader.path()).unwrap(), [7]);
+            let done = tokio::time::timeout(Duration::from_millis(200), follower).await;
+            assert!(
+                done.is_ok(),
+                "the active hedge stalled even after the primary published the file"
+            );
+            assert!(done.unwrap().is_ok());
         }
 
         #[tokio::test]
