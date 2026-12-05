@@ -47,12 +47,28 @@ that holds the same roles it tests. Superheavy keeps one copy of such a table pe
 sessions and serves each session only from the copy of its own class.
 
 A body is role-only when it is built from its signature arguments, literals, `CURRENT_ROLE()`,
-`IS_ROLE_IN_SESSION` on a role literal or a mapping-table column, `AND`, `OR`, `NOT`,
-comparisons, `IS` tests, `IN`, `CASE`, `COALESCE`, and `EXISTS` or `IN` subqueries over
-plain tables built from the same. `CURRENT_ROLE()` is compared only for equality with role
-literals or mapping-table columns. Arguments and mapping-table columns are text, number or
-boolean, and every comparison has operands of one type, so no session parameter can change the
-rows.
+`IS_ROLE_IN_SESSION` or `IS_DATABASE_ROLE_IN_SESSION` on a role literal or a mapping-table
+column, `AND`, `OR`, `NOT`, comparisons, `IS` tests, `IN`, `CASE`, `COALESCE`, and `EXISTS` or
+`IN` subqueries over plain tables built from the same. `CURRENT_ROLE()` is compared only for
+equality with role literals or mapping-table columns. Arguments and mapping-table columns are
+text, number or boolean, and every comparison has operands of one type, so no session parameter
+can change the rows.
+
+A database role passed to `IS_DATABASE_ROLE_IN_SESSION`, as a literal or a mapping-table value,
+must be an unqualified name. Snowflake evaluates a qualified name such as `SALES.ANALYST` to
+false, so a body that uses one stays live.
+
+### Database roles
+
+In a policy body, Snowflake resolves a database role against the protected table's database. In
+any other query, including the role probe, it resolves the role against the session's current
+database. Superheavy therefore serves a class copy of a table whose policy tests database roles
+only while the session's current database, as Snowflake last reported it, is the table's
+database. In any other database, or with no known current database, the query goes to Snowflake
+without a probe.
+
+A table whose policy tests database roles stays live, and gets no class copy, when the policy or
+any mapping table its body reads is stored in a database other than the table's.
 
 ### The serve-as grant
 
@@ -71,7 +87,9 @@ mirrored tables. List only roles whose read access the sync user may hold.
 For each table, Superheavy groups the serve-as roles by the class key K: the result of every role
 test the policy body makes. Roles with equal K see the same rows and share one copy. Superheavy
 copies each class under its first role with secondary roles off, probes K before and after the
-unload, and commits the copy only when both probes agree.
+unload, and commits the copy only when both probes agree. When the policy tests database roles,
+the copy session runs `USE DATABASE` on the table's database first, and both probes must report
+that database as current.
 
 A row-access table with no serve-as role stays live, and so does a session whose K matches no
 copy.
@@ -79,9 +97,13 @@ copy.
 ### The role probe
 
 Before the front door serves a statement from a class copy, it learns the session's K by running
-`SELECT CURRENT_ROLE(), IS_ROLE_IN_SESSION('<role>'), ...` on the user's own session. The probe
-needs no warehouse and appears in the session's query history. The front door reuses K for 5
-seconds and probes again after login, `USE ROLE` and `USE SECONDARY ROLES`.
+`SELECT CURRENT_ROLE(), IS_ROLE_IN_SESSION('<role>'), ...` on the user's own session. When the
+policy tests database roles, the probe adds
+`CURRENT_DATABASE(), IS_DATABASE_ROLE_IN_SESSION('<role>'), ...`, and a probe that reports a
+current database other than the table's sends the query to Snowflake. The probe needs no
+warehouse and appears in the session's query history. The front door reuses K for 5 seconds and
+probes again after login, `USE ROLE` and `USE SECONDARY ROLES`. A K learned in one current
+database is never reused in another.
 
 Once Superheavy has answered a statement in a session or run a probe in it, `LAST_QUERY_ID` and
 `RESULT_SCAN` in that session return an error, because they would no longer name the queries the
@@ -115,11 +137,14 @@ Superheavy sends a query to Snowflake, which answers it under its own policies, 
   does not know.
 - A row access body outside the list above, including `CURRENT_USER`, `CURRENT_ACCOUNT`,
   `SYS_CONTEXT`, `SYSTEM$GET_TAG_ON_CURRENT_*`, `INVOKER_ROLE`, `IS_GRANTED_TO_INVOKER_ROLE`,
-  `IS_DATABASE_ROLE_IN_SESSION`, user-defined and memoizable functions, session variables, time
+  qualified database role names, user-defined and memoizable functions, session variables, time
   functions and comparisons between different types.
 - A secure view.
 - A column a masking or projection policy reaches.
 - A row-access table for a session whose K matches no class copy, or whose role probe fails.
+- A table whose policy tests database roles, for a session whose current database is not the
+  table's database or is unknown, or when the policy or a mapping table it reads is stored in
+  another database.
 - A table whose policy state is missing or unknown: a cycle could not prove the policy role sees
   every policy, or a read failed.
 - A table whose copy does not hold exactly the columns its policy state leaves servable.
