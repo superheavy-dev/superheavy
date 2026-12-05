@@ -1,6 +1,8 @@
 //! A local stand-in for the Snowflake SQL API, for tests.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
@@ -11,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::{Client, Connection, KeyPair, Rows};
 
 type Answer = dyn Fn(&str) -> Result<Rows, String> + Send + Sync;
+type Before = dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
 /// Every statement a fake account received, in order, with its bindings inlined.
 pub type Requests = Arc<Mutex<Vec<String>>>;
@@ -21,6 +24,7 @@ pub type Timeouts = Arc<Mutex<Vec<(String, u64)>>>;
 
 struct State {
     answer: Box<Answer>,
+    before: Box<Before>,
     requests: Requests,
     timeouts: Timeouts,
     results: Mutex<HashMap<String, Json>>,
@@ -40,12 +44,20 @@ pub async fn fake_account(
 pub async fn fake_account_timed(
     answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
 ) -> (Client, Requests, Timeouts) {
+    fake_account_before(answer, |_| Box::pin(std::future::ready(()))).await
+}
+
+pub(crate) async fn fake_account_before(
+    answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
+    before: impl Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static,
+) -> (Client, Requests, Timeouts) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Requests::default();
     let timeouts = Timeouts::default();
     let state = Arc::new(State {
         answer: Box::new(answer),
+        before: Box::new(before),
         requests: requests.clone(),
         timeouts: timeouts.clone(),
         results: Mutex::default(),
@@ -93,6 +105,10 @@ async fn serve(stream: TcpStream, state: Arc<State>) {
         }
         let mut body = vec![0; length];
         stream.read_exact(&mut body).await.unwrap();
+        if request_line.starts_with("POST ") {
+            let request: Json = serde_json::from_slice(&body).unwrap();
+            (state.before)(request["statement"].as_str().unwrap().to_owned()).await;
+        }
         let (status, reply) = respond(&state, &request_line, &body);
         let reply = reply.to_string();
         let response = format!(

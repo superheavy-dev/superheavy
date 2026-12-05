@@ -276,3 +276,42 @@ async fn a_restarted_controller_clears_the_polls_it_took_over_without_a_copy() {
     assert_eq!(equal_at(&store).await, [11, 151]);
     assert_eq!(adapter.copies(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_deposed_poll_cannot_bound_a_newer_controllers_loss() {
+    let limit = Duration::from_millis(100);
+    let ms = |millis: i64| millis * 1_000_000;
+    let (store, old_adapter, old) = copied_then_lost(Step::Fail, Some(limit)).await;
+    old_adapter.then(Step::Answer {
+        at: ms(30),
+        version: 1,
+    });
+    let (entered, release) = store.block_next_table_load();
+    let (deposed, (new, new_adapter)) = tokio::join!(old.poll(), async {
+        entered.await.unwrap();
+        let new_store = store.healthy();
+        let adapter = Scripted::new(&new_store, Some(limit));
+        let new = controller(&new_store, &adapter).await;
+        answer(&new, &adapter, ms(80), 1).await;
+        tokio::time::advance(Duration::from_millis(51)).await;
+        answer(&new, &adapter, ms(140), 1).await;
+        adapter.then(Step::Fail);
+        assert!(matches!(new.poll().await, Err(ControllerError::Poll(_))));
+        release.send(()).unwrap();
+        (new, adapter)
+    });
+    assert!(
+        matches!(deposed, Err(ControllerError::AnotherPoller)),
+        "{deposed:?}"
+    );
+
+    answer(&new, &new_adapter, ms(150), 1).await;
+    answer(&new, &new_adapter, ms(151), 1).await;
+    assert_eq!(
+        equal_at(&store).await,
+        [11],
+        "151 ms is past the old poll's bound (130 ms), but before the newer loss's bound (250 ms)"
+    );
+    answer(&new, &new_adapter, ms(251), 1).await;
+    assert_eq!(equal_at(&store).await, [11, ms(251)]);
+}

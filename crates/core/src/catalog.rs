@@ -273,6 +273,8 @@ struct StoredState {
 struct StoredUnanswered {
     since: i64,
     ended_by: Option<i64>,
+    #[serde(default)]
+    poller: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -445,9 +447,10 @@ impl From<&TableState> for StoredState {
             }),
             changed_at: state.changed_at.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
-            unanswered: state.unanswered.map(|u| StoredUnanswered {
+            unanswered: state.unanswered.as_ref().map(|u| StoredUnanswered {
                 since: u.since.0,
                 ended_by: u.ended_by.map(|t| t.0),
+                poller: u.poller.clone(),
             }),
             unclaimed: state.unclaimed.map(|(from, to)| (from.0, to.0)),
         }
@@ -519,6 +522,7 @@ impl StoredState {
             unanswered: self.unanswered.map(|u| Unanswered {
                 since: SourceInstant(u.since),
                 ended_by: u.ended_by.map(SourceInstant),
+                poller: u.poller,
             }),
             unclaimed: self
                 .unclaimed

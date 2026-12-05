@@ -847,8 +847,9 @@ where
                 return Ok(());
             };
             let committed = state.copy.as_ref().map(|copy| copy.mirror.snapshot);
-            let bounded =
-                ended_by.is_some_and(|by| state.end_unanswered(by) == Observation::Changed);
+            let bounded = ended_by.is_some_and(|by| {
+                state.end_unanswered(by, &self.publisher) == Observation::Changed
+            });
             let checked = self.poll_guard(&mut state, poll);
             let fired = checked.as_ref().filter(|(_, fired)| *fired);
             let observed = state.observe(poll, latest);
@@ -906,7 +907,7 @@ where
                 Err(e) => return Err(e.into()),
             };
             let lost = match self.adapter.poll_statement_limit() {
-                Some(_) => state.lose_bounded(sent, latest),
+                Some(_) => state.lose_bounded(sent, latest, &self.publisher),
                 None => state.lose(sent, latest),
             };
             if lost == Observation::Unchanged {
