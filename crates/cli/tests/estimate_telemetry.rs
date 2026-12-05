@@ -393,7 +393,7 @@ fn an_unreachable_collector_neither_fails_nor_slows_the_command() {
 fn an_argument_that_is_not_utf_8_still_runs_the_command() {
     use std::os::unix::ffi::OsStrExt;
     let home = Home::new("not-utf-8", false);
-    let (url, _) = collector();
+    let (url, bodies) = collector();
     let mut command = Command::new(env!("CARGO_BIN_EXE_superheavy"));
     command
         .arg("estimate")
@@ -407,6 +407,7 @@ fn an_argument_that_is_not_utf_8_still_runs_the_command() {
     let output = command.output().expect("the estimate runs");
     assert!(output.status.success(), "{output:?}");
     assert!(!output.stdout.is_empty());
+    assert_eq!(wait_for(&bodies, 1).len(), 1);
 }
 
 #[test]
