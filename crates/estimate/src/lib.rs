@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use superheavy_core::TableRef;
 use superheavy_core::rightsizing::{self, Assessment};
 use superheavy_core::selection::{
-    CostModel, FamilyDecision, Policy, Selection, TableFacts, select,
+    CostModel, FamilyChoice, FamilyDecision, Policy, STOP_RATIO, Selection, TableFacts, select,
 };
 use superheavy_snowflake::account_usage::{
     DayCredits, Exclusion, Lookback, Metering, ReadFamily, Workload,
@@ -29,8 +29,23 @@ pub const LIST_CREDIT_PRICE_USD: f64 = 3.0;
 
 /// Sync runs full copies on a dedicated X-Small warehouse, which bills one credit an hour.
 pub const SYNC_CREDITS_PER_HOUR: f64 = 1.0;
-/// Unload throughput measured on an X-Small warehouse.
-pub const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
+/// Unload throughput of one copy in table bytes a minute, measured on TPCH SF10 through a
+/// storage integration on an X-Small warehouse: 11.1 and 11.9 GB/min on LINEITEM, 9.1 and 10.3
+/// on ORDERS. The same copies wrote 1.4 times as many bytes a minute as they read, so a rate
+/// taken from the Parquet they produce would understate the copy.
+pub const UNLOAD_BYTES_PER_MINUTE: f64 = 11e9;
+/// How long the sync warehouse stays up after its last statement. Snowflake checks for
+/// suspension about every 30 seconds, so a resume bills this tail whether or not more work is
+/// waiting, and work that arrives inside it costs no second resume.
+pub const AUTO_SUSPEND_SECONDS: f64 = 60.0;
+/// The daemon's own work a copy brings while the warehouse waits: writing Parquet locally,
+/// verifying the objects and reading the copy's metadata. Fitted at 10.4 s a copy over the 25
+/// resume cycles of a measured churn run.
+pub const COPY_IDLE_SECONDS: f64 = 10.4;
+/// Copies that share one resume when a job writes the mirrored tables together: the mean
+/// occupancy of a resume in the same measured run (7.8 copies over 11 churning tables, one resume
+/// carrying eleven). A cap on what the estimate will assume, not a limit of the warehouse.
+pub const COPIES_PER_CYCLE: usize = 8;
 /// How often Superheavy polls a mirrored table for changes.
 pub const POLL_INTERVAL_SECONDS: f64 = 60.0;
 /// How often the sync daemon lists the account's tables to find renamed or replaced ones.
@@ -161,25 +176,53 @@ pub struct Plan {
     pub tables: BTreeSet<TableRef>,
     pub hot_set_bytes: u64,
     pub tier: Option<Tier>,
+    /// Credits a day to keep the mirror current: each copy bills its unload time or, if longer,
+    /// its share of the resume it moved in.
     pub sync_credits_per_day: f64,
     /// Cloud-services credits a day the sync daemon spends polling, taking the census and
     /// reading metadata around copies.
     pub daemon_cloud_services_per_day: f64,
 }
 
-pub fn cost_model(price: CreditPrice) -> CostModel {
+/// The least a copy bills beyond its own unload time: its own stretch of the daemon's work, plus
+/// its share of the warehouse's auto-suspend tail across the copies that share the resume. A copy
+/// bills its unload time or this floor, whichever is longer, so the smaller of the two durations
+/// is the one the estimate leaves out. Eight is the model's cap on the copies a resume carries,
+/// from the mean occupancy of a measured resume, not a limit of the warehouse; one resume was
+/// seen carrying eleven. Zero tables share one copy.
+pub fn copy_overhead_seconds(tables: usize) -> f64 {
+    let sharing = tables.clamp(1, COPIES_PER_CYCLE) as f64;
+    COPY_IDLE_SECONDS + AUTO_SUSPEND_SECONDS / sharing
+}
+
+/// The sync cost model for a mirror of TABLES tables, the ones the estimate would copy. A copy
+/// bills its own unload time or, if longer, its share of the resume it moved in.
+pub fn cost_model(price: CreditPrice, tables: usize) -> CostModel {
     CostModel {
         credit_price_usd: price.usd,
         credits_per_hour: SYNC_CREDITS_PER_HOUR,
         unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
-        resume_minimum_seconds: rightsizing::RESUME_MINIMUM_SECONDS,
+        resume_minimum_seconds: copy_overhead_seconds(tables),
         poll_interval_seconds: POLL_INTERVAL_SECONDS,
     }
+}
+
+/// What the net range's low end charges the sync cost at: every copy on its own, paying a whole
+/// resume instead of sharing one. That is the most the sharing assumption can be wrong by, so the
+/// low end covers a mirror whose tables are copied one at a time.
+pub fn solo_resume_factor() -> f64 {
+    copy_overhead_seconds(1) / copy_overhead_seconds(COPIES_PER_CYCLE)
 }
 
 /// Picks the reads to serve: families with no exclusion whose tables are listed and carry no
 /// policy, picked by the table selection while they remove at least twice their sync cost,
 /// until the mirror would outgrow the largest priced tier.
+///
+/// The copies that share a resume are the tables the plan would mirror, so the selection runs
+/// again with the share its own picks imply until the mirror it prices is the mirror it picks.
+/// Tables a policy blocks never enter that count. A mirror that a tier limit keeps shifting has
+/// no such size, and the plan then takes the candidate with the highest net savings and prices
+/// the tables it keeps at their own size.
 pub fn plan(inputs: &Inputs) -> Plan {
     let tables: BTreeSet<&TableRef> = inputs
         .families
@@ -207,15 +250,54 @@ pub fn plan(inputs: &Inputs) -> Plan {
             family
         })
         .collect();
-    let model = cost_model(inputs.price);
-    let selection = select(
-        &families,
-        &facts,
-        &Default::default(),
-        &model,
-        inputs.lookback.days,
-    );
-    let (kept, too_large) = fit(&selection, &inputs.table_bytes);
+    let lists = Default::default();
+    let eligible = facts.iter().filter(|f| f.policy == Policy::None).count();
+    let mut mirrored = eligible;
+    let mut candidates: Vec<(usize, Selection)> = Vec::new();
+    let mut converged = false;
+    for _ in 0..=eligible {
+        let model = cost_model(inputs.price, mirrored);
+        let selection = select(&families, &facts, &lists, &model, inputs.lookback.days);
+        let (kept, _) = fit(&selection, &inputs.table_bytes);
+        let tables = mirrored_tables(&selection, &kept);
+        let repeated = candidates.iter().any(|(_, s)| {
+            let (earlier, _) = fit(s, &inputs.table_bytes);
+            mirrored_tables(s, &earlier) == tables
+        });
+        converged = tables.len() == mirrored;
+        candidates.push((mirrored, selection));
+        mirrored = tables.len();
+        if converged || repeated {
+            break;
+        }
+    }
+    let clearing = || {
+        candidates
+            .iter()
+            .filter(|(_, s)| keeps_gate(s, inputs))
+            .max_by(|a, b| net_savings(&a.1, inputs).total_cmp(&net_savings(&b.1, inputs)))
+            .map(|(_, s)| s.clone())
+    };
+    let (selection, priced) =
+        if converged && keeps_gate(&candidates[candidates.len() - 1].1, inputs) {
+            (candidates.pop().map(|(_, s)| s).expect("a candidate"), true)
+        } else if let Some(selection) = clearing() {
+            (selection, true)
+        } else {
+            (
+                candidates
+                    .into_iter()
+                    .max_by(|a, b| net_savings(&a.1, inputs).total_cmp(&net_savings(&b.1, inputs)))
+                    .map(|(_, s)| s)
+                    .expect("a candidate"),
+                false,
+            )
+        };
+    let (kept, too_large) = if priced {
+        fit(&selection, &inputs.table_bytes)
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
 
     let mut shares: BTreeMap<Share, f64> = BTreeMap::new();
     let mut constructs: BTreeMap<String, f64> = BTreeMap::new();
@@ -236,21 +318,12 @@ pub fn plan(inputs: &Inputs) -> Plan {
             served_cloud_services += read.cloud_services;
         }
     }
-    let tables: BTreeSet<TableRef> = selection
-        .families
-        .iter()
-        .filter(|f| kept.contains(f.id.as_str()))
-        .flat_map(|f| f.tables.iter().cloned())
-        .collect();
+    let tables = mirrored_tables(&selection, &kept);
     let hot_set_bytes = tables
         .iter()
         .map(|t| inputs.table_bytes.get(t).copied().unwrap_or(0))
         .sum();
-    let sync_credits_per_day = tables
-        .iter()
-        .filter_map(|t| selection.tables.get(t)?.sync)
-        .map(|s| s.credits_per_day)
-        .sum::<f64>();
+    let sync_credits_per_day = sync_credits_per_day(&tables, inputs);
     let copies_per_day = tables
         .iter()
         .filter_map(|t| selection.tables.get(t)?.sync)
@@ -287,6 +360,96 @@ pub fn plan(inputs: &Inputs) -> Plan {
         hot_set_bytes,
         sync_credits_per_day,
     }
+}
+
+/// The tables the plan would mirror: every table of a picked family that fits in the priced tier.
+fn mirrored_tables(selection: &Selection, kept: &BTreeSet<&str>) -> BTreeSet<TableRef> {
+    selection
+        .families
+        .iter()
+        .filter(|f| kept.contains(f.id.as_str()))
+        .flat_map(|f| f.tables.iter().cloned())
+        .collect()
+}
+
+/// Credits a day to keep TABLES current: each copy billed the least of its unload time or its
+/// share of one resume across those tables.
+fn sync_credits_per_day(tables: &BTreeSet<TableRef>, inputs: &Inputs) -> f64 {
+    let model = cost_model(inputs.price, tables.len());
+    tables
+        .iter()
+        .filter_map(|table| {
+            let bytes = *inputs.table_bytes.get(table)?;
+            let writes = inputs.table_writes.get(table).copied().unwrap_or(0) as f64;
+            Some(
+                model
+                    .sync_estimate(bytes, writes / inputs.lookback.days)
+                    .credits_per_day,
+            )
+        })
+        .sum()
+}
+
+/// What the families a selection keeps save over the tables it keeps, in credits a day, and what
+/// keeping those tables costs.
+fn saved_and_paid(selection: &Selection, inputs: &Inputs) -> (f64, f64) {
+    let (kept, _) = fit(selection, &inputs.table_bytes);
+    let tables = mirrored_tables(selection, &kept);
+    let saved: f64 = selection
+        .families
+        .iter()
+        .filter(|f| kept.contains(f.id.as_str()))
+        .map(|f| f.credits_per_day)
+        .sum();
+    (saved, sync_credits_per_day(&tables, inputs))
+}
+
+/// The dollars a day a selection saves net of keeping its mirror current, used to choose among
+/// candidates when no mirror size prices its own picks.
+fn net_savings(selection: &Selection, inputs: &Inputs) -> f64 {
+    let (saved, paid) = saved_and_paid(selection, inputs);
+    (saved - paid) * inputs.price.usd
+}
+
+/// Whether every family a selection keeps still saves at least twice what its own tables cost,
+/// priced at the size of the mirror it keeps. `select` judged each family at the size it was
+/// pricing for, so a mirror chosen at another size has to clear the same gate again, family by
+/// family: a family that pays off only because another one pays better is not worth serving.
+fn keeps_gate(selection: &Selection, inputs: &Inputs) -> bool {
+    let (kept, _) = fit(selection, &inputs.table_bytes);
+    let model = cost_model(inputs.price, mirrored_tables(selection, &kept).len());
+    let mut picked: Vec<(usize, &FamilyChoice)> = selection
+        .families
+        .iter()
+        .filter(|f| kept.contains(f.id.as_str()))
+        .filter_map(|f| match f.decision {
+            FamilyDecision::Picked { order, .. } => Some((order, f)),
+            _ => None,
+        })
+        .collect();
+    picked.sort_by_key(|(order, _)| *order);
+    let mut priced: BTreeSet<TableRef> = BTreeSet::new();
+    for (_, family) in picked {
+        let cost: f64 = family
+            .tables
+            .iter()
+            .filter(|table| !priced.contains(*table))
+            .filter_map(|table| {
+                let bytes = *inputs.table_bytes.get(table)?;
+                let writes = inputs.table_writes.get(table).copied().unwrap_or(0) as f64;
+                Some(
+                    model
+                        .sync_estimate(bytes, writes / inputs.lookback.days)
+                        .credits_per_day,
+                )
+            })
+            .sum();
+        if cost > 0.0 && family.credits_per_day / cost < STOP_RATIO {
+            return false;
+        }
+        priced.extend(family.tables.iter().cloned());
+    }
+    true
 }
 
 /// Cloud-services credits a day the sync daemon spends mirroring TABLES in SCHEMAS with
@@ -504,14 +667,14 @@ impl Estimate {
     }
 
     /// Snowflake credits saved a month. The low end takes the least avoided compute, counts no
-    /// cloud-services saving but every cloud-services increase, and doubles sync for copies
-    /// that run at half the measured unload rate. The high end takes the most avoided compute
-    /// and the modelled cloud services and sync.
+    /// cloud-services saving but every cloud-services increase, and charges the sync cost as if
+    /// every copy paid a resume of its own ([solo_resume_factor]). The high end takes the most
+    /// avoided compute and the modelled cloud services and sync.
     pub fn snowflake_saved_credits_per_month(&self) -> Range {
         Range {
             low: self
                 .per_month(self.avoided_compute_range.low - self.cloud_services_increase_bound)
-                - 2.0 * self.sync_credits_per_month,
+                - solo_resume_factor() * self.sync_credits_per_month,
             high: self.per_month(self.avoided_compute_range.high + self.cloud_services_saved)
                 - self.sync_credits_per_month,
         }

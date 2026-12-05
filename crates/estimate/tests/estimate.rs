@@ -4,7 +4,9 @@ use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Wareh
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
 use superheavy_estimate::report::{csv, rows, statements, text};
-use superheavy_estimate::{Commitment, CreditPrice, Inputs, Share, estimate, plan};
+use superheavy_estimate::{
+    Commitment, CreditPrice, Inputs, Share, estimate, plan, solo_resume_factor,
+};
 use superheavy_snowflake::account_usage::{
     DayCredits, Exclusion, Lookback, Metering, QueryGroup, ReadFamily, WarehouseCredits, Workload,
 };
@@ -191,7 +193,424 @@ fn reads_are_split_by_the_first_rule_that_excludes_them() {
     assert_eq!(plan.served_hashes, BTreeSet::from(["aaa".to_string()]));
     assert_eq!(plan.tables, BTreeSet::from([t("ORDERS")]));
     assert_eq!(plan.tier.expect("tier").instance, "c8gd.xlarge");
-    approx(plan.sync_credits_per_day, 60.0 / 3600.0);
+    let solo_resume_seconds = 60.0 + 10.4;
+    approx(plan.sync_credits_per_day, solo_resume_seconds / 3600.0);
+}
+
+#[test]
+fn the_price_shares_a_resume_only_across_the_tables_the_plan_mirrors() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    assert_eq!(plan.tables, BTreeSet::from([t("ORDERS")]));
+    let row = rows(&inputs, &plan, &e)
+        .into_iter()
+        .find(|r| r.item == "sync_credits_per_day")
+        .expect("sync row");
+    assert!(row.formula.contains("min(tables, 8)"), "{}", row.formula);
+    assert!(row.formula.contains("11 GB/min"), "{}", row.formula);
+    approx(plan.sync_credits_per_day, (60.0 + 10.4) / 3600.0);
+}
+
+/// The low end of the net range has to reach a mirror whose tables are copied one at a time: eight
+/// tiny tables changing hours apart pay a whole resume each, and the low end charges that much.
+#[test]
+fn the_low_end_covers_tables_copied_one_at_a_time() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    for n in 1..=8 {
+        let name = format!("T{n}");
+        inputs
+            .families
+            .push(family(&format!("f{n}"), &name, 1.0, 0.0, Vec::new()));
+        inputs.table_bytes.insert(t(&name), 100_000_000);
+        inputs.table_writes.insert(t(&name), 2);
+    }
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    assert_eq!(plan.tables.len(), 8);
+    let solo = 8.0 * 70.4 / 3600.0 * 30.4375;
+    let low_end = solo_resume_factor() * e.sync_credits_per_month;
+    assert!(low_end >= solo, "{low_end} < {solo}");
+}
+
+/// A mirror that a tier limit keeps shifting has no size that prices its own picks. The plan takes
+/// the candidate with the highest net savings and prices the tables it keeps at their own size.
+#[test]
+fn a_tier_limit_that_shifts_the_mirror_still_prices_the_kept_tables() {
+    let cycle = |blocked: bool| {
+        let mut inputs = inputs(None);
+        inputs.families.clear();
+        inputs.table_bytes.clear();
+        inputs.policies.clear();
+        inputs.table_writes.clear();
+        inputs.families.push(family(
+            "a",
+            "TINY",
+            2.5 * 70.4 / 3600.0 * 2.0,
+            0.0,
+            Vec::new(),
+        ));
+        let mut large = family(
+            "b",
+            "LARGE",
+            3.0 * (499.9 / 11.0 * 60.0) / 3600.0 * 2.0,
+            0.0,
+            Vec::new(),
+        );
+        large.family.tables.insert(t("STATIC"));
+        inputs.families.push(large);
+        inputs.table_bytes.extend([
+            (t("TINY"), 100_000_000),
+            (t("LARGE"), 499_900_000_000),
+            (t("STATIC"), 100_000_000),
+        ]);
+        inputs
+            .table_writes
+            .extend([(t("TINY"), 2), (t("LARGE"), 2)]);
+        if blocked {
+            inputs
+                .families
+                .push(family("c", "BLOCKED", 0.0, 0.0, Vec::new()));
+            inputs.table_bytes.insert(t("BLOCKED"), 100_000_000);
+            inputs.policies.insert(
+                t("BLOCKED"),
+                Policy::Protected(vec!["masking policy".into()]),
+            );
+        }
+        inputs
+    };
+    let shifted = plan(&cycle(false));
+    assert_eq!(shifted.tables, BTreeSet::from([t("LARGE"), t("STATIC")]));
+    let large_unload = 499.9 / 11.0 * 60.0;
+    approx(shifted.sync_credits_per_day, large_unload / 3600.0);
+
+    let with_blocked = plan(&cycle(true));
+    assert_eq!(shifted.tables, with_blocked.tables);
+    approx(
+        shifted.sync_credits_per_day,
+        with_blocked.sync_credits_per_day,
+    );
+}
+
+/// Every row of the CSV has to be recomputable from the other rows and its formula.
+#[test]
+fn the_csv_low_end_recalculates_from_its_formula() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let rows = rows(&inputs, &plan, &e);
+    let value = |name: &str| {
+        rows.iter()
+            .find(|r| r.item == name)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let low = value("snowflake_saved_low_credits_per_month");
+    let factor: f64 = low
+        .formula
+        .rsplit(" - ")
+        .next()
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|first| first.parse().ok())
+        .unwrap_or_else(|| panic!("{}", low.formula));
+    let implied = value("avoided_compute_low_credits_per_month").value
+        - value("cloud_services_increase_bound_credits_per_month").value
+        - factor * value("sync_credits_per_month").value;
+    assert!(
+        (implied - low.value).abs() < 1e-12,
+        "{implied} vs {}: {}",
+        low.value,
+        low.formula
+    );
+}
+
+/// The 2× gate survives a fallback: a candidate chosen after its own picks failed to price it is
+/// only kept if it still saves at least twice what those tables cost at the size of the mirror.
+#[test]
+fn a_mirror_chosen_after_a_shifting_tier_limit_still_clears_the_two_x_gate() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    inputs.families.push(family(
+        "a",
+        "TINY",
+        1.5 * 70.4 / 3600.0 * 200.0,
+        0.0,
+        Vec::new(),
+    ));
+    let mut large = family(
+        "b",
+        "LARGE",
+        2.2 * (499.9 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    large.family.tables.insert(t("STATIC"));
+    inputs.families.push(large);
+    inputs.table_bytes.extend([
+        (t("TINY"), 100_000_000),
+        (t("LARGE"), 499_900_000_000),
+        (t("STATIC"), 100_000_000),
+    ]);
+    inputs
+        .table_writes
+        .extend([(t("TINY"), 200), (t("LARGE"), 1)]);
+
+    let plan = plan(&inputs);
+    let served = plan.shares.get(&Share::Served).copied().unwrap_or(0.0) / inputs.lookback.days;
+    assert!(
+        served >= 2.0 * plan.sync_credits_per_day,
+        "{:?} serves {served} credits/day against {} of sync",
+        plan.tables,
+        plan.sync_credits_per_day
+    );
+}
+
+/// The gate is per family. A family that pays off only because another pays better is not served,
+/// even when the mirror as a whole clears twice its cost.
+#[test]
+fn the_two_x_gate_is_per_family_not_per_mirror() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    let mut weak = family(
+        "weak",
+        "TINY",
+        1.95 * 40.4 / 3600.0 * 100.0,
+        0.0,
+        Vec::new(),
+    );
+    weak.family.credits = 1.95 * 40.4 / 3600.0 * 100.0;
+    inputs.families.push(weak);
+    let mut wide = family(
+        "wide",
+        "LARGE",
+        2.10 * (499.8 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    wide.family.tables.insert(t("STATIC"));
+    wide.family.tables.insert(t("STATIC2"));
+    inputs.families.push(wide);
+    inputs.families.push(family(
+        "strong",
+        "BONUS",
+        2.08 * 40.4 / 3600.0 * 200.0,
+        0.0,
+        Vec::new(),
+    ));
+    inputs.table_bytes.extend([
+        (t("TINY"), 100_000_000),
+        (t("LARGE"), 499_800_000_000),
+        (t("STATIC"), 100_000_000),
+        (t("STATIC2"), 100_000_000),
+        (t("BONUS"), 100_000_000),
+    ]);
+    inputs
+        .table_writes
+        .extend([(t("TINY"), 100), (t("LARGE"), 1), (t("BONUS"), 200)]);
+
+    let plan = plan(&inputs);
+    assert!(
+        !plan.served_hashes.contains("weak"),
+        "{:?} serves {:?}",
+        plan.tables,
+        plan.served_hashes
+    );
+}
+
+/// A tier prune can take away the family that paid for a shared table, leaving no candidate that
+/// clears the gate. The plan then serves nothing rather than the best of the unchecked ones.
+#[test]
+fn a_fallback_that_cannot_clear_the_gate_serves_nothing() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    inputs.families.push(family(
+        "weak",
+        "TINY",
+        1.95 * 40.4 / 3600.0 * 100.0,
+        0.0,
+        Vec::new(),
+    ));
+    let mut wide = family(
+        "wide",
+        "LARGE",
+        2.10 * (249.9 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    wide.family.tables.insert(t("STATIC"));
+    wide.family.tables.insert(t("LARGE2"));
+    inputs.families.push(wide);
+    inputs.families.push(family(
+        "strong",
+        "BONUS",
+        2.08 * 40.4 / 3600.0 * 200.0,
+        0.0,
+        Vec::new(),
+    ));
+    let mut oversize = family("oversize", "LARGE2", 100.0, 0.0, Vec::new());
+    oversize.family.tables.insert(t("OVERSIZE"));
+    inputs.families.push(oversize);
+    inputs.table_bytes.extend([
+        (t("LARGE"), 249_900_000_000),
+        (t("LARGE2"), 250_000_000_000),
+        (t("OVERSIZE"), 500_000_000_000),
+        (t("BONUS"), 100_000_000),
+        (t("TINY"), 100_000_000),
+    ]);
+    inputs.table_writes.extend([
+        (t("TINY"), 100),
+        (t("LARGE"), 1),
+        (t("LARGE2"), 1),
+        (t("BONUS"), 200),
+    ]);
+
+    let plan = plan(&inputs);
+    let served = plan.shares.get(&Share::Served).copied().unwrap_or(0.0) / inputs.lookback.days;
+    assert!(
+        served >= 2.0 * plan.sync_credits_per_day,
+        "{:?} serves {served} credits/day against {} of sync",
+        plan.tables,
+        plan.sync_credits_per_day
+    );
+}
+
+/// A selection that settles on a size it prices itself has converged, not passed the gate. It
+/// still has to clear twice its own sync cost.
+#[test]
+fn a_converged_plan_still_clears_the_gate() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    let mut wide = family(
+        "wide",
+        "LARGE",
+        2.10 * (249.9 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    wide.family.tables.insert(t("LARGE2"));
+    inputs.families.push(wide);
+    let mut oversize = family("oversize", "LARGE2", 100.0, 0.0, Vec::new());
+    oversize.family.tables.extend([t("LARGE"), t("OVERSIZE")]);
+    inputs.families.push(oversize);
+    inputs.table_bytes.extend([
+        (t("LARGE"), 249_900_000_000),
+        (t("LARGE2"), 250_000_000_000),
+        (t("OVERSIZE"), 500_000_000_000),
+    ]);
+    inputs
+        .table_writes
+        .extend([(t("LARGE"), 1), (t("LARGE2"), 1)]);
+
+    let plan = plan(&inputs);
+    let served = plan.shares.get(&Share::Served).copied().unwrap_or(0.0) / inputs.lookback.days;
+    assert!(
+        served >= 2.0 * plan.sync_credits_per_day,
+        "{:?} serves {served} credits/day against {} of sync",
+        plan.tables,
+        plan.sync_credits_per_day
+    );
+}
+
+/// A family with credits to spare must not buy the plan a fake sync price that keeps a dependent
+/// family served. With no candidate clearing the gate, the mirror is empty and every family is
+/// classified as below the ratio.
+#[test]
+fn a_rich_family_does_not_price_past_the_gate() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    inputs.families.push(family(
+        "weak",
+        "TINY",
+        1.95 * 40.4 / 3600.0 * 100.0,
+        0.0,
+        Vec::new(),
+    ));
+    let mut wide = family(
+        "wide",
+        "LARGE",
+        2.10 * (249.9 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    wide.family.tables.insert(t("LARGE2"));
+    inputs.families.push(wide);
+    inputs.families.push(family(
+        "strong",
+        "BONUS",
+        120.0 * 40.4 / 3600.0 * 2.0,
+        0.0,
+        Vec::new(),
+    ));
+    let mut oversize = family("oversize", "LARGE2", 100.0, 0.0, Vec::new());
+    oversize.family.tables.extend([t("LARGE"), t("OVERSIZE")]);
+    inputs.families.push(oversize);
+    inputs.table_bytes.extend([
+        (t("LARGE"), 249_900_000_000),
+        (t("LARGE2"), 250_000_000_000),
+        (t("OVERSIZE"), 500_000_000_000),
+        (t("BONUS"), 100_000_000),
+        (t("TINY"), 100_000_000),
+    ]);
+    inputs.table_writes.extend([
+        (t("TINY"), 100),
+        (t("LARGE"), 1),
+        (t("LARGE2"), 1),
+        (t("BONUS"), 2),
+    ]);
+
+    let plan = plan(&inputs);
+    let served = plan.shares.get(&Share::Served).copied().unwrap_or(0.0) / inputs.lookback.days;
+    assert!(
+        served >= 2.0 * plan.sync_credits_per_day,
+        "{:?} serves {served} credits/day against {} of sync",
+        plan.tables,
+        plan.sync_credits_per_day
+    );
+}
+
+#[test]
+fn a_table_the_plan_does_not_mirror_does_not_share_a_resume() {
+    let fixture = || {
+        let mut inputs = inputs(None);
+        inputs.families.truncate(1);
+        inputs.families[0].family.credits = 0.025;
+        inputs.table_bytes.insert(t("ORDERS"), 100_000_000);
+        inputs
+    };
+    let without = fixture();
+    let mut with = fixture();
+    for n in 1..=7 {
+        let name = format!("T{n}");
+        with.families
+            .push(family(&format!("f{n}"), &name, 0.0, 0.0, Vec::new()));
+        with.table_bytes.insert(t(&name), 100_000_000);
+        with.policies.insert(
+            t(&name),
+            Policy::Protected(vec!["masking policy DB.S.MASK".into()]),
+        );
+    }
+    let a = plan(&without);
+    let b = plan(&with);
+    assert_eq!(a.tables, b.tables);
+    assert_eq!(a.sync_credits_per_day, b.sync_credits_per_day);
 }
 
 #[test]
@@ -215,7 +634,7 @@ fn net_savings_follow_the_documented_formula() {
     assert_eq!(e.warehouses[1].verdict, Verdict::Unchanged);
 
     let compute_left = 1.0 - avoided / 10.0;
-    let sync_per_day = 60.0 / 3600.0;
+    let sync_per_day = (60.0 + 10.4) / 3600.0;
     let polls = 1440.0 * (9.1e-5 + 5.4e-7) + 144.0 * 4.3e-4 + 7.4e-4;
     approx(plan.daemon_cloud_services_per_day, polls);
     let day_one = (1.0 * (1.0 - 0.15 / 1.2) + polls) - 0.1 * (5.0 * compute_left + sync_per_day);
@@ -237,7 +656,7 @@ fn net_savings_follow_the_documented_formula() {
     let net = e.net_usd_per_month(3.0);
     approx(
         net.low,
-        ((low - bound) * MONTHS - 2.0 * sync_per_month) * 3.0 - infrastructure,
+        ((low - bound) * MONTHS - solo_resume_factor() * sync_per_month) * 3.0 - infrastructure,
     );
     approx(
         net.high,
@@ -594,7 +1013,8 @@ fn compute_added_on_one_day_never_offsets_a_cloud_services_rise_on_another() {
     let net = day_a + day_b;
     approx(result.avoided_compute_range.low, net);
     let actual_increase = (2.0 + poll - 0.1 * (10.0 - day_b + sync)) - 1.0;
-    let oracle_low = result.per_month(net - actual_increase) - 2.0 * result.sync_credits_per_month;
+    let oracle_low = result.per_month(net - actual_increase)
+        - solo_resume_factor() * result.sync_credits_per_month;
     assert!(
         result.cloud_services_increase_bound >= actual_increase,
         "{} < {actual_increase}",
@@ -685,8 +1105,8 @@ fn separately_billed_resume_minimums_bound_the_cloud_services_rise() {
     let sync = p.sync_credits_per_day;
     let poll = p.daemon_cloud_services_per_day;
     let feasible_cloud_increase = (2.0 + poll - 0.1 * (10.0 - removed + sync)) - 1.0;
-    let feasible_low =
-        result.per_month(removed - feasible_cloud_increase) - 2.0 * result.sync_credits_per_month;
+    let feasible_low = result.per_month(removed - feasible_cloud_increase)
+        - solo_resume_factor() * result.sync_credits_per_month;
     assert!(result.warehouses[0].removed_compute_bound >= removed);
     assert!(result.cloud_services_increase_bound >= feasible_cloud_increase - 1e-12);
     assert!(result.snowflake_saved_credits_per_month().low <= feasible_low + 1e-12);
