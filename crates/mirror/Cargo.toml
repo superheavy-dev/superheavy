@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 apache-avro = "0.23.0"
+bytes = "1"
 duckdb = { version = "1.20001.0", features = ["bundled", "parquet"] }
 parquet = { version = "60.2.0", default-features = false }
 serde_json.workspace = true

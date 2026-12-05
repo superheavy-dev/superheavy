@@ -10,7 +10,7 @@ use superheavy_core::{
     Catalog, CopyOutcome, FileCatalog, Ident, Ineligible, ObjectPath, ObjectStore, Observed, Poll,
     SourceAdapter, SourceInstant, SourceVersion, StoreError, TableRef,
 };
-use superheavy_mirror::{AdoptError, Adopted, adopt};
+use superheavy_mirror::{AdoptError, Adopted, Verified, adopt};
 use superheavy_snowflake::{
     CLASS_PART, ClassKey, Client, Copied, IcebergCopy, Loss, PolicyPoller, SnowflakeSource,
     SourceError, class_table, class_version,
@@ -26,6 +26,7 @@ const MIRROR_PREFIXES: [&str; 2] = ["mirror/", "_superheavy/"];
 struct InPlace {
     url: String,
     adopted: Adoptions,
+    verified: Verified,
 }
 
 #[derive(Default)]
@@ -88,7 +89,11 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
     /// Serves Snowflake-managed Iceberg tables whose files are in the store at `url` in place,
     /// leaving each verified snapshot in `adopted` for the writer.
     pub(crate) fn serving_in_place(mut self, url: String, adopted: Adoptions) -> Self {
-        self.in_place = Some(InPlace { url, adopted });
+        self.in_place = Some(InPlace {
+            url,
+            adopted,
+            verified: Verified::default(),
+        });
         self
     }
 
@@ -358,6 +363,7 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             &metadata,
             &staged.columns,
             staged.rows,
+            &in_place.verified,
         )
         .await;
         let refused = match adopted {

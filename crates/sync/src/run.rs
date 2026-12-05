@@ -801,6 +801,10 @@ mod tests {
     }
 
     fn staged_file(data: &[(i128, &str)]) -> Vec<u8> {
+        staged_file_with_prior_name(data, false)
+    }
+
+    fn staged_file_with_prior_name(data: &[(i128, &str)], prior_name: bool) -> Vec<u8> {
         let ids: ArrayRef = std::sync::Arc::new(
             data.iter()
                 .map(|(id, _)| Some(*id))
@@ -810,11 +814,20 @@ mod tests {
         );
         let names: ArrayRef =
             std::sync::Arc::new(data.iter().map(|(_, n)| Some(*n)).collect::<StringArray>());
-        let schema = Schema::new(vec![
+        let mut fields = vec![
             Field::new("ID", DataType::Decimal128(38, 0), true),
             Field::new("NAME", DataType::Utf8, true),
-        ]);
-        let batch = RecordBatch::try_new(std::sync::Arc::new(schema), vec![ids, names]).unwrap();
+        ];
+        let mut arrays = vec![ids, names];
+        if prior_name {
+            fields.push(Field::new("PRIOR_NAME", DataType::Utf8, true));
+            arrays.push(std::sync::Arc::new(StringArray::from(vec![
+                Some("Reno"),
+                None,
+                Some("Boise"),
+            ])));
+        }
+        let batch = RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), arrays).unwrap();
         let mut out = Vec::new();
         let mut writer =
             parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
@@ -4038,9 +4051,13 @@ mod tests {
     }
 
     async fn lake_table(root: &Path) -> Snapshot {
+        lake_table_with_prior_name(root, false).await
+    }
+
+    async fn lake_table_with_prior_name(root: &Path, prior_name: bool) -> Snapshot {
         let store = directory_store(root).unwrap();
         let staged = ObjectPath("lake-staging/0.parquet".into());
-        let bytes = staged_file(&ROWS);
+        let bytes = staged_file_with_prior_name(&ROWS, prior_name);
         let size = u64::try_from(bytes.len()).unwrap();
         store.put(&staged, bytes, PutMode::Create).await.unwrap();
         let column = |name: &str, mirror_type, source_type: &str| superheavy_core::MirrorColumn {
@@ -4053,7 +4070,7 @@ mod tests {
             }),
         };
         let version = superheavy_core::SourceVersion::new(vec![1]);
-        let copy = StagedCopy {
+        let mut copy = StagedCopy {
             lost_since: None,
             read_at: superheavy_core::SourceInstant(1),
             before: version.clone(),
@@ -4075,6 +4092,13 @@ mod tests {
             bytes: size,
             files: vec![staged],
         };
+        if prior_name {
+            copy.columns.push(column(
+                "PRIOR_NAME",
+                superheavy_core::MirrorType::String,
+                "VARCHAR",
+            ));
+        }
         let lake = ObjectPath("lake/D/S/T.k1".into());
         let work = root.join("lake-work");
         std::fs::create_dir_all(&work).unwrap();
@@ -4190,6 +4214,53 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn adopted_iceberg_projects_parquet_by_field_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table_with_prior_name(root, true).await;
+        let store = directory_store(root).unwrap();
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&store.get(&lake.metadata).await.unwrap().bytes).unwrap();
+        let fields = metadata["schemas"][0]["fields"].as_array_mut().unwrap();
+        fields.remove(1);
+        fields[1]["name"] = json!("NAME");
+        store
+            .put(
+                &lake.metadata,
+                serde_json::to_vec(&metadata).unwrap(),
+                PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+        let expected = [Some("1:Reno"), None, Some("3:Boise")].map(|r| r.map(str::to_owned));
+        {
+            let db = duckdb::Connection::open_in_memory().unwrap();
+            db.execute_batch("INSTALL iceberg; LOAD iceberg;").unwrap();
+            let sql = format!(
+                "SELECT CAST(ID AS VARCHAR) || ':' || NAME FROM iceberg_scan('{}{}') ORDER BY ID",
+                store.url(),
+                lake.metadata.0,
+            );
+            let actual: Vec<Option<String>> = db
+                .prepare(&sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(actual, expected, "Iceberg oracle");
+        }
+        assert_refused_in_place(root, iceberg_knobs(root, &lake.metadata)).await;
+        let refused = kind(&events(root), "in_place")[0]["refused"].clone();
+        assert!(
+            refused
+                .as_str()
+                .is_some_and(|r| r.starts_with("data file ")),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

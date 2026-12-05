@@ -10,7 +10,9 @@ use superheavy_core::{
     IcebergLocation, Ident, MirrorColumn, MirrorType, ObjectPath, ObjectStore, PutMode, SourceId,
     TableRef,
 };
-use superheavy_mirror::{AdoptError, Destination, Layout, Resources, adopt, write_snapshot};
+use superheavy_mirror::{
+    AdoptError, Destination, Layout, Resources, Verified, adopt, write_snapshot,
+};
 use superheavy_store::DirectoryStore;
 use superheavy_testdata::{ColumnType, Table};
 
@@ -51,6 +53,7 @@ impl Lake {
             uri,
             &self.columns,
             u64::try_from(self.table.rows.len()).unwrap(),
+            &Verified::default(),
         )
         .await
     }
@@ -384,6 +387,7 @@ async fn an_evolved_schema_or_columns_that_differ_from_the_source_are_refused() 
         &lake.uri(&lake.metadata),
         &columns,
         u64::try_from(lake.table.rows.len()).unwrap(),
+        &Verified::default(),
     )
     .await;
     assert!(matches!(narrowed, Err(AdoptError::Schema(_))));
@@ -397,6 +401,7 @@ async fn an_evolved_schema_or_columns_that_differ_from_the_source_are_refused() 
         &lake.uri(&lake.metadata),
         &extra,
         u64::try_from(lake.table.rows.len()).unwrap(),
+        &Verified::default(),
     )
     .await;
     assert!(matches!(fewer, Err(AdoptError::Schema(_))));
@@ -413,10 +418,83 @@ async fn a_row_count_other_than_the_source_reports_is_refused() {
         &lake.uri(&lake.metadata),
         &lake.columns,
         rows + 1,
+        &Verified::default(),
     )
     .await;
     assert!(matches!(
         refused,
         Err(AdoptError::RowCount { reported, found }) if reported == rows + 1 && found == rows
     ));
+}
+
+#[tokio::test]
+async fn data_files_whose_columns_differ_from_the_schema_by_field_id_are_refused() {
+    let lake = lake().await;
+    let mut json = lake.json().await;
+    for schema in json["schemas"].as_array_mut().unwrap() {
+        let fields = schema["fields"].as_array_mut().unwrap();
+        let (first, second) = (fields[0]["id"].clone(), fields[1]["id"].clone());
+        fields[0]["id"] = second;
+        fields[1]["id"] = first;
+    }
+    lake.set_json(&json).await;
+    assert!(
+        matches!(lake.adopt().await, Err(AdoptError::DataFile { .. })),
+        "{:?}",
+        lake.adopt().await
+    );
+}
+
+#[tokio::test]
+async fn a_data_file_verified_once_is_not_read_again_for_the_same_columns() {
+    let lake = lake().await;
+    let verified = Verified::default();
+    let rows = u64::try_from(lake.table.rows.len()).unwrap();
+    let uri = lake.uri(&lake.metadata);
+    adopt(
+        &lake.store,
+        &lake.url,
+        &lake.table_ref(),
+        &uri,
+        &lake.columns,
+        rows,
+        &verified,
+    )
+    .await
+    .unwrap();
+    let data = lake
+        .store
+        .list(&ObjectPath(format!("{ROOT}/data/")))
+        .await
+        .unwrap();
+    for path in &data {
+        lake.store
+            .put(path, b"not parquet".to_vec(), PutMode::Overwrite)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        adopt(
+            &lake.store,
+            &lake.url,
+            &lake.table_ref(),
+            &uri,
+            &lake.columns,
+            rows,
+            &Verified::default()
+        )
+        .await,
+        Err(AdoptError::DataFile { .. })
+    ));
+    adopt(
+        &lake.store,
+        &lake.url,
+        &lake.table_ref(),
+        &uri,
+        &lake.columns,
+        rows,
+        &verified,
+    )
+    .await
+    .unwrap();
 }

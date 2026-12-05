@@ -1,8 +1,13 @@
 use std::collections::HashSet;
+use std::sync::Mutex;
 
 use apache_avro::Reader;
 use apache_avro::types::Value;
+use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as Physical};
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::schema::types::Type;
 use serde_json::Value as Json;
+use sha2::{Digest, Sha256};
 use superheavy_core::{
     IcebergLocation, MirrorColumn, MirrorTable, MirrorType, ObjectPath, ObjectStore, SnapshotId,
     StoreError, TableRef,
@@ -23,6 +28,26 @@ pub struct Adopted {
     pub rows: u64,
 }
 
+/// Data files [`adopt`] has already read and found to hold the columns it was given, by key,
+/// size and columns. Snowflake never rewrites a data file under the same key, so a file found
+/// here is not read again.
+#[derive(Debug, Default)]
+pub struct Verified(Mutex<HashSet<[u8; 32]>>);
+
+impl Verified {
+    fn key(path: &ObjectPath, bytes: u64, columns: &[MirrorColumn]) -> [u8; 32] {
+        Sha256::digest(format!("{path:?}\n{bytes}\n{columns:?}").as_bytes()).into()
+    }
+
+    fn holds(&self, key: &[u8; 32]) -> bool {
+        self.0.lock().expect("lock poisoned").contains(key)
+    }
+
+    fn add(&self, key: [u8; 32]) {
+        self.0.lock().expect("lock poisoned").insert(key);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AdoptError {
     #[error("{uri} is not a key below the store at {url}")]
@@ -40,6 +65,11 @@ pub enum AdoptError {
     Schema(String),
     #[error("the snapshot's manifests count {found} rows but the source reports {reported}")]
     RowCount { reported: u64, found: u64 },
+    /// A data file does not hold exactly the schema's fields, by name, field id and type, in
+    /// order, or its size or row count is not the one its manifest records. A reader that binds
+    /// Parquet columns by name would read it differently from an Iceberg reader.
+    #[error("data file {path:?} {why}")]
+    DataFile { path: ObjectPath, why: String },
 }
 
 /// Verifies the Iceberg table whose current metadata file is `metadata`, a URI below `url`,
@@ -49,8 +79,10 @@ pub enum AdoptError {
 /// `columns` would: format version 2; the location the metadata file sits under; every file it
 /// names below that location and present in the store; one schema in every version of the
 /// table, whose fields are `columns` in order with the mirror's Iceberg type for each; Parquet
-/// data files and no delete files; and `rows` rows by the manifests' counts. Anything else is
-/// refused, and nothing is written.
+/// data files, each holding exactly those fields by name, field id and Parquet type, in order,
+/// with the size and row count its manifest records; no delete files; and `rows` rows by the
+/// manifests' counts. Data files in `verified` are not read again; those read and found to
+/// hold the columns are added to it. Anything else is refused, and nothing is written.
 pub async fn adopt<S: ObjectStore + Sync>(
     store: &S,
     url: &str,
@@ -58,6 +90,7 @@ pub async fn adopt<S: ObjectStore + Sync>(
     metadata: &str,
     columns: &[MirrorColumn],
     rows: u64,
+    verified: &Verified,
 ) -> Result<Adopted, AdoptError> {
     let path = below(url, metadata).ok_or_else(|| AdoptError::Outside {
         uri: metadata.to_owned(),
@@ -149,13 +182,17 @@ pub async fn adopt<S: ObjectStore + Sync>(
             if !string(file, "file_format").is_some_and(|f| f.eq_ignore_ascii_case("parquet")) {
                 return Err(bad("a data file is not Parquet"));
             }
-            let (Some(uri), Some(Value::Long(count))) =
-                (string(file, "file_path"), field(file, "record_count"))
-            else {
-                return Err(bad("a data file has no path or record count"));
+            let (Some(uri), Some(Value::Long(count)), Some(Value::Long(size))) = (
+                string(file, "file_path"),
+                field(file, "record_count"),
+                field(file, "file_size_in_bytes"),
+            ) else {
+                return Err(bad("a data file has no path, record count or size"));
             };
-            found += u64::try_from(*count).map_err(|_| bad("a record count is negative"))?;
-            files.push(object(uri)?);
+            let count = u64::try_from(*count).map_err(|_| bad("a record count is negative"))?;
+            let size = u64::try_from(*size).map_err(|_| bad("a file size is negative"))?;
+            found += count;
+            files.push((object(uri)?, count, size));
         }
     }
     let stored: HashSet<ObjectPath> = store
@@ -167,7 +204,7 @@ pub async fn adopt<S: ObjectStore + Sync>(
         })?
         .into_iter()
         .collect();
-    if let Some(missing) = files.iter().find(|f| !stored.contains(*f)) {
+    if let Some((missing, ..)) = files.iter().find(|(f, ..)| !stored.contains(f)) {
         return Err(AdoptError::Unreadable {
             path: missing.clone(),
             source: StoreError::NotFound(missing.clone()),
@@ -178,6 +215,19 @@ pub async fn adopt<S: ObjectStore + Sync>(
             reported: rows,
             found,
         });
+    }
+    let fields = fields.as_array().map(Vec::as_slice).unwrap_or_default();
+    for (path, count, size) in &files {
+        let key = Verified::key(path, *size, columns);
+        if verified.holds(&key) {
+            continue;
+        }
+        let bytes = get(store, path).await?;
+        data_file(bytes, *count, *size, fields, columns).map_err(|why| AdoptError::DataFile {
+            path: path.clone(),
+            why,
+        })?;
+        verified.add(key);
     }
     Ok(Adopted {
         mirror: MirrorTable {
@@ -232,6 +282,102 @@ fn same_columns(fields: &Json, columns: &[MirrorColumn]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn data_file(
+    bytes: Vec<u8>,
+    rows: u64,
+    size: u64,
+    fields: &[Json],
+    columns: &[MirrorColumn],
+) -> Result<(), String> {
+    if u64::try_from(bytes.len()).ok() != Some(size) {
+        return Err(format!("holds {} bytes, not {size}", bytes.len()));
+    }
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes::Bytes::from(bytes))
+        .map_err(|e| format!("is not Parquet: {e}"))?;
+    if u64::try_from(metadata.file_metadata().num_rows()).ok() != Some(rows) {
+        return Err(format!(
+            "holds {} rows, not {rows}",
+            metadata.file_metadata().num_rows()
+        ));
+    }
+    let held = metadata
+        .file_metadata()
+        .schema_descr()
+        .root_schema()
+        .get_fields();
+    if held.len() != fields.len() {
+        return Err(format!(
+            "holds {} columns, not the schema's {}",
+            held.len(),
+            fields.len()
+        ));
+    }
+    for ((column, field), mirror) in held.iter().zip(fields).zip(columns) {
+        let info = column.get_basic_info();
+        let id = info.has_id().then(|| i64::from(info.id()));
+        if column.name() != mirror.name.0
+            || id.is_none()
+            || id != field["id"].as_i64()
+            || !parquet_type(column, &mirror.mirror_type)
+        {
+            return Err(format!(
+                "holds column {:?} with field id {id:?}, not field {} {:?} as {:?}",
+                column.name(),
+                field["id"],
+                mirror.name.0,
+                mirror.mirror_type
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parquet_type(column: &Type, mirror: &MirrorType) -> bool {
+    if !column.is_primitive() {
+        return false;
+    }
+    let physical = column.get_physical_type();
+    let info = column.get_basic_info();
+    let logical = info.logical_type_ref();
+    let converted = info.converted_type();
+    match mirror {
+        MirrorType::Boolean => physical == Physical::BOOLEAN,
+        MirrorType::Double => physical == Physical::DOUBLE,
+        MirrorType::String => {
+            physical == Physical::BYTE_ARRAY
+                && (logical == Some(&LogicalType::String) || converted == ConvertedType::UTF8)
+        }
+        MirrorType::Binary => {
+            physical == Physical::BYTE_ARRAY
+                && logical.is_none()
+                && converted == ConvertedType::NONE
+        }
+        MirrorType::Date => {
+            physical == Physical::INT32
+                && (logical == Some(&LogicalType::Date) || converted == ConvertedType::DATE)
+        }
+        MirrorType::Decimal { precision, scale } => matches!(
+            logical,
+            Some(LogicalType::Decimal(d))
+                if d.precision == i32::from(*precision) && d.scale == i32::from(*scale)
+        ),
+        MirrorType::Time => {
+            physical == Physical::INT64
+                && matches!(logical, Some(LogicalType::Time(t)) if t.unit == TimeUnit::MICROS)
+        }
+        MirrorType::Timestamp | MirrorType::TimestampUtc => {
+            physical == Physical::INT64
+                && matches!(
+                    logical,
+                    Some(LogicalType::Timestamp(t)) if t.unit == TimeUnit::MICROS
+                        && t.is_adjusted_to_u_t_c == matches!(mirror, MirrorType::TimestampUtc)
+                )
+        }
+        MirrorType::Json | MirrorType::OffsetMinutes { .. } => false,
+    }
 }
 
 async fn get<S: ObjectStore + Sync>(store: &S, path: &ObjectPath) -> Result<Vec<u8>, AdoptError> {
