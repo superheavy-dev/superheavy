@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::changes::{Changes, Pending};
 use serde_json::{Value as Json, json};
 use superheavy_core::policy::{
     Classification, MappingTable, PolicyStates, RowAccess, TablePolicies,
@@ -42,6 +43,7 @@ pub(crate) struct DaemonSource<S> {
     losses: Mutex<Losses>,
     report: Box<dyn Fn(Json) + Send + Sync>,
     in_place: Option<InPlace>,
+    changes: Option<Changes>,
 }
 
 #[derive(Default)]
@@ -80,7 +82,13 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             losses: Mutex::default(),
             report: Box::new(report),
             in_place: None,
+            changes: None,
         }
+    }
+
+    pub(crate) fn syncing_changes(mut self, pending: Pending) -> Self {
+        self.changes = Some(Changes::new(pending));
+        self
     }
 
     pub(crate) fn serving_in_place(mut self, url: String, adopted: Adoptions) -> Self {
@@ -315,6 +323,9 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
 
     fn copy_ended(&self, table: &TableRef, committed: bool) {
         if self.class(table).is_none() {
+            if let Some(changes) = &self.changes {
+                changes.ended(table, committed);
+            }
             self.source.copy_ended(table, committed);
             return;
         }
@@ -342,15 +353,60 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
         table: &TableRef,
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
-        let Some(in_place) = &self.in_place else {
-            return self.source.full_copy(table, staging).await;
+        let (based, mut because) = match &self.changes {
+            Some(changes) => changes.base(&self.store, table).await?,
+            None => (None, None),
         };
-        let IcebergCopy { staged, metadata } =
-            match self.source.copy_in_place(table, staging).await? {
-                Copied::Outcome(outcome) => return Ok(outcome),
-                Copied::Iceberg(iceberg) => iceberg,
-            };
+        let synced = self
+            .source
+            .sync_copy(
+                table,
+                staging,
+                self.in_place.is_some(),
+                based.as_ref().map(|b| &b.base),
+            )
+            .await?;
+        if let Some(fallback) = synced.full_because {
+            because = Some(fallback.to_string());
+        }
         let names: Vec<&str> = table.path.iter().map(|i| i.0.as_str()).collect();
+        let (iceberg, in_place) = match (synced.copied, &self.in_place, &self.changes) {
+            (Copied::Delta(delta), _, Some(changes)) => {
+                let based = based.expect("a delta extends a base");
+                (self.report)(json!({
+                    "event": "delta",
+                    "table": names,
+                    "since": delta.since.0,
+                    "read_at": delta.staged.read_at.0,
+                    "rows": delta.staged.rows,
+                }));
+                return Ok(CopyOutcome::Staged(
+                    changes.staged_delta(table, based, delta),
+                ));
+            }
+            (Copied::Iceberg(iceberg), Some(in_place), _) => (iceberg, in_place),
+            (Copied::Outcome(outcome), _, changes) => {
+                if let Some(because) = because {
+                    (self.report)(json!({
+                        "event": "full_copy",
+                        "table": names,
+                        "because": because,
+                    }));
+                }
+                if let (CopyOutcome::Staged(staged), Some(changes), Some(lineage)) =
+                    (&outcome, changes, synced.lineage)
+                {
+                    changes.staged_full(table, staged.read_at, lineage);
+                }
+                return Ok(outcome);
+            }
+            (Copied::Delta(_) | Copied::Iceberg(_), _, _) => {
+                return Err(SourceError::Unexpected(
+                    "a copy returned a kind it was not asked for".into(),
+                ));
+            }
+        };
+        let IcebergCopy { staged, metadata } = iceberg;
         let adopted = adopt(
             &self.store,
             &in_place.url,

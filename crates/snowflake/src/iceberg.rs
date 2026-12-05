@@ -13,6 +13,9 @@ pub(crate) const ICEBERG_KIND: &str = "ICEBERG TABLE";
 pub enum Copied {
     Outcome(CopyOutcome),
     Iceberg(IcebergCopy),
+    /// The rows added to the table since a base copy, as [`crate::SnowflakeSource::sync_copy`]
+    /// reads them.
+    Delta(crate::DeltaCopy),
 }
 
 /// A Snowflake-managed Iceberg table at one version: its metadata file then, and a staged copy

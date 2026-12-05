@@ -17,12 +17,13 @@ use superheavy_core::{
     StagedCopy, TableRef,
 };
 use superheavy_mirror::{
-    Destination, Resources, Snapshot, build_local_copy, local_copy, lock_local_copies,
-    write_snapshot,
+    Base, Destination, Resources, Snapshot, append_snapshot, build_local_copy, local_copy,
+    lock_local_copies, write_snapshot,
 };
 use superheavy_snowflake::{SnowflakeSource, SourceError};
 use superheavy_store::{DirectoryStore, S3Store};
 
+use crate::changes::{Pending, record_lineage};
 use crate::classes::{Adoptions, DaemonSource, Serving};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -127,11 +128,13 @@ pub(crate) async fn run<S: MirrorStore>(
         warehouse,
     } = serving;
     let adopted = Adoptions::default();
+    let pending = Pending::default();
     let source = DaemonSource::new(source(store.clone()), store.clone(), serve_as, warehouse, {
         let log = log.clone();
         move |line| log.write(line)
     })
-    .serving_in_place(url.clone(), adopted.clone());
+    .serving_in_place(url.clone(), adopted.clone())
+    .syncing_changes(pending.clone());
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let resumed_from = catalog
         .latest_poll(&source_id)
@@ -154,6 +157,7 @@ pub(crate) async fn run<S: MirrorStore>(
         work: dirs.work.clone(),
         written: written.clone(),
         adopted: adopted.clone(),
+        pending: pending.clone(),
     };
     let mut config = Config::new(ELIGIBILITY_RULES.into());
     config.poll_timeout = timing.poll_timeout;
@@ -427,7 +431,7 @@ fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>)
     }
 }
 
-fn history(metadata: &ObjectPath) -> ObjectPath {
+pub(crate) fn history(metadata: &ObjectPath) -> ObjectPath {
     ObjectPath(
         metadata
             .0
@@ -572,6 +576,10 @@ enum WriteError {
     Catalog(#[from] CatalogError),
     #[error(transparent)]
     Mirror(#[from] superheavy_mirror::Error),
+    #[error(transparent)]
+    Store(#[from] superheavy_core::StoreError),
+    #[error("the copy a delta extends is no longer the table's committed copy")]
+    BaseMoved,
 }
 
 struct MirrorWriter<S> {
@@ -581,6 +589,7 @@ struct MirrorWriter<S> {
     work: PathBuf,
     written: Arc<Mutex<BTreeMap<i64, (Snapshot, superheavy_mirror::Layout)>>>,
     adopted: Adoptions,
+    pending: Pending,
 }
 
 impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
@@ -604,13 +613,20 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
                 rows: adopted.rows,
             });
         }
+        let staged_as = self
+            .pending
+            .lock()
+            .expect("lock poisoned")
+            .remove(&(table.clone(), staged.read_at));
         let owned = format!("mirror/{}/", table.key());
-        let previous = self
+        let committed = self
             .catalog
             .load(table)
             .await?
-            .and_then(|(state, _)| state.copy)
-            .map(|copy| copy.metadata)
+            .and_then(|(state, _)| state.copy);
+        let previous = committed
+            .as_ref()
+            .map(|copy| copy.metadata.clone())
             .filter(|metadata| metadata.0.starts_with(&owned));
         let root = previous.as_ref().map_or_else(
             || ObjectPath(format!("{owned}{}", uuid::Uuid::new_v4())),
@@ -625,16 +641,52 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
             sort_by: layout.sort.clone(),
             index_on: layout.index.clone(),
         };
-        let snapshot = write_snapshot(
-            &self.store,
-            staged,
-            &layout,
-            &destination,
-            &self.work,
-            previous.as_ref(),
-            Resources::default(),
-        )
-        .await?;
+        let delta = staged_as.as_ref().and_then(|s| s.delta.as_ref());
+        let snapshot = match delta {
+            Some(delta) => {
+                if committed.as_ref().is_none_or(|copy| {
+                    copy.metadata != delta.metadata
+                        || copy.mirror.snapshot != delta.snapshot
+                        || copy.rows != delta.base_rows
+                }) {
+                    return Err(WriteError::BaseMoved);
+                }
+                append_snapshot(
+                    &self.store,
+                    &delta.staged,
+                    &layout,
+                    &destination,
+                    &self.work,
+                    Base {
+                        metadata: &delta.metadata,
+                        rows: delta.base_rows,
+                    },
+                    Resources::default(),
+                )
+                .await?
+            }
+            None => {
+                write_snapshot(
+                    &self.store,
+                    staged,
+                    &layout,
+                    &destination,
+                    &self.work,
+                    previous.as_ref(),
+                    Resources::default(),
+                )
+                .await?
+            }
+        };
+        if let Some(staged_as) = &staged_as {
+            record_lineage(
+                &self.store,
+                &snapshot.metadata,
+                snapshot.mirror.snapshot,
+                &staged_as.lineage,
+            )
+            .await?;
+        }
         let written = Written {
             mirror: snapshot.mirror.clone(),
             metadata: snapshot.metadata.clone(),
@@ -870,6 +922,158 @@ mod tests {
         fail_copy_from: Option<&'static str>,
         history_fails: Option<Arc<AtomicBool>>,
         iceberg: Option<Iceberg>,
+        feed: Option<Feed>,
+    }
+
+    type Row = (i128, &'static str);
+
+    #[derive(Clone, Default)]
+    struct Feed {
+        current: Arc<Mutex<Vec<Row>>>,
+        copied: Arc<Mutex<Vec<Row>>>,
+        tracking: Arc<AtomicBool>,
+        fail_changes: Arc<AtomicBool>,
+        fail_delta_unload: Arc<AtomicBool>,
+        skew: Arc<AtomicU64>,
+        narrow: Arc<AtomicBool>,
+        corrupt_delta: Arc<AtomicBool>,
+    }
+
+    fn minus(a: &[Row], b: &[Row]) -> Vec<Row> {
+        let mut left = b.to_vec();
+        a.iter()
+            .filter(|row| match left.iter().position(|r| r == *row) {
+                Some(at) => {
+                    left.remove(at);
+                    false
+                }
+                None => true,
+            })
+            .copied()
+            .collect()
+    }
+
+    impl Feed {
+        fn tracked(rows: &[Row]) -> Self {
+            let feed = Self::default();
+            *feed.current.lock().unwrap() = rows.to_vec();
+            feed.tracking.store(true, Ordering::SeqCst);
+            feed
+        }
+
+        fn counts(&self) -> [u64; 4] {
+            let current = self.current.lock().unwrap().clone();
+            let copied = self.copied.lock().unwrap().clone();
+            let len = |rows: &[Row]| u64::try_from(rows.len()).unwrap();
+            [
+                len(&minus(&copied, &current)),
+                len(&minus(&current, &copied)),
+                len(&copied) + self.skew.load(Ordering::SeqCst),
+                len(&current),
+            ]
+        }
+
+        fn unload(&self, delta: bool) -> (Vec<u8>, usize) {
+            let current = self.current.lock().unwrap().clone();
+            let mut copied = self.copied.lock().unwrap();
+            let rows = if delta {
+                minus(&current, &copied)
+            } else {
+                current.clone()
+            };
+            *copied = current;
+            let file = if delta && self.corrupt_delta.swap(false, Ordering::SeqCst) {
+                b"not a parquet file".to_vec()
+            } else if self.narrow.load(Ordering::SeqCst) {
+                ids_file(&rows)
+            } else {
+                staged_file(&rows)
+            };
+            (file, rows.len())
+        }
+    }
+
+    fn ids_file(data: &[Row]) -> Vec<u8> {
+        let ids: ArrayRef = std::sync::Arc::new(
+            data.iter()
+                .map(|(id, _)| Some(*id))
+                .collect::<Decimal128Array>()
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let schema = Schema::new(vec![Field::new("ID", DataType::Decimal128(38, 0), true)]);
+        let batch = RecordBatch::try_new(std::sync::Arc::new(schema), vec![ids]).unwrap();
+        let mut out = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        out
+    }
+
+    fn rewrite(knobs: &Knobs, rows: &[Row]) {
+        *knobs.feed.as_ref().unwrap().current.lock().unwrap() = rows.to_vec();
+        knobs.token.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn served_rows(root: &Path, narrow: bool) -> Vec<(i64, Option<String>)> {
+        let copies = local_copies(&root.join("local").join(table().key()));
+        let newest = copies.iter().max_by_key(|c| c.sequence_number).unwrap();
+        let db = duckdb::Connection::open(&newest.path).unwrap();
+        let sql = if narrow {
+            "SELECT CAST(ID AS BIGINT), NULL FROM T ORDER BY ID"
+        } else {
+            "SELECT CAST(ID AS BIGINT), NAME FROM T ORDER BY ID"
+        };
+        let mut statement = db.prepare(sql).unwrap();
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn expected(rows: &[Row]) -> Vec<(i64, Option<String>)> {
+        let mut rows: Vec<(i64, Option<String>)> = rows
+            .iter()
+            .map(|(id, name)| (i64::try_from(*id).unwrap(), Some((*name).to_owned())))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn copies_from(requests: &superheavy_snowflake::fake::Requests) -> (usize, usize) {
+        let all = requests.lock().unwrap();
+        let unloads: Vec<&String> = all.iter().filter(|s| s.starts_with("COPY INTO")).collect();
+        let deltas = unloads.iter().filter(|s| s.contains(" CHANGES(")).count();
+        (unloads.len() - deltas, deltas)
+    }
+
+    async fn tracked_daemon(
+        root: &Path,
+        knobs: &Knobs,
+        steps: impl Future<Output = ()>,
+    ) -> superheavy_snowflake::fake::Requests {
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let (client, requests) =
+            account_recording(root.join("store"), unexpected.clone(), knobs.clone()).await;
+        tokio::time::timeout(Duration::from_secs(60), drive(root, client, steps))
+            .await
+            .expect("the daemon stops in time")
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        requests
+    }
+
+    async fn committed_locally(root: &Path, copies: usize) {
+        wait_for(root, |log| {
+            kind(log, "local_copy")
+                .iter()
+                .filter(|c| c["error"].is_null())
+                .count()
+                >= copies
+        })
+        .await;
     }
 
     #[derive(Clone)]
@@ -907,6 +1111,7 @@ mod tests {
                 fail_copy_from: None,
                 history_fails: None,
                 iceberg: None,
+                feed: None,
             }
         }
     }
@@ -934,14 +1139,29 @@ mod tests {
                 trace.lock().unwrap().push(format!("sql:{sql}"));
             }
             let unloading = sql.starts_with("COPY INTO");
+            let delta = sql.contains(" CHANGES(");
+            if unloading
+                && delta
+                && knobs
+                    .feed
+                    .as_ref()
+                    .is_some_and(|f| f.fail_delta_unload.swap(false, Ordering::SeqCst))
+            {
+                return Err("000604".into());
+            }
+            let feed_file = knobs
+                .feed
+                .as_ref()
+                .filter(|_| unloading)
+                .map(|feed| feed.unload(delta));
             let class_file = knobs.roles.as_ref().filter(|_| unloading).map(|roles| {
                 let rows = (roles.rows)(&roles.current.lock().unwrap());
                 (staged_file(&rows), rows.len())
             });
-            let (file, copied_rows) = match &class_file {
-                Some((file, rows)) => (file, *rows),
-                None if knobs.renamed.load(Ordering::SeqCst) => (&changed, 3),
-                None => (&loaded, 3),
+            let (file, copied_rows) = match (&feed_file, &class_file) {
+                (Some((file, rows)), _) | (None, Some((file, rows))) => (file, *rows),
+                (None, None) if knobs.renamed.load(Ordering::SeqCst) => (&changed, 3),
+                (None, None) => (&loaded, 3),
             };
             Ok(if sql == CLOCK {
                 rows(&["NOW"], &[&[Some(&now().to_string())]])
@@ -960,7 +1180,21 @@ mod tests {
                 {
                     listed.rows[0][21] = Some("Y".into());
                 }
+                if let Some(feed) = &knobs.feed {
+                    let tracking = feed.tracking.load(Ordering::SeqCst);
+                    listed.rows[0][12] = Some(if tracking { "ON" } else { "OFF" }.into());
+                    listed.rows[0][7] = Some(feed.current.lock().unwrap().len().to_string());
+                }
                 listed
+            } else if let (Some(feed), true) =
+                (&knobs.feed, sql.starts_with("SELECT C.REMOVED, C.INSERTED"))
+            {
+                if feed.fail_changes.load(Ordering::SeqCst) {
+                    return Err("091003".into());
+                }
+                let counts = feed.counts().map(|n| n.to_string());
+                let row: Vec<Option<&str>> = counts.iter().map(|n| Some(n.as_str())).collect();
+                rows(&["REMOVED", "INSERTED", "N", "N"], &[&row])
             } else if let (Some(_), true) = (
                 &knobs.iceberg,
                 sql == "SHOW ICEBERG TABLES LIKE 'T' IN SCHEMA \"D\".\"S\"",
@@ -1045,6 +1279,13 @@ mod tests {
                 )
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
                 let mut listed = show_columns();
+                if knobs
+                    .feed
+                    .as_ref()
+                    .is_some_and(|f| f.narrow.load(Ordering::SeqCst))
+                {
+                    listed.rows.truncate(1);
+                }
                 if let Some(name) = sql.split('"').rev().nth(1) {
                     for row in &mut listed.rows {
                         row[0] = Some(name.into());
@@ -4451,5 +4692,230 @@ mod tests {
             served(root, &copy.mirror).await,
             ["1:Austin", "2:Boston", "3:Chicago"].map(|s| Some(s.to_owned()))
         );
+    }
+
+    const APPENDED: [Row; 5] = [
+        (1, "Austin"),
+        (2, "Boston"),
+        (3, "Chicago"),
+        (4, "El Paso"),
+        (5, "Fresno"),
+    ];
+
+    #[tokio::test]
+    async fn appends_commit_as_deltas_that_serve_exactly_the_source_rows_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let mut six = APPENDED.to_vec();
+        six.push((6, "Gary"));
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &APPENDED);
+            committed_locally(root, 2).await;
+            rewrite(&knobs, &six);
+            committed_locally(root, 3).await;
+        })
+        .await;
+        assert_eq!(served_rows(root, false), expected(&six));
+        assert_eq!(copies_from(&requests), (1, 2));
+        let all = events(root);
+        assert!(kind(&all, "full_copy").is_empty(), "{all:#?}");
+        let deltas = kind(&all, "delta");
+        assert_eq!(
+            deltas
+                .iter()
+                .map(|d| d["rows"].as_u64())
+                .collect::<Vec<_>>(),
+            [Some(2), Some(1)]
+        );
+        let commits = kind(&all, "commit");
+        assert_eq!(deltas[0]["since"], commits[0]["read_at"]);
+        assert_eq!(deltas[1]["since"], commits[1]["read_at"]);
+
+        let mut seven = six.clone();
+        seven.push((7, "Hartford"));
+        rewrite(&knobs, &seven);
+        let requests = tracked_daemon(root, &knobs, committed_locally(root, 4)).await;
+        assert_eq!(served_rows(root, false), expected(&seven));
+        assert_eq!(copies_from(&requests), (0, 1));
+        let all = events(root);
+        assert_eq!(kind(&all, "delta").len(), 3, "{all:#?}");
+
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        let copy = FileCatalog::new(store.clone())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .copy
+            .unwrap();
+        assert_eq!(copy.rows, 7);
+        let metadata: Json =
+            serde_json::from_slice(&store.get(&copy.metadata).await.unwrap().bytes).unwrap();
+        let summary = metadata["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["snapshot-id"] == metadata["current-snapshot-id"])
+            .unwrap()["summary"]
+            .clone();
+        assert_eq!(summary["operation"], "append");
+        assert_eq!(summary["total-records"], "7");
+    }
+
+    #[tokio::test]
+    async fn each_change_a_delta_cannot_express_falls_back_to_one_full_copy() {
+        type Change = fn(&Knobs) -> Vec<Row>;
+        let cases: [(&str, Change, &str); 7] = [
+            (
+                "update",
+                |_| vec![(1, "Denver"), (2, "Boston"), (3, "Chicago")],
+                "1 rows were updated or deleted",
+            ),
+            (
+                "delete",
+                |_| vec![(1, "Austin"), (2, "Boston")],
+                "1 rows were updated or deleted",
+            ),
+            (
+                "truncate then insert",
+                |_| vec![(7, "Irvine")],
+                "3 rows were updated or deleted",
+            ),
+            (
+                "change tracking off",
+                |knobs| {
+                    let feed = knobs.feed.as_ref().unwrap();
+                    feed.tracking.store(false, Ordering::SeqCst);
+                    APPENDED.to_vec()
+                },
+                "change tracking is off",
+            ),
+            (
+                "CHANGES unavailable",
+                |knobs| {
+                    let feed = knobs.feed.as_ref().unwrap();
+                    feed.fail_changes.store(true, Ordering::SeqCst);
+                    APPENDED.to_vec()
+                },
+                "CHANGES failed with Snowflake error 091003",
+            ),
+            (
+                "row counts disagree",
+                |knobs| {
+                    let feed = knobs.feed.as_ref().unwrap();
+                    feed.skew.store(1, Ordering::SeqCst);
+                    APPENDED.to_vec()
+                },
+                "but the table held 4 rows",
+            ),
+            (
+                "column dropped",
+                |knobs| {
+                    let feed = knobs.feed.as_ref().unwrap();
+                    feed.narrow.store(true, Ordering::SeqCst);
+                    APPENDED.to_vec()
+                },
+                "its columns",
+            ),
+        ];
+        for (case, change, because) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let knobs = Knobs {
+                feed: Some(Feed::tracked(&ROWS)),
+                ..Knobs::new()
+            };
+            let mut now = Vec::new();
+            let requests = tracked_daemon(root, &knobs, async {
+                committed_locally(root, 1).await;
+                now = change(&knobs);
+                rewrite(&knobs, &now);
+                committed_locally(root, 2).await;
+            })
+            .await;
+            let narrow = knobs.feed.as_ref().unwrap().narrow.load(Ordering::SeqCst);
+            let mut want = expected(&now);
+            if narrow {
+                want.iter_mut().for_each(|row| row.1 = None);
+            }
+            assert_eq!(served_rows(root, narrow), want, "{case}");
+            assert_eq!(copies_from(&requests), (2, 0), "{case}");
+            let all = events(root);
+            assert!(kind(&all, "delta").is_empty(), "{case}: {all:#?}");
+            let full = kind(&all, "full_copy");
+            assert!(
+                full.iter()
+                    .any(|e| e["because"].as_str().unwrap().contains(because)),
+                "{case}: {all:#?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_delta_is_retried_from_its_base_and_one_that_fails_after_staging_by_a_full_copy()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let feed = knobs.feed.clone().unwrap();
+        let mut six = APPENDED.to_vec();
+        six.push((6, "Gary"));
+        let mut seven = six.clone();
+        seven.push((7, "Hartford"));
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            feed.fail_delta_unload.store(true, Ordering::SeqCst);
+            rewrite(&knobs, &APPENDED);
+            committed_locally(root, 2).await;
+            assert_eq!(served_rows(root, false), expected(&APPENDED));
+            feed.corrupt_delta.store(true, Ordering::SeqCst);
+            rewrite(&knobs, &six);
+            committed_locally(root, 3).await;
+            assert_eq!(served_rows(root, false), expected(&six));
+            rewrite(&knobs, &seven);
+            committed_locally(root, 4).await;
+        })
+        .await;
+        assert_eq!(served_rows(root, false), expected(&seven));
+        let all = events(root);
+        let results: Vec<&str> = kind(&all, "copy")
+            .iter()
+            .map(|c| c["result"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            results,
+            [
+                "committed",
+                "source_failed",
+                "committed",
+                "writer_failed",
+                "committed",
+                "committed"
+            ],
+            "{all:#?}"
+        );
+        let full: Vec<&Json> = kind(&all, "full_copy");
+        assert_eq!(full.len(), 1, "{all:#?}");
+        assert_eq!(
+            full[0]["because"],
+            "the last delta of the table did not commit"
+        );
+        assert_eq!(
+            kind(&all, "delta")
+                .iter()
+                .map(|d| d["rows"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [2, 1, 1]
+        );
+        assert_eq!(copies_from(&requests), (2, 4));
     }
 }

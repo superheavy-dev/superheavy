@@ -3,6 +3,7 @@ pub mod account_usage;
 mod classes;
 mod constructs;
 mod copy;
+mod delta;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod iceberg;
@@ -27,6 +28,7 @@ pub use classes::{
     CLASS_PART, ClassCopies, ClassCopy, ClassKey, CurrentRole, Loss, class_table, class_version,
 };
 pub use constructs::unsupported_constructs;
+pub use delta::{Base, DeltaCopy, Fallback, Lineage, Synced};
 pub use iceberg::{Copied, IcebergCopy};
 pub use oauth::sign_in_with_browser;
 pub use policy::PolicyPoller;

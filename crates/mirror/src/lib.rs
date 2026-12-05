@@ -85,6 +85,21 @@ pub struct ColumnStats {
     pub upper: Option<Vec<u8>>,
 }
 
+/// What the appends since a table's last full rewrite added to its current snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Appended {
+    pub files: u64,
+    pub rows: u64,
+}
+
+/// Reads [`Appended`] from a snapshot's Iceberg metadata file as [`write_snapshot`] and
+/// [`append_snapshot`] write it: zero for a snapshot that rewrote the table in full.
+pub fn appended(metadata: &[u8]) -> Result<Appended, Error> {
+    let metadata: serde_json::Value =
+        serde_json::from_slice(metadata).map_err(|e| Error::PreviousMetadata(e.to_string()))?;
+    Ok(iceberg::appended(&metadata))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("layout column {0:?} is not a column of the copy")]
@@ -122,6 +137,8 @@ pub enum Error {
     },
     #[error("previous metadata {0}")]
     PreviousMetadata(String),
+    #[error("cannot append to the previous snapshot: {0}")]
+    NotAppendable(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -153,63 +170,195 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
     resources: Resources,
 ) -> Result<Snapshot, Error> {
     let previous = match previous {
-        Some(path) => {
-            let uri = format!(
-                "{}{}",
-                destination.location.0,
-                path.0.strip_prefix(&destination.root.0).ok_or_else(|| {
-                    Error::PreviousMetadata(format!("{path:?} is not below {:?}", destination.root))
-                })?
-            );
-            Some(iceberg::Previous::parse(
-                &store.get(path).await?.bytes,
-                uri,
-                &destination.location.0,
-            )?)
-        }
+        Some(path) => Some(load_previous(store, destination, path).await?),
         None => None,
     };
-    let mut removed = Vec::new();
-    if let Some(list) = previous.as_ref().and_then(iceberg::Previous::manifest_list) {
+    let removed = match &previous {
+        Some(previous) => live_files(store, destination, previous).await?,
+        None => Vec::new(),
+    };
+    let field_ids = iceberg::field_ids(&copy.columns, previous.as_ref());
+    check_layout(copy, layout)?;
+    let files = rewrite(
+        store,
+        copy,
+        destination,
+        work_dir,
+        &field_ids,
+        layout,
+        resources,
+    )
+    .await?;
+    let table = TableParts {
+        copy,
+        layout,
+        destination,
+        previous: previous.as_ref(),
+        field_ids: &field_ids,
+    };
+    let written = table.write(&files, &removed, &[], None)?;
+    store_metadata(store, written, destination, copy, files).await
+}
+
+/// The snapshot an append adds rows to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Base<'a> {
+    /// The snapshot's Iceberg metadata file.
+    pub metadata: &'a ObjectPath,
+    /// The rows the snapshot holds.
+    pub rows: u64,
+}
+
+/// Rewrites `copy`, the rows added to the table since the snapshot `base` names, into sorted
+/// data files under `<root>/data/` and writes Iceberg v2 metadata with one new snapshot holding
+/// every data file of the base snapshot and the new ones.
+///
+/// The base snapshot must hold exactly `base.rows` rows, its current schema must be the copy's
+/// columns and its sort order the layout's, or the call fails with [`Error::NotAppendable`]
+/// before anything is uploaded. The copy's row and byte counts are checked as
+/// [`write_snapshot`] checks them. The new snapshot records in [`Appended`] what appends added
+/// since the table was last rewritten in full.
+pub async fn append_snapshot<S: ObjectStore + Sync>(
+    store: &S,
+    copy: &StagedCopy,
+    layout: &Layout,
+    destination: &Destination,
+    work_dir: &Path,
+    base: Base<'_>,
+    resources: Resources,
+) -> Result<Snapshot, Error> {
+    let previous = load_previous(store, destination, base.metadata).await?;
+    let carried = live_files(store, destination, &previous).await?;
+    let held: u64 = carried.iter().map(iceberg::LiveFile::rows).sum();
+    if held != base.rows {
+        return Err(Error::NotAppendable(format!(
+            "the base snapshot holds {held} rows, not {}",
+            base.rows
+        )));
+    }
+    let field_ids = iceberg::field_ids(&copy.columns, Some(&previous));
+    check_layout(copy, layout)?;
+    let table = TableParts {
+        copy,
+        layout,
+        destination,
+        previous: Some(&previous),
+        field_ids: &field_ids,
+    };
+    let carried_files = carried
+        .iter()
+        .map(|file| file.data_file(&field_ids, |uri| object(destination, uri)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    table.write(&[], &[], &carried, Some(Appended::default()))?;
+    let files = if copy.files.is_empty() && copy.rows == 0 && copy.bytes == 0 {
+        Vec::new()
+    } else {
+        rewrite(
+            store,
+            copy,
+            destination,
+            work_dir,
+            &field_ids,
+            layout,
+            resources,
+        )
+        .await?
+    };
+    let before = previous.appended();
+    let appended = Appended {
+        files: before.files + u64::try_from(files.len()).expect("file count fits in u64"),
+        rows: before.rows + copy.rows,
+    };
+    let written = table.write(&files, &[], &carried, Some(appended))?;
+    let mut all = carried_files;
+    all.extend(files);
+    store_metadata(store, written, destination, copy, all).await
+}
+
+struct TableParts<'a> {
+    copy: &'a StagedCopy,
+    layout: &'a Layout,
+    destination: &'a Destination,
+    previous: Option<&'a iceberg::Previous>,
+    field_ids: &'a [i32],
+}
+
+impl TableParts<'_> {
+    fn write(
+        &self,
+        files: &[DataFile],
+        removed: &[iceberg::LiveFile],
+        carried: &[iceberg::LiveFile],
+        appended: Option<Appended>,
+    ) -> Result<iceberg::Written, Error> {
+        let digest = Sha256::digest(self.destination.location.0.as_bytes());
+        let snapshot_id =
+            i64::try_from(uuid::Uuid::new_v4().as_u64_pair().0 >> 1).expect("63 bits");
+        iceberg::Table {
+            columns: &self.copy.columns,
+            field_ids: self.field_ids,
+            sort_by: &self.layout.sort_by,
+            root: &self.destination.root,
+            location: &self.destination.location.0,
+            previous: self.previous,
+            new_table_uuid: uuid::Uuid::new_v8(*digest.first_chunk().expect("32 bytes")),
+            snapshot_id,
+            now_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+            files,
+            removed,
+            carried,
+            appended,
+        }
+        .write()
+    }
+}
+
+async fn load_previous<S: ObjectStore + Sync>(
+    store: &S,
+    destination: &Destination,
+    path: &ObjectPath,
+) -> Result<iceberg::Previous, Error> {
+    let uri = format!(
+        "{}{}",
+        destination.location.0,
+        path.0.strip_prefix(&destination.root.0).ok_or_else(|| {
+            Error::PreviousMetadata(format!("{path:?} is not below {:?}", destination.root))
+        })?
+    );
+    iceberg::Previous::parse(&store.get(path).await?.bytes, uri, &destination.location.0)
+}
+
+async fn live_files<S: ObjectStore + Sync>(
+    store: &S,
+    destination: &Destination,
+    previous: &iceberg::Previous,
+) -> Result<Vec<iceberg::LiveFile>, Error> {
+    let mut live = Vec::new();
+    if let Some(list) = previous.manifest_list() {
         let manifests =
             iceberg::manifests(&store.get(&object(destination, list)?).await?.bytes, list)?;
-        for (manifest, sequence_number) in manifests {
-            removed.extend(iceberg::live_files(
-                &store.get(&object(destination, &manifest)?).await?.bytes,
-                sequence_number,
+        for manifest in manifests {
+            live.extend(iceberg::live_files(
+                &store
+                    .get(&object(destination, &manifest.path)?)
+                    .await?
+                    .bytes,
                 &manifest,
             )?);
         }
     }
-    let field_ids = iceberg::field_ids(&copy.columns, previous.as_ref());
-    let files = rewrite(
-        store,
-        copy,
-        layout,
-        destination,
-        work_dir,
-        &field_ids,
-        resources,
-    )
-    .await?;
-    let digest = Sha256::digest(destination.location.0.as_bytes());
-    let snapshot_id = i64::try_from(uuid::Uuid::new_v4().as_u64_pair().0 >> 1).expect("63 bits");
-    let written = iceberg::Table {
-        columns: &copy.columns,
-        field_ids: &field_ids,
-        sort_by: &layout.sort_by,
-        root: &destination.root,
-        location: &destination.location.0,
-        previous: previous.as_ref(),
-        new_table_uuid: uuid::Uuid::new_v8(*digest.first_chunk().expect("32 bytes")),
-        snapshot_id,
-        now_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
-        files: &files,
-        removed: &removed,
-    }
-    .write()?;
+    Ok(live)
+}
+
+async fn store_metadata<S: ObjectStore + Sync>(
+    store: &S,
+    written: iceberg::Written,
+    destination: &Destination,
+    copy: &StagedCopy,
+    files: Vec<DataFile>,
+) -> Result<Snapshot, Error> {
     for (path, bytes) in written
         .manifests
         .into_iter()
@@ -221,7 +370,7 @@ pub async fn write_snapshot<S: ObjectStore + Sync>(
         mirror: MirrorTable {
             table: destination.table.clone(),
             iceberg: destination.location.clone(),
-            snapshot: SnapshotId(snapshot_id),
+            snapshot: SnapshotId(written.snapshot_id),
         },
         metadata: written.metadata.0,
         table_uuid: written.table_uuid,
@@ -239,15 +388,7 @@ fn object(destination: &Destination, uri: &str) -> Result<ObjectPath, Error> {
         })
 }
 
-async fn rewrite<S: ObjectStore + Sync>(
-    store: &S,
-    copy: &StagedCopy,
-    layout: &Layout,
-    destination: &Destination,
-    work_dir: &Path,
-    field_ids: &[i32],
-    resources: Resources,
-) -> Result<Vec<DataFile>, Error> {
+fn check_layout(copy: &StagedCopy, layout: &Layout) -> Result<(), Error> {
     for (i, a) in copy.columns.iter().enumerate() {
         if let Some(b) = copy.columns[i + 1..]
             .iter()
@@ -261,6 +402,18 @@ async fn rewrite<S: ObjectStore + Sync>(
             return Err(Error::UnknownColumn(ident.clone()));
         }
     }
+    Ok(())
+}
+
+async fn rewrite<S: ObjectStore + Sync>(
+    store: &S,
+    copy: &StagedCopy,
+    destination: &Destination,
+    work_dir: &Path,
+    field_ids: &[i32],
+    layout: &Layout,
+    resources: Resources,
+) -> Result<Vec<DataFile>, Error> {
     let work = tempfile::Builder::new()
         .prefix("rewrite-")
         .tempdir_in(work_dir)?;

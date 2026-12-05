@@ -338,6 +338,10 @@ pub(crate) fn parse_number<T: std::str::FromStr>(text: &str) -> Parse<T> {
 
 impl TableFacts {
     pub(crate) fn version(&self, token: &str) -> SourceVersion {
+        SourceVersion::new(format!("{token}/{}", self.lineage()).into_bytes())
+    }
+
+    pub(crate) fn lineage(&self) -> String {
         let mut fingerprint = Sha256::new();
         for column in &self.columns {
             for part in [column.name.0.as_bytes(), column.data_type.as_bytes()] {
@@ -350,13 +354,10 @@ impl TableFacts {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        SourceVersion::new(
-            format!(
-                "{token}/{}/{}/{fingerprint}",
-                self.table.created_on,
-                u8::from(self.table.change_tracking)
-            )
-            .into_bytes(),
+        format!(
+            "{}/{}/{fingerprint}",
+            self.table.created_on,
+            u8::from(self.table.change_tracking)
         )
     }
 

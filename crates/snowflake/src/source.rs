@@ -162,6 +162,14 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    pub(crate) fn lineage(&self) -> crate::delta::Lineage {
+        crate::delta::Lineage(format!(
+            "{}/{}",
+            self.facts.lineage(),
+            self.policies.as_ref().map_or("none", |p| p.tag())
+        ))
+    }
+
     pub(crate) fn data_version(&self) -> SourceVersion {
         crate::protected::with_policies(self.facts.version(&self.token), self.policies.as_ref())
     }
@@ -1257,6 +1265,7 @@ mod tests {
         containers: Containers,
         iceberg_listing: [Option<&'static str>; 3],
         iceberg_information: Result<&'static str, &'static str>,
+        changes: Result<[&'static str; 4], &'static str>,
     }
 
     type Containers = std::sync::Arc<std::sync::Mutex<Listing>>;
@@ -1350,6 +1359,7 @@ mod tests {
                 iceberg_information: Ok(
                     r#"{"metadataLocation":"s3://lake/A.x1/metadata/00002-b.metadata.json","status":"success"}"#,
                 ),
+                changes: Ok(["0", "0", "0", "0"]),
             }
         }
     }
@@ -1493,6 +1503,8 @@ mod tests {
                     rows(&["INFO"], &[&[account.iceberg_information?]])
                 } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
                     rows(&["status"], &[])
+                } else if sql.starts_with("SELECT C.REMOVED, C.INSERTED, T.N, R.N FROM") {
+                    rows(&["REMOVED", "INSERTED", "N", "N"], &[&account.changes?])
                 } else if sql.starts_with("COPY INTO") {
                     copied.store(true, std::sync::atomic::Ordering::SeqCst);
                     rows(&["FILE_NAME", "FILE_SIZE", "ROW_COUNT"], &[])
@@ -4926,5 +4938,189 @@ mod tests {
         let (a, b) = (Ident("A".into()), Ident("b".into()));
         assert!(!case_stable([&a, &b]));
         assert!(case_stable(std::iter::empty::<&Ident>()));
+    }
+
+    fn tracked(mut account: Account) -> Account {
+        let rows = account.schema_tables.as_mut().unwrap();
+        let column = rows
+            .columns
+            .iter()
+            .position(|c| c == "change_tracking")
+            .unwrap();
+        for row in &mut rows.rows {
+            row[column] = Some("ON".into());
+        }
+        account
+    }
+
+    const CHANGES: &str = "SELECT C.REMOVED, C.INSERTED, T.N, R.N FROM";
+
+    async fn base_of(source: &SnowflakeSource<superheavy_store::MemoryStore>) -> crate::Base {
+        let t = table("M2_ADAPTER", "A");
+        let synced = source
+            .sync_copy(&t, &ObjectPath("staging".into()), false, None)
+            .await
+            .unwrap();
+        let crate::Copied::Outcome(CopyOutcome::Staged(staged)) = synced.copied else {
+            panic!("{synced:?}")
+        };
+        assert_eq!(synced.full_because, None);
+        crate::Base {
+            read_at: staged.read_at,
+            lineage: synced.lineage.expect("a staged copy reports its lineage"),
+            columns: staged.columns,
+            rows: staged.rows,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delta_reads_changes_between_the_base_instant_and_a_new_one() {
+        let (source, requests) = source(tracked(one_table_account("A", false))).await;
+        let t = table("M2_ADAPTER", "A");
+        let base = base_of(&source).await;
+        let copies = asked(&requests, "COPY INTO");
+        let synced = source
+            .sync_copy(&t, &ObjectPath("staging".into()), false, Some(&base))
+            .await
+            .unwrap();
+        let crate::Copied::Delta(delta) = synced.copied else {
+            panic!("{synced:?}")
+        };
+        assert_eq!(synced.full_because, None);
+        assert_eq!(delta.since, base.read_at);
+        assert!(delta.staged.read_at.0 > base.read_at.0);
+        assert_eq!(delta.staged.rows, 0);
+        assert!(delta.staged.files.is_empty());
+        assert_eq!(delta.staged.columns, base.columns);
+        assert_eq!(asked(&requests, "COPY INTO"), copies);
+        let requests = requests.lock().unwrap();
+        let counts = requests
+            .iter()
+            .find(|sql| sql.starts_with(CHANGES))
+            .unwrap();
+        let at =
+            |instant: SourceInstant| format!("TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9)", instant.0);
+        let name = r#""SUPERHEAVY_TEST"."M2_ADAPTER"."A""#;
+        for part in [
+            format!(
+                "FROM {name} CHANGES(INFORMATION => DEFAULT) AT({}) END({}))",
+                at(base.read_at),
+                at(delta.staged.read_at)
+            ),
+            format!(
+                "(SELECT COUNT(*) AS N FROM {name} AT({})) T",
+                at(base.read_at)
+            ),
+            format!(
+                "(SELECT COUNT(*) AS N FROM {name} AT({})) R",
+                at(delta.staged.read_at)
+            ),
+            "COUNT_IF(METADATA$ACTION = 'DELETE') AS REMOVED".to_owned(),
+        ] {
+            assert!(counts.contains(&part), "{counts}\n{part}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delta_falls_back_to_a_full_copy_whenever_it_cannot_prove_an_append() {
+        let t = table("M2_ADAPTER", "A");
+        type Edit = fn(&mut crate::Base);
+        let cases: [(&str, Account, Edit, crate::Fallback, bool); 7] = [
+            (
+                "tracking off",
+                one_table_account("A", false),
+                |_| {},
+                crate::Fallback::ChangeTrackingOff,
+                false,
+            ),
+            (
+                "no time travel",
+                with_retention(tracked(one_table_account("A", false)), "0"),
+                |_| {},
+                crate::Fallback::NoTimeTravel,
+                false,
+            ),
+            (
+                "other lineage",
+                tracked(one_table_account("A", false)),
+                |base| base.lineage.0.push('x'),
+                crate::Fallback::Lineage,
+                false,
+            ),
+            (
+                "other columns",
+                tracked(one_table_account("A", false)),
+                |base| base.columns.clear(),
+                crate::Fallback::Lineage,
+                false,
+            ),
+            (
+                "past retention",
+                tracked(one_table_account("A", false)),
+                |base| base.read_at.0 -= 24 * 3_600_000_000_000,
+                crate::Fallback::Retention,
+                false,
+            ),
+            (
+                "removed rows",
+                Account {
+                    changes: Ok(["2", "1", "0", "0"]),
+                    ..tracked(one_table_account("A", false))
+                },
+                |_| {},
+                crate::Fallback::Removed(2),
+                true,
+            ),
+            (
+                "counts",
+                Account {
+                    changes: Ok(["0", "1", "0", "2"]),
+                    ..tracked(one_table_account("A", false))
+                },
+                |_| {},
+                crate::Fallback::Counts {
+                    base: 0,
+                    inserted: 1,
+                    then: 0,
+                    now: 2,
+                },
+                true,
+            ),
+        ];
+        for (case, account, edit, fallback, asks_changes) in cases {
+            let (source, requests) = source(account).await;
+            let mut base = base_of(&source).await;
+            edit(&mut base);
+            let copies = asked(&requests, "COPY INTO");
+            let synced = source
+                .sync_copy(&t, &ObjectPath("staging".into()), false, Some(&base))
+                .await
+                .unwrap();
+            assert_eq!(synced.full_because, Some(fallback), "{case}");
+            assert!(
+                matches!(
+                    synced.copied,
+                    crate::Copied::Outcome(CopyOutcome::Staged(_))
+                ),
+                "{case}: {synced:?}"
+            );
+            assert_eq!(asked(&requests, "COPY INTO"), copies + 1, "{case}");
+            assert_eq!(asked(&requests, CHANGES) > 0, asks_changes, "{case}");
+        }
+
+        let (source, _) = source(Account {
+            changes: Err("091003"),
+            ..tracked(one_table_account("A", false))
+        })
+        .await;
+        let base = base_of(&source).await;
+        let synced = source
+            .sync_copy(&t, &ObjectPath("staging".into()), false, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(
+            synced.full_because,
+            Some(crate::Fallback::Changes("091003".into()))
+        );
     }
 }
