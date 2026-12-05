@@ -345,11 +345,25 @@ fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
         "check",
         "--workspace",
         "--all-targets",
-        "--verbose",
+        "--quiet",
         "--message-format=json",
     ]);
     if !features.is_empty() {
         command.arg("--features").arg(features);
+    }
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("CARGO_PKG_")
+            || name.starts_with("CARGO_MANIFEST_")
+            || [
+                "CARGO_CRATE_NAME",
+                "CARGO_BIN_NAME",
+                "CARGO_PRIMARY_PACKAGE",
+            ]
+            .contains(&&*name)
+        {
+            command.env_remove(&*name);
+        }
     }
     let output = command
         .arg("--manifest-path")
@@ -417,10 +431,9 @@ fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
     }
     if !output.status.success() {
         return Err(format!(
-            "the doc-visibility check could not compile the library crates in {}:\n{}{}",
+            "the doc-visibility check could not compile the library crates in {}:\n{}",
             copy.display(),
-            errors.join("\n"),
-            String::from_utf8_lossy(&output.stderr)
+            errors.join("\n")
         ));
     }
     Ok(report)
