@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use superheavy_core::{Ident, SourceInstant};
@@ -15,6 +15,7 @@ pub(crate) struct ListedTable {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Container {
     pub within: Within,
+    pub name: Ident,
     /// Nanoseconds since the Unix epoch.
     pub created_on: i64,
     /// Nanoseconds since the Unix epoch, while dropped.
@@ -24,6 +25,23 @@ pub(crate) struct Container {
 /// The longest Time Travel retention Snowflake allows a database or schema, through
 /// DATA_RETENTION_TIME_IN_DAYS or MIN_DATA_RETENTION_TIME_IN_DAYS.
 const MAX_RETENTION: i64 = 90 * 86_400_000_000_000;
+
+impl Container {
+    fn held(&self) -> Held {
+        match self.within {
+            Within::Account => Held::Database(self.created_on),
+            Within::Database(_) | Within::UnlistedDatabase => Held::Schema(self.created_on),
+        }
+    }
+}
+
+/// A database or schema, by its created_on, that may hold a table sharing a checked table's
+/// created_on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Held {
+    Database(i64),
+    Schema(i64),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Within {
@@ -44,6 +62,9 @@ pub(crate) struct Census {
     /// When this check could not list every database and schema: the instant of the first of
     /// the checks in a row up to it that could not, and why this one could not.
     pub unlisted: Option<(SourceInstant, String)>,
+    /// The databases and schemas that may hold a table sharing a checked table's created_on, as
+    /// [`follow`] finds them.
+    pub held: BTreeSet<Held>,
     /// Counts the checks since a start.
     pub generation: u64,
     /// Tables that may have become other data unseen since a check, until a copy of them stages.
@@ -159,6 +180,7 @@ pub(crate) fn census(
         tables,
         containers: None,
         unlisted: None,
+        held: BTreeSet::new(),
         generation: 0,
         lost: HashMap::new(),
     }
@@ -173,13 +195,14 @@ pub(crate) fn census(
 /// `previous`, or either check could not list them, every table of `next` is lost since
 /// `previous`. The first check after a start has no `previous` and marks nothing.
 pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
+    next.held = held(previous.as_ref(), next);
     let Some(previous) = previous else {
         return;
     };
     next.generation = previous.generation + 1;
     next.lost = previous.lost;
     let undropped = match (&previous.containers, &next.containers) {
-        (Some(before), Some(after)) => undropped(before, after, previous.at),
+        (Some(before), Some(after)) => undropped(before, after, previous.at, &next.held),
         _ => true,
     };
     for (path, checked) in &next.tables {
@@ -199,6 +222,81 @@ pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
             lost.copying = None;
         }
     }
+}
+
+/// Every database and schema `previous` held, and every one `next` lists that may hold a table
+/// sharing a checked table's created_on: one a check listed a sibling of a checked table in, by
+/// the names either listing gives it, and, when no listing names the schema of such a sibling,
+/// every container `next` lists. When the contents of the dropped ones are unknown, so are
+/// they: at the first check after a start, after a check that could not list containers, and
+/// when a table is checked with a created_on from before `previous` that `previous` did not
+/// check it with.
+fn held(previous: Option<&Census>, next: &Census) -> BTreeSet<Held> {
+    let mut held = previous.map(|p| p.held.clone()).unwrap_or_default();
+    let Some(after) = next.containers.as_deref() else {
+        return held;
+    };
+    let before = previous
+        .and_then(|p| p.containers.as_deref())
+        .unwrap_or_default();
+    let unseen = previous.is_none_or(|p| {
+        p.containers.is_none()
+            || next.tables.iter().any(|(path, checked)| {
+                checked.created_on <= p.at.0
+                    && p.tables
+                        .get(path)
+                        .is_none_or(|b| b.created_on != checked.created_on)
+            })
+    });
+    if unseen {
+        held.extend(
+            after
+                .iter()
+                .filter(|c| c.dropped_on.is_some())
+                .map(Container::held),
+        );
+    }
+    let places: BTreeSet<[&Ident; 2]> = previous
+        .into_iter()
+        .chain([next])
+        .flat_map(|census| census.tables.values())
+        .flat_map(|checked| &checked.siblings)
+        .map(|sibling| [&sibling.path[0], &sibling.path[1]])
+        .collect();
+    for [database, schema] in places {
+        let found: Vec<Held> = [before, after]
+            .into_iter()
+            .flat_map(|listing| holding(listing, database, schema))
+            .collect();
+        if !found.iter().any(|h| matches!(h, Held::Schema(_))) {
+            held.extend(after.iter().map(Container::held));
+        }
+        held.extend(found);
+    }
+    held
+}
+
+/// Every database `listing` names `database`, and every schema it names `schema` inside one of
+/// them or inside a database it does not list live.
+fn holding(listing: &[Container], database: &Ident, schema: &Ident) -> Vec<Held> {
+    let databases: Vec<i64> = listing
+        .iter()
+        .filter(|c| c.within == Within::Account && c.name == *database)
+        .map(|c| c.created_on)
+        .collect();
+    let schemas = listing.iter().filter(|c| {
+        c.name == *schema
+            && match c.within {
+                Within::Account => false,
+                Within::Database(d) => databases.contains(&d),
+                Within::UnlistedDatabase => true,
+            }
+    });
+    databases
+        .iter()
+        .map(|&d| Held::Database(d))
+        .chain(schemas.map(Container::held))
+        .collect()
 }
 
 /// Whether `after` lists a sibling `before` did not: one at a new path, with another
@@ -229,13 +327,18 @@ fn gained_sibling(before: &Checked, after: &Checked) -> bool {
 /// `since`: a dropped container with a given drop time is gone, or a live container created by
 /// `since` was not live in `before`, as after an UNDROP and a RENAME. A container is told apart
 /// by its created_on, and a schema also by its database's; a rename keeps both. A dropped
-/// container gone from `after` counts unless Snowflake's longest retention had passed since its
-/// drop by `since`. Neither the retention a listing reports nor a parameter read after the drop
+/// container gone from `after` counts unless `held` leaves it out, or Snowflake's longest
+/// retention had passed since its drop by `since`. Neither the retention a listing reports nor a parameter read after the drop
 /// bounds the retention it was dropped with: MIN_DATA_RETENTION_TIME_IN_DAYS and a parent's
 /// DATA_RETENTION_TIME_IN_DAYS can be lowered after it. A gone schema whose database `after`
-/// does not list live, and a container `after` lists again with another drop time, count
-/// regardless.
-pub(crate) fn undropped(before: &[Container], after: &[Container], since: SourceInstant) -> bool {
+/// does not list live counts unless `held` leaves it out, and a container `after` lists again
+/// with another drop time counts regardless.
+pub(crate) fn undropped(
+    before: &[Container],
+    after: &[Container],
+    since: SourceInstant,
+    held: &BTreeSet<Held>,
+) -> bool {
     type Key = (Within, i64, Option<i64>);
     let key = |c: &Container| (c.within, c.created_on, c.dropped_on);
     let counts = |list: &[Container]| {
@@ -260,10 +363,11 @@ pub(crate) fn undropped(before: &[Container], after: &[Container], since: Source
         })
     };
     let purged = |c: &Container| {
-        c.dropped_on
+        let expired = c
+            .dropped_on
             .is_some_and(|dropped| dropped.saturating_add(MAX_RETENTION) <= since.0)
-            && parent_live(c)
-            && !relisted(c)
+            && parent_live(c);
+        (expired || !held.contains(&c.held())) && !relisted(c)
     };
     before.iter().any(|c| {
         c.dropped_on.is_some() && count(&now, &key(c)) < count(&was, &key(c)) && !purged(c)
@@ -520,11 +624,20 @@ mod tests {
     const DAY: i64 = 86_400_000_000_000;
 
     fn container(within: Within, created_on: i64, dropped_on: Option<i64>) -> Container {
+        named(&format!("C{created_on}"), within, created_on, dropped_on)
+    }
+
+    fn named(name: &str, within: Within, created_on: i64, dropped_on: Option<i64>) -> Container {
         Container {
             within,
+            name: Ident(name.into()),
             created_on,
             dropped_on,
         }
+    }
+
+    fn every(listing: &[Container]) -> BTreeSet<Held> {
+        listing.iter().map(Container::held).collect()
     }
 
     fn database(created_on: i64) -> Container {
@@ -534,8 +647,13 @@ mod tests {
     /// A schema of database 1, dropped at `dropped_on`, is gone from the second listing taken
     /// after `since`.
     fn gone_schema_is_undropped(within: Within, dropped_on: i64, since: i64) -> bool {
-        let schema = container(within, 5, Some(dropped_on));
-        undropped(&[database(1), schema], &[database(1)], SourceInstant(since))
+        let before = [database(1), container(within, 5, Some(dropped_on))];
+        undropped(
+            &before,
+            &[database(1)],
+            SourceInstant(since),
+            &every(&before),
+        )
     }
 
     #[test]
@@ -552,11 +670,8 @@ mod tests {
             dropped + 90 * DAY - 1
         ));
         let gone_database = |since| {
-            undropped(
-                &[container(Within::Account, 3, Some(dropped))],
-                &[],
-                SourceInstant(since),
-            )
+            let before = [container(Within::Account, 3, Some(dropped))];
+            undropped(&before, &[], SourceInstant(since), &every(&before))
         };
         assert!(!gone_database(dropped + 90 * DAY));
         assert!(gone_database(dropped + 90 * DAY - 1));
@@ -585,7 +700,200 @@ mod tests {
             database(1),
             container(Within::Database(1), 5, Some(long_after - 1)),
         ];
-        assert!(undropped(&before, &after, SourceInstant(long_after)));
+        assert!(undropped(
+            &before,
+            &after,
+            SourceInstant(long_after),
+            &every(&before)
+        ));
+        assert!(
+            undropped(&before, &after, SourceInstant(DAY + 1), &BTreeSet::new()),
+            "a container that held no sibling"
+        );
+    }
+
+    /// Database D (100) holds schema S (101) with the checked table D.S.A (created_on 1).
+    fn home() -> Vec<Container> {
+        vec![
+            named("D", Within::Account, 100, None),
+            named("S", Within::Database(100), 101, None),
+        ]
+    }
+
+    fn listed_in(database: &str, schema: &str, name: &str, created_on: i64) -> ListedTable {
+        ListedTable {
+            path: [database, schema, name].map(|p| Ident(p.into())),
+            created_on,
+            dropped: false,
+        }
+    }
+
+    /// The check at `at` of D.S.A, created at `a_created`, after `previous`, listing A and
+    /// `others` as tables and `containers` as databases and schemas.
+    fn check_at(
+        at: i64,
+        a_created: i64,
+        others: &[ListedTable],
+        containers: Option<Vec<Container>>,
+        previous: Option<Census>,
+    ) -> Census {
+        let mut listed = vec![listed_in("D", "S", "A", a_created)];
+        listed.extend_from_slice(others);
+        let tokens = listed
+            .iter()
+            .map(|t| (t.path.clone(), "7".into()))
+            .collect();
+        let mut next = census(SourceInstant(at), &[path("S", "A")], &listed, &tokens);
+        next.containers = containers;
+        follow(previous, &mut next);
+        next
+    }
+
+    /// The checks at 10, 20 and 30 of D.S.A, listing `others` as tables at 10 and the
+    /// containers of `home` and then each of `listings`; when A is lost, since when.
+    fn lost_through(others: &[ListedTable], listings: [&[Container]; 3]) -> Option<SourceInstant> {
+        let with = |extra: &[Container]| Some([home(), extra.to_vec()].concat());
+        let first = check_at(10, 1, others, with(listings[0]), None);
+        let second = check_at(20, 1, &[], with(listings[1]), Some(first));
+        let third = check_at(30, 1, &[], with(listings[2]), Some(second));
+        lost_since(&third, &path("S", "A"))
+    }
+
+    #[test]
+    fn an_empty_schema_dropped_after_the_first_check_is_no_undrop_when_gone() {
+        let ci = |dropped_on| [named("CI", Within::Database(100), 12, dropped_on)];
+        assert_eq!(
+            lost_through(&[], [&ci(None), &ci(Some(15)), &[]]),
+            None,
+            "listed live, then dropped, then gone"
+        );
+        assert_eq!(
+            lost_through(&[], [&[], &ci(Some(15)), &[]]),
+            None,
+            "first listed dropped, then gone"
+        );
+        let ci_database = |dropped_on| [named("CI_DB", Within::Account, 12, dropped_on)];
+        assert_eq!(
+            lost_through(&[], [&ci_database(None), &ci_database(Some(15)), &[]]),
+            None,
+            "a database"
+        );
+        let x = |dropped_on| named("X", Within::Database(12), 13, dropped_on);
+        let ci_live = named("CI_DB", Within::Account, 12, None);
+        assert_eq!(
+            lost_through(
+                &[],
+                [
+                    &[ci_live.clone(), x(None)],
+                    &[ci_live, x(Some(15))],
+                    &[named("CI_DB", Within::Account, 12, Some(25))],
+                ]
+            ),
+            None,
+            "a dropped schema gone with its database"
+        );
+    }
+
+    #[test]
+    fn a_container_a_check_listed_a_sibling_in_is_an_undrop_when_gone() {
+        let twin = [listed_in("D", "CI", "B", 1)];
+        let ci = |dropped_on| [named("CI", Within::Database(100), 12, dropped_on)];
+        assert_eq!(
+            lost_through(&twin, [&ci(None), &ci(Some(15)), &[]]),
+            Some(SourceInstant(20))
+        );
+        let twin = [listed_in("CI_DB", "X", "B", 1)];
+        let ci_database = [
+            named("CI_DB", Within::Account, 12, None),
+            named("X", Within::Database(12), 13, None),
+        ];
+        assert_eq!(
+            lost_through(
+                &twin,
+                [
+                    &ci_database,
+                    &[named("CI_DB", Within::Account, 12, Some(15))],
+                    &[],
+                ]
+            ),
+            Some(SourceInstant(20)),
+            "the database of the schema the sibling was in"
+        );
+    }
+
+    #[test]
+    fn a_container_dropped_before_the_first_check_is_an_undrop_when_gone() {
+        let old = [named("OLD", Within::Database(100), 12, Some(5))];
+        assert_eq!(
+            lost_through(&[], [&old, &old, &[]]),
+            Some(SourceInstant(20))
+        );
+        let old = [named("OLD_DB", Within::Account, 12, Some(5))];
+        assert_eq!(
+            lost_through(&[], [&old, &old, &[]]),
+            Some(SourceInstant(20))
+        );
+    }
+
+    #[test]
+    fn a_container_whose_contents_a_check_could_not_see_is_held() {
+        let ci = named("CI", Within::Database(100), 12, Some(15));
+        let held = |previous: Census, a_created: i64| {
+            let next = check_at(
+                30,
+                a_created,
+                &[],
+                Some([home(), vec![ci.clone()]].concat()),
+                Some(previous),
+            );
+            next.held.contains(&Held::Schema(12))
+        };
+        let first = || check_at(10, 1, &[], Some(home()), None);
+        let unlisted = check_at(20, 1, &[], None, Some(first()));
+        assert!(held(unlisted, 1), "after a check that listed no containers");
+        assert!(held(first(), 5), "A checked with an older created_on");
+        let mut unchecked = first();
+        unchecked.tables.clear();
+        assert!(held(unchecked, 1), "A not checked before");
+        assert!(
+            !held(first(), 25),
+            "A replaced by a table created after the check before"
+        );
+        assert!(!held(first(), 1), "nothing changed");
+    }
+
+    #[test]
+    fn a_sibling_in_a_schema_no_listing_names_holds_every_container() {
+        let twin = [listed_in("D", "GONE", "B", 1)];
+        let ci = named("CI", Within::Database(100), 12, None);
+        let first = check_at(10, 1, &twin, Some([home(), vec![ci]].concat()), None);
+        assert!(first.held.contains(&Held::Schema(12)));
+        assert!(first.held.contains(&Held::Schema(101)));
+    }
+
+    #[test]
+    fn a_sibling_is_held_under_the_name_either_listing_gives_its_schema() {
+        let before = [
+            named("T", Within::Database(100), 12, None),
+            named("E", Within::Database(100), 13, None),
+        ];
+        let after = [
+            named("T2", Within::Database(100), 12, None),
+            named("T", Within::Database(100), 13, None),
+        ];
+        let first = check_at(10, 1, &[], Some([home(), before.to_vec()].concat()), None);
+        let twin = [listed_in("D", "T", "B", 1)];
+        let second = check_at(
+            20,
+            1,
+            &twin,
+            Some([home(), after.to_vec()].concat()),
+            Some(first),
+        );
+        assert!(second.held.contains(&Held::Schema(12)), "renamed away");
+        assert!(second.held.contains(&Held::Schema(13)), "renamed onto");
+        assert!(second.held.contains(&Held::Database(100)));
+        assert!(!second.held.contains(&Held::Schema(101)));
     }
 
     #[test]
@@ -595,6 +903,7 @@ mod tests {
             tables: HashMap::new(),
             containers: None,
             unlisted: None,
+            held: BTreeSet::new(),
             generation: 0,
             lost: HashMap::new(),
         };

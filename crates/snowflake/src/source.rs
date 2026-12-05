@@ -101,6 +101,11 @@ pub enum SourceError {
 /// the same created_on, change token and drop state, or that the check before did not see.
 /// Polls report the loss until a copy of the table that started after the check commits.
 ///
+/// A dropped container that disappears from the listing counts as an undrop only if it may hold
+/// a sibling: it was already dropped at the first check after a start, or a check listed a
+/// sibling in it while it was live. So a sibling moved into a container that is dropped before
+/// the next check is not seen.
+///
 /// SHOW TABLES HISTORY lists only the tables the connection's role can see, so a clone in a
 /// database hidden from that role can be swapped in unseen. The checks need a role that can see
 /// every database a swap could come from: give them the policy-reader role's connection with
@@ -897,6 +902,7 @@ pub(crate) async fn account_containers(
             Some(database) => Within::Database(*database),
             None => Within::UnlistedDatabase,
         },
+        name: s.name.clone(),
         created_on: s.created_on,
         dropped_on: s.dropped_on,
     });
@@ -904,6 +910,7 @@ pub(crate) async fn account_containers(
         .iter()
         .map(|d| Container {
             within: Within::Account,
+            name: d.name.clone(),
             created_on: d.created_on,
             dropped_on: d.dropped_on,
         })
@@ -2420,6 +2427,7 @@ mod tests {
             tables: HashMap::new(),
             containers: None,
             unlisted: None,
+            held: std::collections::BTreeSet::new(),
             generation: 1,
             lost: HashMap::from([(
                 a.path.clone().try_into().unwrap(),
@@ -2488,6 +2496,7 @@ mod tests {
             tables: HashMap::new(),
             containers: None,
             unlisted: None,
+            held: std::collections::BTreeSet::new(),
             generation: 1,
             lost: HashMap::from([(
                 path.clone(),
@@ -4016,6 +4025,137 @@ mod tests {
             ("SUPERHEAVY_TEST", "SPARE", "0.000000080", None),
         ]);
         assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    /// The baseline with schema CI of SUPERHEAVY_TEST, created at 500, dropped at `dropped`, or
+    /// without CI when `listed` is false.
+    fn with_ci(listed: bool, dropped: Option<&str>) -> Listing {
+        let mut rows = vec![
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            (
+                "SUPERHEAVY_TEST",
+                "OTHER",
+                "0.000000080",
+                Some("0.000000090"),
+            ),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ];
+        if listed {
+            rows.push(("SUPERHEAVY_TEST", "CI", "0.000000500", dropped));
+        }
+        baseline_with(&rows)
+    }
+
+    /// Checks A three times, listing `listings` as databases and schemas. At the first check the
+    /// account also lists B, a clone sibling of A, in schema CI when `twin`. Returns A's
+    /// lost_since after the third check and the instant of the second.
+    async fn lost_across(
+        twin: bool,
+        listings: [Listing; 3],
+    ) -> (Option<SourceInstant>, SourceInstant) {
+        let mut account = one_table_account("A", false);
+        let only_a = account.account_tables.clone();
+        if twin {
+            let tables = &mut account.account_tables;
+            let name = tables.columns.iter().position(|c| c == "name").unwrap();
+            let schema = tables
+                .columns
+                .iter()
+                .position(|c| c == "schema_name")
+                .unwrap();
+            let mut b = tables.rows[0].clone();
+            b[name] = Some("B".into());
+            b[schema] = Some("CI".into());
+            tables.rows.push(b);
+        }
+        let switched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        account.later_account_tables = Some((switched.clone(), only_a));
+        let containers = account.containers.clone();
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        let mut second = None;
+        for (i, listing) in listings.into_iter().enumerate() {
+            *containers.lock().unwrap() = listing;
+            source.check_siblings(a_only).await.unwrap();
+            switched.store(true, std::sync::atomic::Ordering::SeqCst);
+            if i == 1 {
+                second = source.census.lock().unwrap().as_ref().map(|c| c.at);
+            }
+        }
+        let lost = source.poll(a_only).await.unwrap().remove(0).lost_since;
+        (lost, second.unwrap())
+    }
+
+    /// CI, an empty schema built after the first check, is dropped and then purged, as a CI run
+    /// does with a schema of its own.
+    #[tokio::test]
+    async fn an_empty_schema_dropped_after_the_first_check_and_purged_is_no_undrop() {
+        let dropped = Some("0.000001001");
+        for (listings, case) in [
+            (
+                [
+                    with_ci(true, None),
+                    with_ci(true, dropped),
+                    with_ci(false, None),
+                ],
+                "listed live, then dropped",
+            ),
+            (
+                [
+                    with_ci(false, None),
+                    with_ci(true, dropped),
+                    with_ci(false, None),
+                ],
+                "created and dropped between two checks",
+            ),
+        ] {
+            assert_eq!(lost_across(false, listings).await.0, None, "{case}");
+        }
+    }
+
+    /// CI holds B, a clone sibling of A, at the first check, and is dropped and then gone: B may
+    /// have been undropped, swapped into A's place and purged with CI.
+    #[tokio::test]
+    async fn a_schema_that_held_a_sibling_is_an_undrop_when_gone() {
+        let dropped = Some("0.000001001");
+        let (lost, second) = lost_across(
+            true,
+            [
+                with_ci(true, None),
+                with_ci(true, dropped),
+                with_ci(false, None),
+            ],
+        )
+        .await;
+        assert_eq!(lost, Some(second));
+    }
+
+    /// CI holds B at the first check and is dropped; then it is undropped, B swapped into A's
+    /// place and CI dropped again, so the listing shows CI with a later drop time.
+    #[tokio::test]
+    async fn a_schema_that_held_a_sibling_undropped_and_dropped_again_is_an_undrop() {
+        let (lost, second) = lost_across(
+            true,
+            [
+                with_ci(true, None),
+                with_ci(true, Some("0.000001001")),
+                with_ci(true, Some("0.000002001")),
+            ],
+        )
+        .await;
+        assert_eq!(lost, Some(second));
+    }
+
+    /// OTHER is already dropped at the first check, so what it holds was never listed.
+    #[tokio::test]
+    async fn a_schema_dropped_before_the_first_check_is_an_undrop_when_gone_later() {
+        let gone = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ]);
+        let (lost, second) = lost_across(false, [baseline(), baseline(), gone]).await;
+        assert_eq!(lost, Some(second));
     }
 
     #[tokio::test]
