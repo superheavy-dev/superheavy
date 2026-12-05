@@ -334,7 +334,9 @@ pub(crate) async fn run<S: MirrorStore>(
                 Ok(()) => json!({ "event": "census" }),
                 Err(e) => {
                     let mut line = json!({ "event": "census", "error": e.to_string() });
-                    if let SourceError::ContainersUnlisted { since, .. } = e {
+                    if let Err(SourceError::ContainersUnlisted { since, .. }) =
+                        source.snowflake().require_containers_listed()
+                    {
                         line["copies_held_since"] = json!(since);
                     }
                     line
