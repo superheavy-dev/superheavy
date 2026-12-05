@@ -1,8 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value as Json;
-use superheavy_core::Ident;
-use superheavy_translate::{Construct, NullOrdering, Session, TimestampMapping};
+use superheavy_core::{Ident, SourceInstant};
+use superheavy_translate::{Construct, NullOrdering, STABLE_TIME_ZONES, Session, TimestampMapping};
+
+/// Snowflake's TIMEZONE default, from https://docs.snowflake.com/en/sql-reference/parameters.
+pub(crate) const DEFAULT_TIME_ZONE: &str = "America/Los_Angeles";
+
+/// How far Snowflake's clock may be behind the source clock's upper bound. The bound is a
+/// `Date` header rounded up a second plus the time since its request was sent, and Snowflake
+/// answers a query request within about 45 seconds, polling for longer queries.
+const CLOCK_SLACK_BEFORE: i64 = 5 * 60 * 1_000_000_000;
+
+/// How much later than the source clock's upper bound Snowflake could evaluate the statement
+/// if it were sent there instead.
+const CLOCK_SLACK_AFTER: i64 = 60 * 1_000_000_000;
 
 /// Session parameters that change what a statement returns or how a driver shows it, each with
 /// the values the mirror answers under: Snowflake's defaults, from
@@ -97,15 +109,41 @@ pub(crate) fn needed<'a>(
         if c.starts_with("SORT(") || c.contains(" OVER") || c.starts_with("CLAUSE:QUALIFY") {
             needed.insert("DEFAULT_NULL_ORDERING");
         }
+        if c.contains("CURRENT_DATE") || c.contains("CURRENT_TIMESTAMP") {
+            needed.insert("TIMEZONE");
+        }
     }
     needed
 }
 
-/// The translator's view of a session in `database` and `schema` with these parameters.
+/// The session's wall clock at `now` in `time_zone`, `YYYY-MM-DD HH:MM:SS`, when the zone is
+/// one whose rules the mirror answers under and every instant Snowflake could evaluate
+/// CURRENT_DATE at falls on the same local day.
+pub(crate) fn wall_clock(time_zone: &str, now: SourceInstant) -> Option<String> {
+    let zone = STABLE_TIME_ZONES
+        .iter()
+        .find(|z| z.eq_ignore_ascii_case(time_zone))?;
+    let tz = jiff::tz::TimeZone::get(zone).ok()?;
+    let at = |nanos: i64| {
+        jiff::Timestamp::from_nanosecond(i128::from(nanos))
+            .ok()
+            .map(|t| t.to_zoned_datetime(tz.clone()))
+    };
+    let earliest = at(now.0.checked_sub(CLOCK_SLACK_BEFORE)?)?;
+    let latest = at(now.0.checked_add(CLOCK_SLACK_AFTER)?)?;
+    if earliest.date() != latest.date() {
+        return None;
+    }
+    Some(at(now.0)?.strftime("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// The translator's view of a session in `database` and `schema` with these parameters, at
+/// `now` on the source clock.
 pub(crate) fn session(
     database: Option<&str>,
     schema: Option<&str>,
     parameters: &BTreeMap<String, String>,
+    now: SourceInstant,
 ) -> Session {
     let mut session = Session::new(
         database.map(|d| Ident(d.to_owned())),
@@ -119,6 +157,12 @@ pub(crate) fn session(
         .get("QUOTED_IDENTIFIERS_IGNORE_CASE")
         .is_some_and(|v| v == "TRUE");
     session.timestamp_mapping = TimestampMapping::Ntz;
+    session.now = wall_clock(
+        parameters
+            .get("TIMEZONE")
+            .map_or(DEFAULT_TIME_ZONE, String::as_str),
+        now,
+    );
     session
 }
 
@@ -160,6 +204,88 @@ mod tests {
         ] {
             let parameters = reported(&[(name, Json::from(value))]);
             assert_eq!(unservable(&parameters), Some(name), "{name}");
+        }
+    }
+
+    fn instant(utc: &str) -> SourceInstant {
+        let at: jiff::Timestamp = utc.parse().expect("an RFC 3339 instant");
+        SourceInstant(i64::try_from(at.as_nanosecond()).expect("fits"))
+    }
+
+    #[test]
+    fn the_wall_clock_is_local_time_in_a_stable_zone() {
+        assert_eq!(
+            wall_clock("America/Los_Angeles", instant("2026-03-09T07:30:00Z")).as_deref(),
+            Some("2026-03-09 00:30:00")
+        );
+        assert_eq!(
+            wall_clock("AMERICA/NEW_YORK", instant("2026-11-01T05:30:00Z")).as_deref(),
+            Some("2026-11-01 01:30:00")
+        );
+        assert_eq!(
+            wall_clock("UTC", instant("2026-12-31T12:00:00Z")).as_deref(),
+            Some("2026-12-31 12:00:00")
+        );
+    }
+
+    #[test]
+    fn no_wall_clock_in_other_zones_or_near_a_local_midnight() {
+        for zone in [
+            "America/Santiago",
+            "Asia/Seoul",
+            "EST",
+            "PST8PDT",
+            "Etc/GMT+8",
+            "",
+        ] {
+            assert_eq!(
+                wall_clock(zone, instant("2026-03-09T12:00:00Z")),
+                None,
+                "{zone}"
+            );
+        }
+        for utc in [
+            "2026-03-09T07:00:00Z",
+            "2026-03-09T07:04:59Z",
+            "2026-03-09T06:59:30Z",
+        ] {
+            assert_eq!(
+                wall_clock("America/Los_Angeles", instant(utc)),
+                None,
+                "{utc}"
+            );
+        }
+        assert!(wall_clock("America/Los_Angeles", instant("2026-03-09T07:05:01Z")).is_some());
+        assert!(wall_clock("America/Los_Angeles", instant("2026-03-09T06:58:59Z")).is_some());
+    }
+
+    #[test]
+    fn the_session_clock_follows_the_timezone_parameter() {
+        let parameters = reported(&[("TIMEZONE", Json::from("Europe/London"))]);
+        let at = instant("2026-07-04T12:00:00Z");
+        assert_eq!(
+            session(None, None, &parameters, at).now.as_deref(),
+            Some("2026-07-04 13:00:00")
+        );
+        assert_eq!(
+            session(None, None, &BTreeMap::new(), at).now.as_deref(),
+            Some("2026-07-04 05:00:00")
+        );
+        let parameters = reported(&[("TIMEZONE", Json::from("America/Sao_Paulo"))]);
+        assert_eq!(session(None, None, &parameters, at).now, None);
+    }
+
+    #[test]
+    fn the_current_time_needs_the_timezone() {
+        for construct in [
+            "fn:CURRENT_DATE()",
+            "fn:CURRENT_TIMESTAMP() in a day bucket",
+        ] {
+            let constructs = [Construct(construct.into())];
+            assert!(
+                needed(constructs.iter()).contains("TIMEZONE"),
+                "{construct}"
+            );
         }
     }
 

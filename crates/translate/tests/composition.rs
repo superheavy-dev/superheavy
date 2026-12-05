@@ -18,7 +18,7 @@ use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 use superheavy_translate::{Allowlist, Candidate, MemoryCatalog, UNANSWERABLE, translate};
 
-use generator::{BI_FILTERS_START, BI_START, Query, SEEDS, TABLES, VARIANTS};
+use generator::{BI_DATES_START, BI_FILTERS_START, BI_START, Query, SEEDS, TABLES, VARIANTS};
 use oracle::{ErrorClass, Expected, canonical, encodable, error_class, run_engine};
 
 const PER_SEED: u64 = 3_400;
@@ -92,14 +92,17 @@ const KNOWN_REFUSALS: [(&str, &str, usize); 5] = [
 /// Allowlisted constructs the corpus never composes under a session variant. ROUND(score, 2) >
 /// 10.00 compares FLOAT with NUMBER(2,0), not NUMBER(4,2), so it is refused as not
 /// allowlisted. Under WEEK_START=7 Snowflake starts weeks on Sunday, which DuckDB's
-/// date_trunc('week') cannot express, so the BI corpus does not truncate to weeks there.
-const KNOWN_COVERAGE_GAPS: [(&str, &str); 3] = [
+/// date_trunc('week') cannot express, so the BI corpus does not truncate to weeks there. Under
+/// QUOTED_IDENTIFIERS_IGNORE_CASE=TRUE the name Snowflake gives a PIVOT column is unrecorded, so
+/// the translator refuses PIVOT and the corpus does not compose it there.
+const KNOWN_COVERAGE_GAPS: [(&str, &str); 4] = [
     (
         "fn:ROUND(NUMBER(*,1),NUMBER(*,0),VARCHAR)",
         "tz-los-angeles",
     ),
     ("fn:DATE_TRUNC[week](DATE)", "week-start-7"),
     ("fn:DATE_TRUNC[week](TIMESTAMP_NTZ(6))", "week-start-7"),
+    ("from:PIVOT", "quoted-identifiers-ignore-case"),
 ];
 
 /// The `KNOWN_REFUSALS` entry a refusal reason falls under.
@@ -278,10 +281,12 @@ fn run_seed(seed: u64, count: u64) -> SeedRun {
     };
     let bi = generator::corpus(seed, BI_START, count / 4);
     let bi_filters = generator::corpus(seed, BI_FILTERS_START, count / 4);
+    let bi_dates = generator::corpus(seed, BI_DATES_START, count / 4);
     for query in generator::corpus(seed, 0, count)
         .into_iter()
         .chain(bi)
         .chain(bi_filters)
+        .chain(bi_dates)
     {
         let candidate = match admit(&query, &catalog, &allowlist) {
             Ok(Admission::Served(c)) => c,

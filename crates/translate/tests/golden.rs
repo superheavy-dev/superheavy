@@ -72,6 +72,11 @@ struct Case {
     documented: Option<String>,
     #[serde(default)]
     session: BTreeMap<String, String>,
+    /// The session's wall clock in its TIMEZONE when the statement runs. Snowflake's answer is
+    /// recorded with CURRENT_TIMESTAMP() and CURRENT_DATE() replaced by this instant as a
+    /// TIMESTAMP_LTZ and its date.
+    #[serde(default)]
+    now: Option<String>,
     #[serde(default)]
     ordered: bool,
     #[serde(default)]
@@ -206,6 +211,7 @@ fn session(case: &Case) -> Session {
             _ => panic!("{}: unknown session parameter {key}={value}", case.name),
         }
     }
+    session.now = case.now.clone();
     session
 }
 

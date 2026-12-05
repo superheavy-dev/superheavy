@@ -16,7 +16,7 @@ pub use catalog::{
     Catalog, ColumnDef, Lookup, MemoryCatalog, NullOrdering, Session, TableDef, ViewDef,
 };
 pub use translate::{
-    Candidate, ColumnRef, ColumnSet, Construct, OutputColumn, Refusal, Translation, UNANSWERABLE,
-    translate,
+    Candidate, ColumnRef, ColumnSet, Construct, OutputColumn, Refusal, STABLE_TIME_ZONES,
+    Translation, UNANSWERABLE, translate,
 };
 pub use types::{SqlType, TimestampMapping};

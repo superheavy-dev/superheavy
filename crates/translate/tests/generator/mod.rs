@@ -468,6 +468,7 @@ impl Variant {
                 _ => panic!("{}: no session field for {key}={value}", self.name),
             }
         }
+        session.now = Some(NOW.into());
         session
     }
 }
@@ -492,6 +493,16 @@ pub const BI_START: u64 = 1 << 32;
 /// Indices below it keep both earlier corpora unchanged.
 pub const BI_FILTERS_START: u64 = 1 << 33;
 
+/// The first index of the third BI-tool corpus: CURRENT_DATE and day buckets of
+/// CURRENT_TIMESTAMP, CONVERT_TIMEZONE from UTC, DATE compared with TIMESTAMP_NTZ, PIVOT over a
+/// literal list and top-N or latest-row ROW_NUMBER cuts in QUALIFY. The relative-date filters
+/// reach back far enough that every row the tables hold falls on the same side of them for
+/// years after the session clock. Indices below it keep the earlier corpora unchanged.
+pub const BI_DATES_START: u64 = 1 << 34;
+
+/// The session wall clock every variant runs under.
+pub const NOW: &str = "2026-03-09 10:30:00";
+
 pub fn query(seed: u64, index: u64) -> Query {
     let mut rng = Rng::new(seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let variant = &VARIANTS[(index % VARIANTS.len() as u64) as usize];
@@ -499,7 +510,9 @@ pub fn query(seed: u64, index: u64) -> Query {
         rng: &mut rng,
         join: false,
     };
-    let (sql, ordered) = if index >= BI_FILTERS_START {
+    let (sql, ordered) = if index >= BI_DATES_START {
+        generator.bi_dates_statement(variant.session().quoted_identifiers_ignore_case)
+    } else if index >= BI_FILTERS_START {
         generator.bi_filters_statement()
     } else if index >= BI_START {
         let monday_weeks = variant.session().week_start <= 1;
@@ -1615,6 +1628,86 @@ impl Gen<'_> {
             6 => self.bi_filters_grouping_sets(),
             7 => self.bi_filters_moving_average(),
             _ => self.bi_filters_month_label(),
+        }
+    }
+
+    fn bi_dates_statement(&mut self, ignore_case: bool) -> (String, bool) {
+        let back = *self.rng.pick(&["3650", "3000", "2500"]);
+        match self.rng.below(7) {
+            4 if ignore_case => self.bi_dates_statement(ignore_case),
+            0 => (
+                format!(
+                    "SELECT s.city AS d, COUNT(*) AS n FROM sales s WHERE s.sold_on >= DATEADD(day, -{back}, CURRENT_DATE()) AND s.sold_on < CURRENT_DATE() GROUP BY s.city"
+                ),
+                false,
+            ),
+            1 => (
+                format!(
+                    "SELECT s.city AS d, COUNT(*) AS n FROM sales s WHERE s.sold_at >= DATEADD('day', -{back}, DATE_TRUNC('month', CURRENT_TIMESTAMP())) AND s.sold_at < DATEADD('day', 30, DATE_TRUNC('day', CURRENT_TIMESTAMP())) GROUP BY 1 ORDER BY 2 DESC, 1"
+                ),
+                true,
+            ),
+            2 => (
+                format!(
+                    "SELECT DATE_TRUNC('day', CAST(s.sold_on AS TIMESTAMP_NTZ)) AS d, COUNT(*) AS n FROM sales s WHERE s.sold_on >= DATE_TRUNC('day', CAST(DATEADD(day, -{back}, CAST(CURRENT_TIMESTAMP() AS TIMESTAMP_NTZ)) AS TIMESTAMP_NTZ)) AND s.sold_on < DATE_TRUNC('day', CAST(CURRENT_TIMESTAMP() AS TIMESTAMP_NTZ)) GROUP BY 1 ORDER BY 1 DESC"
+                ),
+                true,
+            ),
+            3 => {
+                let zone = *self.rng.pick(&[
+                    "America/Los_Angeles",
+                    "America/New_York",
+                    "Europe/London",
+                    "Asia/Tokyo",
+                    "Australia/Sydney",
+                    "UTC",
+                ]);
+                (
+                    format!(
+                        "SELECT s.id, CONVERT_TIMEZONE('UTC', '{zone}', s.sold_at) AS local_at, DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', '{zone}', CAST(s.shipped_at AS TIMESTAMP_NTZ))) AS local_day FROM sales s WHERE s.shipped_on >= s.sold_at"
+                    ),
+                    false,
+                )
+            }
+            4 => {
+                let (agg, measure) = *self.rng.pick(&[
+                    ("SUM", "price"),
+                    ("MIN", "price"),
+                    ("MAX", "price"),
+                    ("AVG", "price"),
+                    ("COUNT", "qty"),
+                ]);
+                let values = *self.rng.pick(&[
+                    "'Boston', 'New York'",
+                    "'Austin ', 'Boston', 'Nowhere'",
+                    "'São Paulo'",
+                ]);
+                (
+                    format!(
+                        "SELECT * FROM (SELECT s.city, s.store_id, s.{measure} FROM sales s) PIVOT ({agg}({measure}) FOR city IN ({values})) AS p ORDER BY store_id"
+                    ),
+                    true,
+                )
+            }
+            5 => (
+                "SELECT s.city AS d, COUNT(s.qty) AS n, SUM(CASE WHEN s.qty > 0 THEN s.price END) AS total FROM sales s GROUP BY s.city".into(),
+                false,
+            ),
+            _ => {
+                let key = *self.rng.pick(&[
+                    "s.price DESC, s.id",
+                    "s.sold_at DESC, s.id",
+                    "s.id",
+                    "s.sold_on, s.id DESC",
+                ]);
+                let cut = *self.rng.pick(&["<= 1", "<= 2", "= 1", "> 1", "< 3"]);
+                (
+                    format!(
+                        "SELECT s.store_id, s.id FROM sales s QUALIFY ROW_NUMBER() OVER (PARTITION BY s.store_id ORDER BY {key}) {cut}"
+                    ),
+                    false,
+                )
+            }
         }
     }
 
