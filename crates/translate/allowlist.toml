@@ -47,6 +47,10 @@ construct = "clause:* EXCLUDE"
 cases = ["policy-columns/star-excluding-masked-column"]
 
 [[entry]]
+construct = "clause:FETCH"
+cases = ["bi-shapes/fetch-exactly-the-result", "bi-shapes/fetch-first-row-only", "bi-shapes/fetch-looker-dimension-measure", "bi-shapes/fetch-next-larger-than-result", "bi-shapes/fetch-zero-rows"]
+
+[[entry]]
 construct = "clause:GROUP BY ALL"
 cases = ["window-and-limit/group-by-all-and-having"]
 
@@ -79,12 +83,24 @@ construct = "fn:CEIL(NUMBER(*,1))"
 cases = ["round/floor-and-ceil"]
 
 [[entry]]
+construct = "fn:COALESCE(NUMBER(*,2),NUMBER(*,0))"
+cases = ["bi-shapes/looker-coalesce-sum"]
+
+[[entry]]
 construct = "fn:CONCAT(VARCHAR,VARCHAR)"
 cases = ["strings/concat-with-null"]
 
 [[entry]]
 construct = "fn:COUNT()"
 cases = ["float/group-negative-zero", "float/nan-equals-nan", "identifiers/select-alias-in-where-and-group-by", "policy-columns/aggregate-over-unmasked-columns", "window-and-limit/group-by-all-and-having"]
+
+[[entry]]
+construct = "fn:COUNT(DISTINCT NUMBER(*,0))"
+cases = ["bi-shapes/count-distinct", "bi-shapes/count-distinct-empty"]
+
+[[entry]]
+construct = "fn:COUNT(DISTINCT VARCHAR)"
+cases = ["bi-shapes/count-distinct"]
 
 [[entry]]
 construct = "fn:DATEADD[month](NUMBER(*,0),DATE)"
@@ -115,12 +131,48 @@ construct = "fn:DATEDIFF[year](DATE,DATE)"
 cases = ["weeks-and-datediff/datediff-counts-boundaries"]
 
 [[entry]]
+construct = "fn:DATE_TRUNC[day](DATE)"
+cases = ["bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-dates"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[day](TIMESTAMP_NTZ(6))"
+cases = ["bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-timestamps"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[hour](TIMESTAMP_NTZ(6))"
+cases = ["bi-shapes/date-trunc-double-quoted-units", "bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-timestamps"]
+
+[[entry]]
 construct = "fn:DATE_TRUNC[month](DATE)"
 cases = ["timestamps/ntz-truncate-month"]
 
 [[entry]]
 construct = "fn:DATE_TRUNC[month](TIMESTAMP_NTZ(6))"
 cases = ["timestamps/ntz-truncate-month"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[quarter](DATE)"
+cases = ["bi-shapes/date-trunc-double-quoted-units", "bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-dates"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[quarter](TIMESTAMP_NTZ(6))"
+cases = ["bi-shapes/date-trunc-units-on-timestamps"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[week](DATE)"
+cases = ["bi-shapes/date-trunc-double-quoted-units", "bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-dates", "bi-shapes/date-trunc-week-start-monday"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[week](TIMESTAMP_NTZ(6))"
+cases = ["bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-timestamps", "bi-shapes/date-trunc-week-start-monday"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[year](DATE)"
+cases = ["bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-dates"]
+
+[[entry]]
+construct = "fn:DATE_TRUNC[year](TIMESTAMP_NTZ(6))"
+cases = ["bi-shapes/date-trunc-double-quoted-units", "bi-shapes/date-trunc-units-on-timestamps"]
 
 [[entry]]
 construct = "fn:DAY(DATE)"
@@ -219,8 +271,24 @@ construct = "from:1"
 cases = ["arithmetic-scale/add-scale", "arithmetic-scale/cast-to-number-scale", "arithmetic-scale/int-column-type", "arithmetic-scale/integer-multiply", "arithmetic-scale/integer-overflow", "arithmetic-scale/integer-subtract", "arithmetic-scale/multiply-scale-capped-at-12", "collation/binary-varchar-comparison", "collation/binary-varchar-order", "division/avg-of-decimals", "division/avg-of-integers", "division/division-by-zero", "division/division-in-a-filter", "division/float-by-integer", "division/integer-columns", "division/modulo-sign", "division/null-by-zero", "division/number-by-number-with-scale", "division/scale-2-by-integer", "division/scale-8-by-integer", "float/float-compared-with-number", "float/float-overflow", "float/group-negative-zero", "float/nan-equals-nan", "float/order-with-nan-and-infinity", "identifiers/aliases-differing-only-in-case", "identifiers/quoted-alias-keeps-case", "identifiers/quoted-identifiers-ignore-case", "identifiers/quoted-mixed-case-column", "identifiers/select-alias-in-where-and-group-by", "identifiers/unquoted-alias-folds-to-upper", "null-ordering/asc-default", "null-ordering/asc-nulls-first", "null-ordering/desc-default", "null-ordering/desc-nulls-last", "null-ordering/min-max-ignore-nulls", "null-ordering/session-nulls-first-asc", "null-ordering/session-nulls-first-desc", "null-ordering/window-rank-desc", "policy-columns/aggregate-over-unmasked-columns", "policy-columns/join-on-unmasked-columns", "policy-columns/star-excluding-masked-column", "policy-columns/unmasked-columns-only", "strings/concat-with-null", "strings/ilike", "strings/length-combining-character", "strings/like-backslash", "strings/like-underscore", "strings/like-with-escape", "strings/trim-spaces-only", "timestamps/date-add-month-end", "timestamps/date-parts", "timestamps/ntz-projection", "timestamps/ntz-truncate-month", "weeks-and-datediff/datediff-counts-boundaries", "weeks-and-datediff/datediff-time-parts", "window-and-limit/group-by-all-and-having", "window-and-limit/limit-larger-than-result", "window-and-limit/limit-that-cuts-ties", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties", "window-and-limit/running-sum-default-frame", "window-and-limit/set-operations"]
 
 [[entry]]
+construct = "from:cte"
+cases = ["bi-shapes/cte-column-names", "bi-shapes/cte-shadows-a-table", "bi-shapes/cte-sigma-group", "bi-shapes/sigma-list-filter"]
+
+[[entry]]
+construct = "from:derived"
+cases = ["bi-shapes/derived-aggregate-then-filter", "bi-shapes/derived-metabase-source"]
+
+[[entry]]
 construct = "from:table"
 cases = ["arithmetic-scale/add-scale", "arithmetic-scale/cast-to-number-scale", "arithmetic-scale/int-column-type", "arithmetic-scale/integer-multiply", "arithmetic-scale/integer-overflow", "arithmetic-scale/integer-subtract", "arithmetic-scale/multiply-scale-capped-at-12", "collation/binary-varchar-comparison", "collation/binary-varchar-order", "division/avg-of-decimals", "division/avg-of-integers", "division/division-by-zero", "division/division-in-a-filter", "division/float-by-integer", "division/integer-columns", "division/modulo-sign", "division/null-by-zero", "division/number-by-number-with-scale", "division/scale-2-by-integer", "division/scale-8-by-integer", "float/float-compared-with-number", "float/float-overflow", "float/group-negative-zero", "float/nan-equals-nan", "float/order-with-nan-and-infinity", "identifiers/aliases-differing-only-in-case", "identifiers/quoted-alias-keeps-case", "identifiers/quoted-identifiers-ignore-case", "identifiers/quoted-mixed-case-column", "identifiers/select-alias-in-where-and-group-by", "identifiers/unquoted-alias-folds-to-upper", "null-ordering/asc-default", "null-ordering/asc-nulls-first", "null-ordering/desc-default", "null-ordering/desc-nulls-last", "null-ordering/min-max-ignore-nulls", "null-ordering/session-nulls-first-asc", "null-ordering/session-nulls-first-desc", "null-ordering/window-rank-desc", "policy-columns/aggregate-over-unmasked-columns", "policy-columns/join-on-unmasked-columns", "policy-columns/star-excluding-masked-column", "policy-columns/unmasked-columns-only", "strings/concat-with-null", "strings/ilike", "strings/length-combining-character", "strings/like-backslash", "strings/like-underscore", "strings/like-with-escape", "strings/trim-spaces-only", "timestamps/date-add-month-end", "timestamps/date-parts", "timestamps/ntz-projection", "timestamps/ntz-truncate-month", "weeks-and-datediff/datediff-counts-boundaries", "weeks-and-datediff/datediff-time-parts", "window-and-limit/group-by-all-and-having", "window-and-limit/limit-larger-than-result", "window-and-limit/limit-that-cuts-ties", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties", "window-and-limit/running-sum-default-frame", "window-and-limit/set-operations"]
+
+[[entry]]
+construct = "group(DATE)"
+cases = ["bi-shapes/group-and-sort-by-date", "bi-shapes/group-and-sort-by-date-descending"]
+
+[[entry]]
+construct = "group(NUMBER(*,0))"
+cases = ["bi-shapes/group-by-integer"]
 
 [[entry]]
 construct = "group(VARCHAR)"
@@ -229,6 +297,10 @@ cases = ["identifiers/select-alias-in-where-and-group-by", "policy-columns/aggre
 [[entry]]
 construct = "join:JOIN"
 cases = ["float/nan-equals-nan", "policy-columns/join-on-unmasked-columns"]
+
+[[entry]]
+construct = "join:LEFT JOIN"
+cases = ["bi-shapes/left-join", "bi-shapes/left-join-filter-after"]
 
 [[entry]]
 construct = "literal:NUMBER(*,0)"
@@ -347,12 +419,24 @@ construct = "op:>(NUMBER(*,6),NUMBER(*,6))"
 cases = ["division/division-in-a-filter"]
 
 [[entry]]
+construct = "op:CASE(VARCHAR)"
+cases = ["bi-shapes/case-buckets", "bi-shapes/looker-yesno-and-upper"]
+
+[[entry]]
+construct = "op:CASE(VARCHAR,VARCHAR)"
+cases = ["bi-shapes/case-buckets"]
+
+[[entry]]
 construct = "op:ILIKE"
 cases = ["strings/ilike"]
 
 [[entry]]
 construct = "op:IN(NUMBER(*,0),NUMBER(*,0))"
 cases = ["strings/concat-with-null"]
+
+[[entry]]
+construct = "op:IN(VARCHAR,VARCHAR)"
+cases = ["bi-shapes/in-varchar-list", "bi-shapes/not-in-varchar-list", "bi-shapes/sigma-list-filter"]
 
 [[entry]]
 construct = "op:IS NULL"
@@ -393,6 +477,10 @@ cases = ["window-and-limit/set-operations"]
 [[entry]]
 construct = "set:UNION ALL(VARCHAR)"
 cases = ["window-and-limit/set-operations"]
+
+[[entry]]
+construct = "sort(DATE)"
+cases = ["bi-shapes/group-and-sort-by-date", "bi-shapes/group-and-sort-by-date-descending", "bi-shapes/sort-by-date-nulls-first-session"]
 
 [[entry]]
 construct = "sort(FLOAT)"
