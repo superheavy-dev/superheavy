@@ -573,7 +573,7 @@ impl Shared {
             } => HeaderValue::from_str(&format!("live; reason={reason}")).ok(),
             _ => None,
         };
-        let sent_at = std::time::Instant::now();
+        let sent_at = serving::Stamp::now();
         let forwarded = async {
             if large {
                 self.send_alone(upstream, deadline).await
@@ -1261,7 +1261,7 @@ impl Shared {
         request
             .headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let sent = std::time::Instant::now();
+        let sent = serving::Stamp::now();
         let response = tokio::time::timeout(UPSTREAM_DEADLINE, self.http.request(request))
             .await
             .ok()?
