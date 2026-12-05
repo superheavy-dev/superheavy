@@ -1279,6 +1279,39 @@ fn a_utc_day_with_no_metering_still_pays_the_daemon_polls() {
 }
 
 #[test]
+fn current_spend_counts_every_metering_row_even_when_two_share_a_day() {
+    let mut inputs = inputs(None);
+    let mut a = inputs.metering.days[0].clone();
+    a.other_compute = 3.0;
+    let mut b = a.clone();
+    b.other_compute = 7.0;
+    inputs.metering.days = vec![a, b];
+    approx(
+        estimate(&inputs, &plan(&inputs), &[]).spend.other_services,
+        10.0,
+    );
+}
+
+#[test]
+fn a_metering_row_past_the_lookback_does_not_absorb_the_daemon_polls() {
+    let mut inputs = inputs(None);
+    let mut covered = inputs.metering.days[0].clone();
+    covered.warehouse_compute = 100.0;
+    covered.cloud_services = 0.0;
+    let mut past_the_end = covered.clone();
+    past_the_end.day = "2026-11-03".into();
+    inputs.metering.days = vec![covered, past_the_end];
+    let mut p = plan(&inputs);
+    p.daemon_cloud_services_per_day = 2.0;
+    p.sync_credits_per_day = 5.0;
+    p.served_cloud_services = 0.0;
+    approx(
+        estimate(&inputs, &p, &[]).cloud_services_increase_bound,
+        2.0,
+    );
+}
+
+#[test]
 fn the_telemetry_event_holds_the_exact_savings_and_no_names() {
     let mut inputs = inputs(None);
     inputs.families.push(family(

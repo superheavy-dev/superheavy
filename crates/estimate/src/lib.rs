@@ -588,31 +588,33 @@ pub fn partial_day(lookback: &Lookback) -> Option<&str> {
     (time != "00:00:00").then_some(day)
 }
 
-/// METERED with a zero day for every UTC day LOOKBACK touches that Snowflake metered nothing on:
-/// the sync daemon polls on those days too.
+/// One row for every UTC day LOOKBACK touches, holding the METERED credits of that day and zero
+/// where Snowflake metered nothing: the sync daemon polls on those days too. METERED as given
+/// when the lookback's bounds do not parse.
 fn lookback_days(lookback: &Lookback, metered: &[DayCredits]) -> Vec<DayCredits> {
-    let mut days: BTreeMap<String, DayCredits> =
-        metered.iter().map(|d| (d.day.clone(), d.clone())).collect();
     let (Ok(from), Ok(to)) = (
         lookback.from.parse::<Timestamp>(),
         lookback.to.parse::<Timestamp>(),
     ) else {
-        return days.into_values().collect();
+        return metered.to_vec();
     };
+    let mut days = Vec::new();
     let mut day = from.to_zoned_datetime(TimeZone::UTC).date();
     while let Ok(start) = day.to_zoned_datetime(TimeZone::UTC)
         && start.timestamp() < to
     {
-        days.entry(day.to_string()).or_insert_with(|| DayCredits {
-            day: day.to_string(),
-            warehouse_compute: 0.0,
-            other_compute: 0.0,
-            cloud_services: 0.0,
+        let name = day.to_string();
+        let rows = || metered.iter().filter(|d| d.day == name);
+        days.push(DayCredits {
+            warehouse_compute: rows().map(|d| d.warehouse_compute).sum(),
+            other_compute: rows().map(|d| d.other_compute).sum(),
+            cloud_services: rows().map(|d| d.cloud_services).sum(),
+            day: name.clone(),
         });
         let Ok(next) = day.tomorrow() else { break };
         day = next;
     }
-    days.into_values().collect()
+    days
 }
 
 /// The most the billed cloud services of DAYS can rise when up to AVOIDED compute comes off the
@@ -758,15 +760,15 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         .filter(|g| g.read)
         .map(|g| g.compute)
         .sum();
-    let days = &lookback_days(&inputs.lookback, &inputs.metering.days);
+    let metered = &inputs.metering.days;
     let partial = partial_day(&inputs.lookback);
     let billed_on = |provisional: bool| -> f64 {
-        days.iter()
+        metered
+            .iter()
             .filter(|d| (partial == Some(d.day.as_str())) == provisional)
             .map(|d| billed_cloud_services(d.cloud_services, d.warehouse_compute))
             .sum()
     };
-    let cloud_services_billed = billed_on(false) + billed_on(true);
     let spend = Spend {
         reads,
         other_queries: attributed - reads,
@@ -775,8 +777,14 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         idle,
         cloud_services: billed_on(false),
         cloud_services_provisional: billed_on(true),
-        other_services: days.iter().map(|d| d.other_compute).sum(),
+        other_services: metered.iter().map(|d| d.other_compute).sum(),
     };
+
+    let days = &lookback_days(&inputs.lookback, metered);
+    let cloud_services_billed: f64 = days
+        .iter()
+        .map(|d| billed_cloud_services(d.cloud_services, d.warehouse_compute))
+        .sum();
 
     let avoided_compute: f64 = warehouses.iter().map(|w| w.avoided_compute).sum();
     let removed_compute_bound: f64 = warehouses.iter().map(|w| w.removed_compute_bound).sum();
