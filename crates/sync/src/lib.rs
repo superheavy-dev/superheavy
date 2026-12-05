@@ -17,6 +17,7 @@ use superheavy_store::S3Store;
 
 #[cfg(test)]
 mod adversarial;
+mod classes;
 mod plan;
 mod policies;
 mod run;
@@ -70,7 +71,19 @@ and retried. The list is read in the policy role and shows only the tables that 
 SNOWFLAKE_QUERY_TAG replaces the default query tag.
 
 run also needs SNOWFLAKE_SCHEMA, the schema of the internal stage SYNC_STAGE that copies unload
-to; run creates the stage when it is missing.
+to; run creates the stage when it is missing. Each copy round runs its unloads back to back and
+then suspends SNOWFLAKE_WAREHOUSE when no statement runs or waits on it, so the warehouse bills
+no idle time while the round writes the mirror; without OPERATE on the warehouse, run says so
+once in the event log and leaves it to its AUTO_SUSPEND.
+
+A table under a row access policy whose body depends only on role context is served from one
+copy per role class. SNOWFLAKE_SERVE_AS_ROLES lists, comma-separated and as Snowflake stores
+their names, the roles whose sessions may read such tables from the mirror, typically the role a
+BI tool connects with. Granting each to SNOWFLAKE_USER gives sync that role's read access, so
+list only roles meant for this; each also needs to write to the stage. run copies the table once
+per class of these roles, under the first role of the class with no secondary roles, and
+withdraws a class's copy once the policy, its mapping tables or the classes change. Without it,
+or for any other role, such tables stay live.
 
 superheavy sync sends anonymous usage telemetry to tel.superheavy.dev: the command and the
 names of its flags, durations, error kinds, and counts of tables, query shapes, copies and their
@@ -555,20 +568,36 @@ async fn daemon<S: Future<Output = ()>>(
     client.query(&stage.create_statement(), &[]).await?;
     let poller = PolicyPoller::new(policy_client.clone(), account.clone());
     let census_client = var("SNOWFLAKE_POLICY_ROLE").map(|_| policy_client);
+    let serving = classes::Serving {
+        policies: Some(poller),
+        serve_as: serve_as_roles(var("SNOWFLAKE_SERVE_AS_ROLES")),
+        warehouse: var("SNOWFLAKE_WAREHOUSE")
+            .map(|name| classes::Warehouse::new(client.clone(), name)),
+    };
     let stop = stop()?;
     match s3 {
         Some((store, _)) => {
             let source =
                 |store| daemon_source(store, client, census_client, account, stage, census_every);
-            run::run(root, approved, store, source, Some(poller), timing, stop).await
+            run::run(root, approved, store, source, serving, timing, stop).await
         }
         None => {
             let store = run::directory_store(root)?;
             let source =
                 |store| daemon_source(store, client, census_client, account, stage, census_every);
-            run::run(root, approved, store, source, Some(poller), timing, stop).await
+            run::run(root, approved, store, source, serving, timing, stop).await
         }
     }
+}
+
+/// The roles a comma-separated list names, as Snowflake stores their names.
+fn serve_as_roles(list: Option<String>) -> Vec<Ident> {
+    list.iter()
+        .flat_map(|list| list.split(','))
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+        .map(|role| Ident(role.to_string()))
+        .collect()
 }
 
 /// The S3 store at SUPERHEAVY_S3_BUCKET and SUPERHEAVY_S3_PREFIX, and an external stage on its

@@ -471,11 +471,13 @@ async fn a_copier_deposed_mid_round_leaves_the_next_table_to_the_new_holder() {
 
         let b_staging = ObjectPath(staging_of("B"));
         let staged = store.list(&b_staging).await.unwrap();
-        assert_eq!(staged.len(), 1);
+        assert_eq!(staged.len(), 2, "each round staged B before it wrote A");
 
         first_gate.resume.notify_one();
         first_task.await.unwrap().unwrap();
-        assert_eq!(store.list(&b_staging).await.unwrap(), staged);
+        let kept = store.list(&b_staging).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(staged.contains(&kept[0]));
 
         second_gate.resume.notify_one();
         second_task.await.unwrap().unwrap();

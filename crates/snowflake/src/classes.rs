@@ -201,16 +201,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         serve_as: &[Ident],
         staging: impl Fn(&ClassKey) -> ObjectPath,
     ) -> Result<Vec<ClassCopies>, SourceError> {
-        let tests = self.role_tests(table).await?;
-        let mut classes: BTreeMap<ClassKey, Vec<Ident>> = BTreeMap::new();
-        for role in serve_as {
-            let session = ClassSession {
-                role,
-                tests: &tests,
-            };
-            let (_, key) = session.run(&self.client, &[]).await?;
-            classes.entry(key).or_default().push(role.clone());
-        }
+        let classes = self.class_keys(table, serve_as).await?;
         let mut copies = Vec::new();
         for (key, roles) in classes {
             let copy = match self.class_copy(table, &roles[0], &staging(&key)).await {
@@ -228,6 +219,27 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             copies.push(ClassCopies { key, roles, copy });
         }
         Ok(copies)
+    }
+
+    /// The classes of `serve_as` for `table`, which carries a row access policy whose body
+    /// depends only on role context: each role's K, probed in a session of that role alone, with
+    /// the roles that share it in `serve_as` order.
+    pub async fn class_keys(
+        &self,
+        table: &TableRef,
+        serve_as: &[Ident],
+    ) -> Result<BTreeMap<ClassKey, Vec<Ident>>, SourceError> {
+        let tests = self.role_tests(table).await?;
+        let mut classes: BTreeMap<ClassKey, Vec<Ident>> = BTreeMap::new();
+        for role in serve_as {
+            let session = ClassSession {
+                role,
+                tests: &tests,
+            };
+            let (_, key) = session.run(&self.client, &[]).await?;
+            classes.entry(key).or_default().push(role.clone());
+        }
+        Ok(classes)
     }
 
     /// Fails unless every table the body reads is still the object, at the change token, the
