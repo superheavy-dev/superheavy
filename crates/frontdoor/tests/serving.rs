@@ -974,12 +974,20 @@ async fn limit_and_fetch_are_served_only_when_they_cut_no_rows() {
             region.clone(),
             json!([]),
         ),
+        (
+            "select region from orders fetch next 0 rows only".to_owned(),
+            region.clone(),
+            json!([]),
+        ),
+        (
+            "select region from orders limit 0".to_owned(),
+            region.clone(),
+            json!([]),
+        ),
     ];
     let cut = [
         format!("select region from orders where {three} order by region fetch next 2 rows only"),
         format!("select region from orders where {three} order by region limit 2"),
-        "select region from orders fetch next 0 rows only".to_owned(),
-        "select region from orders limit 0".to_owned(),
     ];
     for (sql, rowtype, _) in &served {
         snowflake.describes(sql, rowtype.clone());
@@ -1007,6 +1015,220 @@ async fn limit_and_fetch_are_served_only_when_they_cut_no_rows() {
         assert_eq!(snowflake.ran(sql), 1, "{sql}");
     }
     live_because(&client.query(offset).await, "unsupported:OFFSET");
+}
+
+const ZERO_ROW_PROBES: [&str; 3] = [
+    "select region, sum(amount) as total from orders group by region order by region limit 0",
+    "select top 0 region, sum(amount) as total from orders group by region order by region",
+    "select region, sum(amount) as total from orders group by region order by region fetch first 0 rows only",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_row_limit_on_a_non_empty_table_is_answered_from_the_mirror() {
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
+    for sql in ZERO_ROW_PROBES {
+        snowflake.describes(sql, by_region_rowtype());
+    }
+    let client = Client::login(&door).await;
+    client.warm().await;
+    assert!(mirrored(&client.query(BY_REGION).await));
+    for sql in ZERO_ROW_PROBES {
+        let answer = client.query(sql).await;
+        assert!(
+            mirrored(&answer),
+            "{sql}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        let data = &answer.json["data"];
+        assert_eq!(answer.json["success"], json!(true), "{sql}");
+        assert_eq!(data["queryResultFormat"], json!("json"), "{sql}");
+        assert_eq!(data["rowset"], json!([]), "{sql}");
+        assert_eq!(data["rowtype"], by_region_rowtype(), "{sql}");
+        assert_eq!(data["total"], json!(0), "{sql}");
+        assert_eq!(snowflake.ran(sql), 0, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_row_limit_in_an_arrow_session_carries_snowflakes_column_types() {
+    let (_dir, _mirror, snowflake, door) = setup("arrow").await;
+    for sql in ZERO_ROW_PROBES {
+        snowflake.describes(sql, by_region_rowtype());
+    }
+    let client = Client::login(&door).await;
+    client.warm().await;
+    for sql in ZERO_ROW_PROBES {
+        let answer = client.query(sql).await;
+        assert!(
+            mirrored(&answer),
+            "{sql}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        let data = &answer.json["data"];
+        assert_eq!(data["queryResultFormat"], json!("arrow"), "{sql}");
+        assert_eq!(data["rowtype"], by_region_rowtype(), "{sql}");
+        assert_eq!(data["total"], json!(0), "{sql}");
+        assert_eq!(data["rowsetBase64"], json!(""), "{sql}");
+        assert_eq!(snowflake.ran(sql), 0, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_row_limit_never_skips_a_guard() {
+    let (_dir, mirror, snowflake, door) = setup("json").await;
+    let region = json!([column("REGION", "text", None)]);
+    let refused = [
+        "select region from orders limit 0 offset 0",
+        "select region from orders limit 0 offset 2",
+        "select region from orders order by region fetch first 0 rows with ties",
+        "select region from orders fetch first 0 percent rows only",
+        "select region from orders limit (0)",
+        "select region from orders limit 0.0",
+        "select region from orders limit '0'",
+        "select region from orders limit 1-1",
+        "select region from orders limit -0",
+        "select top 0 region from orders limit 0",
+        "select region from (select region from orders limit 0)",
+        "select region from orders where region in (select region from orders limit 0) limit 10",
+    ];
+    for sql in refused {
+        snowflake.describes(sql, region.clone());
+    }
+    let client = Client::login(&door).await;
+    client.warm().await;
+    for sql in refused {
+        let a = client.query(sql).await;
+        assert!(!mirrored(&a), "{sql}: {}", a.json);
+        assert_eq!(snowflake.ran(sql), 1, "{sql}");
+    }
+
+    let probe = ZERO_ROW_PROBES[0];
+    snowflake.describes(probe, by_region_rowtype());
+    assert!(mirrored(&client.query(probe).await));
+    let insert = client
+        .query("insert into orders values (5, 'SOUTH', 1.00)")
+        .await;
+    assert_eq!(insert.json["data"]["rowset"], json!([["snowflake"]]));
+    live_because(
+        &client.query(probe).await,
+        "write_fence:SALES.PUBLIC.ORDERS",
+    );
+    let (o, r) = (table_ref("ORDERS"), table_ref("REGIONS"));
+    mirror
+        .poll(&[(&o, at(30), b"o1"), (&r, at(30), b"r1")])
+        .await;
+    assert!(mirrored(&client.query(probe).await));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_row_limit_on_a_stale_copy_goes_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::new();
+    let o = table_ref("ORDERS");
+    mirror.copy(&o, &standard_orders(), at(-400), b"o1").await;
+    mirror.policies(&o, &standard_orders(), &[], None).await;
+    mirror.poll(&[(&o, at(-200), b"o1")]).await;
+    let snowflake = Snowflake::new("json");
+    let probe = ZERO_ROW_PROBES[0];
+    snowflake.describes(probe, by_region_rowtype());
+    let addr = snowflake.start().await;
+    let door = front_door(
+        dir.path(),
+        &mirror,
+        addr,
+        "[mirror.tolerances]\n\"SALES.PUBLIC.ORDERS\" = 120\n",
+    )
+    .await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    live_because(&client.query(probe).await, "stale:SALES.PUBLIC.ORDERS");
+    assert_eq!(snowflake.ran(probe), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_row_limit_on_a_masked_column_goes_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::new();
+    let o = table_ref("ORDERS");
+    let full = standard_orders();
+    mirror
+        .copy(&o, &common::project(&full, &[0, 1]), at(-20), b"o1")
+        .await;
+    mirror.policies(&o, &full, &["AMOUNT"], None).await;
+    let snowflake = Snowflake::new("json");
+    let probes = [
+        "select region, amount from orders limit 0",
+        "select top 0 * from orders",
+        "select region from orders where amount > 6 fetch first 0 rows only",
+    ];
+    for sql in probes {
+        snowflake.describes(sql, json!([column("REGION", "text", None)]));
+    }
+    let addr = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, addr, "").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    for sql in probes {
+        let a = client.query(sql).await;
+        assert!(
+            a.source
+                .as_deref()
+                .unwrap()
+                .starts_with("live; reason=policy:column"),
+            "{sql}: {:?}",
+            a.source
+        );
+        assert_eq!(snowflake.ran(sql), 1, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_row_limit_under_row_access_is_served_only_from_a_known_class() {
+    let (_dir, mirror, snowflake, door) = row_access().await;
+    let probe = "select id, region from orders order by id limit 0";
+    snowflake.describes(
+        probe,
+        json!([
+            column("ID", "fixed", Some((38, 0))),
+            column("REGION", "text", None)
+        ]),
+    );
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let answer = client.query(probe).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(answer.json["data"]["rowset"], json!([]));
+
+    let o = table_ref("ORDERS");
+    mirror
+        .policies(&o, &standard_orders(), &[], Some(region_policy("h2")))
+        .await;
+    live_because(&client.query(probe).await, "unmirrored:SALES.PUBLIC.ORDERS");
+    let mut unclassifiable = region_policy("h1");
+    unclassifiable.classification = Classification::Unclassifiable {
+        reason: "CURRENT_USER".into(),
+    };
+    mirror
+        .policies(&o, &standard_orders(), &[], Some(unclassifiable))
+        .await;
+    live_because(
+        &client.query(probe).await,
+        "policy_row_access:SALES.PUBLIC.ORDERS",
+    );
+    assert_eq!(snowflake.ran(probe), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_row_limit_on_an_unmirrored_table_goes_live() {
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
+    let probe = "select * from customers limit 0";
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let answer = client.query(probe).await;
+    assert!(!mirrored(&answer), "{}", answer.json);
+    assert_eq!(snowflake.ran(probe), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2347,9 +2569,6 @@ async fn row_limit_attacks_never_serve_cut_rows() {
         "select region from orders limit (3)",
         "select region from orders limit 3.0",
         "select region from orders limit '3'",
-        "select top 0 region from orders",
-        "select region from orders limit 0",
-        "select region from orders fetch first 0 rows only",
         "select region from orders limit 1+1",
         "select region from orders fetch first 1+1 rows only",
         "select region from orders where region in (select region from orders limit 1) limit 10",
@@ -2368,6 +2587,14 @@ async fn row_limit_attacks_never_serve_cut_rows() {
         "(select region from orders order by region) fetch first 3 rows only",
         "(select region from orders limit 1) union all (select region from orders limit 1)",
         "(select region from orders limit 1) union all (select region from orders limit 1) limit 5",
+    ];
+    let empty: Vec<&str> = vec![
+        "select top 0 region from orders",
+        "select region from orders limit 0",
+        "select region from orders order by region limit 0",
+        "select region from orders fetch first 0 rows only",
+        "select region from orders order by region fetch next 0 row only",
+        "select region from orders union all select region from orders limit 0",
     ];
     let maybe: Vec<&str> = vec![
         "select region from orders limit null",
@@ -2416,6 +2643,7 @@ async fn row_limit_attacks_never_serve_cut_rows() {
     for sql in cut
         .iter()
         .chain(&paren)
+        .chain(&empty)
         .chain(&maybe)
         .chain(whole.iter().map(|(s, _)| s))
     {
@@ -2441,6 +2669,17 @@ async fn row_limit_attacks_never_serve_cut_rows() {
                 bad.push(format!(
                     "r{round} served a cut: {sql} -> {}",
                     a.json["data"]["rowset"]
+                ));
+            }
+        }
+        for sql in &empty {
+            let client = Client::login(&door).await;
+            client.warm().await;
+            let a = client.query(sql).await;
+            if !mirrored(&a) || a.json["data"]["rowset"] != json!([]) {
+                bad.push(format!(
+                    "r{round} empty not served: {sql} -> {:?} {}",
+                    a.source, a.json["data"]["rowset"]
                 ));
             }
         }

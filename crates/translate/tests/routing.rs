@@ -175,11 +175,6 @@ fn a_served_row_limit_reads_one_row_more_in_a_single_statement() {
             "select id from orders order by id limit 3",
             2,
         ),
-        (
-            "select id from orders order by id limit 0",
-            "select id from orders order by id limit 1",
-            0,
-        ),
     ] {
         let servable = served(sql);
         assert_eq!(servable.sql(), unproven(sql), "{sql}");
@@ -189,6 +184,22 @@ fn a_served_row_limit_reads_one_row_more_in_a_single_statement() {
     let plain = "select id from orders where amount > 10 order by id";
     assert_eq!(served(plain).run_sql(), unproven(plain));
     assert_eq!(served(plain).row_limit(), None);
+}
+
+#[test]
+fn a_zero_row_limit_runs_as_written() {
+    let served = |q: &str| Allowlist::shipped().admit(&run(q)).unwrap();
+    for sql in [
+        "select id from orders order by id limit 0",
+        "select top 0 id from orders",
+        "select id from orders fetch first 0 rows only",
+        "select id from orders fetch next 0 row only",
+    ] {
+        let servable = served(sql);
+        assert_eq!(servable.run_sql(), servable.sql(), "{sql}");
+        assert!(servable.run_sql().ends_with(" LIMIT 0"), "{sql}");
+        assert_eq!(servable.row_limit(), Some(0), "{sql}");
+    }
 }
 
 #[test]
