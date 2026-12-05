@@ -3,7 +3,7 @@ title: "Roll back to Snowflake"
 ---
 
 There are two ways back to Snowflake. The bypass switch makes a running front door send every
-query live, with no restart and no client change. Repointing clients takes the front door out of
+query to Snowflake instead of the mirror, with no restart and no client change. Repointing clients takes the front door out of
 the path, for when the front door itself is failing or is being removed.
 
 ## Turn on the bypass
@@ -14,10 +14,14 @@ Run this on each host that runs a front door, with that front door's configurati
 superheavy bypass on front-door.toml
 ```
 
-The front door sends every statement it receives after this point to Snowflake. Open connections
-and sessions stay open, and clients keep their host, port and credentials. The switch is the file
-`bypass` in the mirror's `work_dir`, so it persists across restarts, and any tool that can create a
-file, such as a configuration manager or a remote command runner, can turn it on.
+From the next statement, the front door answers nothing from the mirror or from its metadata
+cache and forwards every query to Snowflake. Open connections and sessions stay open, and clients
+keep their host, port and credentials. The switch is the file `bypass` in the mirror's `work_dir`,
+so it persists across restarts, and any tool that can create a file, such as a configuration
+manager or a remote command runner, can turn it on. If the front door cannot check whether the file
+exists, for example because it lost permission on `work_dir`, it treats the bypass as on. A front
+door restarted while the bypass is on starts even when it cannot read the mirror, as long as it can
+reach the mirror's store.
 
 Check that it took effect:
 
@@ -25,10 +29,12 @@ Check that it took effect:
 superheavy bypass status front-door.toml
 ```
 
-Every query answered during the bypass carries the response header
-`X-Superheavy-Source: live; reason=bypass`, and its `statement` record in the audit log has
-`"reason": "bypass"`. To confirm from a client, run any eligible query through the front door and
-check the header, or search the audit log:
+Every single-statement query or metadata command (`SELECT`, `SHOW`, `DESCRIBE`) answered
+during the bypass carries the response header `X-Superheavy-Source: live; reason=bypass`, and its
+`statement` record in the audit log has `"reason": "bypass"`. Writes, DDL, procedure calls and
+multi-statement requests, which the front door never serves from the mirror, are forwarded as
+always, with no header and no reason. To confirm from a client, run any eligible query through the
+front door and check the header, or search the audit log:
 
 ```sh
 tail -n 100 audit.jsonl | grep '"reason":"bypass"'
@@ -37,6 +43,10 @@ tail -n 100 audit.jsonl | grep '"reason":"bypass"'
 The front door keeps tracking writes during the bypass. A table written through the front door
 while the bypass is on is held live after the bypass is turned off, until the sync daemon records a
 newer copy, as it would be without the bypass.
+
+A session that received a mirror answer before the bypass still gets an error for
+`RESULT_SCAN` and `LAST_QUERY_ID` during it, because Snowflake's query history for that session
+does not hold the queries the mirror answered. New sessions are not affected.
 
 ## Turn off the bypass
 
@@ -79,7 +89,9 @@ If your clients reach the front door through a DNS name you own, changing that n
 Snowflake does not work: Snowflake's TLS certificate does not cover your name, and drivers refuse
 the connection. Repoint each client as above, or use the bypass.
 
-After repointing, stop the front door once its audit log shows no new `login` records.
+After repointing, stop the front door once its audit log shows no new `statement` records. Pooled
+clients such as BI gateways keep their sessions through token renewal and send no new login, so
+login records alone do not show that they have moved.
 
 ## Escalation
 

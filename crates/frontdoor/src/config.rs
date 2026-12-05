@@ -97,7 +97,9 @@ pub enum Error {
 impl Mirror {
     /// While this file exists, the front door sends every query live to Snowflake and records
     /// `bypass` as the reason. It is read before each statement, so creating or removing it
-    /// takes effect from the next statement, with no restart and no client change.
+    /// takes effect from the next statement, with no restart and no client change. A file whose
+    /// presence cannot be checked counts as present. While it exists, a front door starts even
+    /// when its first read of the mirror fails.
     pub fn bypass_file(&self) -> PathBuf {
         self.work_dir.join("bypass")
     }

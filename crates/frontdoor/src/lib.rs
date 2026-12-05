@@ -139,10 +139,15 @@ impl FrontDoor {
                 .map_err(|e| Error::Listen(config.listen, e))?,
             uuid::Uuid::new_v4()
         );
+        let bypass = config.mirror.as_ref().map(config::Mirror::bypass_file);
         let router = match &config.mirror {
             Some(mirror) => {
                 let router = Arc::new(serving::router(mirror).await?);
-                router.refresh().await.map_err(Error::Refresh)?;
+                if let Err(e) = router.refresh().await
+                    && !bypass.as_deref().is_some_and(switched_on)
+                {
+                    return Err(Error::Refresh(e));
+                }
                 let refreshing = Arc::downgrade(&router);
                 tokio::spawn(async move {
                     loop {
@@ -174,7 +179,7 @@ impl FrontDoor {
                 slots: Budget::new(SLOTS, 1),
                 small: Budget::new(SMALL_BODY_BYTES, CLIENT_SMALL_BODY_BYTES),
                 router,
-                bypass: config.mirror.as_ref().map(config::Mirror::bypass_file),
+                bypass,
             }),
         })
     }
@@ -282,7 +287,7 @@ enum Answer {
 
 impl Shared {
     fn bypassed(&self) -> bool {
-        self.bypass.as_deref().is_some_and(Path::exists)
+        self.bypass.as_deref().is_some_and(switched_on)
     }
 
     async fn read_body(
@@ -1288,6 +1293,10 @@ fn answer_error(code: &str, message: &str) -> Response<Body> {
         .headers_mut()
         .insert(SOURCE_HEADER, HeaderValue::from_static("superheavy"));
     response
+}
+
+fn switched_on(file: &Path) -> bool {
+    !matches!(std::fs::metadata(file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn drain(mut body: Incoming) {

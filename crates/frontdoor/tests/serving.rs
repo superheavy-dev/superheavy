@@ -2052,3 +2052,190 @@ async fn the_bypass_file_sends_the_next_query_live_and_removing_it_resumes_the_m
         .await;
     assert!(mirrored(&client.query(BY_REGION).await));
 }
+
+fn bypass_file(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("worker").join("bypass")
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bypass_file_that_cannot_be_checked_counts_as_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, _mirror, _snowflake, door) = setup("json").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    assert!(mirrored(&client.query(BY_REGION).await));
+    let worker = dir.path().join("worker");
+    std::fs::write(bypass_file(&dir), b"").unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let answer = client.query(BY_REGION).await;
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    live_because(&answer, "bypass");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_door_restarted_with_the_bypass_on_starts_when_the_mirror_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mirror, snowflake, door) = setup("json").await;
+    drop(door);
+    std::fs::write(bypass_file(&dir), b"").unwrap();
+    let store = mirror.root.join("mirror");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let addr = snowflake.start().await;
+    let restarted = dir.path().join("restarted");
+    std::fs::create_dir_all(restarted.join("worker")).unwrap();
+    std::fs::write(restarted.join("worker").join("bypass"), b"").unwrap();
+    let door = front_door(&restarted, &mirror, addr, "").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let answer = client.query(BY_REGION).await;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+    live_because(&answer, "bypass");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn privilege_changes_during_the_bypass_reach_the_class_copies_after_it() {
+    for change in [
+        "revoke role west_reader from user alice",
+        "use role analyst",
+        "use secondary roles none",
+    ] {
+        let (dir, _mirror, snowflake, door) = row_access().await;
+        snowflake
+            .0
+            .lock()
+            .unwrap()
+            .held
+            .insert("WEST_READER".into());
+        let client = Client::login(&door).await;
+        client.warm().await;
+        let west = client.query(ROW_ACCESS).await;
+        assert!(mirrored(&west));
+        assert_eq!(
+            west.json["data"]["rowset"],
+            json!([["1", "WEST"], ["3", "WEST"]])
+        );
+        std::fs::write(bypass_file(&dir), b"").unwrap();
+        snowflake.0.lock().unwrap().held.clear();
+        client.query(change).await;
+        std::fs::remove_file(bypass_file(&dir)).unwrap();
+        let after = client.query(ROW_ACCESS).await;
+        assert_ne!(
+            after.json["data"]["rowset"],
+            json!([["1", "WEST"], ["3", "WEST"]]),
+            "{change}: {:?}",
+            after.source
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_kind_of_write_during_the_bypass_holds_the_mirror_after_it() {
+    for write in [
+        "insert into orders values (5, 'SOUTH', 1.00)",
+        "update orders set amount = 0",
+        "delete from orders",
+        "merge into orders o using regions r on o.region = r.region when matched then delete",
+        "truncate table orders",
+        "drop table orders",
+        "alter table orders swap with regions",
+        "create or replace table orders as select 1 as id",
+        "copy into orders from @stage",
+        "begin; delete from orders; commit",
+        "call refresh_orders()",
+    ] {
+        let (dir, _mirror, _snowflake, door) = setup("json").await;
+        let client = Client::login(&door).await;
+        client.warm().await;
+        assert!(mirrored(&client.query(BY_REGION).await));
+        std::fs::write(bypass_file(&dir), b"").unwrap();
+        client.query(write).await;
+        live_because(&client.query(BY_REGION).await, "bypass");
+        std::fs::remove_file(bypass_file(&dir)).unwrap();
+        let after = client.query(BY_REGION).await;
+        assert!(!mirrored(&after), "{write}: {:?}", after.source);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bypass_labels_queries_and_metadata_and_forwards_writes_as_always() {
+    let (dir, _mirror, snowflake, door) = setup("json").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let show = "show tables in schema sales.public";
+    client.query(show).await;
+    assert_eq!(client.query(show).await.source.as_deref(), Some("metadata"));
+    assert!(mirrored(&client.query(BY_REGION).await));
+    std::fs::write(bypass_file(&dir), b"").unwrap();
+    live_because(&client.query(show).await, "bypass");
+    live_because(&client.query(BY_REGION).await, "bypass");
+
+    let history = "select * from table(result_scan(last_query_id()))";
+    let refused = client.query(history).await;
+    assert_eq!(refused.json["code"], json!("000709"));
+    assert_eq!(snowflake.ran(history), 0);
+
+    let multi = client.query("select 1; select 2").await;
+    assert_eq!(multi.source, None);
+    assert_eq!(multi.json["data"]["rowset"], json!([["snowflake"]]));
+    let insert = client
+        .query("insert into orders values (6, 'EAST', 2.00)")
+        .await;
+    assert_eq!(insert.source, None);
+    assert_eq!(insert.json["data"]["rowset"], json!([["snowflake"]]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn toggling_the_bypass_under_concurrent_queries_never_mixes_answers() {
+    let (dir, _mirror, _snowflake, door) = setup("json").await;
+    let client = Arc::new(Client::login(&door).await);
+    client.warm().await;
+    let path = bypass_file(&dir);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let toggler = {
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(&path, b"").unwrap();
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                std::fs::remove_file(&path).unwrap();
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            }
+        })
+    };
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let client = client.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut seen = (0, 0);
+            for _ in 0..15 {
+                let a = client.query(BY_REGION).await;
+                match a.source.as_deref() {
+                    Some("mirror") => {
+                        assert_eq!(
+                            a.json["data"]["rowset"],
+                            json!([["EAST", "20.25"], ["NORTH", "7.75"], ["WEST", "15.50"]])
+                        );
+                        seen.0 += 1;
+                    }
+                    Some("live; reason=bypass") => {
+                        assert_eq!(a.json["data"]["rowset"], json!([["snowflake"]]));
+                        seen.1 += 1;
+                    }
+                    other => panic!("unexpected source {other:?}: {}", a.json),
+                }
+            }
+            seen
+        }));
+    }
+    let mut total = (0, 0);
+    for t in tasks {
+        let (m, l) = t.await.unwrap();
+        total.0 += m;
+        total.1 += l;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    toggler.await.unwrap();
+    assert!(total.0 > 0 && total.1 > 0, "{total:?}");
+}
