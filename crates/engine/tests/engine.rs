@@ -828,3 +828,70 @@ async fn concurrent_readers_bench() {
         (readers * rounds) as f64 / walls.as_secs_f64()
     );
 }
+
+#[derive(Clone)]
+struct Hung;
+
+impl ObjectStore for Hung {
+    async fn get(&self, _: &ObjectPath) -> Result<Object, StoreError> {
+        std::future::pending().await
+    }
+
+    async fn put(&self, _: &ObjectPath, _: Vec<u8>, _: PutMode) -> Result<ETag, StoreError> {
+        std::future::pending().await
+    }
+
+    async fn list(&self, _: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+        std::future::pending().await
+    }
+
+    async fn delete(&self, _: &ObjectPath) -> Result<(), StoreError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hung_catalog_load_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = DuckDbEngine::open(
+        FileCatalog::new(Hung),
+        Hung,
+        &Resources {
+            local_dir: dir.path().into(),
+            cache_bytes: 1 << 20,
+            memory_limit_bytes: 1 << 30,
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let table = TableRef {
+        source: SourceId("test".into()),
+        path: vec![Ident("HUNG".into())],
+    };
+    let pin = MirrorTable {
+        table: table.clone(),
+        iceberg: IcebergLocation("hung".into()),
+        snapshot: SnapshotId(1),
+    };
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3600),
+        worker
+            .session("UTC")
+            .execute(&format!("SELECT 1 FROM {}", relation(&table)), &[pin]),
+    )
+    .await
+    .expect("a hung catalog must not stall a query past an hour");
+    match result {
+        Err(Error::CatalogTimedOut {
+            table: timed_out,
+            after,
+        }) => {
+            assert_eq!(timed_out, table);
+            assert_eq!(after, std::time::Duration::from_secs(30));
+        }
+        Err(other) => panic!("expected a catalog timeout, got {other}"),
+        Ok(_) => panic!("a catalog that never answers must not serve a query"),
+    }
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(30));
+}

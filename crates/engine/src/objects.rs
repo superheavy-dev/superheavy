@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use superheavy_core::{ObjectPath, ObjectStore};
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
 
 use crate::Error;
 
@@ -11,7 +12,12 @@ const BUDGET_BYTES: u64 = 64 << 20;
 const MAX_ENTRIES: usize = 4096;
 const GET_TIMEOUT: Duration = Duration::from_secs(30);
 
-type Cell = Arc<OnceCell<Arc<[u8]>>>;
+type Cell = Arc<Shared>;
+
+struct Shared {
+    contents: OnceCell<Arc<[u8]>>,
+    deadline: Instant,
+}
 
 #[derive(Default)]
 pub(crate) struct ObjectCache {
@@ -47,7 +53,7 @@ impl Drop for Flight<'_> {
             .flights
             .get(self.path)
             .is_some_and(|shared| Arc::ptr_eq(shared, &cell));
-        let done = cell.initialized();
+        let done = cell.contents.initialized();
         drop(cell);
         let last = state
             .flights
@@ -76,24 +82,38 @@ impl ObjectCache {
             Flight {
                 cache: self,
                 path,
-                cell: Some(state.flights.entry(path.clone()).or_default().clone()),
+                cell: Some(
+                    state
+                        .flights
+                        .entry(path.clone())
+                        .or_insert_with(|| {
+                            Arc::new(Shared {
+                                contents: OnceCell::new(),
+                                deadline: Instant::now() + GET_TIMEOUT,
+                            })
+                        })
+                        .clone(),
+                ),
             }
         };
-        let contents = flight
-            .cell
-            .as_ref()
-            .expect("taken only on drop")
-            .get_or_try_init(|| async {
-                let object = tokio::time::timeout(GET_TIMEOUT, store.get(path))
-                    .await
-                    .map_err(|_| Error::GetTimedOut {
-                        path: path.clone(),
-                        after: GET_TIMEOUT,
-                    })??;
+        let shared = flight.cell.as_ref().expect("taken only on drop");
+        let timed_out = || Error::GetTimedOut {
+            path: path.clone(),
+            after: GET_TIMEOUT,
+        };
+        let contents = tokio::time::timeout_at(
+            shared.deadline,
+            shared.contents.get_or_try_init(|| async {
+                if Instant::now() >= shared.deadline {
+                    return Err(timed_out());
+                }
+                let object = store.get(path).await?;
                 Ok::<_, Error>(Arc::from(object.bytes))
-            })
-            .await?
-            .clone();
+            }),
+        )
+        .await
+        .map_err(|_| timed_out())??
+        .clone();
         self.keep(path, &contents);
         drop(flight);
         Ok(contents)
