@@ -205,6 +205,54 @@ recorded_at = "2026-12-04T17:09:16Z"
 bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
 error = "100051 (22012): Division by zero"
 [[case]]
+name = "division-by-zero-under-limit-0"
+sql = "SELECT a / (b - b) AS q FROM pairs WHERE id = 1 LIMIT 0"
+expect = "recorded"
+documented = "no rows; a zero row limit evaluates nothing"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T11:13:39Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(38,6)"]]
+rows = []
+[[case]]
+name = "literal-division-by-zero-under-limit-0"
+sql = "SELECT 1 / 0 AS q FROM pairs LIMIT 0"
+expect = "recorded"
+documented = "no rows; a zero row limit evaluates nothing"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T11:13:39Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(7,6)"]]
+rows = []
+[[case]]
+name = "modulo-by-zero-under-top-0"
+sql = "SELECT TOP 0 a % (b - b) AS q FROM pairs"
+expect = "recorded"
+documented = "no rows; a zero row limit evaluates nothing"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T11:13:39Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(38,0)"]]
+rows = []
+[[case]]
+name = "division-by-zero-under-fetch-first-0"
+sql = "SELECT a / (b - b) AS q FROM pairs WHERE id = 1 FETCH FIRST 0 ROWS ONLY"
+expect = "recorded"
+documented = "no rows; a zero row limit evaluates nothing"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-05T11:13:39Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["Q", "NUMBER(38,6)"]]
+rows = []
+[[case]]
 name = "null-by-zero"
 sql = "SELECT a / (b - b) AS q FROM pairs WHERE id = 4"
 expect = "recorded"

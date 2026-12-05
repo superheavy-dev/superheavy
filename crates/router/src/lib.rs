@@ -632,7 +632,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         };
         let query_id = uuid::Uuid::new_v4().to_string();
         if let Some(encoded) = self.results.get(&key)
-            && encoded.rowtype == described.rowtype
+            && encoded.columns == described.columns
         {
             self.unchanged(epoch)?;
             return Ok(Served {
@@ -662,8 +662,8 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         {
             return Err("limit_reached".into());
         }
-        let encoded = encode(format, described.rowtype.clone(), &batches, rows)
-            .map_err(|e| format!("encode_error:{e}"))?;
+        let encoded =
+            encode(format, &described, &batches, rows).map_err(|e| format!("encode_error:{e}"))?;
         self.unchanged(epoch)?;
         let body = reply::body(&query_id, &encoded, &names);
         let tags = fresh.iter().map(|t| t.table.key()).collect();
@@ -1039,13 +1039,13 @@ fn compatible(rowtype: &[RowType], output: &[OutputColumn]) -> bool {
 
 fn encode(
     format: Format,
-    rowtype: Vec<RowType>,
+    described: &Described,
     batches: &[RecordBatch],
     rows: usize,
 ) -> Result<Encoded, superheavy_snowflake::ResultError> {
     let (rowset, bytes) = match format {
         Format::Json => {
-            let rowset = json_rowset(&rowtype, batches)?;
+            let rowset = json_rowset(&described.rowtype, batches)?;
             let bytes = rowset
                 .iter()
                 .flatten()
@@ -1058,14 +1058,14 @@ fn encode(
             )
         }
         Format::Arrow => {
-            let ipc = arrow_rowset(&rowtype, batches)?;
+            let ipc = arrow_rowset(&described.rowtype, batches)?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(ipc);
             let bytes = encoded.len();
             (Json::String(encoded), bytes)
         }
     };
     Ok(Encoded {
-        rowtype,
+        columns: described.columns.clone(),
         format,
         rowset,
         rows,

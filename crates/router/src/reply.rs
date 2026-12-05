@@ -13,6 +13,9 @@ use crate::Format;
 #[derive(Clone, Debug)]
 pub(crate) struct Described {
     pub rowtype: Vec<RowType>,
+    /// The `rowtype` exactly as Snowflake sent it, carrying column metadata `rowtype` does not
+    /// model, such as the source table and collation.
+    pub columns: Json,
     pub database: Option<String>,
     pub schema: Option<String>,
     pub role: Option<String>,
@@ -37,15 +40,15 @@ fn name(data: &Json, field: &str) -> Option<String> {
 
 pub(crate) fn described(json: &Json) -> Result<Described, String> {
     let data = data(json)?;
-    let rowtype = data
+    let columns = data
         .get("rowtype")
         .cloned()
-        .ok_or_else(|| "snowflake_unreadable".to_string())
-        .and_then(|r| {
-            serde_json::from_value::<Vec<RowType>>(r).map_err(|_| "snowflake_unreadable".into())
-        })?;
+        .ok_or_else(|| "snowflake_unreadable".to_string())?;
+    let rowtype = serde_json::from_value::<Vec<RowType>>(columns.clone())
+        .map_err(|_| "snowflake_unreadable".to_string())?;
     Ok(Described {
         rowtype,
+        columns,
         database: name(data, "finalDatabaseName"),
         schema: name(data, "finalSchemaName"),
         role: name(data, "finalRoleName"),
@@ -139,7 +142,7 @@ fn text_rows(batch: &RecordBatch) -> Option<TextRows> {
 /// An encoded result, in the field the response carries it in.
 #[derive(Clone, Debug)]
 pub(crate) struct Encoded {
-    pub rowtype: Vec<RowType>,
+    pub columns: Json,
     pub format: Format,
     pub rowset: Json,
     pub rows: usize,
@@ -164,7 +167,7 @@ pub(crate) fn body(query_id: &str, encoded: &Encoded, names: &Names<'_>) -> Vec<
         .collect();
     let mut data = json!({
         "parameters": parameters,
-        "rowtype": encoded.rowtype,
+        "rowtype": encoded.columns,
         "total": encoded.rows,
         "returned": encoded.rows,
         "queryId": query_id,

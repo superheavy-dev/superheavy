@@ -909,7 +909,7 @@ impl Binder<'_> {
         let rows = limit.or(fetch);
         let probe = rows
             .filter(|_| self.query_depth == 1)
-            .map(|n| format!("{sql} LIMIT {}", n + 1));
+            .map(|n| format!("{sql} LIMIT {}", n + i64::from(n > 0)));
         if let Some(n) = rows {
             sql.push_str(&format!(" LIMIT {n}"));
         }
