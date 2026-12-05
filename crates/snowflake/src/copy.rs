@@ -12,8 +12,6 @@ use crate::stage::{Landing, Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
 
-/// A copy's hold on its table's loss. A copy that does not stage ends here, when the hold is
-/// dropped; a staged copy ends when its controller reports it with `copy_ended`.
 struct HeldLoss<'a> {
     census: &'a Mutex<Option<Census>>,
     path: [Ident; 3],
@@ -32,8 +30,6 @@ impl Drop for HeldLoss<'_> {
     }
 }
 
-/// A copy's files on an internal stage, left for the round's `round_staged`: it downloads those
-/// of a copy that staged and only removes the others.
 struct HeldLanding<'a> {
     landings: &'a Mutex<Vec<(Landing, bool)>>,
     landing: Option<Landing>,
@@ -52,8 +48,6 @@ impl Drop for HeldLanding<'_> {
 }
 
 impl<S: ObjectStore + Sync> SnowflakeSource<S> {
-    /// Copies `table`. A copy that stages opened after every check before it and carries the
-    /// table's loss those checks found in [`StagedCopy::lost_since`].
     pub(crate) async fn copy(
         &self,
         table: &TableRef,
@@ -80,8 +74,6 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         outcome
     }
 
-    /// Copies `table` as the role `serve_as` alone reads it, and returns the K its probes found.
-    /// The copy's versions are the table's.
     pub(crate) async fn class_copy(
         &self,
         table: &TableRef,

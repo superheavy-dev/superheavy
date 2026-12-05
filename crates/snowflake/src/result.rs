@@ -33,8 +33,8 @@ pub struct RowType {
     pub nullable: bool,
 }
 
-/// Snowflake: an Arrow response gives a semi-structured column this character and byte length
-/// in its field metadata although the column's `rowtype` gives none.
+// Snowflake: an Arrow response gives a semi-structured column this character and byte length
+// in its field metadata although the column's `rowtype` gives none.
 const SEMI_STRUCTURED_LENGTH: u64 = 134_217_728;
 
 const NANOS_PER_DAY: i128 = 86_400_000_000_000;
@@ -97,9 +97,6 @@ impl Kind {
     }
 }
 
-/// One value, already in the units Snowflake sends: a fixed-point number and a time or
-/// timestamp as an integer scaled by the column's scale, a timestamp with time zone as that
-/// integer for the UTC instant and its offset from UTC in minutes.
 #[derive(Clone, Debug, PartialEq)]
 enum Cell {
     Scaled(i128),
@@ -416,8 +413,8 @@ fn real_text(f: f64) -> String {
     }
 }
 
-/// Snowflake prints a finite REAL the way C's `%.<p>g` does, with `p` significant digits: 10,
-/// plus one for each digit of the integer part after the first, up to 15.
+// Snowflake: prints a finite REAL the way C's `%.<p>g` does, with `p` significant digits: 10, plus
+// one for each digit of the integer part after the first, up to 15.
 fn significant(f: f64) -> String {
     let exponent = |text: &str| -> i32 {
         text.rsplit_once('e')
@@ -676,10 +673,10 @@ fn split(values: &[Option<i128>], scale: u32) -> (Int64Array, Int32Array) {
     (epoch, fraction)
 }
 
-/// Snowflake: TEXT, BINARY, BOOLEAN, TIME and TIMESTAMP_LTZ fields carry a `physicalType`
-/// and only the lengths or the precision and scale that type needs; their fields and struct
-/// children are always nullable. Other types carry the full set of keys, and their
-/// nullability follows the row type.
+// Snowflake: TEXT, BINARY, BOOLEAN, TIME and TIMESTAMP_LTZ fields carry a `physicalType`
+// and only the lengths or the precision and scale that type needs; their fields and struct
+// children are always nullable. Other types carry the full set of keys, and their
+// nullability follows the row type.
 fn physical(kind: Kind, byte_length: u64) -> Option<String> {
     match kind {
         Kind::Text | Kind::Binary => Some("LOB".to_owned()),
@@ -752,10 +749,8 @@ fn metadata(column: &RowType, kind: Kind, byte_length: u64) -> HashMap<String, S
     metadata
 }
 
-/// Re-indents JSON text the way Snowflake prints semi-structured values: two spaces per
-/// level, one element or member per line, `": "` between a key and its value, and empty
-/// arrays and objects as `[]` and `{}`. Scalars, including Snowflake's `undefined`, keep their
-/// text. Returns `None` when brackets or quotes do not balance.
+// Snowflake: prints semi-structured values with two spaces per level, one element or member per line,
+// `": "` between a key and its value, and empty arrays and objects as `[]` and `{}`.
 fn pretty(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len() * 2);
     let mut depth = 0usize;

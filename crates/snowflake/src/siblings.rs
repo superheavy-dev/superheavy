@@ -10,8 +10,6 @@ pub(crate) struct ListedTable {
     pub dropped: bool,
 }
 
-/// A database or schema SHOW DATABASES HISTORY or SHOW SCHEMAS HISTORY lists: live, or dropped
-/// and still inside retention, so it can be undropped.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Container {
     pub within: Within,
@@ -22,8 +20,8 @@ pub(crate) struct Container {
     pub dropped_on: Option<i64>,
 }
 
-/// The longest Time Travel retention Snowflake allows a database or schema, through
-/// DATA_RETENTION_TIME_IN_DAYS or MIN_DATA_RETENTION_TIME_IN_DAYS.
+// Snowflake: the longest Time Travel retention for a database or schema, through
+// DATA_RETENTION_TIME_IN_DAYS or MIN_DATA_RETENTION_TIME_IN_DAYS.
 const MAX_RETENTION: i64 = 90 * 86_400_000_000_000;
 
 impl Container {
@@ -35,8 +33,6 @@ impl Container {
     }
 }
 
-/// A database or schema, by its created_on, that may hold a table sharing a checked table's
-/// created_on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Held {
     Database(i64),
@@ -45,11 +41,8 @@ pub(crate) enum Held {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Within {
-    /// A database.
     Account,
-    /// A schema of the live database with this created_on.
     Database(i64),
-    /// A schema whose database the database listing did not list live.
     UnlistedDatabase,
 }
 
@@ -88,7 +81,6 @@ pub(crate) struct Checked {
     pub siblings: Vec<Sibling>,
 }
 
-/// Another table a check listed with a table's created_on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Sibling {
     pub path: [Ident; 3],
@@ -186,14 +178,9 @@ pub(crate) fn census(
     }
 }
 
-/// Carries into `next` the losses no copy has settled, and marks lost since `previous` each
-/// table of `next` with a sibling `previous` did not list with the same created_on, change
-/// token and drop state, or that `previous` did not check at all. SHOW TABLES HISTORY does not
-/// list the tables of a dropped schema or database, so UNDROP can bring back a table that shares
-/// a table's created_on and change token, a SWAP can put it in the table's place, and a DROP can
-/// hide it again, all between two checks. So when the containers show any undrop since
-/// `previous`, or either check could not list them, every table of `next` is lost since
-/// `previous`. The first check after a start has no `previous` and marks nothing.
+// Snowflake: SHOW TABLES HISTORY does not list the tables of a dropped schema or database, so UNDROP
+// can bring back a table that shares a table's created_on and change token, a SWAP can put it in
+// the table's place, and a DROP can hide it again, all between two checks.
 pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
     next.held = held(previous.as_ref(), next);
     let Some(previous) = previous else {
@@ -224,14 +211,6 @@ pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
     }
 }
 
-/// Every database and schema `previous` held, and every one `next` lists that may hold a table
-/// sharing a checked table's created_on: one a check listed a sibling of a checked table in, by
-/// the names either listing gives it, and, when no listing names the schema of such a sibling,
-/// every container `next` lists. When the contents of the dropped ones are unknown, so are
-/// they: at the first check after a start, after a check that could not list containers, and
-/// when a table is checked with a created_on from before `previous` that `previous` did not
-/// check it with. When a sibling `previous` listed is gone from `next`, by path and created_on,
-/// every container dropped since `previous` may hold it.
 fn held(previous: Option<&Census>, next: &Census) -> BTreeSet<Held> {
     let mut held = previous.map(|p| p.held.clone()).unwrap_or_default();
     let Some(after) = next.containers.as_deref() else {
@@ -301,9 +280,6 @@ fn held(previous: Option<&Census>, next: &Census) -> BTreeSet<Held> {
     held
 }
 
-/// Every database `listing` names `database`, and every schema it names `schema` inside one of
-/// them or inside a database it does not list live; and whether a schema named `schema` is
-/// inside one of those databases.
 fn holding(listing: &[Container], database: &Ident, schema: &Ident) -> (Vec<Held>, bool) {
     let databases: Vec<i64> = listing
         .iter()
@@ -324,10 +300,6 @@ fn holding(listing: &[Container], database: &Ident, schema: &Ident) -> (Vec<Held
     (held, named)
 }
 
-/// Whether `after` lists a sibling `before` did not: one at a new path, with another
-/// created_on, newly dropped, or newly sharing the table's own created_on and change token. A
-/// write to a sibling that does not share the table's token is no new sibling: a twin swapped in
-/// and written to afterwards moves the table's own token, which polls see.
 fn gained_sibling(before: &Checked, after: &Checked) -> bool {
     let twin = |checked: &Checked, sibling: &Sibling| {
         sibling.created_on == checked.created_on
@@ -348,16 +320,9 @@ fn gained_sibling(before: &Checked, after: &Checked) -> bool {
     })
 }
 
-/// Whether `after` shows a container undropped since `before`, a listing taken after
-/// `since`: a dropped container with a given drop time is gone, or a live container created by
-/// `since` was not live in `before`, as after an UNDROP and a RENAME. A container is told apart
-/// by its created_on, and a schema also by its database's; a rename keeps both. A dropped
-/// container gone from `after` counts unless `held` leaves it out, or Snowflake's longest
-/// retention had passed since its drop by `since`. Neither the retention a listing reports nor a parameter read after the drop
-/// bounds the retention it was dropped with: MIN_DATA_RETENTION_TIME_IN_DAYS and a parent's
-/// DATA_RETENTION_TIME_IN_DAYS can be lowered after it. A gone schema whose database `after`
-/// does not list live counts unless `held` leaves it out, and a container `after` lists again
-/// with another drop time, or a schema whose database was not listed live, counts regardless.
+// Snowflake: neither the retention a listing reports nor a parameter read after a drop bounds the
+// retention the container was dropped with: MIN_DATA_RETENTION_TIME_IN_DAYS and a parent's
+// DATA_RETENTION_TIME_IN_DAYS can be lowered after it.
 pub(crate) fn undropped(
     before: &[Container],
     after: &[Container],
@@ -403,7 +368,6 @@ pub(crate) fn undropped(
     })
 }
 
-/// Holds `path`'s loss back from polls while a copy that starts now runs, and returns it.
 pub(crate) fn claim(census: &mut Census, path: &[Ident; 3]) -> Option<Lost> {
     census.lost.get_mut(path).map(|lost| {
         lost.copying = Some(lost.raised);
@@ -411,9 +375,6 @@ pub(crate) fn claim(census: &mut Census, path: &[Ident; 3]) -> Option<Lost> {
     })
 }
 
-/// Ends the copy that claimed `path`'s loss. A copy that committed opened after the check that
-/// raised the loss, so the loss is dropped; otherwise polls report it again. A loss a later check
-/// raised again stays.
 pub(crate) fn settle(census: &mut Census, path: &[Ident; 3], committed: bool) {
     match census.lost.get_mut(path) {
         Some(lost) if committed && lost.copying == Some(lost.raised) => {
@@ -424,7 +385,6 @@ pub(crate) fn settle(census: &mut Census, path: &[Ident; 3], committed: bool) {
     }
 }
 
-/// The instant since which `path` may hold other data, for a poll to report.
 pub(crate) fn lost_since(census: &Census, path: &[Ident; 3]) -> Option<SourceInstant> {
     census
         .lost
@@ -670,8 +630,6 @@ mod tests {
         container(Within::Account, created_on, None)
     }
 
-    /// A schema of database 1, dropped at `dropped_on`, is gone from the second listing taken
-    /// after `since`.
     fn gone_schema_is_undropped(within: Within, dropped_on: i64, since: i64) -> bool {
         let before = [database(1), container(within, 5, Some(dropped_on))];
         undropped(
@@ -738,7 +696,6 @@ mod tests {
         );
     }
 
-    /// Database D (100) holds schema S (101) with the checked table D.S.A (created_on 1).
     fn home() -> Vec<Container> {
         vec![
             named("D", Within::Account, 100, None),
@@ -754,8 +711,6 @@ mod tests {
         }
     }
 
-    /// The check at `at` of D.S.A, created at `a_created`, after `previous`, listing A and
-    /// `others` as tables and `containers` as databases and schemas.
     fn check_at(
         at: i64,
         a_created: i64,
@@ -775,8 +730,6 @@ mod tests {
         next
     }
 
-    /// The checks at 10, 20 and 30 of D.S.A, listing `others` as tables at 10 and the
-    /// containers of `home` and then each of `listings`; when A is lost, since when.
     fn lost_through(others: &[ListedTable], listings: [&[Container]; 3]) -> Option<SourceInstant> {
         let with = |extra: &[Container]| Some([home(), extra.to_vec()].concat());
         let first = check_at(10, 1, others, with(listings[0]), None);

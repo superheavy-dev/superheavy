@@ -65,7 +65,6 @@ pub const MIN_TOLERANCE: Duration = Duration::from_secs(60);
 /// The freshness tolerance of a table the configuration does not name.
 pub const DEFAULT_TOLERANCE: Duration = Duration::from_secs(300);
 
-/// How long a positive describe-only decision and a session's class key last.
 const AUTHORIZATION_TTL: Duration = Duration::from_secs(5);
 
 /// How long a table's policy state and copy state read from the store are reused by default. A
@@ -73,8 +72,6 @@ const AUTHORIZATION_TTL: Duration = Duration::from_secs(5);
 /// withdrawn within the same bound as a privilege revoked outside the front door.
 pub const STATE_TTL: Duration = AUTHORIZATION_TTL;
 
-/// How old a table's policy state may be when its copy is served: one missed policy cycle
-/// passes, a second sends the table live.
 const POLICY_MAX_AGE: Duration = Duration::from_secs(150);
 
 const METADATA_TTL: Duration = Duration::from_secs(60);
@@ -291,8 +288,6 @@ struct Writes {
     any: Option<SourceInstant>,
 }
 
-/// What a role-only row access policy tests about a session, and the protected table's
-/// database when it tests database roles, which the session must have current.
 #[derive(Clone, Copy)]
 struct RoleTests<'a> {
     roles: &'a BTreeSet<String>,
@@ -1013,8 +1008,6 @@ fn display(table: &TableRef) -> String {
         .join(".")
 }
 
-/// Whether Snowflake's result columns are the types the translated statement produces: the
-/// same count, and each typed column of the same kind and scale.
 fn compatible(rowtype: &[RowType], output: &[OutputColumn]) -> bool {
     rowtype.len() == output.len()
         && rowtype.iter().zip(output).all(|(r, o)| {

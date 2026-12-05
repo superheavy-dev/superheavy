@@ -26,7 +26,6 @@ const PRIVILEGES: [&str; 5] = [
 ];
 const RAP_REGION_BODY: &str = "is_role_in_session('EXECUTIVE') or exists (select 1 from SUPERHEAVY_TEST.GOVERNED.REGION_MAP m where m.region = r and is_role_in_session(m.role_name))";
 
-/// The account the recorded responses came from, as the statements the setup ran define it.
 #[derive(Clone)]
 struct World {
     privileges: Vec<&'static str>,
@@ -118,9 +117,6 @@ fn cell(value: &Json) -> Option<String> {
     value.as_str().map(String::from)
 }
 
-/// One table's recorded POLICY_REFERENCES rows as policy database, schema, name, kind, column
-/// and status. Every recorded policy was created in the table's own schema, and a status the
-/// recording did not select is the ACTIVE every recorded attachment had where it was selected.
 fn references(world: &World, table: &str) -> Vec<Vec<Option<String>>> {
     let recorded = recorded();
     let key = if table == "CUST2" && world.column_added {
@@ -163,8 +159,6 @@ fn references(world: &World, table: &str) -> Vec<Vec<Option<String>>> {
         .collect()
 }
 
-/// DESCRIBE output: recorded where the recording ran it, otherwise the policy's creating
-/// statement in the four columns every recorded DESCRIBE returned.
 fn describe(world: &World, name: &str) -> Result<Rows, String> {
     let recorded = recorded();
     let set = if world.reader && !world.describe_refused {

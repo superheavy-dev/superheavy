@@ -410,8 +410,6 @@ impl Client {
     }
 }
 
-/// The base URL for ACCOUNT, or for HOST when one is given. HOST must be a host name under
-/// snowflakecomputing.com.
 pub(crate) fn account_host_url(account: &str, host: Option<&str>) -> Result<String, Error> {
     let Some(host) = host else {
         return account_url(account);

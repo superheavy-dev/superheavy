@@ -8,8 +8,6 @@ use superheavy_snowflake::RowType;
 
 use crate::Format;
 
-/// Snowflake's answer to a describe-only request: the result columns of the statement and the
-/// names the session resolved it in.
 #[derive(Clone, Debug)]
 pub(crate) struct Described {
     pub rowtype: Vec<RowType>,
@@ -55,9 +53,6 @@ pub(crate) fn described(json: &Json) -> Result<Described, String> {
     })
 }
 
-/// The column names and the rows of a small answer, as text, whether Snowflake sent it in its
-/// JSON or its Arrow result format.
-/// Rows of text cells, `None` for SQL NULL.
 pub(crate) type TextRows = Vec<Vec<Option<String>>>;
 
 pub(crate) fn rows(json: &Json) -> Result<(Vec<String>, TextRows), String> {
@@ -139,7 +134,6 @@ fn text_rows(batch: &RecordBatch) -> Option<TextRows> {
     )
 }
 
-/// An encoded result, in the field the response carries it in.
 #[derive(Clone, Debug)]
 pub(crate) struct Encoded {
     pub columns: Json,
@@ -149,7 +143,6 @@ pub(crate) struct Encoded {
     pub bytes: usize,
 }
 
-/// What a query response tells the driver about its session.
 pub(crate) struct Names<'a> {
     pub database: Option<&'a str>,
     pub schema: Option<&'a str>,
@@ -158,7 +151,6 @@ pub(crate) struct Names<'a> {
     pub parameters: &'a BTreeMap<String, Json>,
 }
 
-/// A successful query response in Snowflake's shape, carrying `encoded` under `query_id`.
 pub(crate) fn body(query_id: &str, encoded: &Encoded, names: &Names<'_>) -> Vec<u8> {
     let parameters: Vec<Json> = names
         .parameters

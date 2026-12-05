@@ -108,8 +108,6 @@ pub fn load(home: &Path) -> Result<Connections, String> {
     })
 }
 
-/// Where and why PATH failed to parse, without the source line: a broken line can hold a
-/// password or token.
 fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> String {
     let message = error.message();
     match error.span() {

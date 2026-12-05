@@ -106,9 +106,8 @@ impl SqlType {
         Some(ty)
     }
 
-    /// The type's spelling in an allowlist key: NUMBER keeps only its scale, because the scale
-    /// is what changes Snowflake's arithmetic. TIMESTAMP_NTZ keeps its precision, because a cast
-    /// to it truncates to that precision.
+    // Snowflake: arithmetic depends on a NUMBER's scale, and a cast to TIMESTAMP_NTZ truncates to its
+    // precision.
     pub(crate) fn class(self) -> String {
         match self {
             SqlType::Number { scale, .. } => format!("NUMBER(*,{scale})"),
@@ -164,8 +163,6 @@ pub enum TimestampMapping {
     Tz,
 }
 
-/// The result type of NUMBER arithmetic, from the precision and scale rules in
-/// https://docs.snowflake.com/en/sql-reference/operators-arithmetic.
 pub(crate) fn number_result(op: Arith, (p1, s1): (u8, u8), (p2, s2): (u8, u8)) -> (u8, u8) {
     let (l1, l2) = (p1 - s1, p2 - s2);
     let (lead, scale) = match op {

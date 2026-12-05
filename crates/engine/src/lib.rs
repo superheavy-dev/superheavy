@@ -168,8 +168,6 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> Engine for Session<'_, C, S> {
     type Error = Error;
     type Batches = Iter<std::vec::IntoIter<Result<RecordBatch, Error>>>;
 
-    /// Each table in `pins` is read as [`relation`] names it. The query runs on its own DuckDB
-    /// connection, so the views and the time zone it sets are seen by no other query.
     async fn execute(&self, sql: &str, pins: &[MirrorTable]) -> Result<Self::Batches, Error> {
         let engine = self.engine;
         let mut tables = HashSet::new();
@@ -239,12 +237,10 @@ fn one_select(
     }
 }
 
-/// Table functions that compute rows from their arguments alone and read no file, setting or
-/// catalog entry.
 const PURE_TABLE_FUNCTIONS: [&str; 3] = ["unnest", "range", "generate_series"];
 
-/// DuckDB: these scalar functions read or write the process's settings, variables or log, or
-/// parse and bind SQL text that neither the parsed statement nor its plan shows.
+// DuckDB: these scalar functions read or write the process's settings, variables or log, or
+// parse and bind SQL text that neither the parsed statement nor its plan shows.
 const PROCESS_FUNCTIONS: [&str; 6] = [
     "current_setting",
     "getvariable",
@@ -254,11 +250,11 @@ const PROCESS_FUNCTIONS: [&str; 6] = [
     "write_log",
 ];
 
-/// DuckDB: a SELECT can call table functions that read any file or setting the process can
-/// reach, so the parsed statement may name only the pinned relations, the CTEs in scope and
-/// [`PURE_TABLE_FUNCTIONS`]. A CTE body sees the CTEs before it; a recursive CTE sees itself
-/// only after its anchor. A non-recursive CTE or an anchor that names itself reads the catalog
-/// object of that name.
+// DuckDB: a SELECT can call table functions that read any file or setting the process can
+// reach, so the parsed statement may name only the pinned relations, the CTEs in scope and
+// [`PURE_TABLE_FUNCTIONS`]. A CTE body sees the CTEs before it; a recursive CTE sees itself
+// only after its anchor. A non-recursive CTE or an anchor that names itself reads the catalog
+// object of that name.
 fn reads_only(
     node: &serde_json::Value,
     relations: &HashSet<String>,
@@ -316,9 +312,8 @@ fn reads_only(
     }
 }
 
-/// The CTEs in scope after `node`'s own WITH clause, or `None` when it has none. DuckDB moves
-/// the WITH clause of a recursive CTE's body onto the recursive node and binds it before both
-/// terms.
+// DuckDB: moves the WITH clause of a recursive CTE's body onto the recursive node and binds it
+// before both terms.
 fn with_ctes(
     node: &serde_json::Map<String, serde_json::Value>,
     relations: &HashSet<String>,
@@ -352,12 +347,12 @@ fn with_ctes(
     Ok(Some(scope))
 }
 
-/// DuckDB: a name the parsed statement shows as a CTE can still bind to a catalog view or a
-/// replacement scan of a file, and a catalog macro expands into catalog scans, so the plan
-/// DuckDB binds is checked as well. Its scans may be the `read_parquet` of the pinned views and
-/// [`PURE_TABLE_FUNCTIONS`]; a file named in the FROM clause binds to `parquet_scan` or another
-/// reader and is refused. A table function whose arguments read a column shows no function name
-/// in the plan, so only [`reads_only`] refuses it.
+// DuckDB: a name the parsed statement shows as a CTE can still bind to a catalog view or a
+// replacement scan of a file, and a catalog macro expands into catalog scans, so the plan
+// DuckDB binds is checked as well. Its scans may be the `read_parquet` of the pinned views and
+// [`PURE_TABLE_FUNCTIONS`]; a file named in the FROM clause binds to `parquet_scan` or another
+// reader and is refused. A table function whose arguments read a column shows no function name
+// in the plan, so only [`reads_only`] refuses it.
 fn binds_only_pinned_scans(connection: &duckdb::Connection, sql: &str) -> Result<(), Error> {
     let plan: String =
         connection.query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {

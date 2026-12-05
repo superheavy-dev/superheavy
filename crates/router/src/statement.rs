@@ -12,13 +12,10 @@ fn one(sql: &str) -> Option<Statement> {
     (statements.len() == 1).then(|| statements.remove(0))
 }
 
-/// The statement printed back from its syntax tree: keyword case, whitespace and comments
-/// normalized, identifiers, their quotes and literals kept.
 pub(crate) fn normalized(sql: &str) -> Option<String> {
     one(sql).map(|s| s.to_string())
 }
 
-/// The row count the outermost LIMIT, FETCH or TOP of a SELECT asks for.
 pub(crate) fn top_limit(sql: &str) -> Option<u64> {
     let Some(Statement::Query(query)) = one(sql) else {
         return None;

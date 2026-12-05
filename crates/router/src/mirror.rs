@@ -9,9 +9,6 @@ use superheavy_core::{
 use superheavy_snowflake::CLASS_PART;
 use superheavy_translate::{Catalog, ColumnDef, Lookup, TableDef};
 
-/// What the mirror held at the last refresh: every table of the source with a committed copy
-/// or a class copy, and the policies last read for it. Only name resolution uses it; a
-/// statement is served from the policy and copy states the router reads for it.
 #[derive(Default)]
 pub(crate) struct View {
     pub tables: HashMap<[Ident; 3], Entry>,
@@ -91,7 +88,6 @@ impl View {
         Ok(view)
     }
 
-    /// Each table's identity for change detection: what its copies and policies are.
     pub(crate) fn fingerprints(&self) -> HashMap<TableRef, String> {
         self.tables
             .values()
@@ -108,9 +104,6 @@ impl View {
     }
 }
 
-/// The columns the translator sees for a table: every column the policies list, those a
-/// masking or projection policy reaches marked protected, or the copy's columns when no
-/// policies were read.
 pub(crate) fn columns(
     policies: Option<&ReadPolicies>,
     copy: Option<&[MirrorColumn]>,
@@ -143,8 +136,6 @@ pub(crate) fn columns(
         .collect()
 }
 
-/// Whether a copy holds exactly the columns `policies` leave servable, by name and source
-/// type, in table order.
 pub(crate) fn holds_servable(policies: &ReadPolicies, copy: &[MirrorColumn]) -> bool {
     let servable = policies
         .columns
@@ -159,8 +150,6 @@ pub(crate) fn holds_servable(policies: &ReadPolicies, copy: &[MirrorColumn]) -> 
             .all(|((name, ty), held)| held == Some((name, ty)))
 }
 
-/// Adds `table` to `definitions` under its path, read as `relation` with `columns`, or as
-/// unmirrored.
 pub(crate) fn define(
     definitions: &mut Definitions,
     table: &TableRef,
@@ -180,8 +169,6 @@ pub(crate) fn define(
     );
 }
 
-/// A translator catalog over fixed definitions, recording every mirrored table the translator
-/// resolves a name to. Every other name is unknown, so the statement goes live.
 pub(crate) struct Names {
     tables: Arc<Definitions>,
     resolved: Mutex<BTreeSet<TableRef>>,

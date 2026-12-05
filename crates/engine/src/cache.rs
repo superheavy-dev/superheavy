@@ -18,8 +18,6 @@ const HEDGE_BYTES_PER_SEC: u64 = 32 * MIB;
 const GET_BASE: Duration = Duration::from_secs(30);
 const GET_BYTES_PER_SEC: u64 = 8 * MIB;
 
-/// Whole data files copied to local disk. Data files are never rewritten in place, so a file
-/// cached under its object path stays correct for as long as it is kept.
 pub(crate) struct FileCache {
     dir: PathBuf,
     budget: u64,
@@ -38,8 +36,6 @@ struct Entry {
     bytes: u64,
     last_used: u64,
     leases: usize,
-    /// Whether the file is in place. A lease on an entry that is not yet in place belongs to a
-    /// reader downloading it or waiting for another reader's download.
     ready: bool,
     gate: Arc<tokio::sync::Mutex<()>>,
     published: watch::Sender<bool>,
@@ -65,7 +61,6 @@ impl Drop for Fetching {
     }
 }
 
-/// A cached file that is not evicted while the lease is held.
 pub(crate) struct Lease {
     cache: Arc<FileCache>,
     name: String,
@@ -138,9 +133,6 @@ impl FileCache {
         Ok(cache)
     }
 
-    /// Returns the local copy of the data file at `path`, which holds `bytes` bytes, and
-    /// downloads it first if it is not cached. Concurrent readers of a file that is not cached
-    /// share one download unless it stalls.
     pub(crate) async fn fetch<S: ObjectStore>(
         self: &Arc<Self>,
         store: &S,
@@ -245,9 +237,6 @@ impl FileCache {
         Ok(lease)
     }
 
-    /// Writes `contents` as the file for `name` and marks its entry in place. It runs to the
-    /// end even when the reader that started it is cancelled, so no partial file is left, and
-    /// a file whose entry was given up meanwhile is removed again.
     fn install(&self, name: &str, contents: &[u8]) -> std::io::Result<()> {
         let partial = self
             .dir
@@ -274,8 +263,6 @@ impl FileCache {
         Ok(())
     }
 
-    /// Takes a lease on the entry for `name`, creating it if there is none, and says whether
-    /// the file is in place or the caller must download it.
     fn lease(&self, name: &str, path: &ObjectPath, bytes: u64) -> Result<Leased, Error> {
         let mut state = self.state.lock().expect("not poisoned");
         state.tick += 1;

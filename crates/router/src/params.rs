@@ -4,19 +4,15 @@ use serde_json::Value as Json;
 use superheavy_core::{Ident, SourceInstant};
 use superheavy_translate::{Construct, NullOrdering, STABLE_TIME_ZONES, Session, TimestampMapping};
 
-/// Snowflake's TIMEZONE default, from https://docs.snowflake.com/en/sql-reference/parameters.
+// Snowflake: TIMEZONE default, from https://docs.snowflake.com/en/sql-reference/parameters.
 pub(crate) const DEFAULT_TIME_ZONE: &str = "America/Los_Angeles";
 
-/// How much earlier than the source clock's lower bound Snowflake's clock may read.
 const CLOCK_SLACK_BEFORE: i64 = 5 * 60 * 1_000_000_000;
 
-/// How much later than the source clock's upper bound Snowflake could evaluate the statement
-/// if it were sent there instead.
 const CLOCK_SLACK_AFTER: i64 = 60 * 1_000_000_000;
 
-/// Session parameters that change what a statement returns or how a driver shows it, each with
-/// the values the mirror answers under: Snowflake's defaults, from
-/// https://docs.snowflake.com/en/sql-reference/parameters.
+// Snowflake: the values the mirror answers under are the parameter defaults from
+// https://docs.snowflake.com/en/sql-reference/parameters.
 const SERVABLE: &[(&str, &[&str])] = &[
     ("BINARY_INPUT_FORMAT", &["HEX"]),
     ("BINARY_OUTPUT_FORMAT", &["HEX"]),
@@ -50,8 +46,7 @@ const SERVABLE: &[(&str, &[&str])] = &[
     ("WEEK_START", &["0"]),
 ];
 
-/// A parameter value as text that compares equal across the JSON types and letter cases
-/// Snowflake reports it in.
+// Snowflake: reports a parameter value in varying JSON types and letter cases.
 pub(crate) fn text(value: &Json) -> String {
     let raw = match value {
         Json::String(s) => s.clone(),
@@ -64,7 +59,6 @@ pub(crate) fn text(value: &Json) -> String {
         .to_ascii_uppercase()
 }
 
-/// The first parameter in `parameters` set to a value the mirror does not answer under.
 pub(crate) fn unservable(parameters: &BTreeMap<String, String>) -> Option<&'static str> {
     SERVABLE
         .iter()
@@ -76,8 +70,8 @@ pub(crate) fn unservable(parameters: &BTreeMap<String, String>) -> Option<&'stat
         .map(|(name, _)| *name)
 }
 
-/// The parameters a statement built from `constructs` depends on that Snowflake's responses
-/// may leave unreported, so their values must be known before the mirror answers.
+// Snowflake: responses may leave these parameters unreported, so their values must be known before the
+// mirror answers.
 pub(crate) fn needed<'a>(
     constructs: impl Iterator<Item = &'a Construct>,
 ) -> BTreeSet<&'static str> {
@@ -114,9 +108,6 @@ pub(crate) fn needed<'a>(
     needed
 }
 
-/// The session's wall clock at `now` in `time_zone`, `YYYY-MM-DD HH:MM:SS`, when the zone is
-/// one whose rules the mirror answers under and every instant from `earliest` to `now` at
-/// which Snowflake could evaluate CURRENT_DATE falls on the same local day.
 pub(crate) fn wall_clock(
     time_zone: &str,
     earliest: SourceInstant,
@@ -142,8 +133,6 @@ pub(crate) fn wall_clock(
     Some(at(now.0)?.strftime("%Y-%m-%d %H:%M:%S").to_string())
 }
 
-/// The translator's view of a session in `database` and `schema` with these parameters,
-/// with the source clock between `earliest` and `now`.
 pub(crate) fn session(
     database: Option<&str>,
     schema: Option<&str>,

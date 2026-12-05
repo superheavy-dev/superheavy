@@ -117,7 +117,6 @@ async fn reordered_columns_since_the_policy_read_are_refused() {
     );
 }
 
-/// A store whose policy state is replaced by `later` from the `switch_at`-th read on.
 struct Switching {
     inner: MemoryStore,
     reads: AtomicUsize,

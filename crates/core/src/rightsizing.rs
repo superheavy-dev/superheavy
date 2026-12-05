@@ -188,8 +188,6 @@ pub fn recommendations<'a>(
     out
 }
 
-/// The running segments of each cluster: (cluster, first query start, last query end, rate).
-/// A gap of at most SUSPEND_AFTER seconds keeps the cluster running.
 fn segments<'a>(
     stretches: impl IntoIterator<Item = &'a Stretch>,
     suspend_after: f64,
@@ -243,7 +241,6 @@ fn billed(start: i64, end: i64, rate: f64, suspend_after: f64) -> f64 {
     seconds * rate / 3600.0
 }
 
-/// The most clusters running at once, each staying up SUSPEND_AFTER seconds after its last query.
 fn peak_clusters<'a>(stretches: impl IntoIterator<Item = &'a Stretch>, suspend_after: f64) -> u32 {
     let tail = (suspend_after * 1000.0) as i64;
     let mut events: Vec<(i64, i32)> = segments(stretches, suspend_after)
@@ -259,10 +256,6 @@ fn peak_clusters<'a>(stretches: impl IntoIterator<Item = &'a Stretch>, suspend_a
     peak as u32
 }
 
-/// Suspend-after values in [LOW, HIGH] where the replay of ALL or REST can change slope or jump:
-/// the ends, each gap between queries (where two runs merge), and each point where a run
-/// reaches the resume minimum. Between them both replays are linear, so the extremes of their
-/// difference lie at these points or just beside them.
 fn breakpoints(all: &[&Stretch], rest: &[&Stretch], low: f64, high: f64) -> Vec<f64> {
     let mut points = vec![low, high];
     for trace in [all, rest] {

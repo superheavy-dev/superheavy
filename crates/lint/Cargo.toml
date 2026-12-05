@@ -1,6 +1,6 @@
 [package]
 name = "superheavy-lint"
-description = "Checks Superheavy's comment rule: line comments name the external cause behind them, and block comments are not used."
+description = "Checks Superheavy's comment rule: line comments name the external cause behind them, block comments are not used, and doc comments sit only on a library's public API."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -308,7 +308,6 @@ fn falsy(value: &str) -> bool {
     )
 }
 
-/// The opt-out the environment sets, if any. It decides before any file is read.
 fn environment_off(env: Env) -> Option<Reason> {
     if set(env, "SUPERHEAVY_TELEMETRY").is_some_and(|v| falsy(&v)) {
         return Some(Reason::Variable);
@@ -346,8 +345,6 @@ fn read_settings(path: &Path) -> Result<Settings, ()> {
     }
 }
 
-/// The text of the regular file at PATH. Anything else, such as a FIFO, is an error rather than an
-/// open that waits for a writer.
 fn read_file(path: &Path) -> std::io::Result<String> {
     let mut file = open(std::fs::OpenOptions::new().read(true), path)?;
     if !file.metadata()?.is_file() {
@@ -358,8 +355,6 @@ fn read_file(path: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// Opens PATH without waiting on a FIFO: a FIFO with no writer opens for reading at once, and one
-/// with no reader fails to open for writing.
 fn open(options: &mut std::fs::OpenOptions, path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NONBLOCK);
@@ -401,9 +396,6 @@ fn random_uuid(id: &uuid::Uuid) -> bool {
     id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
 }
 
-/// Changes the settings file under a lock, re-reading it first, so that two processes changing
-/// it at once never undo each other. CHANGE gets what was read and returns what to write, or
-/// None to leave the file as it is.
 fn update_settings(
     path: &Path,
     change: impl FnOnce(Result<Settings, ()>) -> Option<Settings>,
@@ -722,8 +714,6 @@ fn spawn_sender(endpoint: &str, root: Option<&Path>, body: &[u8]) -> std::io::Re
     hand_off(&mut command, stdin, start_thread).map(drop)
 }
 
-/// An unlinked file in TEMPORARY, or in FALLBACK when TEMPORARY cannot hold one, such as a
-/// read-only root filesystem in a container.
 fn scratch_file(temporary: &Path, fallback: Option<&Path>) -> std::io::Result<std::fs::File> {
     tempfile::tempfile_in(temporary).or_else(|e| fallback.map_or(Err(e), tempfile::tempfile_in))
 }
@@ -734,9 +724,6 @@ fn start_thread(reaper: Reaper) -> std::io::Result<()> {
     std::thread::Builder::new().spawn(reaper).map(drop)
 }
 
-/// Starts COMMAND reading STDIN, a regular file holding the batch, from its start without
-/// waiting on it: no write can wait for the child to read, and START runs the thread that reaps
-/// the child before the child exists, so a child is never left unreaped. Returns its id.
 fn hand_off(
     command: &mut std::process::Command,
     mut stdin: std::fs::File,
@@ -760,7 +747,6 @@ fn hand_off(
     Ok(id)
 }
 
-/// Whether the collector accepted BODY.
 async fn post(endpoint: &str, body: Vec<u8>) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .timeout(TIMEOUT)
@@ -805,8 +791,6 @@ pub fn serve_sender() {
     std::process::exit(0);
 }
 
-/// The directory that keeps the batches sent, when the environment and every settings file that
-/// applies leave telemetry on: the user's, and ROOT's for a process that keeps its state there.
 fn sendable(env: Env, root: Option<&Path>) -> Option<PathBuf> {
     if environment_off(env).is_some() {
         return None;
@@ -826,9 +810,6 @@ fn sendable(env: Env, root: Option<&Path>) -> Option<PathBuf> {
     user.iter().chain(&root).all(on).then_some(history)
 }
 
-/// Where to record BODY once it is sent and the batch to send, written out again from the parsed
-/// BODY so that nothing outside the validated fields goes on the wire, when it may be sent now:
-/// [sendable] still holds for ROOT, and BODY matches the schema.
 fn deliverable(env: Env, root: Option<&Path>, body: &[u8]) -> Option<(PathBuf, String)> {
     let directory = sendable(env, root)?;
     serde_json::from_slice::<UniqueKeys>(body).ok()?;
@@ -838,7 +819,6 @@ fn deliverable(env: Env, root: Option<&Path>, body: &[u8]) -> Option<(PathBuf, S
         .then(|| (directory.join(SENT_FILE), batch.to_string()))
 }
 
-/// JSON in which no object repeats a key.
 struct UniqueKeys;
 
 impl<'de> Deserialize<'de> for UniqueKeys {

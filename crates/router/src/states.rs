@@ -9,10 +9,6 @@ use tokio::time::Instant;
 
 type Read<V> = Arc<OnceCell<Result<Option<V>, String>>>;
 
-/// Objects read from the object store, each reused until `ttl` after its read began. Callers that
-/// ask for a key while its read is in flight share that read, and a read that ends after its TTL
-/// is a failed read. A failed read or a missing object is returned to the callers that shared it
-/// and kept for no one else.
 pub(crate) struct Recent<K, V> {
     ttl: Duration,
     limit: usize,
@@ -28,7 +24,6 @@ impl<K: Eq + Hash + Clone, V: Clone> Recent<K, V> {
         }
     }
 
-    /// The object `read` returns for `key`. A zero TTL reads every time.
     pub async fn get<F: Future<Output = Result<Option<V>, String>>>(
         &self,
         key: &K,

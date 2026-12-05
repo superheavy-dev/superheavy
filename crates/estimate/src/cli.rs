@@ -76,7 +76,6 @@ fn civil_date(value: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{value} is not a YYYY-MM-DD date"))
 }
 
-/// Days since 1970-01-01 of a YYYY-MM-DD date.
 fn days_from_civil(date: &str) -> Option<i64> {
     let mut parts = date.get(..10)?.split('-');
     let (y, m, d): (i64, i64, i64) = (
@@ -95,7 +94,6 @@ fn days_from_civil(date: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// Spinners and prompts on a terminal; nothing but the result otherwise. Every step is timed.
 struct Ui {
     interactive: bool,
     stages: RefCell<BTreeMap<&'static str, u64>>,
@@ -432,7 +430,6 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
-/// The warehouses that metered compute over the lookback, with their busy stretches.
 fn warehouses(
     inputs: &Inputs,
     busy: &[Busy],

@@ -6,7 +6,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-/// The SHA-256 of everything an entry depends on, serialized as JSON.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct Key([u8; 32]);
 
@@ -17,8 +16,6 @@ impl Key {
     }
 }
 
-/// A cache that holds at most `max_entries` entries and `max_bytes` bytes, dropping the least
-/// recently used first, and forgets an entry `ttl` after it was stored.
 pub(crate) struct Bounded<V> {
     inner: Mutex<Inner<V>>,
     max_entries: usize,
@@ -76,8 +73,6 @@ impl<V: Clone> Bounded<V> {
         Some(value)
     }
 
-    /// Stores `value`, which holds about `bytes` bytes, under `key`, tagged with `tags` for
-    /// [`Bounded::invalidate`]. A value larger than the whole cache is not stored.
     pub(crate) fn insert(&self, key: Key, value: V, bytes: usize, tags: BTreeSet<String>) {
         if bytes > self.max_bytes || self.max_entries == 0 {
             return;
@@ -104,7 +99,6 @@ impl<V: Clone> Bounded<V> {
         );
     }
 
-    /// Drops every entry tagged with any of `tags`.
     pub(crate) fn invalidate(&self, tags: &BTreeSet<String>) {
         if tags.is_empty() {
             return;

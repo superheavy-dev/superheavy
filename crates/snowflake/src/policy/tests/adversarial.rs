@@ -17,7 +17,6 @@ enum Fault {
     MappingToken,
 }
 
-/// The ORD account of the recorded responses, with one fault injected mid-cycle.
 async fn faulty(fault: Fault) -> PolicyPoller {
     let world = World::reader();
     let revoked = Arc::new(AtomicBool::new(false));
