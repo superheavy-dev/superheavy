@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
+    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use http::{Method, Request, Response, StatusCode};
@@ -102,7 +102,9 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
         ip.is_loopback() || self.allow.iter().any(|net| net.contains(&ip))
     }
 
-    /// The document `/api/status` answers with.
+    /// The document `/api/status` answers with. `statements` and `fallbacks` count the driver
+    /// statements the mirror's router decided on since start, and are null without a mirror,
+    /// when nothing is routed.
     pub async fn status(&self) -> Value {
         let totals = self.fallbacks.totals();
         let routed = totals.served + totals.live;
@@ -110,21 +112,24 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
             Some(mirror) => Some(tokio::fs::try_exists(&mirror.bypass).await.unwrap_or(true)),
             None => None,
         };
+        let counted = self.mirror.is_some();
         let slow = self.slow().await;
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": self.started.elapsed().as_secs(),
-            "statements": {
+            "statements": counted.then(|| json!({
                 "mirror": totals.served,
                 "snowflake": totals.live,
                 "hit_rate": (routed > 0).then(|| totals.served as f64 / routed as f64),
-            },
-            "fallbacks": totals
-                .fallbacks
-                .iter()
-                .take(TOP_FALLBACKS)
-                .map(|(reason, count)| json!({ "reason": reason, "count": count }))
-                .collect::<Vec<_>>(),
+            })),
+            "fallbacks": counted.then(|| {
+                totals
+                    .fallbacks
+                    .iter()
+                    .take(TOP_FALLBACKS)
+                    .map(|(reason, count)| json!({ "reason": reason, "count": count }))
+                    .collect::<Vec<_>>()
+            }),
             "bypass": bypass,
             "savings": slow.savings,
             "tables": slow.tables.as_ref().ok(),
@@ -319,6 +324,13 @@ async fn answer<S: ObjectStore + Send + Sync + 'static>(
             .insert(ALLOW, http::HeaderValue::from_static("GET"));
         return response;
     }
+    if !authority_allowed(request) {
+        return reply(
+            StatusCode::MISDIRECTED_REQUEST,
+            "text/plain; charset=utf-8",
+            Bytes::from_static(b"reach the dashboard by IP address or localhost\n"),
+        );
+    }
     match request.uri().path() {
         "/" => reply(
             StatusCode::OK,
@@ -346,6 +358,48 @@ async fn answer<S: ObjectStore + Send + Sync + 'static>(
             Bytes::from_static(b"not found\n"),
         ),
     }
+}
+
+fn authority_allowed<B>(request: &Request<B>) -> bool {
+    let mut hosts = request.headers().get_all(HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return false;
+    };
+    let Ok(host) = host.to_str() else {
+        return false;
+    };
+    request
+        .uri()
+        .authority()
+        .is_none_or(|authority| authority.as_str().eq_ignore_ascii_case(host))
+        && names_this_host(host)
+}
+
+/// Whether an HTTP authority names a host by IP address or as `localhost`, with an optional
+/// port. A browser sends any other name when a page under that name reaches the dashboard,
+/// such as one whose DNS answer was switched to the dashboard's address.
+pub fn names_this_host(authority: &str) -> bool {
+    let (named, port) = match authority.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((v6, port)) => (v6.parse::<std::net::Ipv6Addr>().is_ok(), port),
+            None => return false,
+        },
+        None => {
+            let (host, port) = authority
+                .find(':')
+                .map_or((authority, ""), |at| authority.split_at(at));
+            (
+                host.eq_ignore_ascii_case("localhost")
+                    || host.parse::<std::net::Ipv4Addr>().is_ok(),
+                port,
+            )
+        }
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|p| {
+            !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit())
+        });
+    named && port_ok
 }
 
 fn reply(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<Full<Bytes>> {

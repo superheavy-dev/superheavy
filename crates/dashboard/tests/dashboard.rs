@@ -9,7 +9,9 @@ use superheavy_core::{
     ObjectPath, ObjectStore, PutMode, SnapshotId, SourceId, SourceInstant, SourceVersion,
     StoreError, TableRef, TableState, Watermark,
 };
-use superheavy_dashboard::{DEADLINE, Dashboard, Mirror, estimate_savings, freshness, serve};
+use superheavy_dashboard::{
+    DEADLINE, Dashboard, Mirror, estimate_savings, freshness, names_this_host, serve,
+};
 use superheavy_estimate::report::{Row, csv};
 use superheavy_store::DirectoryStore;
 use superheavy_telemetry::Fallbacks;
@@ -146,11 +148,16 @@ impl Answer {
 }
 
 async fn request(addr: SocketAddr, method: &str, path: &str) -> Answer {
+    raw(
+        addr,
+        &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    )
+    .await
+}
+
+async fn raw(addr: SocketAddr, text: &str) -> Answer {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
+    stream.write_all(text.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     let raw = String::from_utf8(raw).unwrap();
@@ -534,4 +541,91 @@ fn only_the_savings_numbers_are_read_from_the_estimate() {
         ),
         Value::Null
     );
+}
+
+#[tokio::test]
+async fn a_request_naming_another_host_is_refused() {
+    let running = start().await;
+    let port = running.addr.port();
+    for (host, status) in [
+        (format!("127.0.0.1:{port}"), 200),
+        ("localhost".to_string(), 200),
+        (format!("LOCALHOST:{port}"), 200),
+        ("[::1]:8086".to_string(), 200),
+        ("rebind.example.com".to_string(), 421),
+        (format!("rebind.example.com:{port}"), 421),
+        ("127.0.0.1.nip.io".to_string(), 421),
+        ("localhost.example.com".to_string(), 421),
+        ("127.0.0.1:".to_string(), 421),
+        ("127.0.0.1:80:80".to_string(), 421),
+    ] {
+        let answer = raw(
+            running.addr,
+            &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(answer.status, status, "{host}");
+        if status != 200 {
+            assert!(!answer.body.contains("statements"), "{host}");
+        }
+    }
+    for text in [
+        "GET /api/status HTTP/1.0\r\n\r\n".to_string(),
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nHost: rebind.example.com\r\n\r\n"
+            .to_string(),
+        format!(
+            "GET http://rebind.example.com:{port}/api/status HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        ),
+    ] {
+        let answer = raw(running.addr, &text).await;
+        assert!(
+            answer.status == 421 || answer.status == 400,
+            "{text:?}: {}",
+            answer.status
+        );
+        assert!(!answer.body.contains("statements"), "{text:?}");
+    }
+}
+
+#[test]
+fn only_ip_literals_and_localhost_name_this_host() {
+    for named in [
+        "127.0.0.1",
+        "10.1.2.3:8086",
+        "localhost",
+        "Localhost:1",
+        "[::1]",
+        "[fe80::1]:65535",
+    ] {
+        assert!(names_this_host(named), "{named}");
+    }
+    for other in [
+        "",
+        ":8086",
+        "example.com",
+        "localhost.",
+        "127.0.0.1.example.com",
+        "[::1",
+        "[example]:80",
+        "[::1]x",
+        "127.0.0.1:",
+        "127.0.0.1:123456",
+        "127.0.0.1:8o",
+        "::1",
+        "1.2.3.4:5:6",
+    ] {
+        assert!(!names_this_host(other), "{other:?}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_mirror_nothing_is_counted_or_shown_as_counted() {
+    let fallbacks = Arc::new(Fallbacks::default());
+    fallbacks.live("bypass");
+    let dashboard = Dashboard::<DirectoryStore>::new(fallbacks, Vec::new(), None, None);
+    let status = dashboard.status().await;
+    assert_eq!(status["statements"], Value::Null);
+    assert_eq!(status["fallbacks"], Value::Null);
+    assert_eq!(status["bypass"], Value::Null);
+    assert_eq!(status["tables"], json!([]));
 }

@@ -57,12 +57,18 @@ function render(status) {
   text("uptime", "Up " + duration(status.uptime_seconds) + ".");
   text("updated", "Updated " + new Date().toLocaleTimeString("en-US") + ".");
 
-  const statements = status.statements;
+  const statements = status.statements || { mirror: null, snowflake: null, hit_rate: null };
   const routed = statements.mirror + statements.snowflake;
   text("mirror", number(statements.mirror));
   text("snowflake", number(statements.snowflake));
   text("hit-rate", statements.hit_rate === null ? "-" : percent(statements.mirror, routed));
   byId("hit-bar").style.width = (statements.hit_rate === null ? 0 : 100 * statements.hit_rate) + "%";
+  text(
+    "counts-note",
+    status.statements
+      ? "Driver statements the mirror's router decided on since the front door started. SQL API requests are not counted."
+      : "This front door has no mirror, so it sends every query to Snowflake and counts none."
+  );
   text("bypass", status.bypass === null ? "no mirror" : status.bypass ? "on" : "off");
   byId("bypass").className = status.bypass ? "warning" : "";
 
@@ -77,11 +83,12 @@ function render(status) {
       : "No estimate. Run superheavy estimate and set estimate under [ui] to the CSV it writes."
   );
 
+  const reasons = status.fallbacks || [];
   const fallbacks = byId("fallbacks");
   fallbacks.replaceChildren(
-    ...status.fallbacks.map((f) => row([[f.reason, false], [number(f.count), true], [percent(f.count, statements.snowflake), true]]))
+    ...reasons.map((f) => row([[f.reason, false], [number(f.count), true], [percent(f.count, statements.snowflake), true]]))
   );
-  byId("no-fallbacks").hidden = status.fallbacks.length > 0;
+  byId("no-fallbacks").hidden = !status.fallbacks || reasons.length > 0;
 
   const tables = byId("tables");
   const list = status.tables || [];
