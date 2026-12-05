@@ -2290,10 +2290,12 @@ mod tests {
         let flipped = *flipped.lock().unwrap();
         let all = events(root);
         let commit = kind(&all, "commit")[0];
+        let read_at = commit["read_at"].as_i64().unwrap();
         let claimed = equal_at(root, &table(), commit["snapshot"].as_i64().unwrap()).await;
+        assert!(claimed.contains(&read_at), "{claimed:?}");
         let confirmed_before = kind(&all, "poll").into_iter().filter_map(|p| {
             let polled = &p["tables"][0];
-            (polled["confirmed_now"] == true && polled["observed_at"].as_i64().unwrap() < flipped)
+            (polled["confirmed_now"] == true && polled["observed_at"].as_i64().unwrap() <= flipped)
                 .then(|| polled["confirmed_at"].as_i64().unwrap())
         });
         let newest = claimed
@@ -2302,14 +2304,18 @@ mod tests {
             .chain(confirmed_before)
             .max()
             .unwrap();
-        assert!(newest < flipped, "{claimed:?} {all:#?}");
+        assert!(newest <= flipped, "{claimed:?} {all:#?}");
         let after = observed_after(&all, flipped);
         assert!(after.len() >= 6);
         for poll in &after {
             let polled = &poll["tables"][0];
             assert!(polled.get("confirms").is_none() && polled.get("source_confirms").is_none());
             assert_eq!(polled["confirmed_now"], false, "{poll}");
-            assert!(polled["confirmed_at"].as_i64() <= Some(newest), "{poll}");
+            let confirmed_at = polled["confirmed_at"].as_i64();
+            assert!(
+                confirmed_at >= Some(read_at) && confirmed_at <= Some(newest),
+                "{poll}"
+            );
         }
     }
 
