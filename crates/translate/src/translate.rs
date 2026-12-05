@@ -193,6 +193,15 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         .map(Refusal::Unsupported)
         .collect();
     refusals.extend(binder.protected.into_iter().map(Refusal::PolicyColumn));
+    if bound
+        .cols
+        .iter()
+        .any(|c| matches!(c.ty, Ty::WallClock | Ty::DayBucket))
+    {
+        refusals.push(Refusal::Unsupported(
+            "a CURRENT_TIMESTAMP day bucket in the result".into(),
+        ));
+    }
     let outcome = if refusals.is_empty() {
         Ok(Candidate {
             sql: bound.sql,
@@ -205,7 +214,7 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
                     name: c.name,
                     ty: match c.ty {
                         Ty::Of(ty) => Some(ty),
-                        Ty::Null | Ty::Refused => None,
+                        Ty::Null | Ty::WallClock | Ty::DayBucket | Ty::Refused => None,
                     },
                 })
                 .collect(),
@@ -220,7 +229,18 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
 enum Ty {
     Null,
     Of(SqlType),
+    WallClock,
+    DayBucket,
     Refused,
+}
+
+impl Ty {
+    fn compared_as(self) -> Ty {
+        match self {
+            Ty::DayBucket => Ty::Of(SqlType::TimestampNtz { precision: 9 }),
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -524,6 +544,7 @@ fn ten_to(power: u8) -> String {
 fn ty_class(ty: Ty) -> String {
     match ty {
         Ty::Of(ty) => ty.class(),
+        Ty::WallClock | Ty::DayBucket => SqlType::TimestampNtz { precision: 9 }.class(),
         Ty::Null | Ty::Refused => "NULL".into(),
     }
 }
@@ -536,7 +557,7 @@ fn number(ty: Ty) -> Option<(u8, u8)> {
 }
 
 fn comparable(a: Ty, b: Ty) -> bool {
-    match (a, b) {
+    match (a.compared_as(), b.compared_as()) {
         (Ty::Null, _) | (_, Ty::Null) => true,
         (Ty::Of(a), Ty::Of(b)) => {
             let numeric = |t: SqlType| matches!(t, SqlType::Number { .. } | SqlType::Float);
@@ -2955,7 +2976,7 @@ impl Binder<'_> {
     // Snowflake: compares a DATE or TIMESTAMP_NTZ with a text value by casting the text to the other
     // side's type. A literal in ISO form casts the same way in DuckDB.
     fn temporal_literal(&mut self, e: E, expr: &Expr, other: Ty) -> E {
-        let target = match other {
+        let target = match other.compared_as() {
             Ty::Of(t @ (SqlType::Date | SqlType::TimestampNtz { .. })) => t,
             _ => return e,
         };
@@ -2972,7 +2993,7 @@ impl Binder<'_> {
             return;
         }
         let date_and_timestamp = matches!(
-            (a.ty, b.ty),
+            (a.ty.compared_as(), b.ty.compared_as()),
             (Ty::Of(SqlType::Date), Ty::Of(SqlType::TimestampNtz { .. }))
                 | (Ty::Of(SqlType::TimestampNtz { .. }), Ty::Of(SqlType::Date))
         );
@@ -3151,7 +3172,22 @@ impl Binder<'_> {
         };
         let from = match e.ty {
             Ty::Of(from) => from,
-            _ => {
+            Ty::WallClock | Ty::DayBucket => {
+                let ty = match to {
+                    SqlType::TimestampNtz { precision } if precision >= 6 && !lenient => e.ty,
+                    SqlType::Date if e.ty == Ty::DayBucket && !lenient => Ty::Of(to),
+                    _ => {
+                        self.refuse(key);
+                        return E::refused();
+                    }
+                };
+                self.construct(key);
+                return E {
+                    sql: format!("CAST({} AS {})", e.sql, to.duckdb().expect("checked")),
+                    ty,
+                };
+            }
+            Ty::Null | Ty::Refused => {
                 self.construct(key);
                 return E {
                     sql: format!("CAST(NULL AS {})", to.duckdb().expect("checked")),
@@ -3522,7 +3558,7 @@ impl Binder<'_> {
                 self.construct("fn:CURRENT_TIMESTAMP() in a day bucket");
                 E {
                     sql: format!("TIMESTAMP '{now}'"),
-                    ty: Ty::Of(SqlType::TimestampNtz { precision: 9 }),
+                    ty: Ty::WallClock,
                 }
             }
             _ => {
@@ -3768,6 +3804,18 @@ impl Binder<'_> {
                     Ty::Of(TimestampNtz { precision: 9 }),
                 )
             }
+            ("DATE_TRUNC", 1) if matches!(ty(0), Some(Ty::WallClock | Ty::DayBucket)) => {
+                let part = part?;
+                if !(["year", "quarter", "month", "day"].contains(&part)
+                    || (part == "week" && monday_weeks))
+                {
+                    return None;
+                }
+                e(
+                    format!("CAST(date_trunc('{part}', {}) AS TIMESTAMP)", sql(0)),
+                    Ty::DayBucket,
+                )
+            }
             ("DATE_TRUNC", 1) if temporal(ty(0)) => {
                 let part = part?;
                 let date = ty(0)? == Ty::Of(Date);
@@ -3785,6 +3833,24 @@ impl Binder<'_> {
                         format!("CAST({inner} AS TIMESTAMP)")
                     },
                     ty(0)?,
+                )
+            }
+            ("DATEADD" | "TIMESTAMPADD", 2)
+                if integer(ty(0)) && matches!(ty(1), Some(Ty::WallClock | Ty::DayBucket)) =>
+            {
+                let unit = match part? {
+                    "year" | "years" | "y" | "yy" | "yyyy" => "to_years",
+                    "month" | "months" | "mm" | "mon" => "to_months",
+                    "day" | "days" | "d" | "dd" => "to_days",
+                    _ => return None,
+                };
+                e(
+                    format!(
+                        "CAST(({} + {unit}(CAST({} AS INTEGER))) AS TIMESTAMP)",
+                        sql(1),
+                        sql(0)
+                    ),
+                    ty(1)?,
                 )
             }
             ("DATEADD" | "TIMESTAMPADD", 2) if integer(ty(0)) && temporal(ty(1)) => {

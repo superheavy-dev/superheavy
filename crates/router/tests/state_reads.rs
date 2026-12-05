@@ -112,11 +112,24 @@ impl Worker for Engine {
 }
 
 #[derive(Default)]
-struct Clock(AtomicI64);
+struct Clock(
+    AtomicI64,
+    AtomicBool,
+    std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+);
 
 impl SourceClock for Clock {
     fn now(&self) -> Option<SourceInstant> {
-        Some(SourceInstant(NOW + self.0.load(Ordering::SeqCst)))
+        if self.1.load(Ordering::SeqCst) {
+            return None;
+        }
+        let at = SourceInstant(NOW + self.0.load(Ordering::SeqCst));
+        let gate = self.2.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+            gate.wait();
+        }
+        Some(at)
     }
 }
 
@@ -384,6 +397,111 @@ async fn a_write_through_the_router_fences_at_once() {
     served(&query(&router).await);
     router.wrote(&written("insert into orders values (5, 'SOUTH', 1.00)"));
     assert!(matches!(query(&router).await, Route::Live(_)));
+}
+
+async fn poll_again(store: &Store, router: &Router<Store, Engine, Clock>, offset: i64) {
+    let catalog = FileCatalog::new(store.clone());
+    let table = orders();
+    let record = PollRecord::new(
+        table.source.clone(),
+        at(offset),
+        None,
+        BTreeMap::from([(
+            table.clone(),
+            Sighting {
+                at: at(offset),
+                version: Some(SourceVersion::new(b"o1".to_vec())),
+                confirms: true,
+            },
+        )]),
+        None,
+    );
+    let latest = catalog
+        .latest_poll(&table.source)
+        .await
+        .unwrap()
+        .map(|(_, token)| token);
+    catalog
+        .publish_poll(&record, latest.as_ref())
+        .await
+        .unwrap();
+    PolicyStates::new(store)
+        .write(&PolicyState {
+            table: orders(),
+            read_from: at(offset - 1),
+            read_until: at(offset),
+            policies: servable(),
+        })
+        .await
+        .unwrap();
+    tokio::time::advance(STATE_TTL + Duration::from_secs(1)).await;
+    router.refresh().await.unwrap();
+}
+
+async fn routes_after_a_write(clock_known_at_write: bool) -> Vec<String> {
+    let (store, router) = mirror(STATE_TTL).await;
+    served(&query(&router).await);
+    router
+        .clock()
+        .1
+        .store(!clock_known_at_write, Ordering::SeqCst);
+    router.wrote(&written("insert into orders values (5, 'SOUTH', 1.00)"));
+    if !clock_known_at_write {
+        assert!(matches!(query(&router).await, Route::Live(_)));
+    }
+    router.clock().1.store(false, Ordering::SeqCst);
+    let mut routes = Vec::new();
+    for offset in [10, 60, 3600, 86_400, 172_800] {
+        router.clock().0.store(offset * SECOND, Ordering::SeqCst);
+        poll_again(&store, &router, offset - 5).await;
+        routes.push(match query(&router).await {
+            Route::Live(reason) => format!("+{offset}s live:{reason}"),
+            Route::Mirror(_) => format!("+{offset}s mirror"),
+        });
+    }
+    routes
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_at_a_known_clock_lifts_after_a_later_poll() {
+    let routes = routes_after_a_write(true).await;
+    assert!(routes.iter().all(|r| r.ends_with("mirror")), "{routes:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_while_the_clock_is_unknown_lifts_after_a_poll_past_the_next_known_clock() {
+    let routes = routes_after_a_write(false).await;
+    assert_eq!(routes[0], "+10s live:write_fence:SALES.PUBLIC.ORDERS");
+    assert!(
+        routes[1..].iter().all(|r| r.ends_with("mirror")),
+        "{routes:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_clock_reading_never_places_a_later_write_before_it_returned() {
+    let (store, router) = mirror(STATE_TTL).await;
+    served(&query(&router).await);
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    *router.clock().2.lock().unwrap() = Some(gate.clone());
+    std::thread::scope(|scope| {
+        scope.spawn(|| router.wrote(&written("insert into other_table values (1)")));
+        gate.wait();
+        router.clock().0.store(20 * SECOND, Ordering::SeqCst);
+        router.clock().1.store(true, Ordering::SeqCst);
+        let (done, complete) = std::sync::mpsc::channel();
+        let router = &router;
+        scope.spawn(move || {
+            router.wrote(&written("insert into orders values (5, 'SOUTH', 1.00)"));
+            let _ = done.send(());
+        });
+        let _ = complete.recv_timeout(Duration::from_secs(1));
+        gate.wait();
+    });
+    router.clock().0.store(22 * SECOND, Ordering::SeqCst);
+    router.clock().1.store(false, Ordering::SeqCst);
+    poll_again(&store, &router, 5).await;
+    live_because(&query(&router).await, "write_fence:SALES.PUBLIC.ORDERS");
 }
 
 #[tokio::test(start_paused = true)]
