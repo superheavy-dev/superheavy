@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use superheavy_core::TableRef;
 use superheavy_core::rightsizing::{self, Assessment};
 use superheavy_core::selection::{
-    CostModel, FamilyDecision, Policy, Selection, TableFacts, select,
+    CostModel, FamilyDecision, Policy, STOP_RATIO, Selection, TableFacts, select,
 };
 use superheavy_snowflake::account_usage::{
     DayCredits, Exclusion, Lookback, Metering, ReadFamily, Workload,
@@ -253,30 +253,33 @@ pub fn plan(inputs: &Inputs) -> Plan {
     let lists = Default::default();
     let eligible = facts.iter().filter(|f| f.policy == Policy::None).count();
     let mut mirrored = eligible;
-    let mut candidates: Vec<Selection> = Vec::new();
+    let mut candidates: Vec<(usize, Selection)> = Vec::new();
     let mut converged = false;
     for _ in 0..=eligible {
         let model = cost_model(inputs.price, mirrored);
         let selection = select(&families, &facts, &lists, &model, inputs.lookback.days);
         let (kept, _) = fit(&selection, &inputs.table_bytes);
         let tables = mirrored_tables(&selection, &kept);
-        let repeated = candidates.iter().any(|s| {
+        let repeated = candidates.iter().any(|(_, s)| {
             let (earlier, _) = fit(s, &inputs.table_bytes);
             mirrored_tables(s, &earlier) == tables
         });
         converged = tables.len() == mirrored;
+        candidates.push((mirrored, selection));
         mirrored = tables.len();
-        candidates.push(selection);
         if converged || repeated {
             break;
         }
     }
     let selection = if converged {
-        candidates.pop().expect("a candidate")
+        candidates.pop().map(|(_, s)| s).expect("a candidate")
     } else {
         candidates
-            .into_iter()
-            .max_by(|a, b| net_savings(a, inputs).total_cmp(&net_savings(b, inputs)))
+            .iter()
+            .filter(|(_, s)| saved_ratio(s, inputs) >= STOP_RATIO)
+            .max_by(|a, b| net_savings(&a.1, inputs).total_cmp(&net_savings(&b.1, inputs)))
+            .or_else(|| candidates.iter().min_by_key(|(sharing, _)| *sharing))
+            .map(|(_, s)| s.clone())
             .expect("a candidate")
     };
     let (kept, too_large) = fit(&selection, &inputs.table_bytes);
@@ -372,18 +375,37 @@ fn sync_credits_per_day(tables: &BTreeSet<TableRef>, inputs: &Inputs) -> f64 {
         .sum()
 }
 
-/// The dollars a day a selection saves net of keeping its mirror current, used to choose among
-/// candidates when no mirror size prices its own picks.
-fn net_savings(selection: &Selection, inputs: &Inputs) -> f64 {
+/// What the families a selection keeps save over the tables it keeps, in credits a day, and what
+/// keeping those tables costs.
+fn saved_and_paid(selection: &Selection, inputs: &Inputs) -> (f64, f64) {
     let (kept, _) = fit(selection, &inputs.table_bytes);
     let tables = mirrored_tables(selection, &kept);
-    let removed: f64 = selection
+    let saved: f64 = selection
         .families
         .iter()
         .filter(|f| kept.contains(f.id.as_str()))
         .map(|f| f.credits_per_day)
         .sum();
-    (removed - sync_credits_per_day(&tables, inputs)) * inputs.price.usd
+    (saved, sync_credits_per_day(&tables, inputs))
+}
+
+/// The dollars a day a selection saves net of keeping its mirror current, used to choose among
+/// candidates when no mirror size prices its own picks.
+fn net_savings(selection: &Selection, inputs: &Inputs) -> f64 {
+    let (saved, paid) = saved_and_paid(selection, inputs);
+    (saved - paid) * inputs.price.usd
+}
+
+/// What a selection's kept families save over what keeping them costs, both repriced at the size
+/// of the mirror it keeps. The gate a family passes was judged at another size, so the candidate
+/// is only worth serving if it still clears the same gate here.
+fn saved_ratio(selection: &Selection, inputs: &Inputs) -> f64 {
+    let (saved, paid) = saved_and_paid(selection, inputs);
+    if paid <= 0.0 {
+        f64::INFINITY
+    } else {
+        saved / paid
+    }
 }
 
 /// Cloud-services credits a day the sync daemon spends mirroring TABLES in SCHEMAS with

@@ -327,6 +327,50 @@ fn the_csv_low_end_recalculates_from_its_formula() {
     );
 }
 
+/// The 2× gate survives a fallback: a candidate chosen after its own picks failed to price it is
+/// only kept if it still saves at least twice what those tables cost at the size of the mirror.
+#[test]
+fn a_mirror_chosen_after_a_shifting_tier_limit_still_clears_the_two_x_gate() {
+    let mut inputs = inputs(None);
+    inputs.families.clear();
+    inputs.table_bytes.clear();
+    inputs.policies.clear();
+    inputs.table_writes.clear();
+    inputs.families.push(family(
+        "a",
+        "TINY",
+        1.5 * 70.4 / 3600.0 * 200.0,
+        0.0,
+        Vec::new(),
+    ));
+    let mut large = family(
+        "b",
+        "LARGE",
+        2.2 * (499.9 / 11.0 * 60.0) / 3600.0,
+        0.0,
+        Vec::new(),
+    );
+    large.family.tables.insert(t("STATIC"));
+    inputs.families.push(large);
+    inputs.table_bytes.extend([
+        (t("TINY"), 100_000_000),
+        (t("LARGE"), 499_900_000_000),
+        (t("STATIC"), 100_000_000),
+    ]);
+    inputs
+        .table_writes
+        .extend([(t("TINY"), 200), (t("LARGE"), 1)]);
+
+    let plan = plan(&inputs);
+    let served = plan.shares.get(&Share::Served).copied().unwrap_or(0.0) / inputs.lookback.days;
+    assert!(
+        served >= 2.0 * plan.sync_credits_per_day,
+        "{:?} serves {served} credits/day against {} of sync",
+        plan.tables,
+        plan.sync_credits_per_day
+    );
+}
+
 #[test]
 fn a_table_the_plan_does_not_mirror_does_not_share_a_resume() {
     let fixture = || {
