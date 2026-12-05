@@ -37,9 +37,12 @@ pub struct S3Store {
 
 impl S3Store {
     pub async fn new(name: &str, prefix: &str) -> Result<Self, StoreError> {
-        let process = off_runtime(credential_process(EnvConfigFiles::default()))
-            .await
-            .map_err(|e| StoreError::Other(Box::new(e)))?;
+        let process = off_runtime(credential_process(
+            EnvConfigFiles::default(),
+            aws_types::os_shim_internal::Env::real(),
+        ))
+        .await
+        .map_err(|e| StoreError::Other(Box::new(e)))?;
         Self::configured(
             aws_config::defaults(BehaviorVersion::latest()),
             process,
@@ -343,15 +346,14 @@ impl ProvideCredentials for OffRuntime {
 
 /// The selected profile's `credential_process` when the AWS default chain would run it
 /// directly, with no role, SSO, sign-in or web identity settings taking precedence.
-async fn credential_process(files: EnvConfigFiles) -> Option<String> {
-    let profiles = aws_config::profile::load(
-        &aws_types::os_shim_internal::Fs::real(),
-        &aws_types::os_shim_internal::Env::real(),
-        &files,
-        None,
-    )
-    .await
-    .ok()?;
+async fn credential_process(
+    files: EnvConfigFiles,
+    env: aws_types::os_shim_internal::Env,
+) -> Option<String> {
+    let profiles =
+        aws_config::profile::load(&aws_types::os_shim_internal::Fs::real(), &env, &files, None)
+            .await
+            .ok()?;
     let profile = profiles.get_profile(profiles.selected_profile())?;
     let preceding = [
         "role_arn",
@@ -427,41 +429,70 @@ impl ProvideCredentials for CredentialProcess {
     }
 }
 
+struct Printed(Vec<(String, serde_json::Value)>);
+
+impl<'de> serde::Deserialize<'de> for Printed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = Printed;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Printed, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Printed(entries))
+            }
+        }
+        deserializer.deserialize_map(Entries)
+    }
+}
+
+impl Printed {
+    fn get(&self, name: &str) -> Option<&serde_json::Value> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        self.get(name)?.as_str().map(str::to_owned)
+    }
+}
+
 fn process_credentials(stdout: &[u8]) -> Result<Credentials, String> {
-    let printed: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(stdout)
+    let printed: Printed = serde_json::from_slice(stdout)
         .map_err(|e| format!("credential_process did not print a JSON object: {e}"))?;
-    let text = |name: &str| match printed
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value)
-    {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(format!(
-            "credential_process printed a {name} that is not a string"
-        )),
-    };
-    let version = printed
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("Version"))
-        .and_then(|(_, value)| value.as_i64());
-    if version != Some(1) {
+    if printed.get("Version").and_then(serde_json::Value::as_f64) != Some(1.0) {
         return Err("credential_process must print \"Version\": 1".to_owned());
     }
-    let required =
-        |name: &str| text(name)?.ok_or_else(|| format!("credential_process printed no {name}"));
-    let expiry = text("Expiration")?
+    let required = |name: &str| {
+        printed
+            .text(name)
+            .ok_or_else(|| format!("credential_process printed no {name}"))
+    };
+    let expiry = printed
+        .text("Expiration")
         .map(|at| {
-            aws_smithy_types::DateTime::from_str(&at, aws_smithy_types::date_time::Format::DateTime)
-                .ok()
-                .and_then(|at| SystemTime::try_from(at).ok())
-                .ok_or_else(|| format!("credential_process printed an Expiration {at:?} that is not an RFC 3339 time"))
+            time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                .map(SystemTime::from)
+                .map_err(|_| {
+                    format!("credential_process printed an Expiration {at:?} that is not an RFC 3339 time")
+                })
         })
         .transpose()?;
     Ok(Credentials::new(
         required("AccessKeyId")?,
         required("SecretAccessKey")?,
-        text("SessionToken")?,
+        printed.text("SessionToken"),
         expiry,
         "CredentialProcess",
     ))
@@ -1174,30 +1205,243 @@ mod tests {
         !state.trim().is_empty() && !state.trim().starts_with('Z')
     }
 
+    fn pids(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn still_running(pids: &[String]) -> Vec<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pids.iter().any(|pid| alive(pid)) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(ms(50)).await;
+        }
+        pids.iter().filter(|pid| alive(pid)).cloned().collect()
+    }
+
+    fn descendants_ignoring_term(dir: &std::path::Path) -> String {
+        let pids = dir.join("pids").display().to_string();
+        format!(
+            "trap '' TERM INT HUP; echo $$ >> '{pids}'; (trap '' TERM INT HUP; sleep 60 & echo $! >> '{pids}'; wait) & echo $! >> '{pids}'; sleep 60 & echo $! >> '{pids}'; wait"
+        )
+    }
+
     #[tokio::test]
-    async fn a_credential_process_that_times_out_is_killed() {
+    async fn a_credential_process_that_times_out_is_killed_with_everything_it_started() {
         let dir = tempfile::tempdir().unwrap();
-        let pid = dir.path().join("pid");
-        let command = format!("sleep 30 & echo $! > '{}'; wait", pid.display());
         let renewing = Renewing::new(
-            SharedCredentialsProvider::new(CredentialProcess(command)),
+            SharedCredentialsProvider::new(CredentialProcess(descendants_ignoring_term(
+                dir.path(),
+            ))),
             Timing {
-                timeout: ms(500),
+                timeout: ms(700),
                 ..TIMING
             },
         );
         let error = renewing.get_credential().await.unwrap_err().to_string();
         assert!(error.contains("did not answer"), "{error}");
-        let pid = std::fs::read_to_string(&pid).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while alive(pid.trim()) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(ms(50)).await;
-        }
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 4, "{pids:?}");
+        let running = still_running(&pids).await;
+        assert!(running.is_empty(), "still running: {running:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_credential_process_fetch_kills_everything_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let process = CredentialProcess(descendants_ignoring_term(dir.path()));
         assert!(
-            !alive(pid.trim()),
-            "credential_process {} still runs",
-            pid.trim()
+            tokio::time::timeout(ms(500), process.provide_credentials())
+                .await
+                .is_err()
         );
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 4, "{pids:?}");
+        let running = still_running(&pids).await;
+        assert!(running.is_empty(), "still running: {running:?}");
+    }
+
+    fn a_credential_process_ends_with_its_runtime(runtime: tokio::runtime::Runtime) {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let command = format!(
+            "echo x >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -gt 1 ]; then {hang}; fi; printf '%s' '{{\"Version\":1,\"AccessKeyId\":\"A\",\"SecretAccessKey\":\"s\"}}'",
+            calls = calls.display(),
+            hang = descendants_ignoring_term(dir.path()),
+        );
+        let renewing = Renewing::new(
+            SharedCredentialsProvider::new(CredentialProcess(command)),
+            TIMING,
+        );
+        runtime.block_on(async {
+            renewing.get_credential().await.unwrap();
+            renewing
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .current
+                .as_mut()
+                .unwrap()
+                .1 = Some(SystemTime::now() + Duration::from_secs(60));
+            renewing.get_credential().await.unwrap();
+            tokio::time::sleep(ms(500)).await;
+        });
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 4, "{pids:?}");
+        let started = std::time::Instant::now();
+        drop(runtime);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let running = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(still_running(&pids));
+        assert!(running.is_empty(), "still running: {running:?}");
+    }
+
+    #[test]
+    fn a_credential_process_ends_with_a_current_thread_runtime() {
+        a_credential_process_ends_with_its_runtime(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_credential_process_ends_with_a_multi_thread_runtime() {
+        a_credential_process_ends_with_its_runtime(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_process_output_is_read_as_the_aws_sdk_reads_it() {
+        let printed = [
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":"t","Expiration":"2030-01-02T03:04:05Z"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":"t","Expiration":"2030-01-02T03:04:05+00:00"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":"t","Expiration":"2030-01-02T03:04:05.123Z"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":"t","Expiration":"2030-01-02T03:04:05-07:00"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":"t","Expiration":"2030-01-02T03:04:05+09:00"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":"t","Expiration":"2030-01-02t03:04:05z"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":"t","Expiration":"2030-01-02 03:04:05Z"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","Expiration":"tomorrow"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":null,"Expiration":null}"#,
+            r#"{"version":1,"accesskeyid":"A","secretaccesskey":"s","sessiontoken":"t"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","AccessKeyId":"B"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","accesskeyid":"B","SecretAccessKey":"s"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":""}"#,
+            r#"{"Version":1.0,"AccessKeyId":"A","SecretAccessKey":"s"}"#,
+            r#"{"Version":2,"AccessKeyId":"A","SecretAccessKey":"s"}"#,
+            r#"{"Version":"1","AccessKeyId":"A","SecretAccessKey":"s"}"#,
+            r#"{"AccessKeyId":"A","SecretAccessKey":"s"}"#,
+            r#"{"Version":1,"SecretAccessKey":"s"}"#,
+            r#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"s"} trailing"#,
+            r#"[1]"#,
+        ];
+        let read = |c: &Credentials| {
+            (
+                c.access_key_id().to_owned(),
+                c.secret_access_key().to_owned(),
+                c.session_token().map(str::to_owned),
+                c.expiry(),
+            )
+        };
+        for json in printed {
+            let command = format!("printf '%s' '{json}'");
+            let ours = CredentialProcess(command.clone())
+                .provide_credentials()
+                .await
+                .map(|c| read(&c));
+            let sdk = aws_config::credential_process::CredentialProcessProvider::new(command)
+                .provide_credentials()
+                .await
+                .map(|c| read(&c));
+            match (&ours, &sdk) {
+                (Ok(ours), Ok(sdk)) => assert_eq!(ours, sdk, "{json}"),
+                (Err(_), Err(_)) => {}
+                _ => panic!("{json}: ours {ours:?}, the AWS SDK {sdk:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_credential_process_runs_exactly_when_the_aws_sdk_would_run_it() {
+        use aws_runtime::env_config::file::EnvConfigFileKind;
+        let profiles = [
+            ("[default]\ncredential_process = RUN\n", ""),
+            ("[profile default]\ncredential_process = RUN\n", ""),
+            ("[  default  ]\n  credential_process   =   RUN  \n", ""),
+            (
+                "[default]\ncredential_process = RUN\n",
+                "[default]\naws_access_key_id = STATIC\naws_secret_access_key = s\n",
+            ),
+            (
+                "[default]\naws_access_key_id = STATIC\naws_secret_access_key = s\ncredential_process = RUN\n",
+                "",
+            ),
+            (
+                "[default]\nsource_profile = other\ncredential_process = RUN\n[profile other]\naws_access_key_id = O\naws_secret_access_key = s\n",
+                "",
+            ),
+            (
+                "[default]\nsso_session = x\ncredential_process = RUN\n[sso-session x]\nsso_region = us-east-1\nsso_start_url = https://example.invalid/start\n",
+                "",
+            ),
+            (
+                "[default]\nlogin_session = arn:aws:sts::123456789012:assumed-role/r/s\ncredential_process = RUN\n",
+                "",
+            ),
+        ];
+        let mut run_by_both = 0;
+        for (config, credentials) in profiles {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = dir.path().join("ran");
+            let command = format!(
+                "touch '{}'; printf '%s' '{{\"Version\":1,\"AccessKeyId\":\"PROC\",\"SecretAccessKey\":\"s\"}}'",
+                ran.display()
+            );
+            std::fs::write(dir.path().join("config"), config.replace("RUN", &command)).unwrap();
+            std::fs::write(dir.path().join("credentials"), credentials).unwrap();
+            let files = EnvConfigFiles::builder()
+                .with_file(EnvConfigFileKind::Config, dir.path().join("config"))
+                .with_file(
+                    EnvConfigFileKind::Credentials,
+                    dir.path().join("credentials"),
+                )
+                .build();
+            let ours = credential_process(
+                files.clone(),
+                aws_types::os_shim_internal::Env::from_slice(&[]),
+            )
+            .await;
+            let sdk = aws_config::profile::ProfileFileCredentialsProvider::builder()
+                .profile_files(files)
+                .profile_name("default")
+                .build()
+                .provide_credentials()
+                .await;
+            let sdk_ran_it = ran.exists() && sdk.is_ok_and(|c| c.access_key_id() == "PROC");
+            assert_eq!(ours.is_some(), sdk_ran_it, "{config}");
+            if let Some(ours) = ours {
+                assert_eq!(ours, command, "{config}");
+                run_by_both += 1;
+            }
+        }
+        assert_eq!(run_by_both, 5);
     }
 
     #[tokio::test]
