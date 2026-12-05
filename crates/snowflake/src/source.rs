@@ -899,7 +899,6 @@ pub(crate) async fn account_containers(
         },
         created_on: s.created_on,
         dropped_on: s.dropped_on,
-        retention_days: s.retention_days,
     });
     Ok(databases
         .iter()
@@ -907,7 +906,6 @@ pub(crate) async fn account_containers(
             within: Within::Account,
             created_on: d.created_on,
             dropped_on: d.dropped_on,
-            retention_days: d.retention_days,
         })
         .chain(schemas)
         .collect())
@@ -3805,10 +3803,11 @@ mod tests {
         rows
     }
 
-    /// OTHER was dropped at 90 with no retention, so it was purgeable before the first check at
-    /// 1000 and can no longer be undropped.
+    /// OTHER was dropped at 90 and is listed with no retention, but the listing cannot prove the
+    /// retention it was dropped with, so its disappearance a few hundred nanoseconds later is an
+    /// undrop.
     #[tokio::test]
-    async fn a_dropped_schema_purged_after_its_retention_ended_is_no_undrop() {
+    async fn a_dropped_schema_listed_past_its_retention_is_an_undrop_when_gone() {
         let (databases_before, schemas_before) = baseline();
         let before = (
             databases_before,
@@ -3818,7 +3817,71 @@ mod tests {
             ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
             ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
         ]);
-        assert_eq!(lost_between(before, after).await, None);
+        assert_eq!(
+            lost_between(before, after).await,
+            Some(SourceInstant(1_000))
+        );
+    }
+
+    /// OTHER, listed with no retention, is undropped and dropped again: the listing shows it
+    /// with a later drop time and without the earlier one.
+    #[tokio::test]
+    async fn a_dropped_schema_listed_again_with_a_later_drop_is_an_undrop() {
+        let (databases_before, schemas_before) = baseline();
+        let before = (
+            databases_before,
+            Ok(retained(schemas_before.unwrap(), "OTHER", "0")),
+        );
+        let (databases_after, schemas_after) = baseline_with(&[
+            ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
+            (
+                "SUPERHEAVY_TEST",
+                "OTHER",
+                "0.000000080",
+                Some("0.000001500"),
+            ),
+            ("SUPERHEAVY_TEST", "SPARE", "0.000000085", None),
+        ]);
+        let after = (
+            databases_after,
+            Ok(retained(schemas_after.unwrap(), "OTHER", "0")),
+        );
+        assert_eq!(
+            lost_between(before, after).await,
+            Some(SourceInstant(1_000))
+        );
+    }
+
+    /// DB2 holds X, dropped and listed with no retention. DB2 is dropped and a database created
+    /// under its name, so X's database is no longer listed live when X is gone.
+    #[tokio::test]
+    async fn a_dropped_schema_gone_when_its_database_is_replaced_is_an_undrop() {
+        let listing = |db2: &[(&'static str, &'static str, Option<&'static str>)], x: bool| {
+            let mut listed = vec![("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None)];
+            if x {
+                listed.push(("DB2", "X", "0.000000045", Some("0.000000046")));
+            }
+            let mut dbs = vec![("SUPERHEAVY_TEST", "0.000000001", None)];
+            dbs.extend_from_slice(db2);
+            (
+                Ok(databases(&dbs)),
+                Ok(retained(schemas(&listed), "X", "0")),
+            )
+        };
+        assert_eq!(
+            lost_between(
+                listing(&[("DB2", "0.000000040", None)], true),
+                listing(
+                    &[
+                        ("DB2", "0.000000040", Some("0.000001020")),
+                        ("DB2", "0.000001021", None),
+                    ],
+                    false
+                ),
+            )
+            .await,
+            Some(SourceInstant(1_000))
+        );
     }
 
     /// DB2 holds a dropped schema X. X can be undropped, swapped from and hidden again by

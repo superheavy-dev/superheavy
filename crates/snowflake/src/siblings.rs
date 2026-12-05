@@ -19,11 +19,11 @@ pub(crate) struct Container {
     pub created_on: i64,
     /// Nanoseconds since the Unix epoch, while dropped.
     pub dropped_on: Option<i64>,
-    /// The Time Travel retention the listing reports, in days.
-    pub retention_days: Option<i64>,
 }
 
-const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+/// The longest Time Travel retention Snowflake allows a database or schema, through
+/// DATA_RETENTION_TIME_IN_DAYS or MIN_DATA_RETENTION_TIME_IN_DAYS.
+const MAX_RETENTION: i64 = 90 * 86_400_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Within {
@@ -229,8 +229,12 @@ fn gained_sibling(before: &Checked, after: &Checked) -> bool {
 /// `since`: a dropped container with a given drop time is gone, or a live container created by
 /// `since` was not live in `before`, as after an UNDROP and a RENAME. A container is told apart
 /// by its created_on, and a schema also by its database's; a rename keeps both. A dropped
-/// container whose retention ended by `since` can no longer be undropped, so it does not count
-/// when it is gone.
+/// container gone from `after` counts unless Snowflake's longest retention had passed since its
+/// drop by `since`. Neither the retention a listing reports nor a parameter read after the drop
+/// bounds the retention it was dropped with: MIN_DATA_RETENTION_TIME_IN_DAYS and a parent's
+/// DATA_RETENTION_TIME_IN_DAYS can be lowered after it. A gone schema whose database `after`
+/// does not list live, and a container `after` lists again with another drop time, count
+/// regardless.
 pub(crate) fn undropped(before: &[Container], after: &[Container], since: SourceInstant) -> bool {
     type Key = (Within, i64, Option<i64>);
     let key = |c: &Container| (c.within, c.created_on, c.dropped_on);
@@ -243,12 +247,23 @@ pub(crate) fn undropped(before: &[Container], after: &[Container], since: Source
     };
     let (was, now) = (counts(before), counts(after));
     let count = |counts: &BTreeMap<Key, usize>, k: &Key| counts.get(k).copied().unwrap_or_default();
+    let parent_live = |c: &Container| match c.within {
+        Within::Account => true,
+        Within::Database(database) => after.iter().any(|d| {
+            d.within == Within::Account && d.dropped_on.is_none() && d.created_on == database
+        }),
+        Within::UnlistedDatabase => false,
+    };
+    let relisted = |c: &Container| {
+        after.iter().any(|a| {
+            a.within == c.within && a.created_on == c.created_on && a.dropped_on != c.dropped_on
+        })
+    };
     let purged = |c: &Container| {
         c.dropped_on
-            .zip(c.retention_days)
-            .is_some_and(|(dropped, days)| {
-                dropped.saturating_add(days.saturating_mul(NANOS_PER_DAY)) <= since.0
-            })
+            .is_some_and(|dropped| dropped.saturating_add(MAX_RETENTION) <= since.0)
+            && parent_live(c)
+            && !relisted(c)
     };
     before.iter().any(|c| {
         c.dropped_on.is_some() && count(&now, &key(c)) < count(&was, &key(c)) && !purged(c)
@@ -500,6 +515,77 @@ mod tests {
         claim(&mut third, &a).unwrap();
         settle(&mut third, &a, true);
         assert_eq!(lost_since(&third, &a), None);
+    }
+
+    const DAY: i64 = 86_400_000_000_000;
+
+    fn container(within: Within, created_on: i64, dropped_on: Option<i64>) -> Container {
+        Container {
+            within,
+            created_on,
+            dropped_on,
+        }
+    }
+
+    fn database(created_on: i64) -> Container {
+        container(Within::Account, created_on, None)
+    }
+
+    /// A schema of database 1, dropped at `dropped_on`, is gone from the second listing taken
+    /// after `since`.
+    fn gone_schema_is_undropped(within: Within, dropped_on: i64, since: i64) -> bool {
+        let schema = container(within, 5, Some(dropped_on));
+        undropped(&[database(1), schema], &[database(1)], SourceInstant(since))
+    }
+
+    #[test]
+    fn a_gone_container_is_purged_only_once_ninety_days_have_passed_since_its_drop() {
+        let dropped = 10 * DAY;
+        assert!(!gone_schema_is_undropped(
+            Within::Database(1),
+            dropped,
+            dropped + 90 * DAY
+        ));
+        assert!(gone_schema_is_undropped(
+            Within::Database(1),
+            dropped,
+            dropped + 90 * DAY - 1
+        ));
+        let gone_database = |since| {
+            undropped(
+                &[container(Within::Account, 3, Some(dropped))],
+                &[],
+                SourceInstant(since),
+            )
+        };
+        assert!(!gone_database(dropped + 90 * DAY));
+        assert!(gone_database(dropped + 90 * DAY - 1));
+    }
+
+    #[test]
+    fn a_gone_schema_whose_database_is_not_listed_live_is_never_purged() {
+        let long_after = 1_000 * DAY;
+        assert!(gone_schema_is_undropped(
+            Within::Database(2),
+            DAY,
+            long_after
+        ));
+        assert!(gone_schema_is_undropped(
+            Within::UnlistedDatabase,
+            DAY,
+            long_after
+        ));
+    }
+
+    #[test]
+    fn a_container_listed_again_with_another_drop_time_is_never_purged() {
+        let long_after = 1_000 * DAY;
+        let before = [database(1), container(Within::Database(1), 5, Some(DAY))];
+        let after = [
+            database(1),
+            container(Within::Database(1), 5, Some(long_after - 1)),
+        ];
+        assert!(undropped(&before, &after, SourceInstant(long_after)));
     }
 
     #[test]
