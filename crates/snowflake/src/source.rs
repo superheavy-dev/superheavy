@@ -103,8 +103,9 @@ pub enum SourceError {
 ///
 /// A dropped container that disappears from the listing counts as an undrop only if it may hold
 /// a sibling: it was already dropped at the first check after a start, or a check listed a
-/// sibling in it while it was live. So a sibling moved into a container that is dropped before
-/// the next check is not seen.
+/// sibling in it while it was live, or a sibling a check listed is gone at the next check and
+/// the container was dropped in between. So only a sibling that first appears and is moved
+/// into a container that is dropped, all between two checks, is not seen.
 ///
 /// SHOW TABLES HISTORY lists only the tables the connection's role can see, so a clone in a
 /// database hidden from that role can be swapped in unseen. The checks need a role that can see
