@@ -220,7 +220,9 @@ pub fn solo_resume_factor() -> f64 {
 ///
 /// The copies that share a resume are the tables the plan would mirror, so the selection runs
 /// again with the share its own picks imply until the mirror it prices is the mirror it picks.
-/// A blocked or unpicked table never shares a resume, and never moves another table's price.
+/// Tables a policy blocks never enter that count. A mirror that a tier limit keeps shifting has
+/// no such size, and the plan then takes the candidate with the highest net savings and prices
+/// the tables it keeps at their own size.
 pub fn plan(inputs: &Inputs) -> Plan {
     let tables: BTreeSet<&TableRef> = inputs
         .families
@@ -249,18 +251,33 @@ pub fn plan(inputs: &Inputs) -> Plan {
         })
         .collect();
     let lists = Default::default();
-    let mut mirrored = facts.len();
-    let mut rounds = facts.len() + 1;
-    let selection = loop {
+    let eligible = facts.iter().filter(|f| f.policy == Policy::None).count();
+    let mut mirrored = eligible;
+    let mut candidates: Vec<Selection> = Vec::new();
+    let mut converged = false;
+    for _ in 0..=eligible {
         let model = cost_model(inputs.price, mirrored);
         let selection = select(&families, &facts, &lists, &model, inputs.lookback.days);
         let (kept, _) = fit(&selection, &inputs.table_bytes);
-        let picked = mirrored_tables(&selection, &kept).len();
-        if picked == mirrored || rounds == 0 {
-            break selection;
+        let tables = mirrored_tables(&selection, &kept);
+        let repeated = candidates.iter().any(|s| {
+            let (earlier, _) = fit(s, &inputs.table_bytes);
+            mirrored_tables(s, &earlier) == tables
+        });
+        converged = tables.len() == mirrored;
+        mirrored = tables.len();
+        candidates.push(selection);
+        if converged || repeated {
+            break;
         }
-        mirrored = picked;
-        rounds -= 1;
+    }
+    let selection = if converged {
+        candidates.pop().expect("a candidate")
+    } else {
+        candidates
+            .into_iter()
+            .max_by(|a, b| net_savings(a, inputs).total_cmp(&net_savings(b, inputs)))
+            .expect("a candidate")
     };
     let (kept, too_large) = fit(&selection, &inputs.table_bytes);
 
@@ -288,11 +305,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
         .iter()
         .map(|t| inputs.table_bytes.get(t).copied().unwrap_or(0))
         .sum();
-    let sync_credits_per_day = tables
-        .iter()
-        .filter_map(|t| selection.tables.get(t)?.sync)
-        .map(|s| s.credits_per_day)
-        .sum::<f64>();
+    let sync_credits_per_day = sync_credits_per_day(&tables, inputs);
     let copies_per_day = tables
         .iter()
         .filter_map(|t| selection.tables.get(t)?.sync)
@@ -339,6 +352,38 @@ fn mirrored_tables(selection: &Selection, kept: &BTreeSet<&str>) -> BTreeSet<Tab
         .filter(|f| kept.contains(f.id.as_str()))
         .flat_map(|f| f.tables.iter().cloned())
         .collect()
+}
+
+/// Credits a day to keep TABLES current: each copy billed the least of its unload time or its
+/// share of one resume across those tables.
+fn sync_credits_per_day(tables: &BTreeSet<TableRef>, inputs: &Inputs) -> f64 {
+    let model = cost_model(inputs.price, tables.len());
+    tables
+        .iter()
+        .filter_map(|table| {
+            let bytes = *inputs.table_bytes.get(table)?;
+            let writes = inputs.table_writes.get(table).copied().unwrap_or(0) as f64;
+            Some(
+                model
+                    .sync_estimate(bytes, writes / inputs.lookback.days)
+                    .credits_per_day,
+            )
+        })
+        .sum()
+}
+
+/// The dollars a day a selection saves net of keeping its mirror current, used to choose among
+/// candidates when no mirror size prices its own picks.
+fn net_savings(selection: &Selection, inputs: &Inputs) -> f64 {
+    let (kept, _) = fit(selection, &inputs.table_bytes);
+    let tables = mirrored_tables(selection, &kept);
+    let removed: f64 = selection
+        .families
+        .iter()
+        .filter(|f| kept.contains(f.id.as_str()))
+        .map(|f| f.credits_per_day)
+        .sum();
+    (removed - sync_credits_per_day(&tables, inputs)) * inputs.price.usd
 }
 
 /// Cloud-services credits a day the sync daemon spends mirroring TABLES in SCHEMAS with

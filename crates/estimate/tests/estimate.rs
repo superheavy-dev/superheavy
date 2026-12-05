@@ -237,6 +237,96 @@ fn the_low_end_covers_tables_copied_one_at_a_time() {
     assert!(low_end >= solo, "{low_end} < {solo}");
 }
 
+/// A mirror that a tier limit keeps shifting has no size that prices its own picks. The plan takes
+/// the candidate with the highest net savings and prices the tables it keeps at their own size.
+#[test]
+fn a_tier_limit_that_shifts_the_mirror_still_prices_the_kept_tables() {
+    let cycle = |blocked: bool| {
+        let mut inputs = inputs(None);
+        inputs.families.clear();
+        inputs.table_bytes.clear();
+        inputs.policies.clear();
+        inputs.table_writes.clear();
+        inputs.families.push(family(
+            "a",
+            "TINY",
+            2.5 * 70.4 / 3600.0 * 2.0,
+            0.0,
+            Vec::new(),
+        ));
+        let mut large = family(
+            "b",
+            "LARGE",
+            3.0 * (499.9 / 11.0 * 60.0) / 3600.0 * 2.0,
+            0.0,
+            Vec::new(),
+        );
+        large.family.tables.insert(t("STATIC"));
+        inputs.families.push(large);
+        inputs.table_bytes.extend([
+            (t("TINY"), 100_000_000),
+            (t("LARGE"), 499_900_000_000),
+            (t("STATIC"), 100_000_000),
+        ]);
+        inputs
+            .table_writes
+            .extend([(t("TINY"), 2), (t("LARGE"), 2)]);
+        if blocked {
+            inputs
+                .families
+                .push(family("c", "BLOCKED", 0.0, 0.0, Vec::new()));
+            inputs.table_bytes.insert(t("BLOCKED"), 100_000_000);
+            inputs.policies.insert(
+                t("BLOCKED"),
+                Policy::Protected(vec!["masking policy".into()]),
+            );
+        }
+        inputs
+    };
+    let shifted = plan(&cycle(false));
+    assert_eq!(shifted.tables, BTreeSet::from([t("LARGE"), t("STATIC")]));
+    let large_unload = 499.9 / 11.0 * 60.0;
+    approx(shifted.sync_credits_per_day, large_unload / 3600.0);
+
+    let with_blocked = plan(&cycle(true));
+    assert_eq!(shifted.tables, with_blocked.tables);
+    approx(
+        shifted.sync_credits_per_day,
+        with_blocked.sync_credits_per_day,
+    );
+}
+
+/// Every row of the CSV has to be recomputable from the other rows and its formula.
+#[test]
+fn the_csv_low_end_recalculates_from_its_formula() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let rows = rows(&inputs, &plan, &e);
+    let value = |name: &str| {
+        rows.iter()
+            .find(|r| r.item == name)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let low = value("snowflake_saved_low_credits_per_month");
+    let factor: f64 = low
+        .formula
+        .rsplit(" - ")
+        .next()
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|first| first.parse().ok())
+        .unwrap_or_else(|| panic!("{}", low.formula));
+    let implied = value("avoided_compute_low_credits_per_month").value
+        - value("cloud_services_increase_bound_credits_per_month").value
+        - factor * value("sync_credits_per_month").value;
+    assert!(
+        (implied - low.value).abs() < 1e-12,
+        "{implied} vs {}: {}",
+        low.value,
+        low.formula
+    );
+}
+
 #[test]
 fn a_table_the_plan_does_not_mirror_does_not_share_a_resume() {
     let fixture = || {
