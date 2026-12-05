@@ -15,6 +15,8 @@ const MIB: u64 = 1 << 20;
 const DOWNLOAD_MIB: u32 = 512;
 const HEDGE_BASE: Duration = Duration::from_secs(1);
 const HEDGE_BYTES_PER_SEC: u64 = 32 * MIB;
+const GET_BASE: Duration = Duration::from_secs(30);
+const GET_BYTES_PER_SEC: u64 = 8 * MIB;
 
 /// Whole data files copied to local disk. Data files are never rewritten in place, so a file
 /// cached under its object path stays correct for as long as it is kept.
@@ -160,6 +162,7 @@ impl FileCache {
             Leased::Download(download) => download,
         };
         let hedge = HEDGE_BASE + Duration::from_secs(bytes / HEDGE_BYTES_PER_SEC);
+        let deadline = GET_BASE + Duration::from_secs(bytes / GET_BYTES_PER_SEC);
         let permits = u32::try_from(bytes.div_ceil(MIB))
             .unwrap_or(u32::MAX)
             .clamp(1, DOWNLOAD_MIB);
@@ -202,7 +205,12 @@ impl FileCache {
                 fetching.send_replace(true);
                 Fetching(fetching.clone())
             });
-            let object = store.get(path).await?;
+            let object = tokio::time::timeout(deadline, store.get(path))
+                .await
+                .map_err(|_| Error::GetTimedOut {
+                    path: path.clone(),
+                    after: deadline,
+                })??;
             Ok::<_, Error>(Some((object, permit, turn)))
         };
         let mut waiting = published.clone();

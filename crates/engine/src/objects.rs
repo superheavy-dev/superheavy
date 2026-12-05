@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use superheavy_core::{ObjectPath, ObjectStore};
 use tokio::sync::OnceCell;
@@ -8,6 +9,7 @@ use crate::Error;
 
 const BUDGET_BYTES: u64 = 64 << 20;
 const MAX_ENTRIES: usize = 4096;
+const GET_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Cell = Arc<OnceCell<Arc<[u8]>>>;
 
@@ -84,7 +86,15 @@ impl ObjectCache {
             .cell
             .as_ref()
             .expect("taken only on drop")
-            .get_or_try_init(|| async { Ok::<_, Error>(Arc::from(store.get(path).await?.bytes)) })
+            .get_or_try_init(|| async {
+                let object = tokio::time::timeout(GET_TIMEOUT, store.get(path))
+                    .await
+                    .map_err(|_| Error::GetTimedOut {
+                        path: path.clone(),
+                        after: GET_TIMEOUT,
+                    })??;
+                Ok::<_, Error>(Arc::from(object.bytes))
+            })
             .await?
             .clone();
         self.keep(path, &contents);
