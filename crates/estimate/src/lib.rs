@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use superheavy_core::TableRef;
 use superheavy_core::rightsizing::{self, Assessment};
 use superheavy_core::selection::{
@@ -586,6 +588,33 @@ pub fn partial_day(lookback: &Lookback) -> Option<&str> {
     (time != "00:00:00").then_some(day)
 }
 
+/// METERED with a zero day for every UTC day LOOKBACK touches that Snowflake metered nothing on:
+/// the sync daemon polls on those days too.
+fn lookback_days(lookback: &Lookback, metered: &[DayCredits]) -> Vec<DayCredits> {
+    let mut days: BTreeMap<String, DayCredits> =
+        metered.iter().map(|d| (d.day.clone(), d.clone())).collect();
+    let (Ok(from), Ok(to)) = (
+        lookback.from.parse::<Timestamp>(),
+        lookback.to.parse::<Timestamp>(),
+    ) else {
+        return days.into_values().collect();
+    };
+    let mut day = from.to_zoned_datetime(TimeZone::UTC).date();
+    while let Ok(start) = day.to_zoned_datetime(TimeZone::UTC)
+        && start.timestamp() < to
+    {
+        days.entry(day.to_string()).or_insert_with(|| DayCredits {
+            day: day.to_string(),
+            warehouse_compute: 0.0,
+            other_compute: 0.0,
+            cloud_services: 0.0,
+        });
+        let Ok(next) = day.tomorrow() else { break };
+        day = next;
+    }
+    days.into_values().collect()
+}
+
 /// The most the billed cloud services of DAYS can rise when up to AVOIDED compute comes off the
 /// warehouses, counted before any compute added on other days, and POLLS cloud services are
 /// added each day, keeping every cloud service the served reads used. The daily allowance is 10% of each day's compute, so where the avoided
@@ -729,7 +758,7 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         .filter(|g| g.read)
         .map(|g| g.compute)
         .sum();
-    let days = &inputs.metering.days;
+    let days = &lookback_days(&inputs.lookback, &inputs.metering.days);
     let partial = partial_day(&inputs.lookback);
     let billed_on = |provisional: bool| -> f64 {
         days.iter()

@@ -1210,6 +1210,75 @@ fn a_warehouse_the_replay_cannot_model_still_bounds_the_cloud_services_rise() {
 }
 
 #[test]
+fn a_utc_day_with_no_metering_still_pays_the_daemon_polls() {
+    let table = t("T");
+    let day = |day: &str, warehouse_compute: f64| DayCredits {
+        day: day.into(),
+        warehouse_compute,
+        other_compute: 0.0,
+        cloud_services: 0.0,
+    };
+    let mut inputs = Inputs {
+        lookback: Lookback {
+            from: "2026-12-01T00:00:00+00:00".into(),
+            to: "2026-12-03T00:00:00+00:00".into(),
+            days: 2.0,
+        },
+        region: "AWS_US_EAST_1".into(),
+        price: CreditPrice {
+            usd: 3.0,
+            assumed: false,
+        },
+        commitment: None,
+        metering: Metering {
+            warehouses: vec![WarehouseCredits {
+                warehouse: "BI_WH".into(),
+                compute: 24.0,
+                attributed_compute: Some(20.0),
+                cloud_services: 0.0,
+            }],
+            days: vec![day("2026-12-01", 24.0)],
+        },
+        workload: Workload {
+            groups: vec![],
+            attributed_by_warehouse: BTreeMap::new(),
+            warehouse_free_reads: 0,
+            tools_visible: false,
+        },
+        families: vec![ReadFamily {
+            family: Family {
+                id: "abc".into(),
+                tables: BTreeSet::from([table.clone()]),
+                queries: 1,
+                credits: 4.5,
+                predicates: vec![],
+                unsupported: vec![],
+            },
+            cloud_services: 0.0,
+            exclusions: vec![],
+        }],
+        table_bytes: BTreeMap::from([(table, 10_000)]),
+        table_writes: BTreeMap::new(),
+        policies: BTreeMap::new(),
+    };
+    let p = plan(&inputs);
+    assert!(p.served_hashes.contains("abc"));
+    let poll = p.daemon_cloud_services_per_day;
+    let sync = p.sync_credits_per_day;
+    assert!(poll > 0.0 && 2.0 * poll < 0.1 * 24.0, "{poll}");
+    assert!(poll > 0.1 * sync, "{poll} {sync}");
+
+    let sparse = estimate(&inputs, &p, &[]);
+    approx(sparse.cloud_services_increase_bound, poll);
+    approx(sparse.cloud_services_saved, -(poll - 0.1 * sync));
+
+    inputs.metering.days.push(day("2026-12-02", 0.0));
+    let dense = estimate(&inputs, &p, &[]);
+    approx(dense.cloud_services_increase_bound, poll);
+    approx(dense.cloud_services_saved, -(poll - 0.1 * sync));
+}
+
+#[test]
 fn the_telemetry_event_holds_the_exact_savings_and_no_names() {
     let mut inputs = inputs(None);
     inputs.families.push(family(
