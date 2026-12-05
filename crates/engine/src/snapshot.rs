@@ -3,6 +3,7 @@ use apache_avro::types::Value;
 use serde_json::Value as Json;
 use superheavy_core::{MirrorTable, ObjectPath, ObjectStore};
 
+use crate::objects::ObjectCache;
 use crate::{Error, literal};
 
 const DELETED: i32 = 2;
@@ -50,6 +51,7 @@ impl Resolved {
 /// taken before a newer commit still resolves to its own files.
 pub(crate) async fn resolve<S: ObjectStore>(
     store: &S,
+    objects: &ObjectCache,
     metadata: &ObjectPath,
     pin: &MirrorTable,
 ) -> Result<Resolved, Error> {
@@ -68,7 +70,7 @@ pub(crate) async fn resolve<S: ObjectStore>(
             .map(|rest| ObjectPath(format!("{root}{rest}")))
             .ok_or_else(|| invalid(metadata, format!("{uri} is not below {:?}", pin.iceberg)))
     };
-    let json: Json = serde_json::from_slice(&store.get(metadata).await?.bytes)
+    let json: Json = serde_json::from_slice(&objects.get(store, metadata).await?)
         .map_err(|e| invalid(metadata, e.to_string()))?;
     if json["format-version"] != 2 {
         return Err(invalid(metadata, "not format version 2".into()));
@@ -112,7 +114,7 @@ pub(crate) async fn resolve<S: ObjectStore>(
         .as_str()
         .ok_or_else(|| invalid(metadata, "the snapshot has no manifest list".into()))?;
     let list_path = object(list_uri)?;
-    let list = store.get(&list_path).await?.bytes;
+    let list = objects.get(store, &list_path).await?;
     let mut files = Vec::new();
     for manifest in records(&list)? {
         if int(&manifest, "content").unwrap_or(0) != 0 {
@@ -121,7 +123,7 @@ pub(crate) async fn resolve<S: ObjectStore>(
         let uri = string(&manifest, "manifest_path")
             .ok_or_else(|| invalid(&list_path, "a manifest has no path".into()))?;
         let manifest_path = object(uri)?;
-        let bytes = store.get(&manifest_path).await?.bytes;
+        let bytes = objects.get(store, &manifest_path).await?;
         for entry in records(&bytes)? {
             if int(&entry, "status") == Some(DELETED) {
                 continue;

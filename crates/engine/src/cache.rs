@@ -1,13 +1,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use superheavy_core::{ObjectPath, ObjectStore};
+use tokio::sync::Semaphore;
 
 use crate::Error;
 
 const SUFFIX: &str = ".parquet";
+
+const MIB: u64 = 1 << 20;
+const DOWNLOAD_MIB: u32 = 512;
+const HEDGE_BASE: Duration = Duration::from_secs(1);
+const HEDGE_BYTES_PER_SEC: u64 = 32 * MIB;
 
 /// Whole data files copied to local disk. Data files are never rewritten in place, so a file
 /// cached under its object path stays correct for as long as it is kept.
@@ -15,6 +22,7 @@ pub(crate) struct FileCache {
     dir: PathBuf,
     budget: u64,
     state: Mutex<State>,
+    downloads: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -29,13 +37,14 @@ struct Entry {
     last_used: u64,
     leases: usize,
     /// Whether the file is in place. A lease on an entry that is not yet in place belongs to a
-    /// reader downloading it.
+    /// reader downloading it or waiting for another reader's download.
     ready: bool,
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 enum Leased {
     Ready,
-    Download,
+    Download(Arc<tokio::sync::Mutex<()>>),
 }
 
 /// A cached file that is not evicted while the lease is held.
@@ -94,6 +103,7 @@ impl FileCache {
                     last_used,
                     leases: 0,
                     ready: true,
+                    gate: Arc::default(),
                 },
             );
         }
@@ -101,6 +111,7 @@ impl FileCache {
             dir,
             budget,
             state: Mutex::new(State::default()),
+            downloads: Arc::new(Semaphore::new(DOWNLOAD_MIB as usize)),
         });
         cache.evict(&mut state);
         *cache.state.lock().expect("not poisoned") = state;
@@ -108,7 +119,8 @@ impl FileCache {
     }
 
     /// Returns the local copy of the data file at `path`, which holds `bytes` bytes, and
-    /// downloads it first if it is not cached.
+    /// downloads it first if it is not cached. Concurrent readers of a file that is not cached
+    /// share one download unless it stalls.
     pub(crate) async fn fetch<S: ObjectStore>(
         self: &Arc<Self>,
         store: &S,
@@ -121,9 +133,24 @@ impl FileCache {
             cache: self.clone(),
             name,
         };
-        if let Leased::Ready = leased {
+        let gate = match leased {
+            Leased::Ready => return Ok(lease),
+            Leased::Download(gate) => gate,
+        };
+        let hedge = HEDGE_BASE + Duration::from_secs(bytes / HEDGE_BYTES_PER_SEC);
+        let turn = tokio::time::timeout(hedge, gate.lock_owned()).await.ok();
+        if self.is_ready(&lease.name) {
             return Ok(lease);
         }
+        let permits = u32::try_from(bytes.div_ceil(MIB))
+            .unwrap_or(u32::MAX)
+            .clamp(1, DOWNLOAD_MIB);
+        let permit = self
+            .downloads
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .expect("never closed");
         let object = store.get(path).await?;
         let found = u64::try_from(object.bytes.len()).expect("fits in u64");
         if found != bytes {
@@ -135,9 +162,13 @@ impl FileCache {
         }
         let cache = self.clone();
         let name = lease.name.clone();
-        tokio::task::spawn_blocking(move || cache.install(&name, &object.bytes))
-            .await
-            .map_err(std::io::Error::other)??;
+        tokio::task::spawn_blocking(move || {
+            let installed = cache.install(&name, &object.bytes);
+            drop((permit, turn));
+            installed
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         Ok(lease)
     }
 
@@ -169,6 +200,11 @@ impl FileCache {
         Ok(())
     }
 
+    fn is_ready(&self, name: &str) -> bool {
+        let state = self.state.lock().expect("not poisoned");
+        state.entries.get(name).is_some_and(|e| e.ready)
+    }
+
     /// Takes a lease on the entry for `name`, creating it if there is none, and says whether
     /// the file is in place or the caller must download it.
     fn lease(&self, name: &str, path: &ObjectPath, bytes: u64) -> Result<Leased, Error> {
@@ -182,7 +218,7 @@ impl FileCache {
                 return Ok(if entry.ready {
                     Leased::Ready
                 } else {
-                    Leased::Download
+                    Leased::Download(entry.gate.clone())
                 });
             }
             if entry.leases > 0 {
@@ -198,6 +234,7 @@ impl FileCache {
             remove(&self.dir.join(name));
         }
         state.used += bytes;
+        let gate = Arc::<tokio::sync::Mutex<()>>::default();
         state.entries.insert(
             name.to_owned(),
             Entry {
@@ -205,9 +242,10 @@ impl FileCache {
                 last_used: tick,
                 leases: 1,
                 ready: false,
+                gate: gate.clone(),
             },
         );
-        Ok(Leased::Download)
+        Ok(Leased::Download(gate))
     }
 
     fn evict(&self, state: &mut State) {

@@ -1,4 +1,5 @@
 mod cache;
+mod objects;
 mod snapshot;
 
 use std::collections::{HashMap, HashSet};
@@ -14,6 +15,7 @@ use superheavy_core::{
 };
 
 use cache::FileCache;
+use objects::ObjectCache;
 use snapshot::Resolved;
 
 const RESOLVED_CAPACITY: usize = 4096;
@@ -86,6 +88,7 @@ pub struct DuckDbEngine<C, S> {
     store: S,
     db: Mutex<duckdb::Connection>,
     cache: Arc<FileCache>,
+    objects: ObjectCache,
     resolved: Mutex<HashMap<(MirrorTable, ObjectPath), Arc<Resolved>>>,
 }
 
@@ -111,6 +114,7 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
             store,
             db: Mutex::new(db),
             cache,
+            objects: ObjectCache::default(),
             resolved: Mutex::new(HashMap::new()),
         })
     }
@@ -142,7 +146,7 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
         if let Some(resolved) = self.resolved.lock().expect("not poisoned").get(&key) {
             return Ok(resolved.clone());
         }
-        let resolved = Arc::new(snapshot::resolve(&self.store, &key.1, pin).await?);
+        let resolved = Arc::new(snapshot::resolve(&self.store, &self.objects, &key.1, pin).await?);
         let mut memo = self.resolved.lock().expect("not poisoned");
         if memo.len() >= RESOLVED_CAPACITY {
             memo.clear();
@@ -166,12 +170,10 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> Engine for Session<'_, C, S> {
     async fn execute(&self, sql: &str, pins: &[MirrorTable]) -> Result<Self::Batches, Error> {
         let engine = self.engine;
         let mut tables = HashSet::new();
-        let mut views = Vec::with_capacity(pins.len());
-        let mut leases = Vec::new();
-        for pin in pins {
-            if !tables.insert(&pin.table) {
-                return Err(Error::PinnedTwice(pin.table.clone()));
-            }
+        if let Some(pin) = pins.iter().find(|pin| !tables.insert(&pin.table)) {
+            return Err(Error::PinnedTwice(pin.table.clone()));
+        }
+        let read = try_join_all(pins.iter().map(|pin| async move {
             let resolved = engine.resolve(pin).await?;
             let local = try_join_all(
                 resolved
@@ -180,9 +182,11 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> Engine for Session<'_, C, S> {
                     .map(|f| engine.cache.fetch(&engine.store, &f.path, f.bytes)),
             )
             .await?;
-            views.push(resolved.view(&relation(&pin.table), local.iter().map(cache::Lease::path)));
-            leases.extend(local);
-        }
+            let view = resolved.view(&relation(&pin.table), local.iter().map(cache::Lease::path));
+            Ok::<_, Error>((view, local))
+        }))
+        .await?;
+        let (views, leases): (Vec<String>, Vec<Vec<cache::Lease>>) = read.into_iter().unzip();
         let connection = engine.db.lock().expect("not poisoned").try_clone()?;
         let setup = format!(
             "SET SESSION TimeZone = {}; {}",

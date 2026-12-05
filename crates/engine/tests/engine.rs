@@ -603,3 +603,228 @@ async fn a_warm_pin_requires_the_snapshot_in_the_current_catalog_metadata() {
         "{result:?}"
     );
 }
+
+fn take_gets(mirror: &Mirror) -> Vec<ObjectPath> {
+    std::mem::take(&mut *mirror.store.gets.lock().unwrap())
+}
+
+fn is_state(path: &ObjectPath) -> bool {
+    path.0.starts_with("_superheavy/tables/")
+}
+
+const READERS: usize = 50;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn warm_readers_read_only_the_catalog_state_and_still_fail_closed() {
+    let mirror = Mirror::new();
+    let table = eligible(&table("TYPE_MATRIX"));
+    let committed = mirror.commit(&table).await;
+    let worker = mirror.worker(1 << 30);
+    let expected = by_id(expected_rows(&table));
+    assert_eq!(rows(&worker, &table, &committed.pin).await, expected);
+    take_gets(&mirror);
+
+    let warm =
+        futures_util::future::join_all((0..READERS).map(|_| rows(&worker, &table, &committed.pin)))
+            .await;
+    assert!(warm.iter().all(|r| *r == expected));
+    let gets = take_gets(&mirror);
+    let other: Vec<_> = gets.iter().filter(|p| !is_state(p)).collect();
+    assert!(other.is_empty(), "warm readers read {other:?}");
+    assert_eq!(gets.len(), READERS);
+
+    let (mut state, token) = mirror
+        .catalog
+        .load(&committed.pin.table)
+        .await
+        .unwrap()
+        .unwrap();
+    state.revision += 1;
+    state.copy.as_mut().unwrap().mirror.iceberg.0 += "-relocated";
+    mirror.catalog.commit(&state, Some(&token)).await.unwrap();
+    let sql = format!("SELECT count(*) FROM {}", relation(&committed.pin.table));
+    let pins = std::slice::from_ref(&committed.pin);
+    let after =
+        futures_util::future::join_all((0..READERS).map(|_| run(&worker, "UTC", &sql, pins))).await;
+    let served = after.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(served, 0, "{served} warm readers served a relocated pin");
+    assert!(
+        after
+            .iter()
+            .all(|r| matches!(r, Err(Error::Relocated { .. })))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_cold_readers_read_each_object_once() {
+    let mirror = Mirror::new();
+    let table = eligible(&table("TYPE_MATRIX"));
+    let committed = mirror.commit(&table).await;
+    let worker = mirror.worker(1 << 30);
+    take_gets(&mirror);
+
+    let expected = by_id(expected_rows(&table));
+    let cold =
+        futures_util::future::join_all((0..READERS).map(|_| rows(&worker, &table, &committed.pin)))
+            .await;
+    assert!(cold.iter().all(|r| *r == expected));
+    let gets = take_gets(&mirror);
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for path in gets.iter().filter(|p| !is_state(p)) {
+        *counts.entry(path.0.as_str()).or_default() += 1;
+    }
+    let repeated: Vec<_> = counts.iter().filter(|(_, n)| **n > 1).collect();
+    assert!(repeated.is_empty(), "read more than once: {repeated:?}");
+    for file in &committed.files {
+        assert_eq!(counts.get(file.0.as_str()), Some(&1), "{file:?}");
+    }
+    assert!(counts.keys().any(|p| p.ends_with(".metadata.json")));
+    assert_eq!(gets.iter().filter(|p| is_state(p)).count(), READERS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_commit_costs_a_warm_pin_only_the_new_table_metadata() {
+    let mirror = Mirror::new();
+    let full = eligible(&table("TYPE_MATRIX"));
+    let half = Table {
+        rows: full.rows[..full.rows.len() / 2].to_vec(),
+        ..full.clone()
+    };
+    let old = mirror.commit(&half).await;
+    let worker = mirror.worker(1 << 30);
+    assert_eq!(
+        rows(&worker, &half, &old.pin).await,
+        by_id(expected_rows(&half))
+    );
+    mirror.commit(&full).await;
+    let (state, _) = mirror.catalog.load(&old.pin.table).await.unwrap().unwrap();
+    let metadata = state.copy.unwrap().metadata;
+    take_gets(&mirror);
+
+    assert_eq!(
+        rows(&worker, &half, &old.pin).await,
+        by_id(expected_rows(&half))
+    );
+    let gets = take_gets(&mirror);
+    let other: Vec<_> = gets.iter().filter(|p| !is_state(p)).collect();
+    assert_eq!(other, vec![&metadata]);
+}
+
+#[derive(Clone)]
+struct Slow(Counting, std::time::Duration);
+
+impl ObjectStore for Slow {
+    async fn get(&self, path: &ObjectPath) -> Result<Object, StoreError> {
+        tokio::time::sleep(self.1).await;
+        self.0.get(path).await
+    }
+
+    fn put(
+        &self,
+        path: &ObjectPath,
+        bytes: Vec<u8>,
+        mode: PutMode,
+    ) -> impl Future<Output = Result<ETag, StoreError>> + Send {
+        self.0.put(path, bytes, mode)
+    }
+
+    fn list(
+        &self,
+        prefix: &ObjectPath,
+    ) -> impl Future<Output = Result<Vec<ObjectPath>, StoreError>> + Send {
+        self.0.list(prefix)
+    }
+
+    fn delete(&self, path: &ObjectPath) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.0.delete(path)
+    }
+}
+
+/// Set `SUPERHEAVY_ENGINE_BENCH_READERS` to run. Every store read waits
+/// `SUPERHEAVY_ENGINE_BENCH_GET_MS` (default 20) to stand in for an object-store round trip.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_readers_bench() {
+    let Some(readers) = std::env::var("SUPERHEAVY_ENGINE_BENCH_READERS")
+        .ok()
+        .and_then(|r| r.parse::<usize>().ok())
+    else {
+        return;
+    };
+    let get_ms = std::env::var("SUPERHEAVY_ENGINE_BENCH_GET_MS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(20);
+    let rounds = 20;
+    let mirror = Mirror::new();
+    let full = eligible(&table("TYPE_MATRIX"));
+    let half = Table {
+        rows: full.rows[..full.rows.len() / 2].to_vec(),
+        ..full.clone()
+    };
+    let old = mirror.commit(&half).await;
+    let slow = Slow(
+        mirror.store.clone(),
+        std::time::Duration::from_millis(get_ms),
+    );
+    let worker = DuckDbEngine::open(
+        FileCatalog::new(slow.clone()),
+        slow,
+        &Resources {
+            local_dir: mirror.root.join("bench"),
+            cache_bytes: 1 << 30,
+            memory_limit_bytes: 1 << 30,
+            threads: std::thread::available_parallelism().map_or(1, usize::from),
+        },
+    )
+    .unwrap();
+    let sql = format!("SELECT count(*)::VARCHAR FROM {}", relation(&old.pin.table));
+    let burst = |pin: MirrorTable, label: &'static str| {
+        let (worker, sql, mirror) = (&worker, &sql, &mirror);
+        async move {
+            take_gets(mirror);
+            let start = std::time::Instant::now();
+            let pins = [pin];
+            let results = futures_util::future::join_all((0..readers).map(|_| async {
+                let start = std::time::Instant::now();
+                let batches = worker.session("UTC").execute(sql, &pins).await?;
+                let batches: Vec<RecordBatch> = batches.try_collect().await?;
+                Ok::<_, Error>((start.elapsed(), strings(&batches)))
+            }))
+            .await;
+            let wall = start.elapsed();
+            let gets = take_gets(mirror);
+            let state = gets.iter().filter(|p| is_state(p)).count();
+            let mut latencies: Vec<_> = results.iter().map(|r| r.as_ref().unwrap().0).collect();
+            latencies.sort();
+            println!(
+                "{label}: {readers} readers, wall {:.1} ms, p50 {:.1} ms, p99 {:.1} ms, \
+                 store GETs {} ({state} catalog state, {} metadata or data)",
+                wall.as_secs_f64() * 1e3,
+                latencies[latencies.len() / 2].as_secs_f64() * 1e3,
+                latencies[(latencies.len() * 99).div_ceil(100) - 1].as_secs_f64() * 1e3,
+                gets.len(),
+                gets.len() - state,
+            );
+            (wall, results)
+        }
+    };
+    burst(old.pin.clone(), "cold burst").await;
+    let new = mirror.commit(&full).await;
+    burst(old.pin.clone(), "old pin after a commit").await;
+    burst(new.pin.clone(), "new pin after a commit").await;
+    let mut walls = std::time::Duration::ZERO;
+    for _ in 0..rounds {
+        let (wall, results) = burst(new.pin.clone(), "warm").await;
+        let want = Some(full.rows.len().to_string());
+        assert!(
+            results
+                .iter()
+                .all(|r| r.as_ref().unwrap().1 == vec![want.clone()])
+        );
+        walls += wall;
+    }
+    println!(
+        "warm: {:.0} queries/s over {rounds} bursts",
+        (readers * rounds) as f64 / walls.as_secs_f64()
+    );
+}
