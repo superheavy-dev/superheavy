@@ -16,6 +16,9 @@ pub(crate) const TOKENS_PER_SELECT: usize = 100;
 const SHOW_LIMIT: usize = 10_000;
 pub(crate) const DOES_NOT_EXIST: [&str; 2] = ["002003", "002043"];
 const SERVER_NOW: &str = "DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
+/// How long Snowflake runs any statement that reads table versions before cancelling it, in whole
+/// seconds.
+const POLL_STATEMENT_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -58,6 +61,15 @@ pub enum SourceError {
          tables sharing a created_on is incomplete"
     )]
     IncompleteCensus { listing: String },
+    /// SHOW DATABASES HISTORY or SHOW SCHEMAS HISTORY failed at every sibling check since
+    /// `since`, nanoseconds since the Unix epoch on the source's clock. Until a check lists them,
+    /// polls confirm no table and give up on every table from the last check that listed them, and
+    /// no copy sends a warehouse statement, since the next check would give up on it again.
+    #[error(
+        "the account's databases and schemas could not be listed at any sibling check since \
+         {since}, so no table is confirmed or copied until one can: {failure}"
+    )]
+    ContainersUnlisted { since: i64, failure: String },
     /// A statement on the connection given with [`SnowflakeSource::with_census_client`] failed.
     /// Snowflake's message can name that connection's role, so only its code is kept.
     #[error("the census connection could not {operation}: {failure}")]
@@ -95,6 +107,10 @@ pub enum SourceError {
 /// [`SnowflakeSource::with_census_client`]. A narrower role leaves this window open.
 pub struct SnowflakeSource<S> {
     pub(crate) client: Client,
+    /// `client` with every statement limited to `poll_statement_limit`, for the statements that
+    /// read table versions.
+    pub(crate) poll_client: Client,
+    poll_statement_limit: Duration,
     census_client: Option<Client>,
     source: SourceId,
     pub(crate) store: S,
@@ -167,6 +183,8 @@ impl<S> SnowflakeSource<S> {
     /// Reads the tables of `source`, whose paths are database, schema and table names.
     pub fn new(client: Client, source: SourceId, store: S, stage: Stage) -> Self {
         Self {
+            poll_client: client.clone().with_statement_timeout(POLL_STATEMENT_LIMIT),
+            poll_statement_limit: POLL_STATEMENT_LIMIT,
             client,
             census_client: None,
             source,
@@ -209,6 +227,18 @@ impl<S> SnowflakeSource<S> {
         Ok(self)
     }
 
+    /// Has Snowflake cancel each statement that reads table versions after `seconds` instead of
+    /// [`POLL_STATEMENT_LIMIT`], for tests that cannot wait that long.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn with_poll_statement_limit(mut self, seconds: u64) -> Self {
+        self.poll_statement_limit = Duration::from_secs(seconds);
+        self.poll_client = self
+            .client
+            .clone()
+            .with_statement_timeout(self.poll_statement_limit);
+        self
+    }
+
     /// Lists the account for sibling checks through `client` instead of the connection that
     /// reads the tables. A check that names a table with a lowercase letter fails while
     /// QUOTED_IDENTIFIERS_IGNORE_CASE is TRUE for `client`.
@@ -237,12 +267,12 @@ impl<S> SnowflakeSource<S> {
         let check_case = !case_stable(paths.iter().flatten().copied());
         let requested_at = if check_case {
             tokio::try_join!(
-                server_now(&self.client),
+                server_now(&self.poll_client),
                 self.require_case_sensitive_identifiers()
             )?
             .0
         } else {
-            server_now(&self.client).await?
+            server_now(&self.poll_client).await?
         };
         let mut schemas: BTreeMap<(&Ident, &Ident), BTreeSet<&Ident>> = BTreeMap::new();
         for table in tables {
@@ -253,7 +283,9 @@ impl<S> SnowflakeSource<S> {
         let present: Vec<[&Ident; 3]> = facts.keys().copied().collect();
         let mut tokens: HashMap<[&Ident; 3], (SourceInstant, String)> = HashMap::new();
         for batch in present.chunks(TOKENS_PER_SELECT) {
-            let (batch, (at, read)) = match read_tokens(&self.client, requested_at, batch).await {
+            let (batch, (at, read)) = match read_tokens(&self.poll_client, requested_at, batch)
+                .await
+            {
                 Err(SourceError::Snowflake(crate::Error::Statement { code, .. }))
                     if DOES_NOT_EXIST.contains(&code.as_str()) =>
                 {
@@ -271,7 +303,7 @@ impl<S> SnowflakeSource<S> {
                     if remaining.is_empty() {
                         continue;
                     }
-                    let read = read_tokens(&self.client, requested_at, &remaining).await?;
+                    let read = read_tokens(&self.poll_client, requested_at, &remaining).await?;
                     (remaining, read)
                 }
                 read => (batch.to_vec(), read?),
@@ -309,7 +341,12 @@ impl<S> SnowflakeSource<S> {
                         let confirms = held
                             && standing == Standing::Clean
                             && census.as_ref().is_some_and(|census| {
-                                siblings::in_cycle(census, self.sibling_check_every, requested_at)
+                                census.unlisted.is_none()
+                                    && siblings::in_cycle(
+                                        census,
+                                        self.sibling_check_every,
+                                        requested_at,
+                                    )
                                     && siblings::in_cycle(census, self.sibling_check_every, at)
                             });
                         Observation {
@@ -369,21 +406,36 @@ impl<S> SnowflakeSource<S> {
     }
 
     /// Checks the account for tables cloned together with any of `tables`. Polls confirm a
-    /// table only within one interval after this check, so it must run on that clock.
+    /// table only within one interval after this check, so it must run on that clock. A check
+    /// that lists the tables but not every database and schema still stores what it found, and
+    /// returns [`SourceError::ContainersUnlisted`].
     pub async fn check_siblings(&self, tables: &[TableRef]) -> Result<(), SourceError> {
         let paths: Vec<[Ident; 3]> = tables
             .iter()
             .map(|t| self.path(t).map(|p| p.map(Clone::clone)))
             .collect::<Result<_, _>>()?;
         let mut census = self.sibling_census(&paths).await?;
-        census.containers = account_containers(self.census_client(), async || {
+        let listing = account_containers(self.census_client(), async || {
             self.require_case_sensitive_census().await
-        })
-        .await
-        .ok();
-        let raised: Vec<[Ident; 3]> = {
+        });
+        match self
+            .on_census_client("list the account's databases and schemas", listing)
+            .await
+        {
+            Ok(containers) => census.containers = Some(containers),
+            Err(e) => census.unlisted = Some((census.at, e.to_string())),
+        }
+        let (raised, unlisted): (Vec<[Ident; 3]>, _) = {
             let mut stored = self.census.lock().expect("census lock");
-            siblings::follow(stored.take(), &mut census);
+            let previous = stored.take();
+            if let (Some((since, _)), Some((first, _))) = (
+                &mut census.unlisted,
+                previous.as_ref().and_then(|p| p.unlisted.as_ref()),
+            ) {
+                *since = *first;
+            }
+            let unlisted = census.unlisted.clone();
+            siblings::follow(previous, &mut census);
             let raised = census
                 .lost
                 .iter()
@@ -391,13 +443,32 @@ impl<S> SnowflakeSource<S> {
                 .map(|(path, _)| path.clone())
                 .collect();
             *stored = Some(census);
-            raised
+            (raised, unlisted)
         };
         let mut counts = self.counts.lock().expect("counts lock");
         for path in raised {
             counts.lose(path);
         }
-        Ok(())
+        match unlisted {
+            Some((since, failure)) => Err(SourceError::ContainersUnlisted {
+                since: since.0,
+                failure,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Fails with the error of the last sibling check when it could not list every database
+    /// and schema, so no copy spends warehouse time while it holds.
+    pub(crate) fn require_containers_listed(&self) -> Result<(), SourceError> {
+        let census = self.census.lock().expect("census lock");
+        match census.as_ref().and_then(|c| c.unlisted.clone()) {
+            Some((since, failure)) => Err(SourceError::ContainersUnlisted {
+                since: since.0,
+                failure,
+            }),
+            None => Ok(()),
+        }
     }
 
     pub(crate) async fn sibling_census(&self, paths: &[[Ident; 3]]) -> Result<Census, SourceError> {
@@ -494,7 +565,7 @@ impl<S> SnowflakeSource<S> {
         let mut from = String::new();
         loop {
             let show = format!("SHOW TABLES IN SCHEMA {qualified} LIMIT {SHOW_LIMIT}{from}");
-            let page = match self.client.query_rows(&show, &[]).await {
+            let page = match self.poll_client.query_rows(&show, &[]).await {
                 Err(crate::Error::Statement { code, .. })
                     if DOES_NOT_EXIST.contains(&code.as_str()) =>
                 {
@@ -528,7 +599,7 @@ impl<S> SnowflakeSource<S> {
             [table] => add(self.show_columns(&in_table(&table.name)).await?)?,
             _ => {
                 let all = self
-                    .client
+                    .poll_client
                     .query_rows(&format!("SHOW COLUMNS IN SCHEMA {qualified}"), &[])
                     .await?;
                 if all.rows.len() < SHOW_LIMIT {
@@ -573,11 +644,11 @@ impl<S> SnowflakeSource<S> {
     }
 
     pub(crate) async fn require_case_sensitive_identifiers(&self) -> Result<(), SourceError> {
-        case_sensitive_identifiers(&self.client).await
+        case_sensitive_identifiers(&self.poll_client).await
     }
 
     async fn show_columns(&self, sql: &str) -> Result<Rows, SourceError> {
-        let result = self.client.query_rows(sql, &[]).await?;
+        let result = self.poll_client.query_rows(sql, &[]).await?;
         if result.rows.len() >= SHOW_LIMIT {
             return Err(SourceError::Unexpected(format!(
                 "{sql} returned {} rows, the most SHOW returns",
@@ -1068,6 +1139,10 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         self.copy(table, staging).await
     }
 
+    fn poll_statement_limit(&self) -> Option<Duration> {
+        Some(self.poll_statement_limit)
+    }
+
     /// A committed copy settles the loss it carried in [`StagedCopy::lost_since`]; after any
     /// other end polls report the loss again.
     fn copy_ended(&self, table: &TableRef, committed: bool) {
@@ -1310,6 +1385,22 @@ mod tests {
         SnowflakeSource<superheavy_store::MemoryStore>,
         crate::fake::Requests,
     ) {
+        let (source, requests, _) =
+            source_before(account, |_| Box::pin(std::future::ready(()))).await;
+        (source, requests)
+    }
+
+    async fn source_before(
+        account: Account,
+        before: impl Fn(String) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (
+        SnowflakeSource<superheavy_store::MemoryStore>,
+        crate::fake::Requests,
+        crate::fake::Timeouts,
+    ) {
         let clock = std::sync::atomic::AtomicI64::new(1_000);
         let ignore_case = std::sync::Mutex::new(account.ignore_case);
         let schema_reads = std::sync::atomic::AtomicUsize::new(0);
@@ -1318,143 +1409,147 @@ mod tests {
         let current_role = std::sync::Mutex::new("R".to_string());
         let current_database = std::sync::Mutex::new(None::<String>);
         let copied = std::sync::atomic::AtomicBool::new(false);
-        let (client, requests) = crate::fake::fake_account(move |sql| {
-            Ok(if sql == CLOCK {
-                let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                rows(&["NOW"], &[&[&now.to_string()]])
-            } else if sql == CASE {
-                let mut values = ignore_case.lock().unwrap();
-                let value = if values.is_empty() {
-                    "false"
-                } else {
-                    values.remove(0)
-                };
-                rows(
-                    &["key", "value"],
-                    &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", value]],
-                )
-            } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
-                let mut tables = account.schema_tables.clone()?;
-                let reads = schema_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if account.recreated_after_first_read && reads > 0 {
-                    let created_on = tables.columns.iter().position(|c| c == "created_on");
-                    for row in &mut tables.rows {
-                        row[created_on.unwrap()] = Some("1.000".into());
+        let (client, requests, timeouts) = crate::fake::fake_account_before(
+            move |sql| {
+                Ok(if sql == CLOCK {
+                    let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    rows(&["NOW"], &[&[&now.to_string()]])
+                } else if sql == CASE {
+                    let mut values = ignore_case.lock().unwrap();
+                    let value = if values.is_empty() {
+                        "false"
+                    } else {
+                        values.remove(0)
+                    };
+                    rows(
+                        &["key", "value"],
+                        &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", value]],
+                    )
+                } else if sql.starts_with("SHOW TABLES IN SCHEMA") {
+                    let mut tables = account.schema_tables.clone()?;
+                    let reads = schema_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if account.recreated_after_first_read && reads > 0 {
+                        let created_on = tables.columns.iter().position(|c| c == "created_on");
+                        for row in &mut tables.rows {
+                            row[created_on.unwrap()] = Some("1.000".into());
+                        }
                     }
-                }
-                if let Some(count) = account.rows_after_first_read.filter(|_| reads > 0) {
-                    let column = tables.columns.iter().position(|c| c == "rows").unwrap();
-                    for row in &mut tables.rows {
-                        row[column] = Some(count.into());
+                    if let Some(count) = account.rows_after_first_read.filter(|_| reads > 0) {
+                        let column = tables.columns.iter().position(|c| c == "rows").unwrap();
+                        for row in &mut tables.rows {
+                            row[column] = Some(count.into());
+                        }
                     }
-                }
-                tables
-            } else if sql.starts_with("SHOW TABLES HISTORY IN SCHEMA") {
-                with_dropped_on(account.schema_tables.clone()?)
-            } else if sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000" {
-                match &account.later_account_tables {
-                    Some((switched, later))
-                        if switched.load(std::sync::atomic::Ordering::SeqCst) =>
+                    tables
+                } else if sql.starts_with("SHOW TABLES HISTORY IN SCHEMA") {
+                    with_dropped_on(account.schema_tables.clone()?)
+                } else if sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000" {
+                    match &account.later_account_tables {
+                        Some((switched, later))
+                            if switched.load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            later.clone()
+                        }
+                        _ => account.account_tables.clone(),
+                    }
+                } else if sql == "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" {
+                    rows(
+                        &["database_name", "name"],
+                        &[&["SUPERHEAVY_TEST", "M2_ADAPTER"]],
+                    )
+                } else if sql.starts_with("SHOW DATABASES HISTORY") {
+                    account.containers.lock().unwrap().0.clone()?
+                } else if sql.starts_with("SHOW SCHEMAS HISTORY IN DATABASE") {
+                    schemas(&[])
+                } else if sql == "SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT 10000" {
+                    account.containers.lock().unwrap().1.clone()?
+                } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
+                    let mut columns =
+                        recorded(include_str!("../tests/recorded/show_columns_kinds.json"));
+                    let reads = column_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let added = account.column_added_after_first_read && reads > 0;
+                    for (table, column) in [
+                        ("A", "X"),
+                        ("B", "X"),
+                        ("CASE_T", "a"),
+                        ("CASE_T", "A"),
+                        ("LOWER_T", "x"),
+                    ]
+                    .into_iter()
+                    .chain(added.then_some(("A", "Y")))
+                    .chain(account.more_columns_of_a.iter().map(|c| ("A", *c)))
                     {
-                        later.clone()
+                        let mut row = columns.rows[0].clone();
+                        row[0] = Some(table.into());
+                        row[2] = Some(column.into());
+                        columns.rows.push(row);
                     }
-                    _ => account.account_tables.clone(),
-                }
-            } else if sql == "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" {
-                rows(
-                    &["database_name", "name"],
-                    &[&["SUPERHEAVY_TEST", "M2_ADAPTER"]],
-                )
-            } else if sql.starts_with("SHOW DATABASES HISTORY") {
-                account.containers.lock().unwrap().0.clone()?
-            } else if sql.starts_with("SHOW SCHEMAS HISTORY IN DATABASE") {
-                schemas(&[])
-            } else if sql == "SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT 10000" {
-                account.containers.lock().unwrap().1.clone()?
-            } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
-                let mut columns =
-                    recorded(include_str!("../tests/recorded/show_columns_kinds.json"));
-                let reads = column_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let added = account.column_added_after_first_read && reads > 0;
-                for (table, column) in [
-                    ("A", "X"),
-                    ("B", "X"),
-                    ("CASE_T", "a"),
-                    ("CASE_T", "A"),
-                    ("LOWER_T", "x"),
-                ]
-                .into_iter()
-                .chain(added.then_some(("A", "Y")))
-                .chain(account.more_columns_of_a.iter().map(|c| ("A", *c)))
-                {
-                    let mut row = columns.rows[0].clone();
-                    row[0] = Some(table.into());
-                    row[2] = Some(column.into());
-                    columns.rows.push(row);
-                }
-                columns
-            } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
-                let read_at =
-                    (account.token_clock)(clock.load(std::sync::atomic::Ordering::SeqCst));
-                let reads = token_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let mut row = vec![read_at.to_string()];
-                row.extend(calls.split(", ").map(|call| {
-                    account
-                        .token_after_first_read
-                        .filter(|_| reads > 0)
-                        .unwrap_or_else(|| (account.token)(call))
-                        .to_string()
-                }));
-                let row: Vec<&str> = row.iter().map(String::as_str).collect();
-                rows(&["NOW"], &[&row])
-            } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
-                rows(&["status"], &[])
-            } else if sql.starts_with("COPY INTO") {
-                copied.store(true, std::sync::atomic::Ordering::SeqCst);
-                rows(&["FILE_NAME", "FILE_SIZE", "ROW_COUNT"], &[])
-            } else if let Some(role) = sql.strip_prefix("USE ROLE ") {
-                *current_role.lock().unwrap() = (account.resolve_role)(role.trim_matches('"'));
-                rows(&["status"], &[])
-            } else if sql == "USE SECONDARY ROLES NONE" {
-                rows(&["status"], &[])
-            } else if let Some(database) = sql.strip_prefix("USE DATABASE ") {
-                *current_database.lock().unwrap() = Some(database.trim_matches('"').to_string());
-                rows(&["status"], &[])
-            } else if let Some(tests) = sql.strip_prefix("SELECT CURRENT_ROLE()") {
-                let current = current_role.lock().unwrap().clone();
-                let after_copy = copied.load(std::sync::atomic::Ordering::SeqCst);
-                let (tests, database_tests) = tests
-                    .split_once(", CURRENT_DATABASE()")
-                    .map_or((tests, None), |(r, d)| (r, Some(d)));
-                let mut row = vec![Some(current.clone())];
-                for tested in tests.split("IS_ROLE_IN_SESSION('").skip(1) {
-                    let tested = tested.split('\'').next().unwrap();
-                    row.push(Some(
-                        (account.in_session)(&current, tested, after_copy).to_string(),
-                    ));
-                }
-                if let Some(database_tests) = database_tests {
-                    let database = current_database.lock().unwrap().clone();
-                    row.push(database.clone());
-                    for tested in database_tests
-                        .split("IS_DATABASE_ROLE_IN_SESSION('")
-                        .skip(1)
-                    {
+                    columns
+                } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
+                    let read_at =
+                        (account.token_clock)(clock.load(std::sync::atomic::Ordering::SeqCst));
+                    let reads = token_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut row = vec![read_at.to_string()];
+                    row.extend(calls.split(", ").map(|call| {
+                        account
+                            .token_after_first_read
+                            .filter(|_| reads > 0)
+                            .unwrap_or_else(|| (account.token)(call))
+                            .to_string()
+                    }));
+                    let row: Vec<&str> = row.iter().map(String::as_str).collect();
+                    rows(&["NOW"], &[&row])
+                } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
+                    rows(&["status"], &[])
+                } else if sql.starts_with("COPY INTO") {
+                    copied.store(true, std::sync::atomic::Ordering::SeqCst);
+                    rows(&["FILE_NAME", "FILE_SIZE", "ROW_COUNT"], &[])
+                } else if let Some(role) = sql.strip_prefix("USE ROLE ") {
+                    *current_role.lock().unwrap() = (account.resolve_role)(role.trim_matches('"'));
+                    rows(&["status"], &[])
+                } else if sql == "USE SECONDARY ROLES NONE" {
+                    rows(&["status"], &[])
+                } else if let Some(database) = sql.strip_prefix("USE DATABASE ") {
+                    *current_database.lock().unwrap() =
+                        Some(database.trim_matches('"').to_string());
+                    rows(&["status"], &[])
+                } else if let Some(tests) = sql.strip_prefix("SELECT CURRENT_ROLE()") {
+                    let current = current_role.lock().unwrap().clone();
+                    let after_copy = copied.load(std::sync::atomic::Ordering::SeqCst);
+                    let (tests, database_tests) = tests
+                        .split_once(", CURRENT_DATABASE()")
+                        .map_or((tests, None), |(r, d)| (r, Some(d)));
+                    let mut row = vec![Some(current.clone())];
+                    for tested in tests.split("IS_ROLE_IN_SESSION('").skip(1) {
                         let tested = tested.split('\'').next().unwrap();
-                        let held = database.as_deref().is_some_and(|database| {
-                            (account.in_database_session)(&current, database, tested)
-                        });
-                        row.push(Some(held.to_string()));
+                        row.push(Some(
+                            (account.in_session)(&current, tested, after_copy).to_string(),
+                        ));
                     }
-                }
-                Rows {
-                    columns: vec!["CURRENT_ROLE()".to_string()],
-                    rows: vec![row],
-                }
-            } else {
-                panic!("unexpected statement {sql}")
-            })
-        })
+                    if let Some(database_tests) = database_tests {
+                        let database = current_database.lock().unwrap().clone();
+                        row.push(database.clone());
+                        for tested in database_tests
+                            .split("IS_DATABASE_ROLE_IN_SESSION('")
+                            .skip(1)
+                        {
+                            let tested = tested.split('\'').next().unwrap();
+                            let held = database.as_deref().is_some_and(|database| {
+                                (account.in_database_session)(&current, database, tested)
+                            });
+                            row.push(Some(held.to_string()));
+                        }
+                    }
+                    Rows {
+                        columns: vec!["CURRENT_ROLE()".to_string()],
+                        rows: vec![row],
+                    }
+                } else {
+                    panic!("unexpected statement {sql}")
+                })
+            },
+            before,
+        )
         .await;
         let source = SnowflakeSource::new(
             client,
@@ -1467,7 +1562,7 @@ mod tests {
                 kind: crate::StageKind::Internal,
             },
         );
-        (source, requests)
+        (source, requests, timeouts)
     }
 
     fn table(schema: &str, name: &str) -> TableRef {
@@ -2318,6 +2413,7 @@ mod tests {
             at: SourceInstant(1000),
             tables: HashMap::new(),
             containers: None,
+            unlisted: None,
             generation: 1,
             lost: HashMap::from([(
                 a.path.clone().try_into().unwrap(),
@@ -2385,6 +2481,7 @@ mod tests {
             at: SourceInstant(1000),
             tables: HashMap::new(),
             containers: None,
+            unlisted: None,
             generation: 1,
             lost: HashMap::from([(
                 path.clone(),
@@ -3664,7 +3761,14 @@ mod tests {
             "the first check has nothing to compare"
         );
         *containers.lock().unwrap() = after;
-        source.check_siblings(a_only).await.unwrap();
+        let checked = source.check_siblings(a_only).await;
+        assert!(
+            matches!(
+                checked,
+                Ok(()) | Err(SourceError::ContainersUnlisted { .. })
+            ),
+            "{checked:?}"
+        );
         source.poll(a_only).await.unwrap().remove(0).lost_since
     }
 
@@ -3865,6 +3969,286 @@ mod tests {
     async fn a_failed_container_listing_counts_as_an_undrop() {
         let after = (baseline().0, Err("000606".to_string()));
         assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
+    }
+
+    fn statements(requests: &crate::fake::Requests) -> usize {
+        requests.lock().unwrap().len()
+    }
+
+    /// Container history fails at three checks in a row, for databases and then for schemas, and
+    /// lists again at the fourth. Polls give up on A from the last check that listed them
+    /// throughout, no copy sends a statement until history lists again, and then one copy
+    /// settles the loss.
+    #[tokio::test]
+    async fn container_history_that_keeps_failing_holds_copies_without_a_statement_until_it_lists()
+    {
+        let account = one_table_account("A", false);
+        *account.containers.lock().unwrap() = baseline();
+        let containers = account.containers.clone();
+        let (source, requests) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        let staging = ObjectPath("staging".into());
+        source.check_siblings(a_only).await.unwrap();
+        assert_eq!(source.poll(a_only).await.unwrap()[0].lost_since, None);
+        let Ok(CopyOutcome::Staged(_)) = source.full_copy(&a, &staging).await else {
+            panic!("a copy stages while history lists");
+        };
+        SourceAdapter::copy_ended(&source, &a, true);
+
+        let mut unlisted_since = None;
+        for failing in [
+            (Err("000606".to_string()), baseline().1),
+            (baseline().0, Err("000606".to_string())),
+            (Err("000606".to_string()), Err("000606".to_string())),
+        ] {
+            *containers.lock().unwrap() = failing;
+            let checked = source.check_siblings(a_only).await;
+            let Err(SourceError::ContainersUnlisted { since, failure }) = &checked else {
+                panic!("{checked:?}");
+            };
+            assert!(failure.contains("000606"), "{failure}");
+            assert_eq!(*unlisted_since.get_or_insert(*since), *since, "one streak");
+            let polled = source.poll(a_only).await.unwrap().remove(0);
+            assert_eq!(polled.lost_since, Some(SourceInstant(1_000)), "{polled:?}");
+            let sent = statements(&requests);
+            let held = source.full_copy(&a, &staging).await;
+            assert!(
+                matches!(&held, Err(SourceError::ContainersUnlisted { since, .. }) if Some(*since) == unlisted_since),
+                "{held:?}"
+            );
+            assert_eq!(statements(&requests), sent, "a held copy sends nothing");
+        }
+
+        *containers.lock().unwrap() = baseline();
+        source.check_siblings(a_only).await.unwrap();
+        let polled = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(polled.lost_since, Some(SourceInstant(1_000)));
+        let Ok(CopyOutcome::Staged(recopy)) = source.full_copy(&a, &staging).await else {
+            panic!("copies resume once history lists");
+        };
+        assert_eq!(recopy.lost_since, Some(SourceInstant(1_000)));
+        SourceAdapter::copy_ended(&source, &a, true);
+        source.check_siblings(a_only).await.unwrap();
+        let settled = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(settled.lost_since, None, "{settled:?}");
+        assert!(settled.confirms);
+    }
+
+    #[tokio::test]
+    async fn the_first_failed_history_census_cannot_confirm() {
+        let account = one_table_account("A", false);
+        let mut unrestricted = Vec::new();
+        for failures in [(true, false), (false, true)] {
+            let (databases, schemas) = baseline();
+            let failure = || Err("000606 not authorized".to_string());
+            *account.containers.lock().unwrap() = (
+                if failures.0 { failure() } else { databases },
+                if failures.1 { failure() } else { schemas },
+            );
+            let (source, _) = source(Account {
+                containers: account.containers.clone(),
+                ..one_table_account("A", false)
+            })
+            .await;
+            let a = [table("M2_ADAPTER", "A")];
+            assert!(matches!(
+                source.check_siblings(&a).await,
+                Err(SourceError::ContainersUnlisted { .. })
+            ));
+            let poll = source.poll(&a).await.unwrap().remove(0);
+            if poll.confirms && poll.lost_since.is_none() {
+                unrestricted.push((failures, poll));
+            }
+        }
+        assert!(
+            unrestricted.is_empty(),
+            "failed first censuses provided unrestricted confirmations: {unrestricted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_failing_from_the_first_check_holds_copies_and_keeps_the_loss() {
+        let account = one_table_account("A", false);
+        *account.containers.lock().unwrap() = (Err("000606".to_string()), baseline().1);
+        let containers = account.containers.clone();
+        let (source, _) = source(account).await;
+        let a = table("M2_ADAPTER", "A");
+        let a_only = std::slice::from_ref(&a);
+        let staging = ObjectPath("staging".into());
+        let checked = source.check_siblings(a_only).await;
+        assert!(
+            matches!(checked, Err(SourceError::ContainersUnlisted { .. })),
+            "{checked:?}"
+        );
+        let held = source.full_copy(&a, &staging).await;
+        assert!(
+            matches!(held, Err(SourceError::ContainersUnlisted { .. })),
+            "{held:?}"
+        );
+        let polled = source.poll(a_only).await.unwrap().remove(0);
+        assert!(!polled.confirms, "{polled:?}");
+        let second = source.check_siblings(a_only).await;
+        assert!(
+            matches!(second, Err(SourceError::ContainersUnlisted { .. })),
+            "{second:?}"
+        );
+        let polled2 = source.poll(a_only).await.unwrap().remove(0);
+        assert!(!polled2.confirms, "{polled2:?}");
+        assert!(polled2.lost_since.is_some(), "{polled2:?}");
+        *containers.lock().unwrap() = baseline();
+        source.check_siblings(a_only).await.unwrap();
+        let polled3 = source.poll(a_only).await.unwrap().remove(0);
+        assert_eq!(polled3.lost_since, polled2.lost_since);
+    }
+
+    #[tokio::test]
+    async fn a_copy_preparing_when_history_fails_must_not_unload() {
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let gate = std::sync::Mutex::new(Some((started, held)));
+        let account = one_table_account("A", false);
+        *account.containers.lock().unwrap() = baseline();
+        let containers = account.containers.clone();
+        let (source, requests, _) = source_before(account, move |sql| {
+            let gate = if sql.starts_with("SHOW TABLES IN SCHEMA") {
+                gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            Box::pin(async {
+                if let Some((started, held)) = gate {
+                    started.send(()).unwrap();
+                    held.await.unwrap();
+                }
+            })
+        })
+        .await;
+        let a = table("M2_ADAPTER", "A");
+        let tables = std::slice::from_ref(&a);
+        source.check_siblings(tables).await.unwrap();
+        let staging = ObjectPath("staging".into());
+        let (_, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(source.full_copy(&a, &staging), async {
+                waiting.await.unwrap();
+                containers.lock().unwrap().0 = Err("000606 not authorized".into());
+                let failed = source.check_siblings(tables).await;
+                release.send(()).unwrap();
+                assert!(matches!(
+                    failed,
+                    Err(SourceError::ContainersUnlisted { .. })
+                ));
+            })
+        })
+        .await
+        .unwrap();
+        let sent = requests.lock().unwrap();
+        let unloads = sent
+            .iter()
+            .filter(|sql| sql.starts_with("COPY INTO"))
+            .count();
+        assert_eq!(unloads, 0, "sent COPY INTO after history failed");
+    }
+
+    #[tokio::test]
+    async fn successful_poll_and_unload_timeouts_on_the_wire() {
+        let (source, _, timeouts) = source_before(one_table_account("A", false), |_| {
+            Box::pin(std::future::ready(()))
+        })
+        .await;
+        let a = table("M2_ADAPTER", "A");
+        let tables = std::slice::from_ref(&a);
+        source.check_siblings(tables).await.unwrap();
+        timeouts.lock().unwrap().clear();
+        source.poll(tables).await.unwrap();
+        let poll = std::mem::take(&mut *timeouts.lock().unwrap());
+        assert!(
+            poll.iter()
+                .any(|(sql, _)| sql.contains("SYSTEM$LAST_CHANGE_COMMIT_TIME"))
+        );
+        assert!(poll.iter().all(|(_, seconds)| *seconds == 120), "{poll:?}");
+        let copied = source.full_copy(&a, &ObjectPath("staging".into())).await;
+        assert!(matches!(copied, Ok(CopyOutcome::Staged(_))), "{copied:?}");
+        let sent = timeouts.lock().unwrap();
+        let unloads: Vec<_> = sent
+            .iter()
+            .filter(|(sql, _)| sql.contains("COPY INTO"))
+            .collect();
+        assert_eq!(unloads.len(), 1);
+        assert_eq!(unloads[0].1, 600);
+    }
+
+    /// A census connection's failure can name its role, so only the code is kept.
+    #[tokio::test]
+    async fn a_failed_container_listing_on_the_census_connection_keeps_only_the_code() {
+        let account = one_table_account("A", false);
+        let listed = account.account_tables.clone();
+        let (source, _) = source(account).await;
+        let (census, _) = crate::fake::fake_account(move |sql| {
+            if sql == CASE {
+                Ok(rows(
+                    &["key", "value"],
+                    &[&["QUOTED_IDENTIFIERS_IGNORE_CASE", "false"]],
+                ))
+            } else if sql == "SHOW TABLES HISTORY IN ACCOUNT LIMIT 10000" {
+                Ok(listed.clone())
+            } else {
+                Err("003001 Insufficient privileges for role SECRET_ROLE".into())
+            }
+        })
+        .await;
+        let source = source.with_census_client(census);
+        let a = table("M2_ADAPTER", "A");
+        let checked = source.check_siblings(std::slice::from_ref(&a)).await;
+        let Err(SourceError::ContainersUnlisted { failure, .. }) = &checked else {
+            panic!("{checked:?}");
+        };
+        assert!(failure.contains("003001"), "{failure}");
+        assert!(!failure.contains("SECRET_ROLE"), "{failure}");
+    }
+
+    /// Every statement a poll sends, the class mapping reads included, asks Snowflake to cancel
+    /// it at the limit the source reports; a copy's unload keeps the longer default.
+    #[tokio::test]
+    async fn poll_statements_carry_the_limit_the_source_reports() {
+        let (source, _) = source(one_table_account("A", false)).await;
+        assert_eq!(
+            SourceAdapter::poll_statement_limit(&source),
+            Some(Duration::from_secs(120))
+        );
+        let (client, _, timeouts) =
+            crate::fake::fake_account_timed(|sql| Err(format!("002003 {sql}"))).await;
+        let limited = SnowflakeSource::new(
+            client,
+            SourceId("s".into()),
+            superheavy_store::MemoryStore::default(),
+            Stage {
+                database: Ident("D".into()),
+                schema: Ident("S".into()),
+                name: Ident("STAGE".into()),
+                kind: crate::StageKind::Internal,
+            },
+        );
+        let _ = limited.poll(&[table("M2_ADAPTER", "A")]).await;
+        let _ = limited
+            .mappings_unchanged(
+                &[superheavy_core::policy::MappingTable {
+                    table: table("M2_ADAPTER", "M"),
+                    created_on: 0,
+                    change_token: "7".into(),
+                }],
+                SourceInstant(1),
+            )
+            .await;
+        let _ = limited.client.query("SELECT 1", &[]).await;
+        let sent = timeouts.lock().unwrap().clone();
+        let (polled, other) = sent.split_at(sent.len() - 1);
+        assert!(polled.len() >= 2, "{sent:?}");
+        assert!(
+            polled.iter().all(|(_, timeout)| *timeout == 120),
+            "{sent:?}"
+        );
+        assert_eq!(other, [("SELECT 1".to_string(), 600)]);
     }
 
     #[tokio::test]

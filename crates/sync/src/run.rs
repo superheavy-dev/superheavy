@@ -20,7 +20,7 @@ use superheavy_mirror::{
     Destination, Resources, Snapshot, build_local_copy, local_copy, lock_local_copies,
     write_snapshot,
 };
-use superheavy_snowflake::SnowflakeSource;
+use superheavy_snowflake::{SnowflakeSource, SourceError};
 use superheavy_store::{DirectoryStore, S3Store};
 
 use crate::classes::{DaemonSource, Serving};
@@ -332,7 +332,13 @@ pub(crate) async fn run<S: MirrorStore>(
             let next = Instant::now() + source.snowflake().sibling_check_interval();
             log.write(match source.snowflake().check_siblings(&tables).await {
                 Ok(()) => json!({ "event": "census" }),
-                Err(e) => json!({ "event": "census", "error": e.to_string() }),
+                Err(e) => {
+                    let mut line = json!({ "event": "census", "error": e.to_string() });
+                    if let SourceError::ContainersUnlisted { since, .. } = e {
+                        line["copies_held_since"] = json!(since);
+                    }
+                    line
+                }
             });
             tokio::time::sleep_until(next).await;
         }
@@ -879,6 +885,8 @@ mod tests {
         undropped: Option<Arc<AtomicBool>>,
         /// Fails only the unloads that read this table of D.S.
         fail_copy_from: Option<&'static str>,
+        /// Whether SHOW DATABASES HISTORY fails.
+        history_fails: Option<Arc<AtomicBool>>,
     }
 
     type Trace = Arc<Mutex<Vec<String>>>;
@@ -909,6 +917,7 @@ mod tests {
                 mapping_token: None,
                 undropped: None,
                 fail_copy_from: None,
+                history_fails: None,
             }
         }
     }
@@ -964,6 +973,13 @@ mod tests {
                 with_others(show_tables(true), knobs.others)
             } else if sql == "SHOW SCHEMAS IN ACCOUNT LIMIT 10000" {
                 rows(&["database_name", "name"], &[&[Some("D"), Some("S")]])
+            } else if sql.starts_with("SHOW DATABASES HISTORY")
+                && knobs
+                    .history_fails
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::SeqCst))
+            {
+                return Err("000606 No active warehouse selected".into());
             } else if sql.starts_with("SHOW DATABASES HISTORY") {
                 rows(
                     &["created_on", "name", "dropped_on", "retention_time"],
@@ -1228,6 +1244,7 @@ mod tests {
             directory_store(root).unwrap(),
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, stage)
+                    .with_poll_statement_limit(1)
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
@@ -1243,8 +1260,20 @@ mod tests {
         ran.unwrap();
     }
 
+    /// The position of the first poll after the takeover that moved the claim forward.
+    fn confirmed_after_takeover(events: &[Json]) -> Option<usize> {
+        let takeover = events
+            .iter()
+            .position(|e| e["event"] == "lost" && e["reason"] == "takeover")?;
+        events[takeover..]
+            .iter()
+            .position(|e| e["event"] == "poll" && e["tables"][0]["confirmed_now"] == true)
+            .map(|at| takeover + at)
+    }
+
     #[tokio::test]
-    async fn the_daemon_commits_and_confirms_stops_on_sigterm_and_resumes_after_a_restart() {
+    async fn the_daemon_commits_and_confirms_stops_on_sigterm_and_resumes_after_a_restart_without_a_copy()
+     {
         let root = tempfile::tempdir().unwrap();
         let unexpected = Arc::new(Mutex::new(Vec::new()));
         run_until(root.path(), &unexpected, |events| {
@@ -1257,7 +1286,7 @@ mod tests {
         assert_eq!(first.last().unwrap()["error"], Json::Null);
 
         run_until(root.path(), &unexpected, |events| {
-            confirmed_after_commit(events, 2) && kind(events, "local_copy").len() == 2
+            confirmed_after_takeover(events).is_some()
         })
         .await;
         let all = events(root.path());
@@ -1271,14 +1300,8 @@ mod tests {
         assert!(kind(&all, "census").iter().all(|e| e["error"].is_null()));
 
         let commits = kind(&all, "commit");
-        assert_eq!(commits.len(), 2, "{all:#?}");
-        assert_eq!(
-            commits
-                .iter()
-                .map(|c| c["sequence"].as_i64())
-                .collect::<Vec<_>>(),
-            [Some(1), Some(2)]
-        );
+        assert_eq!(commits.len(), 1, "{all:#?}");
+        assert_eq!(commits[0]["sequence"].as_i64(), Some(1));
         assert_eq!(commits[0]["table"], json!(["D", "S", "T"]));
         assert!(
             commits
@@ -1296,11 +1319,11 @@ mod tests {
         );
         let restart = all.iter().position(|e| e == started[1]).unwrap();
         let takeover = all.iter().position(|e| e == lost[0]).unwrap();
-        let recopy = all.iter().position(|e| e == commits[1]).unwrap();
-        assert!(restart < takeover && takeover < recopy);
+        let confirmed = confirmed_after_takeover(&all).unwrap();
+        assert!(restart < takeover && takeover < confirmed);
 
         let copies = kind(&all, "copy");
-        assert_eq!(copies.len(), 2, "{all:#?}");
+        assert_eq!(copies.len(), 1, "{all:#?}");
         for copy in &copies {
             assert_eq!(copy["result"], "committed");
             assert_eq!(copy["staged_rows"], 3);
@@ -1309,7 +1332,7 @@ mod tests {
         }
 
         let guards = kind(&all, "guard");
-        for check in ["staged", "commit", "poll"] {
+        for check in ["commit", "poll"] {
             assert!(
                 guards.iter().any(|g| g["check"] == check),
                 "no {check} check in {guards:#?}"
@@ -1326,9 +1349,10 @@ mod tests {
         assert!(polls.iter().any(|p| p["tables"][0]["rows"] == 3));
 
         let local = kind(&all, "local_copy");
-        assert_eq!(local[1]["sequence"], 2);
-        assert_eq!(local[1]["snapshot"], commits[1]["snapshot"]);
-        let path = local[1]["path"].as_str().unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0]["sequence"], 1);
+        assert_eq!(local[0]["snapshot"], commits[0]["snapshot"]);
+        let path = local[0]["path"].as_str().unwrap();
         let db = duckdb::Connection::open(path).unwrap();
         let mut mirrored: Vec<(String, String)> = db
             .prepare("SELECT CAST(\"ID\" AS VARCHAR), \"NAME\" FROM \"T\"")
@@ -1351,16 +1375,17 @@ mod tests {
             .0;
         assert_eq!(
             state.copy.map(|c| c.mirror.snapshot.0),
-            commits[1]["snapshot"].as_i64()
+            commits[0]["snapshot"].as_i64()
         );
-        let read_at = commits[1]["read_at"].as_i64().unwrap();
+        assert_eq!(state.changed_at, None);
+        let since = lost[0]["since"].as_i64().unwrap();
         let claimed = equal_at(
             root.path(),
             &table(),
-            commits[1]["snapshot"].as_i64().unwrap(),
+            commits[0]["snapshot"].as_i64().unwrap(),
         )
         .await;
-        assert!(claimed.iter().any(|at| *at > read_at), "{claimed:?}");
+        assert!(claimed.iter().any(|at| *at > since), "{claimed:?}");
     }
 
     fn approved_table() -> BTreeMap<TableRef, Layout> {
@@ -1438,6 +1463,95 @@ mod tests {
             .filter_map(|entry| uuid::Uuid::parse_str(entry.unwrap().file_name().to_str()?).ok())
             .filter_map(|uuid| local_copy(dir, uuid).unwrap())
             .collect()
+    }
+
+    fn unloads(requests: &superheavy_snowflake::fake::Requests) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with("COPY INTO"))
+            .count()
+    }
+
+    fn held(log: &[Json]) -> Vec<&Json> {
+        kind(log, "census")
+            .into_iter()
+            .filter(|e| e["copies_held_since"].is_i64())
+            .collect()
+    }
+
+    /// SHOW DATABASES HISTORY fails at every check after a restart. The table stops being
+    /// confirmed and nothing is unloaded while it fails; once it lists again, copies resume
+    /// until polls confirm one, and then stop.
+    #[tokio::test]
+    async fn failing_container_history_holds_copies_until_it_lists_and_copies_settle_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let commits_before = kind(&events(root), "commit").len();
+        let failing = Arc::new(AtomicBool::new(true));
+        let knobs = Knobs {
+            history_fails: Some(failing.clone()),
+            ..Knobs::new()
+        };
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let (client, requests) =
+            account_recording(root.join("store"), unexpected.clone(), knobs).await;
+        let unloaded_while_held = Arc::new(Mutex::new(None));
+        let stop = async {
+            wait_for(root, |log| held(log).len() >= 5).await;
+            *unloaded_while_held.lock().unwrap() = Some(unloads(&requests));
+            failing.store(false, Ordering::SeqCst);
+            wait_for(root, |log| confirmed_after_commit(log, commits_before + 1)).await;
+            let polls = kind(&events(root), "poll").len();
+            wait_for(root, |log| kind(log, "poll").len() > polls + 10).await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), drive(root, client, stop))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        assert_eq!(*unloaded_while_held.lock().unwrap(), Some(0));
+
+        let all = events(root);
+        let held = held(&all);
+        let since = held[0]["copies_held_since"].as_i64().unwrap();
+        assert!(held.iter().all(|e| e["copies_held_since"] == since));
+        assert!(held.iter().all(|e| {
+            e["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("databases and schemas could not be listed"))
+        }));
+        let last_held = all
+            .iter()
+            .rposition(|e| e == *held.last().unwrap())
+            .unwrap();
+        let first_held = all.iter().position(|e| e == held[0]).unwrap();
+        let commits: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["event"] == "commit")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(commits.len() > commits_before, "{all:#?}");
+        assert!(commits[commits_before] > last_held);
+        assert_eq!(unloads(&requests), commits.len() - commits_before);
+        let confirmed = last_held
+            + all[last_held..]
+                .iter()
+                .position(|e| e["event"] == "poll" && e["tables"][0]["confirmed_now"] == true)
+                .unwrap();
+        assert!(
+            commits.iter().all(|commit| *commit < confirmed),
+            "no copy after polls confirm one: {all:#?}"
+        );
+        assert!(
+            !all[first_held..last_held]
+                .iter()
+                .any(|e| e["event"] == "poll" && e["tables"][0]["confirmed_now"] == true),
+            "no poll confirms while history fails"
+        );
     }
 
     #[tokio::test]
@@ -1842,6 +1956,13 @@ mod tests {
         }
     }
 
+    /// The account of [`account`] after a write to the table moved its change token.
+    async fn written_account(store: PathBuf) -> superheavy_snowflake::Client {
+        let knobs = Knobs::new();
+        knobs.token.store(8, Ordering::SeqCst);
+        account_with(store, Arc::new(Mutex::new(Vec::new())), knobs).await
+    }
+
     #[tokio::test]
     async fn a_different_spelling_of_the_same_root_resumes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1849,7 +1970,7 @@ mod tests {
         first(root).await;
         let alias = root.join(".");
         assert_ne!(root.as_os_str(), alias.as_os_str());
-        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let client = written_account(root.join("store")).await;
         let stop = wait_for(root, |log| kind(log, "copy").len() == 2);
         tokio::time::timeout(Duration::from_secs(20), drive(&alias, client, stop))
             .await
@@ -1872,7 +1993,7 @@ mod tests {
         std::fs::rename(&store, &volume).unwrap();
         std::os::unix::fs::symlink(&volume, &store).unwrap();
 
-        let client = account(store, Arc::new(Mutex::new(Vec::new()))).await;
+        let client = written_account(store).await;
         let stop = wait_for(&root, |log| kind(log, "copy").len() == 2);
         tokio::time::timeout(Duration::from_secs(20), drive(&root, client, stop))
             .await
@@ -1895,7 +2016,7 @@ mod tests {
         std::fs::rename(&volume_a, &volume_b).unwrap();
         std::fs::remove_file(root.join("store")).unwrap();
         std::os::unix::fs::symlink(&volume_b, root.join("store")).unwrap();
-        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let client = written_account(root.join("store")).await;
         let stop = wait_for(&root, |log| kind(log, "copy").len() == 2);
         tokio::time::timeout(Duration::from_secs(20), drive(&root, client, stop))
             .await
@@ -2302,6 +2423,7 @@ mod tests {
             store,
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .with_poll_statement_limit(1)
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },

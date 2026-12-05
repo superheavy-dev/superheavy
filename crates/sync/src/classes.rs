@@ -275,6 +275,10 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
             .collect()
     }
 
+    fn poll_statement_limit(&self) -> Option<std::time::Duration> {
+        self.source.poll_statement_limit()
+    }
+
     async fn full_copy(
         &self,
         table: &TableRef,

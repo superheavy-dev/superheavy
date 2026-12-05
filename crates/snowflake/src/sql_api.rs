@@ -120,6 +120,7 @@ pub struct Client {
     connection: Connection,
     credential: Credential,
     query_tag: String,
+    statement_timeout: u64,
 }
 
 #[derive(Serialize)]
@@ -183,6 +184,7 @@ impl Client {
             connection,
             credential,
             query_tag: "superheavy".to_string(),
+            statement_timeout: 600,
         })
     }
 
@@ -190,6 +192,14 @@ impl Client {
     /// can attribute them.
     pub fn with_query_tag(mut self, tag: impl Into<String>) -> Self {
         self.query_tag = tag.into();
+        self
+    }
+
+    /// Has Snowflake cancel each statement this client sends once it has taken `limit`, rounded
+    /// up to whole seconds, 600 s unless set. Snowflake counts all the time the statement takes,
+    /// queueing and compilation included.
+    pub fn with_statement_timeout(mut self, limit: std::time::Duration) -> Self {
+        self.statement_timeout = (limit.as_secs() + u64::from(limit.subsec_nanos() > 0)).max(1);
         self
     }
 
@@ -257,7 +267,7 @@ impl Client {
         }
         let request = StatementRequest {
             statement: sql,
-            timeout: 600,
+            timeout: self.statement_timeout,
             database: &self.connection.database,
             schema: self.connection.schema.as_deref(),
             warehouse: &self.connection.warehouse,

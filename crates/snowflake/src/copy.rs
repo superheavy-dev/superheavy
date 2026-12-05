@@ -97,6 +97,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         serve_as: Option<&Ident>,
         staging: &ObjectPath,
     ) -> Result<(CopyOutcome, Option<ClassKey>), SourceError> {
+        self.require_containers_listed()?;
         let path = self.path(table)?;
         let owned = path.map(Clone::clone);
         let checked = self.sibling_census(std::slice::from_ref(&owned)).await?;
@@ -305,6 +306,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             })
             .collect();
         let select = format!("SELECT {} FROM {from}", counts.join(", "));
+        self.require_containers_listed()?;
         let (rows, key) = match session {
             None => (self.client.query(&select, &[]).await?, None),
             Some(session) => {
@@ -338,6 +340,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             "ALTER SESSION SET ENABLE_UNLOAD_PHYSICAL_TYPE_OPTIMIZATION = FALSE",
             copy.as_str(),
         ];
+        self.require_containers_listed()?;
         let (results, key) = match session {
             None => (self.client.query_session(&statements).await?, None),
             Some(session) => {

@@ -268,7 +268,10 @@ async fn a_census_listing_schemas_by_lowercase_database_checks_the_case_setting(
         if ignore && matches!(first, Err(SourceError::IdentifiersIgnoreCase { .. })) {
             continue;
         }
-        first.unwrap();
+        assert!(
+            first.is_ok() || ignore && matches!(first, Err(SourceError::ContainersUnlisted { .. })),
+            "{first:?}"
+        );
         let first = &source.poll(tables).await.unwrap()[0];
         assert_eq!(first.lost_since, None);
         undropped.store(true, Ordering::SeqCst);
@@ -276,7 +279,11 @@ async fn a_census_listing_schemas_by_lowercase_database_checks_the_case_setting(
         if ignore && matches!(second, Err(SourceError::IdentifiersIgnoreCase { .. })) {
             continue;
         }
-        second.unwrap();
+        assert!(
+            second.is_ok()
+                || ignore && matches!(second, Err(SourceError::ContainersUnlisted { .. })),
+            "{second:?}"
+        );
         let second = &source.poll(tables).await.unwrap()[0];
         assert_eq!(
             second.lost_since,

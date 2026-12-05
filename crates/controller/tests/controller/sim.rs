@@ -375,6 +375,10 @@ struct FailPlan {
     failed: bool,
     dead: bool,
     paths: Vec<String>,
+    blocked_table_load: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 #[derive(Clone)]
@@ -421,6 +425,18 @@ impl TestStore {
         }
     }
 
+    pub fn block_next_table_load(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        self.plan.lock().unwrap().blocked_table_load = Some((entered, wait));
+        (ready, release)
+    }
+
     pub fn writes(&self) -> Vec<String> {
         self.plan.lock().unwrap().paths.clone()
     }
@@ -458,6 +474,13 @@ impl TestStore {
 impl ObjectStore for TestStore {
     async fn get(&self, path: &ObjectPath) -> Result<Object, StoreError> {
         self.check()?;
+        if path.0.starts_with("_superheavy/tables/") {
+            let blocked = self.plan.lock().unwrap().blocked_table_load.take();
+            if let Some((entered, wait)) = blocked {
+                entered.send(()).unwrap();
+                wait.await.unwrap();
+            }
+        }
         self.inner.get(path).await
     }
 

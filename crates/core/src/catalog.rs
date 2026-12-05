@@ -7,7 +7,7 @@ use crate::{
     ColumnSpec, CommittedCopy, CopyInProgress, CopyOwner, ETag, IcebergLocation, Ident,
     MirrorColumn, MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading,
     Sighting, SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef,
-    TableState,
+    TableState, Unanswered,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +263,18 @@ struct StoredState {
     copying: Option<StoredCopying>,
     changed_at: Option<i64>,
     write_fence: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unanswered: Option<StoredUnanswered>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unclaimed: Option<(i64, i64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredUnanswered {
+    since: i64,
+    ended_by: Option<i64>,
+    #[serde(default)]
+    poller: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -435,6 +447,12 @@ impl From<&TableState> for StoredState {
             }),
             changed_at: state.changed_at.map(|t| t.0),
             write_fence: state.write_fence.map(|t| t.0),
+            unanswered: state.unanswered.as_ref().map(|u| StoredUnanswered {
+                since: u.since.0,
+                ended_by: u.ended_by.map(|t| t.0),
+                poller: u.poller.clone(),
+            }),
+            unclaimed: state.unclaimed.map(|(from, to)| (from.0, to.0)),
         }
     }
 }
@@ -501,6 +519,14 @@ impl StoredState {
             copying,
             changed_at: self.changed_at.map(SourceInstant),
             write_fence: self.write_fence.map(SourceInstant),
+            unanswered: self.unanswered.map(|u| Unanswered {
+                since: SourceInstant(u.since),
+                ended_by: u.ended_by.map(SourceInstant),
+                poller: u.poller,
+            }),
+            unclaimed: self
+                .unclaimed
+                .map(|(from, to)| (SourceInstant(from), SourceInstant(to))),
         })
     }
 }
