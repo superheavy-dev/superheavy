@@ -329,6 +329,7 @@ struct Binder<'a> {
 }
 
 const MAX_VIEW_DEPTH: usize = 16;
+const RUNTIME_ERRORS: [&str; 2] = ["Division by zero", "Boolean value is not recognized"];
 const MAX_DIVISION_OPERAND: usize = 4096;
 const TIES_PICKING: [&str; 8] = [
     "ROW_NUMBER",
@@ -592,6 +593,51 @@ impl Visitor for ItemKind {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// A text, boolean or NULL literal sort key, which orders nothing in Snowflake and which DuckDB rejects
+/// as an ORDER BY non-integer literal.
+fn constant_sort_key(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => constant_sort_key(inner),
+        Expr::Value(v) => {
+            matches!(v.value, Value::Null | Value::Boolean(_))
+                || v.value.clone().into_string().is_some()
+        }
+        _ => false,
+    }
+}
+
+/// `sql` for a window PARTITION BY or ORDER BY key. DuckDB rejects a volatile function such as
+/// error() there, so each runtime error guard outside a quoted name or literal instead raises a
+/// conversion error that names the Snowflake error, which DuckDB treats as constant and evaluates
+/// only on the rows that reach it.
+fn window_key(sql: String) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut quote = None;
+    let mut rest = sql.as_str();
+    while let Some(c) = rest.chars().next() {
+        if quote.is_none()
+            && let Some((message, tail)) = RUNTIME_ERRORS.iter().find_map(|m| {
+                rest.strip_prefix(&format!("error('{m}')"))
+                    .map(|tail| (m, tail))
+            })
+        {
+            out.push_str(&format!(
+                "(CASE WHEN CAST('{message}' AS BOOLEAN) THEN NULL END)"
+            ));
+            rest = tail;
+            continue;
+        }
+        match quote {
+            None if c == '\'' || c == '"' => quote = Some(c),
+            Some(q) if c == q => quote = None,
+            _ => {}
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// The select-list positions GROUP BY ALL stands for, every item without an aggregate.
@@ -1174,18 +1220,21 @@ impl Binder<'_> {
 
         if let Some(order) = order {
             self.frame().clause = Some(Clause::Order);
-            let keys: Vec<String> = order
-                .iter()
-                .map(|item| {
-                    let (key, ty) = self.positional_or_expr(&item.expr, &items);
-                    let value = match key.parse::<usize>() {
-                        Ok(n) => items[n - 1].0.sql.clone(),
-                        Err(_) => key.clone(),
-                    };
-                    self.sort_key(&key, &value, item, ty)
-                })
-                .collect();
-            sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+            let mut keys = Vec::new();
+            for item in order {
+                let (key, ty) = self.positional_or_expr(&item.expr, &items);
+                if constant_sort_key(&item.expr) {
+                    continue;
+                }
+                let value = match key.parse::<usize>() {
+                    Ok(n) => items[n - 1].0.sql.clone(),
+                    Err(_) => key.clone(),
+                };
+                keys.push(self.sort_key(&key, &value, item, ty));
+            }
+            if !keys.is_empty() {
+                sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+            }
         }
 
         let top = select.top.as_ref().map(|top| {
@@ -2784,7 +2833,7 @@ impl Binder<'_> {
                 .map(|p| {
                     let e = self.expr(p);
                     self.construct(format!("group({})", ty_class(e.ty)));
-                    e.sql
+                    window_key(e.sql)
                 })
                 .collect();
             parts.push(format!("PARTITION BY {}", keys.join(", ")));
@@ -2794,7 +2843,8 @@ impl Binder<'_> {
                 .order_by
                 .iter()
                 .map(|item| {
-                    let e = self.expr(&item.expr);
+                    let mut e = self.expr(&item.expr);
+                    e.sql = window_key(e.sql);
                     if ranking {
                         self.sort_key(&e.sql, &e.sql, item, e.ty)
                     } else {

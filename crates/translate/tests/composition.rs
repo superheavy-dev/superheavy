@@ -46,7 +46,6 @@ fn duckdb(null_order: &str) -> Connection {
 enum Outcome {
     Rows { values: bool },
     Error(ErrorClass),
-    Rejected(&'static str),
     Unanswerable,
 }
 
@@ -58,23 +57,6 @@ fn unanswerable(error: &str) -> bool {
         .and_then(|l| l.strip_prefix("Invalid Input Error: "))
         .is_some_and(|l| l.starts_with(UNANSWERABLE))
 }
-
-/// Translator defects this suite has found: DuckDB rejects the translation of an admitted
-/// statement, so the router's engine-error fallback answers it from Snowflake.
-/// Each entry is DuckDB's first error line, the defect, and how many compositions of the
-/// default corpus hit it; the suite fails when a count changes.
-const KNOWN_REJECTIONS: [(&str, &str, usize); 2] = [
-    (
-        "Binder Error: ORDER BY non-integer literal has no effect.",
-        "a constant string sort key is passed through, which DuckDB rejects",
-        95,
-    ),
-    (
-        "Binder Error: ORDER BY window expressions cannot be volatile",
-        "a division in a window ORDER BY becomes a CASE with error(), which DuckDB treats as volatile",
-        42,
-    ),
-];
 
 /// Statements the translator refuses, so the router answers them from Snowflake. Each entry is
 /// a refusal prefix, why the statement is not served, and how many compositions of the
@@ -253,13 +235,7 @@ fn classify(
         (Err(a), Err(b)) if a == b && unanswerable(&a) => Ok(Outcome::Unanswerable),
         (Err(a), Err(b)) => match (error_class(&a), error_class(&b)) {
             (Some(x), Some(y)) if x == y => Ok(Outcome::Error(x)),
-            _ => match KNOWN_REJECTIONS
-                .iter()
-                .find(|(signature, _, _)| a.lines().next() == Some(*signature))
-            {
-                Some((_, defect, _)) if b == a => Ok(Outcome::Rejected(defect)),
-                _ => fail(format!("DuckDB rejects the translation: {a}")),
-            },
+            _ => fail(format!("DuckDB rejects the translation: {a}")),
         },
         (Ok(_), Err(e)) | (Err(e), Ok(_)) => fail(format!(
             "the result depends on DuckDB's NULL order setting: {e}"
@@ -321,7 +297,6 @@ fn run_seed(seed: u64, count: u64) -> SeedRun {
             Outcome::Rows { values: true } => "rows".to_string(),
             Outcome::Rows { values: false } => "rows, all NULL or empty".to_string(),
             Outcome::Error(class) => format!("error: {class:?}"),
-            Outcome::Rejected(defect) => format!("known defect: {defect}"),
             Outcome::Unanswerable => "no DuckDB answer for the data read".to_string(),
         };
         *run.outcomes.entry(label).or_default() += 1;
@@ -330,7 +305,7 @@ fn run_seed(seed: u64, count: u64) -> SeedRun {
             c.compositions += 1;
             match outcome {
                 Outcome::Rows { values: true } => c.with_values += 1,
-                Outcome::Rows { values: false } | Outcome::Rejected(_) | Outcome::Unanswerable => {}
+                Outcome::Rows { values: false } | Outcome::Unanswerable => {}
                 Outcome::Error(_) => c.errors += 1,
             }
             c.seeds.insert(seed);
@@ -506,16 +481,6 @@ fn every_composition_translates_admits_and_runs_cleanly() {
             assert_eq!(
                 found, expected,
                 "the known refusal now hits {found} compositions, not {expected}: {refusal}"
-            );
-        }
-        for (_, defect, expected) in KNOWN_REJECTIONS {
-            let found = outcomes
-                .get(&format!("known defect: {defect}"))
-                .copied()
-                .unwrap_or(0);
-            assert_eq!(
-                found, expected,
-                "the known defect now hits {found} compositions, not {expected}: {defect}"
             );
         }
     }
@@ -858,7 +823,9 @@ fn the_sweep_comparison_reports_a_wrong_answer_against_its_constructs() {
 /// Snowflake's recorded answers to the corpus statements DuckDB once answered differently:
 /// FLOAT -0.0 from ROUND, FLOOR and CEIL and in sorts, ranks and groups; NUMBER literals with
 /// trailing zeros, which set the scale of a division; GROUP BY ALL over constants on empty
-/// input; and ORDER BY -(n), which Snowflake reads as a position.
+/// input; and ORDER BY -(n), which Snowflake reads as a position. Also the statements whose
+/// translation DuckDB once rejected: a constant string sort key, and a division in a window
+/// ORDER BY.
 const REGRESSIONS: &str = include_str!("sweep-regressions.jsonl");
 
 #[test]
@@ -880,7 +847,7 @@ fn statements_that_once_differed_from_snowflake_now_match_or_go_to_snowflake() {
             comparison.refused,
             comparison.unanswerable
         ),
-        (156, 115, 0)
+        (290, 115, 0)
     );
 }
 

@@ -137,3 +137,47 @@ fn division_by_zero_errors_and_null_propagates() {
         .unwrap();
     assert_eq!(null, None);
 }
+
+#[test]
+fn a_column_named_like_a_division_guard_is_read_as_itself_in_a_window_key() {
+    let mut catalog = MemoryCatalog::default();
+    add_table(
+        &mut catalog,
+        ["DB", "S", "T"],
+        vec![
+            col("ID", "NUMBER(10,0)"),
+            col("error('Division by zero')", "NUMBER(10,0)"),
+            col(
+                "(CASE WHEN CAST('Division by zero' AS BOOLEAN) THEN NULL END)",
+                "NUMBER(10,0)",
+            ),
+        ],
+    );
+    let session = superheavy_translate::Session::new(
+        Some(superheavy_core::Ident("DB".into())),
+        Some(superheavy_core::Ident("S".into())),
+    );
+    let sql = translate(
+        "select id, rank() over (order by \"error('Division by zero')\") as r from t order by id",
+        &session,
+        &catalog,
+    )
+    .outcome
+    .unwrap()
+    .unproven_sql()
+    .to_string();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE db_s_t (\"ID\" DECIMAL(10,0), \"error('Division by zero')\" DECIMAL(10,0), \"(CASE WHEN CAST('Division by zero' AS BOOLEAN) THEN NULL END)\" DECIMAL(10,0)); INSERT INTO db_s_t VALUES (1, 10, 2), (2, 20, 1)",
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare(&format!("SELECT CAST(\"R\" AS VARCHAR) FROM ({sql})"))
+        .unwrap();
+    let ranks: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ranks, ["1", "2"]);
+}
