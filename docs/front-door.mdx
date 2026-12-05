@@ -2,8 +2,10 @@
 title: "Run a front door"
 ---
 
-The front door speaks the Snowflake driver protocol on its own address and forwards every request
-to your Snowflake account unchanged. Write a configuration file:
+The front door speaks the Snowflake driver protocol on its own address. With a `[mirror]` table, it
+answers eligible statements from the mirror the sync daemon keeps and forwards every other request
+to your Snowflake account unchanged. Without one, it forwards everything. Write a configuration
+file:
 
 ```toml
 listen = "127.0.0.1:8085"
@@ -12,6 +14,11 @@ audit_log = "audit.jsonl"
 
 [clients]
 allow = ["127.0.0.1/32", "::1/128"]
+
+[mirror]
+source = "MYORG-MYACCOUNT"
+store = "s3://my-bucket/mirror"
+work_dir = "worker"
 ```
 
 Start it, then point a driver's host, port and protocol at it, keeping your account name:
@@ -24,19 +31,43 @@ superheavy front-door front-door.toml
 snowflake.connector.connect(account="myorg-myaccount", host="127.0.0.1", port=8085, protocol="http", ...)
 ```
 
+[Connect clients](/connect) has the settings for each driver and BI tool.
+
+## Configuration
+
+Relative paths are relative to the configuration file. Unknown keys are refused.
+
+| Key | Meaning |
+| --- | --- |
+| `listen` | The address drivers connect to. |
+| `snowflake` | The account URL every forwarded request goes to. |
+| `audit_log` | The audit log file, one JSON line per event. `/dev/stdout` hands it to a log pipeline. |
+| `session_store` | Optional. A directory shared by every front door on this host that serves the same clients, so a session can move between them. |
+| `metrics` | Optional. The address for Prometheus metrics at `/metrics` and a health check at `/healthz`, over plain HTTP. |
+| `clients.allow` | The client networks allowed through this front door. |
+| `clients.trusted_proxies` | Optional. Load balancers whose `X-Forwarded-For` header names the client. |
+| `tls.certificate`, `tls.private_key` | PEM certificate chain (leaf first) and key for the front door's host name. |
+| `mirror.source` | The account the mirror was planned for: the `source` value in the plan file. |
+| `mirror.store` | The mirror's store: a directory, or `s3://bucket/prefix`. |
+| `mirror.work_dir` | Local disk for cached data files, DuckDB spill and the bypass switch; NVMe where the machine has it. |
+| `mirror.tolerance_seconds` | Optional. How far behind Snowflake an answer may be, in seconds: at least 60, 300 by default. |
+| `mirror.tolerances` | Optional. Tolerances in seconds by `DATABASE.SCHEMA.TABLE`. |
+| `ui.listen`, `ui.estimate` | Optional. The [dashboard](/monitoring#dashboard)'s address and the estimate CSV it shows. |
+
 Plain HTTP is accepted only on a loopback address. On any other address, add a `[tls]` table with
 the certificate and key for the front door's host name, or list the load balancer that terminates
-TLS under `clients.trusted_proxies`. Several front doors on one host share session state when they
-name the same `session_store` directory. The configuration options are documented on
-`superheavy_frontdoor::config::Config`. With `metrics = "<address>:<port>"` set, the front door
-serves Prometheus metrics at `/metrics` and a health check at `/healthz` on that address. To
-deploy on Kubernetes and AWS, see `deploy/README.md` in the repository. To send every query live, or to take the front door out of
-the path, see [Roll back to Snowflake](/rollback).
+TLS under `clients.trusted_proxies`. A request from a trusted proxy must name a client outside that
+list in `X-Forwarded-For`, or it is refused; the `Forwarded` header is not read. To send every
+query live, or to take the front door out of the path, see [Roll back to Snowflake](/rollback).
+
+## Audit log
 
 The audit log has one JSON line per login, per refused request, per statement (from drivers and
 from the SQL API), per REST API request with the session it ran in, and per result, and records
 any other request with a body by the SHA-256 of that body. Statements are recorded by SHA-256,
 never by text. Nothing is forwarded when its record cannot be written.
+
+## Request bodies
 
 Request bodies of up to 256 MiB are accepted, enough for a statement that binds a value of
 Snowflake's 128 MB maximum. A body larger than 8 MiB, one sent without a declared length, or one
@@ -56,68 +87,3 @@ The minimum rate is checked over consecutive 30-second periods, so a body that s
 the end of each period can stay open until its 2-minute deadline. Clients from many addresses
 that keep sending at the minimum rate can still fill the slots and the small-body memory, and
 other clients get 503 while they do.
-
-## Dashboard
-
-With a `[ui]` table, the front door serves a read-only dashboard over plain HTTP:
-
-```toml
-[ui]
-listen = "127.0.0.1:8086"
-# Optional: the CSV `superheavy estimate` wrote, for its savings range.
-estimate = "superheavy-estimate.csv"
-```
-
-The page at `/` shows, for the driver statements the mirror's router decided on since the front
-door started, how many were answered from the mirror and how many sent to Snowflake, the hit rate
-and the ten most frequent reasons they went to Snowflake. SQL API requests are not counted, and a
-front door without a `[mirror]` table counts nothing. It also shows whether the bypass is on, the estimate's net savings range, and each mirrored table's state, row count, copy
-time and the latest time it was confirmed equal to Snowflake. `/api/status` returns the same as
-JSON. Reasons are keys from the fixed list in `TELEMETRY.md`, so neither carries SQL text,
-literals, user-defined function names, credentials, client addresses or store locations; table
-names are shown. The page loads only its own script and style sheet from the front door.
-
-The dashboard accepts loopback clients and the networks in `clients.allow`, and answers only
-requests whose `Host` is an IP address or `localhost`, so a web page under another name cannot read
-it through a browser; open it as `http://<address>:<port>/`. It serves one request per
-connection, closes any connection still open 10 seconds after it was accepted, and holds at most
-64 connections at once. It reads the mirror's catalog and the estimate file at most once every
-10 seconds and gives up on the catalog after 5 seconds.
-
-## Live checks against Snowflake
-
-These checks need a Snowflake account, so they run by hand, not in CI. Set `SNOWFLAKE_ACCOUNT`,
-`SNOWFLAKE_USER`, `SNOWFLAKE_PRIVATE_KEY_PATH`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE` and
-`SNOWFLAKE_DATABASE`, load the generated tables with `superheavy-testdata snowflake`, then run:
-
-```sh
-cargo build -p superheavy
-uv run crates/frontdoor/tests/live/session_map.py target/debug/superheavy
-uv run crates/frontdoor/tests/live/results.py 127.0.0.1 8085 http
-uv run crates/frontdoor/tests/live/adversarial.py target/debug/superheavy /tmp/front-door-adversarial
-```
-
-`crates/frontdoor/tests/drivers.rs` needs no account either. It starts a front door that answers
-from a local mirror, with a local stand-in for Snowflake behind it, and drives Snowflake's Python
-connector and JDBC driver through it in both result formats: login, plain and prepared statements,
-zero-row schema probes, `SHOW`, `DESCRIBE` and `INFORMATION_SCHEMA` queries, `ALTER SESSION`, and
-Arrow and pandas fetches. The stand-in refuses to run any read of the mirrored table, so a read
-the mirror does not answer fails in the driver. CI runs it; locally it needs
-[uv](https://docs.astral.sh/uv/), Java 17 or later and network access to PyPI and Maven Central:
-
-```sh
-cargo test -p superheavy-frontdoor --test drivers -- --ignored
-```
-
-Metabase, dbt and the drivers' own test suites run against a real account; see
-`conformance/README.md`.
-
-`crates/frontdoor/tests/budget.py` needs no account: it runs a front door against a local
-stand-in and checks that a client holding its bodies back delays no other client and that memory
-stays within the budgets above.
-
-`session_map.py` starts two front doors itself. `results.py` compares the Python connector's
-results directly and through a front door you have started on the given host and port.
-`adversarial.py` starts its own front door and checks that unusual paths, header variants, the
-SQL API and failing statements cannot run a statement without an audit record or leave the
-session map wrong.

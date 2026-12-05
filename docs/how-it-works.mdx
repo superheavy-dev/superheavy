@@ -1,0 +1,89 @@
+---
+title: "How Superheavy works"
+---
+
+Superheavy sits between your clients and Snowflake. `superheavy sync` keeps Apache Iceberg copies
+of approved tables in an object store, the front door answers each eligible statement from those
+copies with DuckDB, and every other statement goes to Snowflake unchanged.
+
+```mermaid
+flowchart LR
+  BI["Snowflake drivers, dbt and BI tools"] --> FD["superheavy front-door"]
+  APP["Postgres clients"] --> PG["superheavy pgwire"]
+  FD -- "eligible reads" --> M[("Iceberg mirror (S3 or a directory)")]
+  FD -- "everything else" --> SF["Snowflake"]
+  PG --> M
+  SYNC["superheavy sync run"] -- "copies and commits" --> M
+  SYNC -- "polls changes and policies" --> SF
+```
+
+## The mirror
+
+`superheavy sync plan` reads the account's access logs, prices the copies each read shape needs
+against the warehouse credits those reads would stop using, and writes the tables worth mirroring to a plan file.
+`superheavy sync approve` records the owner's approval at a reviewed revision of that file.
+Nothing is mirrored until it is approved.
+
+`superheavy sync run` copies each approved table by unloading it through a Snowflake stage, checks
+its row count, and commits it to the mirror's catalog with the Snowflake instant the copy is equal
+at. It polls every 60 seconds, or every third of the tightest approved `tolerance_seconds` when
+that is shorter, and copies a table again when Snowflake reports a change. Each copy round suspends
+the warehouse when nothing else runs on it, so the warehouse bills no idle time while the round
+writes the mirror.
+
+With `SUPERHEAVY_S3_BUCKET` and `SUPERHEAVY_S3_PREFIX` set, the mirror is in S3 and unloads go
+through an external stage on `SNOWFLAKE_STORAGE_INTEGRATION`. Otherwise the mirror is in
+`<root>/store` and unloads go through an internal stage. `superheavy sync --help` lists every
+variable.
+
+### Snowflake-managed Iceberg tables
+
+A Snowflake-managed Iceberg table whose files are under the mirror's own S3 bucket and prefix is
+served in place, with no unload. Each copy reads the metadata file Snowflake writes for the table
+and commits it when:
+
+- every file it names is in the store,
+- the snapshot has no delete files,
+- the table's schema never changed and holds its columns in the types the mirror would write, and
+- its row count matches Snowflake's.
+
+Otherwise the table stays on Snowflake, as do Iceberg tables another catalog manages, tables with a
+name mapping, tables with a retention time of 0 days and tables a policy hides a column of. Reading
+the metadata file location needs OWNERSHIP of the table, and `SHOW ICEBERG TABLES` needs SELECT
+on it.
+
+## What serves from the mirror
+
+The front door answers a statement from the mirror only when all of these hold:
+
+- It is a single read statement over mirrored tables, and every construct in it is on the
+  allowlist of SQL whose results are tested against Snowflake.
+- Every table it reads has a copy equal to Snowflake at one common instant, within the table's
+  freshness tolerance (`tolerance_seconds`, 300 by default and at least 60).
+- No write through the front door has touched a table since its copy.
+- The table's masking, projection and row access policies are known, and the mirror returns what
+  Snowflake returns to the session's role. [Policy-protected tables](/policies) has the details.
+- The session's state is known: no open transaction, and session parameters that the front door
+  has seen Snowflake report.
+- The bypass is off.
+
+Otherwise, the statement goes to Snowflake, and the front door counts the reason. Writes, DDL,
+procedure calls and multi-statement requests always go to Snowflake.
+
+## What stays on Snowflake
+
+| Stays on Snowflake | Why |
+| --- | --- |
+| Tables not in the approved plan | They are not mirrored. |
+| SQL outside the allowlist | Its results are not proven equal to Snowflake's. The reason names the construct, such as `not_allowlisted:fn:FLOOR`. |
+| A table past its tolerance | Its copy is older than the answer may be. |
+| A table written through the front door | It is held live until sync commits a newer copy. |
+| Columns under masking or projection policies, and row access policies that depend on more than the role | The mirror cannot reproduce the values or rows Snowflake would return. |
+| Sessions with an open transaction or unknown state | The mirror cannot see the transaction's writes. |
+
+## Postgres clients
+
+`superheavy pgwire` answers the Postgres wire protocol from the same mirror, under the same
+allowlist and freshness rules. It has no Snowflake session behind it, so a statement it cannot
+answer fails with a SQLSTATE instead of going to Snowflake. With `[tenancy]`, every connection
+reads only its tenant's rows. [Serve Postgres clients](/postgres) has the details.

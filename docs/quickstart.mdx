@@ -1,0 +1,122 @@
+---
+title: "Quickstart"
+---
+
+This page runs Superheavy on one machine: an estimate, a mirror kept in a local directory, and a
+front door that a Python driver reads through. [Deploy](/deploy) covers running it in a cluster
+with the mirror in S3.
+
+## 1. Install
+
+`superheavy` runs on macOS 11 or later and Linux, on arm64 and x86_64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/superheavy-dev/superheavy/main/install.sh | sh
+```
+
+The script installs the latest release to `~/.local/bin` after checking its SHA-256. The same
+binary is on Homebrew (`brew install superheavy-dev/tap/superheavy`) and PyPI
+(`uvx superheavy`).
+
+## 2. Estimate the savings
+
+`superheavy estimate` signs in with a connection from the Snowflake CLI's
+`~/.snowflake/connections.toml`, reads the account's usage logs with a read-only role, and prints
+the savings a month as a conservative range:
+
+```sh
+superheavy estimate --credit-price 2.60 --html superheavy-estimate.html
+```
+
+It writes every figure and its formula to `superheavy-estimate.csv`, and with `--html` a report
+that opens offline in any browser. [Estimate your savings](/estimate) has the role's setup SQL and
+every flag.
+
+## 3. Plan and approve the mirror
+
+`superheavy sync` signs in with a key pair, an unencrypted PKCS#8 PEM file. Set the connection, with a role that holds the
+`SNOWFLAKE.GOVERNANCE_VIEWER` and `SNOWFLAKE.USAGE_VIEWER` database roles and can read the
+tables:
+
+```sh
+export SNOWFLAKE_ACCOUNT=myorg-myaccount SNOWFLAKE_USER=superheavy_sync \
+  SNOWFLAKE_PRIVATE_KEY_PATH=~/.snowflake/superheavy_sync.p8 SNOWFLAKE_ROLE=superheavy_sync \
+  SNOWFLAKE_WAREHOUSE=superheavy_xs SNOWFLAKE_DATABASE=SALES SNOWFLAKE_SCHEMA=SUPERHEAVY
+```
+
+`sync plan` reads the last 7 days of access logs, picks the tables whose copies cost less than
+the reads they take off Snowflake, and writes them to `superheavy-plan.json`. Review the list,
+then approve the tables at the revision `plan` printed:
+
+```sh
+superheavy sync plan --credit-price 2.60
+superheavy sync approve --revision <revision> SALES.PUBLIC.ORDERS SALES.PUBLIC.CUSTOMERS
+```
+
+Nothing is mirrored until it is approved. `--include` and `--exclude` pin tables in or out of
+the plan.
+
+## 4. Run sync
+
+```sh
+superheavy sync run --root sync
+```
+
+`sync run` copies the approved tables, polls Snowflake for changes every 60 seconds, and copies a
+table again when it changes. Without `SUPERHEAVY_S3_BUCKET` it unloads through an internal stage
+in `SNOWFLAKE_SCHEMA` and keeps the mirror in `sync/store`. Every poll, copy and commit is
+appended to `sync/events.jsonl`. Leave it running.
+
+## 5. Start a front door
+
+Write `front-door.toml`, with `source` set to the `source` value in `superheavy-plan.json`:
+
+```toml
+listen = "127.0.0.1:8085"
+snowflake = "https://myorg-myaccount.snowflakecomputing.com"
+audit_log = "audit.jsonl"
+
+[clients]
+allow = ["127.0.0.1/32", "::1/128"]
+
+[mirror]
+source = "MYORG-MYACCOUNT"
+store = "sync/store"
+work_dir = "worker"
+
+[ui]
+listen = "127.0.0.1:8086"
+estimate = "superheavy-estimate.csv"
+```
+
+```sh
+superheavy front-door front-door.toml
+```
+
+## 6. Connect a driver
+
+Point the driver's host, port and protocol at the front door and keep everything else:
+
+```python
+import snowflake.connector
+
+conn = snowflake.connector.connect(
+    account="myorg-myaccount", user="alice",
+    authenticator="SNOWFLAKE_JWT", private_key_file="/path/to/alice.p8",
+    warehouse="analytics_wh", database="SALES", schema="PUBLIC",
+    host="127.0.0.1", port=8085, protocol="http",
+)
+conn.cursor().execute("select count(*) from orders").fetchall()
+```
+
+Open `http://127.0.0.1:8086/`. The dashboard counts the statements answered from the mirror and
+sent to Snowflake, with the reasons, and shows each mirrored table's freshness.
+[Troubleshooting](/troubleshooting) explains each reason.
+
+{/* Benchmark figures for this walkthrough go here once published. */}
+
+## Next
+
+- [Connect clients](/connect): JDBC, dbt and BI tools.
+- [Deploy](/deploy): Docker, Kubernetes and Terraform, with the mirror in S3.
+- [Roll back to Snowflake](/rollback): the bypass switch and repointing clients.

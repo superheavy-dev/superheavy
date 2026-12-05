@@ -1,0 +1,79 @@
+---
+title: "Security model"
+---
+
+Superheavy fails closed: when the front door cannot prove that the mirror returns what Snowflake
+would return to the session, the statement goes to Snowflake. `superheavy pgwire` has no Snowflake
+behind it, so it refuses the statement instead. This page lists what each part can reach, the
+credentials it holds, and the checks behind each answer.
+
+## Credentials
+
+| Part | Holds | Reaches |
+| --- | --- | --- |
+| `superheavy estimate` | The connection from `connections.toml` or `SNOWFLAKE_*` variables | Your account's host and, unless telemetry is off, `tel.superheavy.dev` |
+| `superheavy sync` | A key pair for one Snowflake user; write access to the mirror | Snowflake, the mirror's store and, unless telemetry is off, `tel.superheavy.dev` |
+| `superheavy front-door` | No Snowflake credentials; read access to the mirror | Snowflake on each client's own session, the mirror's store and, with `[mirror]` and unless telemetry is off, `tel.superheavy.dev` |
+| `superheavy pgwire` | The key that verifies tenant tokens; read access to the mirror | The mirror's store |
+
+The front door forwards each driver's login to Snowflake and runs every Snowflake request on the
+token Snowflake issued to that client. It never stores bearer tokens: the session map finds a
+session by the SHA-256 of its token. The [Terraform module](/deploy#terraform) gives the front door a
+read-only role on the bucket and sync a read-write one.
+
+## Who can read from the mirror
+
+Before the front door answers a statement from the mirror, it sends the statement to Snowflake as a
+describe-only request on the client's session. Describe-only runs nothing and leaves the session's
+query history alone; a statement Snowflake rejects goes to Snowflake, and the client gets
+Snowflake's own error. A decision is reused for at most 5 seconds, and `GRANT`, `REVOKE`,
+`USE ROLE` or `USE SECONDARY ROLES` through the front door drops every cached decision at once.
+
+Tables under masking, projection and row access policies are served only where the mirror returns
+the values and rows Snowflake returns to the session's role. [Policy-protected tables](/policies)
+lists what is served, the grants it needs and how long a change takes to reach the front door.
+
+## Network
+
+- `clients.allow` lists the client networks. The front door refuses requests from every other
+  address.
+- Plain HTTP is accepted only on a loopback address. Elsewhere, `[tls]` names the certificate and
+  key, or `clients.trusted_proxies` lists the load balancers that terminate TLS. Off loopback, a
+  plain-HTTP listener accepts only those proxies.
+- The dashboard (`[ui]`) accepts loopback clients and `clients.allow`, and answers only requests
+  whose `Host` is an IP address or `localhost`.
+- `metrics` serves `/metrics` and `/healthz` over plain HTTP to any peer. Neither carries names,
+  SQL, data or credentials; bind it to an address only your monitoring reaches.
+- `superheavy pgwire` requires `[tls]` and `[tenancy]` off loopback.
+
+## Audit log
+
+The front door writes one JSON line per login, refused request, statement, REST API request and
+result to `audit_log`. Statements are recorded by SHA-256, never by text. Nothing is forwarded
+when its record cannot be written.
+
+## Fail-closed checks
+
+| Condition | Result |
+| --- | --- |
+| A table's policies cannot be read, or the policy state is older than 150 seconds | The table goes to Snowflake. |
+| A copy is older than the table's tolerance, or the tables a statement reads have no common instant | The statement goes to Snowflake. |
+| Snowflake's current time cannot be bounded from its responses, for example after the host was suspended | Statements go to Snowflake until a response bounds it again. |
+| A write through the front door touches a mirrored table | The table goes to Snowflake until sync commits a newer copy. |
+| The bypass file's presence cannot be checked | The bypass counts as on. |
+| An audit record cannot be written | The request is not forwarded. |
+| The plan's account differs from the connection's account | `sync run` stops. |
+| A table is not approved in the plan | It is not mirrored. |
+| A pgwire token's signature, algorithm, `exp`, `nbf`, issuer or audience does not verify | The connection is refused. |
+
+## Tenant isolation for Postgres clients
+
+With `[tenancy]`, each pgwire connection sends a signed JWT as its password. Every table a
+statement reads is replaced by a subquery that keeps only the token's tenant, and DuckDB's own
+parser checks that every read of a mirrored table sits inside such a subquery before the statement
+runs. [Serve Postgres clients](/postgres#tenant-isolation) has the configuration.
+
+## Telemetry
+
+`superheavy estimate`, `superheavy sync` and `superheavy front-door` send anonymous usage data,
+never data, SQL, names or credentials. [Telemetry](/telemetry) lists how to turn it off.
