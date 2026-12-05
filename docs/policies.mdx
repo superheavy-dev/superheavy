@@ -21,6 +21,7 @@ The policy role needs:
   Snowflake returns an empty policy list, not an error, to a role without them, so Superheavy
   tests the privileges on every cycle and treats a cycle it cannot prove complete as unknown.
 - USAGE on each database and schema, and a privilege such as REFERENCES on each table it checks.
+- USAGE on `SNOWFLAKE_WAREHOUSE`, which the policy reads run on.
 - SELECT on each mapping table a row access policy body reads.
 
 The APPLY privileges also let a role attach and detach policies, so grant them to a role used
@@ -57,7 +58,8 @@ rows.
 
 Superheavy copies a row-access table only for the roles you list in `SNOWFLAKE_SERVE_AS_ROLES`,
 comma-separated and spelled as Snowflake stores them, typically the role a BI tool connects with.
-Each listed role must be granted to `SNOWFLAKE_USER` and must be able to write to the sync stage:
+Each listed role must be granted to `SNOWFLAKE_USER`, hold USAGE on `SNOWFLAKE_WAREHOUSE` and be
+able to write to the sync stage:
 
 ```sql
 GRANT ROLE BI_READER TO USER SUPERHEAVY_SYNC;
@@ -94,8 +96,7 @@ there after a policy or grant changes.
 | Change | Window |
 | --- | --- |
 | Masking or projection policy attached, directly or by tag | Policy poll interval (60 s) with a directory store; policy poll interval + 5 s with an S3 store |
-| Row access policy attached, its body changed, or an aggregation or join policy attached | Policy poll interval (60 s) with a directory store; policy poll interval + 5 s with an S3 store |
-| Mapping table a row access body reads changed | Up to the table's freshness tolerance (300 s by default), as for any changed table |
+| Row access policy attached, its body changed, a mapping table its body reads changed, or an aggregation or join policy attached | Policy poll interval (60 s) with a directory store; policy poll interval + 5 s with an S3 store |
 | `GRANT`, `REVOKE`, `USE ROLE` or `USE SECONDARY ROLES` through the front door | Immediate: every cached decision, class key and stored state is dropped, and a statement whose routing overlapped the change goes to Snowflake |
 | Privilege or role change made outside the front door, a disabled user or an expired token | Up to 5 s, the lifetime of a describe-only decision and a class key |
 | Write through the front door to a mirrored table | Immediate: the table goes to Snowflake until a copy read after the write exists |
