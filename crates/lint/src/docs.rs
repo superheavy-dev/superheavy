@@ -345,7 +345,7 @@ fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
         "check",
         "--workspace",
         "--all-targets",
-        "--quiet",
+        "--verbose",
         "--message-format=json",
     ]);
     if !features.is_empty() {
@@ -355,6 +355,7 @@ fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
         .arg("--manifest-path")
         .arg(&manifest)
         .env("CARGO_TARGET_DIR", target)
+        .stderr(std::process::Stdio::inherit())
         .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     let mut report = Report::default();
