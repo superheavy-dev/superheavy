@@ -408,7 +408,8 @@ impl<S> SnowflakeSource<S> {
     /// Checks the account for tables cloned together with any of `tables`. Polls confirm a
     /// table only within one interval after this check, so it must run on that clock. A check
     /// that lists the tables but not every database and schema still stores what it found, and
-    /// returns [`SourceError::ContainersUnlisted`].
+    /// returns [`SourceError::ContainersUnlisted`], or [`SourceError::IdentifiersIgnoreCase`]
+    /// when the listing stopped because quoted names ignore case on the census connection.
     pub async fn check_siblings(&self, tables: &[TableRef]) -> Result<(), SourceError> {
         let paths: Vec<[Ident; 3]> = tables
             .iter()
@@ -418,12 +419,18 @@ impl<S> SnowflakeSource<S> {
         let listing = account_containers(self.census_client(), async || {
             self.require_case_sensitive_census().await
         });
+        let mut ignore_case = None;
         match self
             .on_census_client("list the account's databases and schemas", listing)
             .await
         {
             Ok(containers) => census.containers = Some(containers),
-            Err(e) => census.unlisted = Some((census.at, e.to_string())),
+            Err(e) => {
+                census.unlisted = Some((census.at, e.to_string()));
+                if let SourceError::IdentifiersIgnoreCase { .. } = e {
+                    ignore_case = Some(e);
+                }
+            }
         }
         let (raised, unlisted): (Vec<[Ident; 3]>, _) = {
             let mut stored = self.census.lock().expect("census lock");
@@ -449,18 +456,19 @@ impl<S> SnowflakeSource<S> {
         for path in raised {
             counts.lose(path);
         }
-        match unlisted {
-            Some((since, failure)) => Err(SourceError::ContainersUnlisted {
+        match (ignore_case, unlisted) {
+            (Some(e), _) => Err(e),
+            (None, Some((since, failure))) => Err(SourceError::ContainersUnlisted {
                 since: since.0,
                 failure,
             }),
-            None => Ok(()),
+            (None, None) => Ok(()),
         }
     }
 
     /// Fails with the error of the last sibling check when it could not list every database
     /// and schema, so no copy spends warehouse time while it holds.
-    pub(crate) fn require_containers_listed(&self) -> Result<(), SourceError> {
+    pub fn require_containers_listed(&self) -> Result<(), SourceError> {
         let census = self.census.lock().expect("census lock");
         match census.as_ref().and_then(|c| c.unlisted.clone()) {
             Some((since, failure)) => Err(SourceError::ContainersUnlisted {
@@ -4448,6 +4456,45 @@ mod tests {
             "check {checked:?}; asked QUOTED_IDENTIFIERS_IGNORE_CASE: {}; sent on the ignore-case session: {sent:?}",
             requests.iter().any(|r| r == CASE)
         );
+    }
+
+    #[tokio::test]
+    async fn a_paged_census_naming_a_lowercase_database_reports_that_quoted_names_ignore_case() {
+        let names: Vec<String> = (0..10_000).map(|i| format!("S{i}")).collect();
+        let listed: Vec<(&str, &str, &str, Option<&str>)> = names
+            .iter()
+            .map(|s| ("SUPERHEAVY_TEST", s.as_str(), "0.000000001", None))
+            .collect();
+        let account = Account {
+            ignore_case: vec!["true"; 64],
+            containers: std::sync::Arc::new(std::sync::Mutex::new((
+                Ok(databases(&[
+                    ("SUPERHEAVY_TEST", "0.000000001", None),
+                    ("mydb", "0.000000002", None),
+                ])),
+                Ok(schemas(&listed)),
+            ))),
+            ..Account::default()
+        };
+        let (source, requests) = source(account).await;
+        let checked = source
+            .check_siblings(&[table("M2_ADAPTER", "P_KINDS")])
+            .await;
+        assert!(
+            matches!(&checked, Err(SourceError::IdentifiersIgnoreCase { user }) if user == "U"),
+            "{checked:?}"
+        );
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.contains(r#"IN DATABASE "mydb""#))
+        );
+        assert!(matches!(
+            source.require_containers_listed(),
+            Err(SourceError::ContainersUnlisted { .. })
+        ));
     }
 
     #[test]
