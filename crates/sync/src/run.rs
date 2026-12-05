@@ -903,7 +903,6 @@ mod tests {
                 None if knobs.renamed.load(Ordering::SeqCst) => (&changed, 3),
                 None => (&loaded, 3),
             };
-            let token = knobs.token.load(Ordering::SeqCst);
             Ok(if sql == CLOCK {
                 rows(&["NOW"], &[&[Some(&now().to_string())]])
             } else if sql == CASE {
@@ -1004,7 +1003,7 @@ mod tests {
                 row.extend(calls.split(", ").map(|call| {
                     match (&knobs.mapping_token, call.contains("\"M\"")) {
                         (Some(mapping), true) => mapping.load(Ordering::SeqCst).to_string(),
-                        _ => token.to_string(),
+                        _ => knobs.token.load(Ordering::SeqCst).to_string(),
                     }
                 }));
                 let row: Vec<Option<&str>> = row.iter().map(|v| Some(v.as_str())).collect();
@@ -1474,13 +1473,16 @@ mod tests {
         assert!(commits.len() > commits_before, "{all:#?}");
         assert!(commits[commits_before] > last_held);
         assert_eq!(unloads(&requests), commits.len() - commits_before);
-        let confirmed = last_held
-            + all[last_held..]
-                .iter()
-                .position(|e| e["event"] == "poll" && e["tables"][0]["confirmed_now"] == true)
-                .unwrap();
+        let confirmed_at = all[last_held..]
+            .iter()
+            .find(|e| e["event"] == "poll" && e["tables"][0]["confirmed_now"] == true)
+            .unwrap()["tables"][0]["confirmed_at"]
+            .as_i64()
+            .unwrap();
         assert!(
-            commits.iter().all(|commit| *commit < confirmed),
+            commits
+                .iter()
+                .all(|commit| all[*commit]["read_at"].as_i64().unwrap() < confirmed_at),
             "no copy after polls confirm one: {all:#?}"
         );
         assert!(
@@ -2265,30 +2267,55 @@ mod tests {
         let root = dir.path();
         let knobs = Knobs::new();
         let client = account_with(root.join("store"), Arc::default(), knobs.clone()).await;
-        let before = Mutex::new(0);
+        let flipped = Mutex::new(i64::MAX);
+        let observed_after = |log: &[Json], flipped: i64| -> Vec<Json> {
+            kind(log, "poll")
+                .into_iter()
+                .filter(|p| p["tables"][0]["observed_at"].as_i64().unwrap() > flipped)
+                .cloned()
+                .collect()
+        };
         let stop = async {
             wait_for(root, |log| confirmed_after_commit(log, 1)).await;
-            *before.lock().unwrap() = events(root).len();
             knobs.fail_copy.store(true, Ordering::SeqCst);
             knobs.token.store(8, Ordering::SeqCst);
-            let start = *before.lock().unwrap();
-            wait_for(root, |log| kind(&log[start..], "poll").len() >= 6).await;
+            let at = now();
+            *flipped.lock().unwrap() = at;
+            wait_for(root, |log| observed_after(log, at).len() >= 6).await;
         };
         tokio::time::timeout(Duration::from_secs(30), drive(root, client, stop))
             .await
             .unwrap()
             .unwrap();
+        let flipped = *flipped.lock().unwrap();
         let all = events(root);
         let commit = kind(&all, "commit")[0];
+        let read_at = commit["read_at"].as_i64().unwrap();
         let claimed = equal_at(root, &table(), commit["snapshot"].as_i64().unwrap()).await;
-        let newest = *claimed.iter().max().unwrap();
-        let after = kind(&all[*before.lock().unwrap()..], "poll");
+        assert!(claimed.contains(&read_at), "{claimed:?}");
+        let confirmed_before = kind(&all, "poll").into_iter().filter_map(|p| {
+            let polled = &p["tables"][0];
+            (polled["confirmed_now"] == true && polled["observed_at"].as_i64().unwrap() <= flipped)
+                .then(|| polled["confirmed_at"].as_i64().unwrap())
+        });
+        let newest = claimed
+            .iter()
+            .copied()
+            .chain(confirmed_before)
+            .max()
+            .unwrap();
+        assert!(newest <= flipped, "{claimed:?} {all:#?}");
+        let after = observed_after(&all, flipped);
         assert!(after.len() >= 6);
-        for poll in after {
+        for poll in &after {
             let polled = &poll["tables"][0];
             assert!(polled.get("confirms").is_none() && polled.get("source_confirms").is_none());
             assert_eq!(polled["confirmed_now"], false, "{poll}");
-            assert!(polled["confirmed_at"].as_i64() <= Some(newest), "{poll}");
+            let confirmed_at = polled["confirmed_at"].as_i64();
+            assert!(
+                confirmed_at >= Some(read_at) && confirmed_at <= Some(newest),
+                "{poll}"
+            );
         }
     }
 
