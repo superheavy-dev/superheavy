@@ -118,9 +118,11 @@ impl Stamp {
         let Some(monotonic) = self.monotonic.checked_duration_since(earlier.monotonic) else {
             return false;
         };
-        self.wall
-            .duration_since(earlier.wall)
-            .is_ok_and(|wall| wall.abs_diff(monotonic) <= SUSPEND_TOLERANCE)
+        let drift = match self.wall.duration_since(earlier.wall) {
+            Ok(forward) => forward.abs_diff(monotonic),
+            Err(back) => back.duration().saturating_add(monotonic),
+        };
+        drift <= SUSPEND_TOLERANCE
     }
 }
 
@@ -136,10 +138,15 @@ const SUSPEND_TOLERANCE: Duration = Duration::from_secs(10);
 impl Clock {
     /// Takes the bound from a response's `Date` header to a request sent at `sent`.
     pub fn observe(&self, date: Option<&http::HeaderValue>, sent: Stamp) {
-        self.observe_at(date, sent, Stamp::now());
+        self.observe_at(date, sent, Stamp::now);
     }
 
-    fn observe_at(&self, date: Option<&http::HeaderValue>, sent: Stamp, received: Stamp) {
+    fn observe_at(
+        &self,
+        date: Option<&http::HeaderValue>,
+        sent: Stamp,
+        received: impl FnOnce() -> Stamp,
+    ) {
         let Some(at) = date
             .and_then(|d| d.to_str().ok())
             .and_then(|d| jiff::fmt::rfc2822::parse(d).ok())
@@ -148,11 +155,12 @@ impl Clock {
             return;
         };
         let mut anchor = self.anchor.lock().expect("not poisoned");
-        if !received.steady_since(sent) {
-            *anchor = None;
+        let received = received();
+        if anchor.is_some_and(|a| a.received.monotonic > received.monotonic) {
             return;
         }
-        if anchor.is_some_and(|a| a.received.monotonic > received.monotonic) {
+        if !received.steady_since(sent) {
+            *anchor = None;
             return;
         }
         *anchor = Some(Anchor {
@@ -162,9 +170,10 @@ impl Clock {
         });
     }
 
-    fn anchor_at(&self, now: Stamp) -> Option<Anchor> {
+    fn anchor_at(&self, now: impl FnOnce() -> Stamp) -> Option<(Anchor, Stamp)> {
         let mut guard = self.anchor.lock().expect("not poisoned");
         let anchor = (*guard)?;
+        let now = now();
         if now.monotonic < anchor.received.monotonic {
             return None;
         }
@@ -172,11 +181,11 @@ impl Clock {
             *guard = None;
             return None;
         }
-        Some(anchor)
+        Some((anchor, now))
     }
 
-    fn now_at(&self, now: Stamp) -> Option<SourceInstant> {
-        let anchor = self.anchor_at(now)?;
+    fn now_at(&self, now: impl FnOnce() -> Stamp) -> Option<SourceInstant> {
+        let (anchor, now) = self.anchor_at(now)?;
         Some(SourceInstant(
             anchor
                 .at
@@ -185,8 +194,8 @@ impl Clock {
         ))
     }
 
-    fn earliest_at(&self, now: Stamp) -> Option<SourceInstant> {
-        let anchor = self.anchor_at(now)?;
+    fn earliest_at(&self, now: impl FnOnce() -> Stamp) -> Option<SourceInstant> {
+        let (anchor, now) = self.anchor_at(now)?;
         Some(SourceInstant(anchor.at.saturating_add(nanos_between(
             anchor.received.monotonic,
             now.monotonic,
@@ -196,11 +205,11 @@ impl Clock {
 
 impl SourceClock for Clock {
     fn now(&self) -> Option<SourceInstant> {
-        self.now_at(Stamp::now())
+        self.now_at(Stamp::now)
     }
 
     fn earliest(&self) -> Option<SourceInstant> {
-        self.earliest_at(Stamp::now())
+        self.earliest_at(Stamp::now)
     }
 }
 
@@ -289,7 +298,7 @@ mod tests {
     fn observed_before_midnight() -> (Clock, Stamp) {
         let clock = Clock::default();
         let base = Stamp::now();
-        clock.observe_at(Some(&header(BEFORE_MIDNIGHT)), base, base);
+        clock.observe_at(Some(&header(BEFORE_MIDNIGHT)), base, || base);
         (clock, base)
     }
 
@@ -317,11 +326,11 @@ mod tests {
         let (clock, base) = observed_before_midnight();
         let later = stamp(base, 30, 30);
         assert_eq!(
-            clock.earliest_at(later),
+            clock.earliest_at(|| later),
             Some(SourceInstant(BEFORE_MIDNIGHT_NANOS + 30_000_000_000))
         );
         assert_eq!(
-            clock.now_at(later),
+            clock.now_at(|| later),
             Some(SourceInstant(BEFORE_MIDNIGHT_NANOS + 31_000_000_000))
         );
     }
@@ -330,11 +339,11 @@ mod tests {
     fn a_host_suspended_across_midnight_has_no_clock_bounds() {
         let (clock, base) = observed_before_midnight();
         let awake = stamp(base, 2, 8 * 3600);
-        assert_eq!(clock.now_at(awake), None);
-        assert_eq!(clock.earliest_at(awake), None);
+        assert_eq!(clock.now_at(|| awake), None);
+        assert_eq!(clock.earliest_at(|| awake), None);
         let steady = stamp(base, 5, 8 * 3600 + 3);
-        assert_eq!(clock.now_at(steady), None);
-        assert_eq!(clock.earliest_at(steady), None);
+        assert_eq!(clock.now_at(|| steady), None);
+        assert_eq!(clock.earliest_at(|| steady), None);
     }
 
     #[test]
@@ -344,18 +353,22 @@ mod tests {
             monotonic: base.monotonic + Duration::from_secs(60),
             wall: base.wall - Duration::from_secs(60),
         };
-        assert_eq!(clock.earliest_at(back), None);
-        assert_eq!(clock.now_at(back), None);
+        assert_eq!(clock.earliest_at(|| back), None);
+        assert_eq!(clock.now_at(|| back), None);
     }
 
     #[test]
     fn a_fresh_date_header_restores_the_bounds_after_a_suspend() {
         let (clock, base) = observed_before_midnight();
         let awake = stamp(base, 2, 8 * 3600);
-        assert_eq!(clock.now_at(awake), None);
-        clock.observe_at(Some(&header("Fri, 01 Jan 2027 07:59:02 GMT")), awake, awake);
+        assert_eq!(clock.now_at(|| awake), None);
+        clock.observe_at(
+            Some(&header("Fri, 01 Jan 2027 07:59:02 GMT")),
+            awake,
+            || awake,
+        );
         assert_eq!(
-            clock.earliest_at(awake),
+            clock.earliest_at(|| awake),
             Some(SourceInstant(1_798_790_342_000_000_000))
         );
     }
@@ -365,21 +378,23 @@ mod tests {
         let (clock, base) = observed_before_midnight();
         let sent = stamp(base, 1, 1);
         let awake = stamp(base, 2, 8 * 3600);
-        clock.observe_at(Some(&header("Thu, 31 Dec 2026 23:59:01 GMT")), sent, awake);
-        assert_eq!(clock.now_at(awake), None);
-        assert_eq!(clock.earliest_at(awake), None);
+        clock.observe_at(Some(&header("Thu, 31 Dec 2026 23:59:01 GMT")), sent, || {
+            awake
+        });
+        assert_eq!(clock.now_at(|| awake), None);
+        assert_eq!(clock.earliest_at(|| awake), None);
         let later = stamp(base, 3, 8 * 3600 + 1);
-        assert_eq!(clock.now_at(later), None);
+        assert_eq!(clock.now_at(|| later), None);
     }
 
     #[test]
     fn a_reader_sampled_before_a_fresh_observation_keeps_it() {
         let (clock, base) = observed_before_midnight();
         let observed = stamp(base, 2, 2);
-        clock.observe_at(Some(&header(BEFORE_MIDNIGHT)), observed, observed);
-        assert_eq!(clock.now_at(stamp(base, 1, 1)), None);
+        clock.observe_at(Some(&header(BEFORE_MIDNIGHT)), observed, || observed);
+        assert_eq!(clock.now_at(|| stamp(base, 1, 1)), None);
         assert_eq!(
-            clock.earliest_at(observed),
+            clock.earliest_at(|| observed),
             Some(SourceInstant(BEFORE_MIDNIGHT_NANOS))
         );
     }
@@ -388,11 +403,19 @@ mod tests {
     fn an_older_observation_does_not_replace_a_newer_one() {
         let (clock, base) = observed_before_midnight();
         let newer = stamp(base, 10, 10);
-        clock.observe_at(Some(&header("Thu, 31 Dec 2026 23:59:10 GMT")), newer, newer);
+        clock.observe_at(
+            Some(&header("Thu, 31 Dec 2026 23:59:10 GMT")),
+            newer,
+            || newer,
+        );
         let older = stamp(base, 5, 5);
-        clock.observe_at(Some(&header("Thu, 31 Dec 2026 23:59:05 GMT")), older, older);
+        clock.observe_at(
+            Some(&header("Thu, 31 Dec 2026 23:59:05 GMT")),
+            older,
+            || older,
+        );
         assert_eq!(
-            clock.earliest_at(newer),
+            clock.earliest_at(|| newer),
             Some(SourceInstant(BEFORE_MIDNIGHT_NANOS + 10_000_000_000))
         );
     }
@@ -410,8 +433,82 @@ mod tests {
                 monotonic: base.monotonic + Duration::from_secs(20),
                 wall: base.wall + wall,
             };
-            assert_eq!(clock.now_at(now).is_some(), kept, "{wall:?}");
-            assert_eq!(clock.earliest_at(now).is_some(), kept, "{wall:?}");
+            assert_eq!(clock.now_at(|| now).is_some(), kept, "{wall:?}");
+            assert_eq!(clock.earliest_at(|| now).is_some(), kept, "{wall:?}");
         }
+    }
+
+    fn at(base: Stamp, monotonic: Duration, forward: Duration, back: Duration) -> Stamp {
+        Stamp {
+            monotonic: base.monotonic + monotonic,
+            wall: base.wall + forward - back,
+        }
+    }
+
+    #[test]
+    fn a_reader_whose_wall_sample_trails_the_anchor_keeps_it() {
+        let (clock, base) = observed_before_midnight();
+        let z = Duration::ZERO;
+        let reader = at(base, Duration::from_micros(1), z, Duration::from_micros(1));
+        assert!(clock.now_at(|| reader).is_some());
+        let later = at(base, Duration::from_secs(1), Duration::from_secs(1), z);
+        assert_eq!(
+            clock.earliest_at(|| later),
+            Some(SourceInstant(BEFORE_MIDNIGHT_NANOS + 1_000_000_000))
+        );
+    }
+
+    #[test]
+    fn a_small_wall_step_back_during_a_round_trip_keeps_the_header() {
+        let (clock, base) = observed_before_midnight();
+        let z = Duration::ZERO;
+        let sent = at(base, Duration::from_secs(60), Duration::from_secs(60), z);
+        let received = Stamp {
+            monotonic: base.monotonic + Duration::from_millis(60_500),
+            wall: sent.wall - Duration::from_micros(1),
+        };
+        clock.observe_at(Some(&header("Thu, 31 Dec 2026 23:59:30 GMT")), sent, || {
+            received
+        });
+        let now = at(base, Duration::from_secs(91), Duration::from_secs(91), z);
+        assert_eq!(
+            clock.earliest_at(|| now),
+            Some(SourceInstant(BEFORE_MIDNIGHT_NANOS + 60_500_000_000))
+        );
+    }
+
+    #[test]
+    fn ten_seconds_of_drift_is_the_edge_in_both_directions() {
+        let mono = Duration::from_secs(60);
+        let ten = Duration::from_secs(10);
+        let ns = Duration::from_nanos(1);
+        let z = Duration::ZERO;
+        for (forward, back, kept) in [
+            (mono + ten, z, true),
+            (mono + ten + ns, z, false),
+            (mono, ten, true),
+            (mono, ten + ns, false),
+            (z, ten, false),
+        ] {
+            let (clock, base) = observed_before_midnight();
+            let now = at(base, mono, forward, back);
+            assert_eq!(clock.now_at(|| now).is_some(), kept, "{forward:?} {back:?}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_response_older_than_the_anchor_leaves_it() {
+        let (clock, base) = observed_before_midnight();
+        let newer = stamp(base, 10, 10);
+        clock.observe_at(Some(&header(BEFORE_MIDNIGHT)), newer, || newer);
+        let sent = stamp(base, 1, 1);
+        let received = stamp(base, 5, 3600);
+        clock.observe_at(Some(&header("Thu, 31 Dec 2026 23:59:05 GMT")), sent, || {
+            received
+        });
+        assert_eq!(
+            clock.earliest_at(|| newer),
+            Some(SourceInstant(BEFORE_MIDNIGHT_NANOS))
+        );
     }
 }

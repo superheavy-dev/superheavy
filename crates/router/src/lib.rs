@@ -289,6 +289,44 @@ pub struct Router<S, W, C> {
 struct Writes {
     names: HashMap<String, SourceInstant>,
     any: Option<SourceInstant>,
+    unplaced: Unplaced,
+}
+
+/// Writes that returned while the source's clock was unknown. Each is placed at the first
+/// upper bound known after it, which no instant of the write can be later than.
+#[derive(Default)]
+struct Unplaced {
+    any: bool,
+    names: BTreeSet<String>,
+}
+
+impl Writes {
+    fn record(&mut self, at: SourceInstant, any: bool, names: &BTreeSet<String>, oldest: i64) {
+        if any {
+            self.any = self.any.max(Some(at));
+        }
+        self.names.retain(|_, w| w.0 >= oldest);
+        for name in names {
+            let previous = self.names.entry(name.clone()).or_insert(at);
+            *previous = (*previous).max(at);
+        }
+    }
+
+    fn place(&mut self, now: Option<SourceInstant>, tolerance: i64) {
+        if !self.unplaced.any && self.unplaced.names.is_empty() {
+            return;
+        }
+        let Some(at) = now else {
+            return;
+        };
+        let unplaced = std::mem::take(&mut self.unplaced);
+        self.record(
+            at,
+            unplaced.any,
+            &unplaced.names,
+            at.0.saturating_sub(tolerance),
+        );
+    }
 }
 
 /// What a role-only row access policy tests about a session, and the protected table's
@@ -405,24 +443,27 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     /// and schema, so no spelling of the name escapes the fence. The match is made when a
     /// table is served, so a write also fences a table whose first copy appears later.
     pub fn wrote(&self, written: &Written) {
-        let at = self.clock.now().unwrap_or(SourceInstant(i64::MAX));
+        let now = self.clock.now();
+        let tolerance = self.config.longest_tolerance();
         let mut writes = self.writes.lock().expect("not poisoned");
+        let any = matches!(written, Written::Any);
         let names: BTreeSet<String> = match written {
-            Written::Any => {
-                writes.any = writes.any.max(Some(at));
-                BTreeSet::new()
-            }
+            Written::Any => BTreeSet::new(),
             Written::Named(names) => names
                 .iter()
                 .filter_map(|n| n.last())
                 .map(|n| n.to_ascii_uppercase())
                 .collect(),
         };
-        let oldest = at.0.saturating_sub(self.config.longest_tolerance());
-        writes.names.retain(|_, w| w.0 >= oldest);
-        for name in &names {
-            let previous = writes.names.entry(name.clone()).or_insert(at);
-            *previous = (*previous).max(at);
+        match now {
+            Some(at) => {
+                writes.place(now, tolerance);
+                writes.record(at, any, &names, at.0.saturating_sub(tolerance));
+            }
+            None => {
+                writes.unplaced.any |= any;
+                writes.unplaced.names.extend(names.iter().cloned());
+            }
         }
         drop(writes);
         match written {
@@ -463,9 +504,18 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     }
 
     fn written(&self, table: &TableRef) -> Option<SourceInstant> {
-        let writes = self.writes.lock().expect("not poisoned");
-        last_name(table)
-            .and_then(|name| writes.names.get(&name).copied())
+        let now = self.clock.now();
+        let mut writes = self.writes.lock().expect("not poisoned");
+        writes.place(now, self.config.longest_tolerance());
+        let name = last_name(table);
+        if writes.unplaced.any
+            || name
+                .as_ref()
+                .is_some_and(|n| writes.unplaced.names.contains(n))
+        {
+            return Some(SourceInstant(i64::MAX));
+        }
+        name.and_then(|name| writes.names.get(&name).copied())
             .max(writes.any)
     }
 
