@@ -49,10 +49,10 @@ sessions and serves each session only from the copy of its own class.
 A body is role-only when it is built from its signature arguments, literals, `CURRENT_ROLE()`,
 `IS_ROLE_IN_SESSION` or `IS_DATABASE_ROLE_IN_SESSION` on a role literal or a mapping-table
 column, `AND`, `OR`, `NOT`, comparisons, `IS` tests, `IN`, `CASE`, `COALESCE`, and `EXISTS` or
-`IN` subqueries over plain tables built from the same. `CURRENT_ROLE()` is compared only for equality with role
-literals or mapping-table columns. Arguments and mapping-table columns are text, number or
-boolean, and every comparison has operands of one type, so no session parameter can change the
-rows.
+`IN` subqueries over plain tables built from the same. `CURRENT_ROLE()` is compared only for
+equality with role literals or mapping-table columns. Arguments and mapping-table columns are
+text, number or boolean, and every comparison has operands of one type, so no session parameter
+can change the rows.
 
 A database role passed to `IS_DATABASE_ROLE_IN_SESSION`, as a literal or a mapping-table value,
 must be an unqualified name. Snowflake evaluates a qualified name such as `SALES.ANALYST` to
