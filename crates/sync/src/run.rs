@@ -926,6 +926,7 @@ mod tests {
     }
 
     type Row = (i128, &'static str);
+    type LaggedEnd = (i64, Vec<Row>);
 
     #[derive(Clone, Default)]
     struct Feed {
@@ -937,6 +938,7 @@ mod tests {
         skew: Arc<AtomicU64>,
         narrow: Arc<AtomicBool>,
         corrupt_delta: Arc<AtomicBool>,
+        lagged_end: Arc<Mutex<Option<LaggedEnd>>>,
     }
 
     fn minus(a: &[Row], b: &[Row]) -> Vec<Row> {
@@ -962,7 +964,7 @@ mod tests {
         }
 
         fn counts(&self) -> [u64; 4] {
-            let current = self.current.lock().unwrap().clone();
+            let current = self.rows_at_end();
             let copied = self.copied.lock().unwrap().clone();
             let len = |rows: &[Row]| u64::try_from(rows.len()).unwrap();
             [
@@ -974,7 +976,11 @@ mod tests {
         }
 
         fn unload(&self, delta: bool) -> (Vec<u8>, usize) {
-            let current = self.current.lock().unwrap().clone();
+            let current = if delta {
+                self.rows_at_end()
+            } else {
+                self.current.lock().unwrap().clone()
+            };
             let mut copied = self.copied.lock().unwrap();
             let rows = if delta {
                 minus(&current, &copied)
@@ -990,6 +996,14 @@ mod tests {
                 staged_file(&rows)
             };
             (file, rows.len())
+        }
+
+        fn rows_at_end(&self) -> Vec<Row> {
+            self.lagged_end
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or_else(|| self.current.lock().unwrap().clone(), |(_, r)| r.clone())
         }
     }
 
@@ -1164,7 +1178,12 @@ mod tests {
                 (None, None) => (&loaded, 3),
             };
             Ok(if sql == CLOCK {
-                rows(&["NOW"], &[&[Some(&now().to_string())]])
+                let time = knobs
+                    .feed
+                    .as_ref()
+                    .and_then(|f| f.lagged_end.lock().unwrap().as_ref().map(|(at, _)| *at))
+                    .unwrap_or_else(now);
+                rows(&["NOW"], &[&[Some(&time.to_string())]])
             } else if sql == CASE {
                 rows(
                     &["key", "value"],
@@ -1192,8 +1211,13 @@ mod tests {
                 if feed.fail_changes.load(Ordering::SeqCst) {
                     return Err("091003".into());
                 }
-                let counts = feed.counts().map(|n| n.to_string());
-                let row: Vec<Option<&str>> = counts.iter().map(|n| Some(n.as_str())).collect();
+                let counts = feed.counts();
+                let encoded = counts.map(|n| n.to_string());
+                let mut row: Vec<Option<&str>> = encoded.iter().map(|n| Some(n.as_str())).collect();
+                if counts[..2] == [0, 0] {
+                    row[0] = None;
+                    row[1] = None;
+                }
                 rows(&["REMOVED", "INSERTED", "N", "N"], &[&row])
             } else if let (Some(_), true) = (
                 &knobs.iceberg,
@@ -4769,9 +4793,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delta_must_not_confirm_rows_older_than_the_opening_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let feed = knobs.feed.as_ref().unwrap();
+        let mut latest = APPENDED.to_vec();
+        latest[0].1 = "Denver";
+        tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            let end = now();
+            *feed.lagged_end.lock().unwrap() = Some((end, APPENDED.to_vec()));
+            rewrite(&knobs, &latest);
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                wait_for(root, |log| kind(log, "copy").len() >= 2),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}: {:?}", events(root)));
+            *feed.lagged_end.lock().unwrap() = None;
+            let all = events(root);
+            assert_eq!(kind(&all, "copy")[1]["result"], "source_failed", "{all:#?}");
+            assert!(
+                kind(&all, "copy")[1]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("before its opening read")),
+                "{all:#?}"
+            );
+            if kind(&all, "copy")[1]["result"] == "committed" {
+                committed_locally(root, 2).await;
+                wait_for(root, |log| confirmed_after_commit(log, 2)).await;
+                assert_eq!(served_rows(root, false), expected(&latest));
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_default_change_set_advances_the_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &ROWS);
+            wait_for(root, |log| kind(log, "copy").len() >= 2).await;
+        })
+        .await;
+        let all = events(root);
+        let copies = kind(&all, "copy");
+        assert_eq!(copies[1]["result"], "committed", "{copies:?}");
+        assert_eq!(copies_from(&requests), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn compaction_replaces_all_files_after_appends_exceed_half_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let mut seven = APPENDED.to_vec();
+        seven.extend([(6, "Gary"), (7, "Hartford")]);
+        let mut eight = seven.clone();
+        eight.push((8, "Irvine"));
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &seven);
+            committed_locally(root, 2).await;
+            assert_eq!(served_rows(root, false), expected(&seven));
+            rewrite(&knobs, &eight);
+            committed_locally(root, 3).await;
+        })
+        .await;
+        assert_eq!(copies_from(&requests), (2, 1));
+        assert_eq!(served_rows(root, false), expected(&eight));
+        let all = events(root);
+        let full = kind(&all, "full_copy");
+        assert_eq!(full.len(), 1);
+        assert_eq!(
+            full[0]["because"],
+            "appends since the last full copy grew past what one rewrite costs"
+        );
+    }
+
+    #[tokio::test]
     async fn each_change_a_delta_cannot_express_falls_back_to_one_full_copy() {
         type Change = fn(&Knobs) -> Vec<Row>;
-        let cases: [(&str, Change, &str); 7] = [
+        let cases: [(&str, Change, &str); 8] = [
             (
                 "update",
                 |_| vec![(1, "Denver"), (2, "Boston"), (3, "Chicago")],
@@ -4780,6 +4896,11 @@ mod tests {
             (
                 "delete",
                 |_| vec![(1, "Austin"), (2, "Boston")],
+                "1 rows were updated or deleted",
+            ),
+            (
+                "equal cardinality delete plus insert",
+                |_| vec![(1, "Austin"), (3, "Chicago"), (7, "Irvine")],
                 "1 rows were updated or deleted",
             ),
             (
@@ -4917,5 +5038,148 @@ mod tests {
             [2, 1, 1]
         );
         assert_eq!(copies_from(&requests), (2, 4));
+    }
+
+    #[tokio::test]
+    async fn a_delete_and_insert_that_keep_the_row_count_fall_back_to_a_full_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let swapped: Vec<Row> = vec![(1, "Austin"), (2, "Boston"), (4, "Dallas")];
+        let mut grown = swapped.clone();
+        grown.push((5, "El Paso"));
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &swapped);
+            committed_locally(root, 2).await;
+            assert_eq!(served_rows(root, false), expected(&swapped));
+            rewrite(&knobs, &grown);
+            committed_locally(root, 3).await;
+        })
+        .await;
+        assert_eq!(served_rows(root, false), expected(&grown));
+        assert_eq!(copies_from(&requests), (2, 1));
+        let all = events(root);
+        let full = kind(&all, "full_copy");
+        assert_eq!(full.len(), 1, "{all:#?}");
+        assert!(
+            full[0]["because"]
+                .as_str()
+                .unwrap()
+                .contains("1 rows were updated or deleted"),
+            "{all:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tracked_iceberg_table_served_in_place_never_reads_changes_or_writes_the_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table(root).await;
+        let lake_files = directory_store(root)
+            .unwrap()
+            .list(&ObjectPath("lake/".into()))
+            .await
+            .unwrap();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..iceberg_knobs(root, &lake.metadata)
+        };
+        let bump = knobs.clone();
+        let trace = run_in_place(root, knobs, async {
+            wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+            rewrite(&bump, &ROWS);
+            wait_for(root, |log| kind(log, "copy").len() >= 2).await;
+        })
+        .await;
+        let changes: Vec<&String> = trace.iter().filter(|s| s.contains("CHANGES(")).collect();
+        assert!(changes.is_empty(), "{changes:#?}");
+        assert_eq!(traced_unloads(&trace), 0, "{trace:#?}");
+        let store = directory_store(root).unwrap();
+        assert!(
+            store
+                .list(&ObjectPath("mirror/".into()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list(&ObjectPath("lake/".into())).await.unwrap(),
+            lake_files
+        );
+        let log = events(root);
+        assert!(kind(&log, "delta").is_empty(), "{log:#?}");
+        assert!(kind(&log, "full_copy").is_empty(), "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_plain_base_whose_table_turns_iceberg_takes_no_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table(root).await;
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..iceberg_knobs(root, &lake.metadata)
+        };
+        let iceberg = knobs.iceberg.clone().unwrap();
+        iceberg.on.store(false, Ordering::SeqCst);
+        let bump = knobs.clone();
+        let trace = run_in_place(root, knobs, async {
+            wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+            iceberg.on.store(true, Ordering::SeqCst);
+            rewrite(&bump, &ROWS);
+            wait_for(root, |log| kind(log, "commit").len() >= 2).await;
+        })
+        .await;
+        let changes: Vec<&String> = trace.iter().filter(|s| s.contains("CHANGES(")).collect();
+        assert!(changes.is_empty(), "{changes:#?}");
+        let log = events(root);
+        assert!(kind(&log, "delta").is_empty(), "{log:#?}");
+        let (state, _) = FileCatalog::new(directory_store(root).unwrap())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.copy.unwrap().metadata, lake.metadata, "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn appends_past_half_the_table_compact_with_one_full_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let extra: [Row; 6] = [
+            (10, "Albany"),
+            (11, "Buffalo"),
+            (12, "Camden"),
+            (13, "Dayton"),
+            (14, "Eugene"),
+            (15, "Fresno"),
+        ];
+        let mut now = ROWS.to_vec();
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            for (i, row) in extra.iter().enumerate() {
+                now.push(*row);
+                rewrite(&knobs, &now);
+                committed_locally(root, i + 2).await;
+                assert_eq!(served_rows(root, false), expected(&now), "round {i}");
+            }
+        })
+        .await;
+        assert_eq!(copies_from(&requests), (2, 5));
+        let all = events(root);
+        let full = kind(&all, "full_copy");
+        assert_eq!(full.len(), 1, "{all:#?}");
+        assert!(
+            full[0]["because"].as_str().unwrap().contains("grew past"),
+            "{all:#?}"
+        );
     }
 }

@@ -50,6 +50,18 @@ pub enum SourceError {
         every: Duration,
         tolerance: Duration,
     },
+    /// The source clock read the instant a delta reads the table at as earlier than the
+    /// statement that read the table's version before it, so the delta could hold data older
+    /// than that version.
+    #[error(
+        "the source clock read {read_at} for the copy of {table:?}, before its opening read at \
+         {opened_at}; copy it again"
+    )]
+    ClockBehind {
+        table: TableRef,
+        read_at: i64,
+        opened_at: i64,
+    },
     #[error(
         "{0:?} shares its created_on and change token with another table, live or dropped, so no \
          read tells their data apart; copy it again after either is written or dropped for good"
@@ -5015,7 +5027,7 @@ mod tests {
                 "(SELECT COUNT(*) AS N FROM {name} AT({})) R",
                 at(delta.staged.read_at)
             ),
-            "COUNT_IF(METADATA$ACTION = 'DELETE') AS REMOVED".to_owned(),
+            "COALESCE(COUNT_IF(METADATA$ACTION = 'DELETE'), 0) AS REMOVED".to_owned(),
         ] {
             assert!(counts.contains(&part), "{counts}\n{part}");
         }

@@ -136,6 +136,13 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             self.require_case_sensitive_identifiers().await?;
         }
         let read_at = server_now(&self.client).await?;
+        if read_at.0 < before.at.0 {
+            return Err(SourceError::ClockBehind {
+                table: table.clone(),
+                read_at: read_at.0,
+                opened_at: before.at.0,
+            });
+        }
         let retention = i64::from(facts.retention_days) * 24 * NANOS_PER_HOUR;
         if read_at.0 <= base.read_at.0 || read_at.0 - base.read_at.0 > retention - NANOS_PER_HOUR {
             return Ok(Err(Fallback::Retention));
@@ -150,8 +157,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         );
         let counts = format!(
             "SELECT C.REMOVED, C.INSERTED, T.N, R.N FROM \
-             (SELECT COUNT_IF(METADATA$ACTION = 'DELETE') AS REMOVED, \
-             COUNT_IF(METADATA$ACTION = 'INSERT') AS INSERTED FROM {changes}) C, \
+             (SELECT COALESCE(COUNT_IF(METADATA$ACTION = 'DELETE'), 0) AS REMOVED, \
+             COALESCE(COUNT_IF(METADATA$ACTION = 'INSERT'), 0) AS INSERTED FROM {changes}) C, \
              (SELECT COUNT(*) AS N FROM {name} AT({})) T, \
              (SELECT COUNT(*) AS N FROM {name} AT({})) R",
             at(base.read_at),
@@ -262,7 +269,11 @@ fn delta_counts(rows: &[Vec<Option<String>>]) -> Result<[u64; 4], String> {
     };
     let counts: Vec<u64> = row
         .iter()
-        .map(|cell| parse_number(cell.as_deref().unwrap_or("")))
+        .enumerate()
+        .map(|(i, cell)| match cell.as_deref() {
+            None if i < 2 => Ok(0),
+            cell => parse_number(cell.unwrap_or("")),
+        })
         .collect::<Result<_, _>>()?;
     counts
         .try_into()
@@ -281,9 +292,14 @@ mod tests {
             delta_counts(&row(&[Some("0"), Some("5"), Some("10"), Some("15")])),
             Ok([0, 5, 10, 15])
         );
+        assert_eq!(
+            delta_counts(&row(&[None, None, Some("3"), Some("3")])),
+            Ok([0, 0, 3, 3])
+        );
         for bad in [
             row(&[Some("0"), Some("5"), Some("10")]),
             row(&[Some("0"), Some("5"), Some("10"), None]),
+            row(&[Some("0"), Some("5"), None, Some("10")]),
             row(&[Some("0"), Some("-5"), Some("10"), Some("15")]),
             row(&[Some("0"), Some("5"), Some("10"), Some("15"), Some("1")]),
             Vec::new(),
