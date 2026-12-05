@@ -742,6 +742,32 @@ async fn run(workload: &Workload) -> Run {
     assert_eq!(warm_live, workload.viewers);
     let tokens: BTreeSet<&str> = viewers.iter().map(|v| v.token.as_str()).collect();
     assert_eq!(tokens.len(), workload.viewers);
+    let warm_up: Vec<_> = viewers
+        .iter()
+        .map(|viewer| {
+            let viewer = viewer.clone();
+            let expected = expected.clone();
+            tokio::spawn(async move {
+                let tiles = [Tile::Kpi, Tile::ByRegion, Tile::Large, Tile::Live]
+                    .map(|t| viewer.tile(t, 1_000, &expected));
+                futures_util::future::join_all(tiles).await
+            })
+        })
+        .collect();
+    for task in warm_up {
+        for sample in task.await.unwrap() {
+            assert!(
+                matches!(sample.verdict, Verdict::Correct | Verdict::Fallback(_)),
+                "{:?}",
+                sample.verdict
+            );
+        }
+    }
+    let live_before = *snowflake.live.lock().unwrap();
+    let audit_before = std::fs::read_to_string(&door.audit)
+        .unwrap()
+        .lines()
+        .count();
     let idle_rss_kib = rss_kib();
 
     let sampling = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -794,13 +820,14 @@ async fn run(workload: &Workload) -> Run {
     let events: Vec<Json> = std::fs::read_to_string(&door.audit)
         .unwrap()
         .lines()
+        .skip(audit_before)
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let served: Vec<&Json> = events
         .iter()
         .filter(|e| e.get("cached").is_some())
         .collect();
-    let live_upstream = *snowflake.live.lock().unwrap() - warm_live;
+    let live_upstream = *snowflake.live.lock().unwrap() - live_before;
     let mut live_reasons = BTreeMap::new();
     for reason in events.iter().filter_map(|e| e["reason"].as_str()) {
         *live_reasons.entry(reason.to_owned()).or_default() += 1;
@@ -952,5 +979,7 @@ async fn embedded_bi_concurrency_benchmark() {
         let (leaks, wrong) = run.problems();
         assert!(leaks.is_empty(), "{leaks:#?}");
         assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(run.fallbacks().is_empty(), "{:?}", run.fallbacks());
+        assert_eq!(run.served, viewers * workload.loads_per_viewer * 3);
     }
 }

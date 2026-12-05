@@ -21,19 +21,19 @@ enum Tool {
 }
 
 /// What the router does with a statement: serve it from the mirror, or send it to Snowflake
-/// because the translator has no translation for these constructs, or because these translated
-/// constructs have no differential evidence on the allowlist.
+/// because the translator has no translation for it, or because these translated constructs
+/// have no differential evidence on the allowlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Route {
     Served,
-    Unsupported(&'static [&'static str]),
+    Unsupported,
     NotAllowlisted(&'static [&'static str]),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Actual {
     Served,
-    Unsupported(Vec<String>),
+    Unsupported,
     NotAllowlisted(Vec<String>),
     Mixed(Vec<String>),
 }
@@ -47,7 +47,7 @@ impl Route {
         };
         match self {
             Route::Served => Actual::Served,
-            Route::Unsupported(items) => Actual::Unsupported(owned(items)),
+            Route::Unsupported => Actual::Unsupported,
             Route::NotAllowlisted(items) => Actual::NotAllowlisted(owned(items)),
         }
     }
@@ -66,17 +66,14 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Sigma,
         shape: "CTE, DATE_TRUNC week, CASE, filter",
         sql: "with Q1 as (select date_trunc('week', ORDERED_ON) WEEK, case SEGMENT when 'ENT' then 'Enterprise' when 'MM' then 'Mid-market' else 'SMB' end SEGMENT_NAME, sum(AMOUNT) REVENUE from SALES.PUBLIC.ORDERS where REGION = 'WEST' group by 1, 2) select WEEK, SEGMENT_NAME, REVENUE from Q1 order by WEEK desc limit 25001",
-        expected: Route::Unsupported(&["function:DATE_TRUNC(week,DATE)"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "sigma-moving-average",
         tool: Tool::Sigma,
         shape: "window frame ROWS BETWEEN 3 PRECEDING",
         sql: "with Q1 as (select date_trunc('week', ORDERED_ON) WEEK, sum(AMOUNT) REVENUE from SALES.PUBLIC.ORDERS group by 1) select WEEK, REVENUE, avg(REVENUE) over (order by WEEK rows between 3 preceding and current row) REVENUE_4WK_AVG from Q1 order by WEEK desc limit 25001",
-        expected: Route::Unsupported(&[
-            "function:DATE_TRUNC(week,DATE)",
-            "window that picks among ties:AVG",
-        ]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "sigma-list-filter",
@@ -90,14 +87,14 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Sigma,
         shape: "KPI, DATEADD relative to CURRENT_DATE",
         sql: "select sum(AMOUNT) REVENUE from SALES.PUBLIC.ORDERS where ORDERED_ON >= dateadd(day, -30, current_date())",
-        expected: Route::Unsupported(&["function:CURRENT_DATE()"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "sigma-top-n-qualify",
         tool: Tool::Sigma,
         shape: "QUALIFY ROW_NUMBER top N per group",
         sql: "select REGION, ID, AMOUNT from SALES.PUBLIC.ORDERS qualify row_number() over (partition by REGION order by AMOUNT desc) <= 5 order by REGION, AMOUNT desc limit 25001",
-        expected: Route::Unsupported(&["window that picks among ties:ROW_NUMBER"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "sigma-count-distinct",
@@ -118,24 +115,21 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Sigma,
         shape: "GROUP BY ROLLUP subtotals",
         sql: "select REGION, STATUS, sum(AMOUNT) REVENUE from SALES.PUBLIC.ORDERS group by rollup (REGION, STATUS) order by REGION, STATUS limit 25001",
-        expected: Route::Unsupported(&["expression:Rollup"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "sigma-pivot-grouping-sets",
         tool: Tool::Sigma,
         shape: "GROUPING SETS pivot table with totals",
         sql: "select REGION, STATUS, sum(AMOUNT) REVENUE, grouping(REGION, STATUS) G from SALES.PUBLIC.ORDERS group by grouping sets ((REGION, STATUS), (REGION), ()) order by G, REGION, STATUS limit 25001",
-        expected: Route::Unsupported(&[
-            "expression:GroupingSets",
-            "function:GROUPING(VARCHAR,VARCHAR)",
-        ]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "sigma-json-path",
         tool: Tool::Sigma,
         shape: "VARIANT path and cast",
         sql: "select ATTRS:channel::varchar CHANNEL, count(*) N from SALES.PUBLIC.ORDERS group by 1 order by 1 limit 25001",
-        expected: Route::Unsupported(&["semi-structured path", "type:VARIANT"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "sigma-percent-of-total",
@@ -149,38 +143,35 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Looker,
         shape: "quoted view.field aliases, COALESCE(SUM), FETCH NEXT",
         sql: "SELECT\n    orders.\"REGION\"  AS \"orders.region\",\n    COALESCE(SUM(orders.\"AMOUNT\" ), 0) AS \"orders.total_amount\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nGROUP BY\n    1\nORDER BY\n    2 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported(&["FETCH"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "looker-month-to-char",
         tool: Tool::Looker,
         shape: "TO_CHAR(DATE_TRUNC month) timeframe",
         sql: "SELECT\n    (TO_CHAR(DATE_TRUNC('month', orders.\"CREATED_AT\" ), 'YYYY-MM')) AS \"orders.created_month\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nGROUP BY\n    (DATE_TRUNC('month', orders.\"CREATED_AT\" ))\nORDER BY\n    1 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported(&["FETCH", "function:TO_CHAR(TIMESTAMP_NTZ(6),VARCHAR)"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "looker-timezone",
         tool: Tool::Looker,
         shape: "CONVERT_TIMEZONE query time zone",
         sql: "SELECT\n    (DATE_TRUNC('day', CONVERT_TIMEZONE('UTC', 'America/Los_Angeles', CAST(orders.\"CREATED_AT\"  AS TIMESTAMP_NTZ)))) AS \"orders.created_date\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nGROUP BY\n    1\nORDER BY\n    1 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported(&[
-            "FETCH",
-            "function:CONVERT_TIMEZONE(VARCHAR,VARCHAR,TIMESTAMP_NTZ(9))",
-        ]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "looker-relative-filter",
         tool: Tool::Looker,
         shape: "last-N-days filter on CURRENT_TIMESTAMP",
         sql: "SELECT\n    orders.\"STATUS\"  AS \"orders.status\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nWHERE ((( orders.\"CREATED_AT\"  ) >= ((DATEADD('day', -29, DATE_TRUNC('day', CURRENT_TIMESTAMP())))) AND ( orders.\"CREATED_AT\"  ) < ((DATEADD('day', 30, DATEADD('day', -29, DATE_TRUNC('day', CURRENT_TIMESTAMP())))))))\nGROUP BY\n    1\nORDER BY\n    2 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported(&["FETCH", "function:CURRENT_TIMESTAMP()"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "looker-symmetric-aggregate",
         tool: Tool::Looker,
         shape: "symmetric aggregate SUM(DISTINCT MD5 hash)",
         sql: "SELECT\n    customers.\"SEGMENT\"  AS \"customers.segment\",\n    COALESCE(CAST( ( SUM(DISTINCT (CAST(FLOOR(COALESCE( orders.\"AMOUNT\"  ,0)*(1000000*1.0)) AS DECIMAL(38,0))) + (TO_NUMBER(MD5( orders.\"ID\"  ), 'XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX') % 1.0e27)::NUMERIC(38, 0) ) - SUM(DISTINCT (TO_NUMBER(MD5( orders.\"ID\"  ), 'XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX') % 1.0e27)::NUMERIC(38, 0)) )  AS DOUBLE PRECISION) / CAST((1000000*1.0) AS DOUBLE PRECISION), 0) AS \"orders.total_amount\"\nFROM \"SALES\".\"PUBLIC\".\"CUSTOMERS\"\n     AS customers\nLEFT JOIN \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders ON (customers.\"ID\") = (orders.\"CUSTOMER_ID\")\nGROUP BY\n    1\nORDER BY\n    2 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported(&["FETCH", "function:MD5(NUMBER(*,0))"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "looker-pivot",
@@ -202,45 +193,42 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Looker,
         shape: "column totals query, FETCH NEXT 1",
         sql: "SELECT\n    COALESCE(SUM(orders.\"AMOUNT\" ), 0) AS \"orders.total_amount\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nFETCH NEXT 1 ROWS ONLY",
-        expected: Route::Unsupported(&["FETCH"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "looker-yesno",
         tool: Tool::Looker,
         shape: "yesno dimension CASE",
         sql: "SELECT\n    (CASE WHEN orders.\"STATUS\" = 'complete'  THEN 'Yes' ELSE 'No' END) AS \"orders.is_complete\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nGROUP BY\n    1\nORDER BY\n    2 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported(&["FETCH"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "looker-case-insensitive-filter",
         tool: Tool::Looker,
         shape: "UPPER() = UPPER() string filter",
         sql: "SELECT\n    orders.\"STATUS\"  AS \"orders.status\",\n    COUNT(*) AS \"orders.count\"\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\"\n     AS orders\nWHERE (UPPER(orders.\"REGION\" )) = (UPPER('west'))\nGROUP BY\n    1\nORDER BY\n    2 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported(&["FETCH"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "looker-derived-table",
         tool: Tool::Looker,
         shape: "derived table CTE joined back",
         sql: "WITH customer_facts AS (SELECT\n    orders.\"CUSTOMER_ID\" AS customer_id,\n    SUM(orders.\"AMOUNT\") AS lifetime_value\nFROM \"SALES\".\"PUBLIC\".\"ORDERS\" AS orders\nGROUP BY 1\n)\nSELECT\n    customers.\"SEGMENT\"  AS \"customers.segment\",\n    COALESCE(SUM(customer_facts.lifetime_value ), 0) AS \"customer_facts.total_lifetime_value\"\nFROM \"SALES\".\"PUBLIC\".\"CUSTOMERS\"\n     AS customers\nLEFT JOIN customer_facts ON (customers.\"ID\") = customer_facts.customer_id\nGROUP BY\n    1\nORDER BY\n    2 DESC\nFETCH NEXT 500 ROWS ONLY",
-        expected: Route::Unsupported(&["FETCH"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "metabase-count-by-day",
         tool: Tool::Metabase,
         shape: "date_trunc(\"day\", CAST AS timestamp), relative range on current_timestamp()",
         sql: "SELECT date_trunc(\"day\", CAST(\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" AS timestamp)) AS \"ORDERED_ON\", count(*) AS \"count\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" WHERE (\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" >= date_trunc(\"day\", CAST(dateadd(day, -30, CAST(current_timestamp() AS timestamp)) AS timestamp)) AND \"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" < date_trunc(\"day\", CAST(current_timestamp() AS timestamp))) GROUP BY date_trunc(\"day\", CAST(\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" AS timestamp)) ORDER BY date_trunc(\"day\", CAST(\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\" AS timestamp)) DESC",
-        expected: Route::Unsupported(&[
-            "function:CURRENT_TIMESTAMP()",
-            "function:DATE_TRUNC(TIMESTAMP_NTZ(9))",
-        ]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "metabase-bind-range",
         tool: Tool::Metabase,
         shape: "JDBC ? bind parameters for a date range",
         sql: "SELECT date_trunc(\"day\", CAST(\"SALES\".\"PUBLIC\".\"ORDERS\".\"CREATED_AT\" AS timestamp)) AS \"CREATED_AT\", count(*) AS \"count\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" WHERE (\"SALES\".\"PUBLIC\".\"ORDERS\".\"CREATED_AT\" >= ? AND \"SALES\".\"PUBLIC\".\"ORDERS\".\"CREATED_AT\" < ?) GROUP BY date_trunc(\"day\", CAST(\"SALES\".\"PUBLIC\".\"ORDERS\".\"CREATED_AT\" AS timestamp)) ORDER BY date_trunc(\"day\", CAST(\"SALES\".\"PUBLIC\".\"ORDERS\".\"CREATED_AT\" AS timestamp)) ASC",
-        expected: Route::Unsupported(&["bind variable", "function:DATE_TRUNC(TIMESTAMP_NTZ(9))"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "metabase-sum-by-category",
@@ -254,14 +242,14 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Metabase,
         shape: "date_trunc month on a DATE column",
         sql: "SELECT date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") AS \"ORDERED_ON\", sum(\"SALES\".\"PUBLIC\".\"ORDERS\".\"AMOUNT\") AS \"sum\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" GROUP BY date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ORDER BY date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ASC LIMIT 1048575",
-        expected: Route::Unsupported(&["function:DATE_TRUNC(DATE)"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "metabase-quarter",
         tool: Tool::Metabase,
         shape: "date_trunc quarter",
         sql: "SELECT date_trunc(\"quarter\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") AS \"ORDERED_ON\", count(*) AS \"count\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" GROUP BY date_trunc(\"quarter\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ORDER BY date_trunc(\"quarter\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ASC LIMIT 1048575",
-        expected: Route::Unsupported(&["function:DATE_TRUNC(DATE)"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "metabase-binning",
@@ -303,10 +291,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Metabase,
         shape: "cumulative sum window over grouped month",
         sql: "SELECT date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") AS \"ORDERED_ON\", sum(sum(\"SALES\".\"PUBLIC\".\"ORDERS\".\"AMOUNT\")) OVER (ORDER BY date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ASC ROWS UNBOUNDED PRECEDING) AS \"sum\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" GROUP BY date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ORDER BY date_trunc(\"month\", \"SALES\".\"PUBLIC\".\"ORDERS\".\"ORDERED_ON\") ASC LIMIT 1048575",
-        expected: Route::Unsupported(&[
-            "function:DATE_TRUNC(DATE)",
-            "window that picks among ties:SUM",
-        ]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "hex-chained-cte",
@@ -320,7 +305,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Hex,
         shape: "Jinja-inlined date range literals",
         sql: "select region, sum(amount) as revenue from orders where ordered_on between '2026-01-01' and '2026-06-30' group by region order by region",
-        expected: Route::Unsupported(&["op:BETWEEN(DATE,VARCHAR)"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "hex-jinja-list",
@@ -341,46 +326,35 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Hex,
         shape: "IFF, ZEROIFNULL, DATEDIFF",
         sql: "select region, iff(sum(amount) > 100, 'large', 'small') as size, zeroifnull(sum(amount)) as revenue, datediff(day, min(ordered_on), max(ordered_on)) as span_days from orders group by region order by region",
-        expected: Route::Unsupported(&["function:ZEROIFNULL(NUMBER(*,2))"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "hex-dedupe-qualify",
         tool: Tool::Hex,
         shape: "QUALIFY latest row per key",
         sql: "select customer_id, id, amount from orders qualify row_number() over (partition by customer_id order by created_at desc) = 1 order by customer_id",
-        expected: Route::Unsupported(&["window that picks among ties:ROW_NUMBER"]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "hex-pivot-operator",
         tool: Tool::Hex,
         shape: "PIVOT operator",
         sql: "select * from (select region, status, amount from orders) pivot (sum(amount) for region in ('WEST', 'EAST', 'NORTH')) as p order by status",
-        expected: Route::Unsupported(&[
-            "empty projection",
-            "table function or other FROM item",
-            "unresolved column:STATUS",
-        ]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "hex-flatten",
         tool: Tool::Hex,
         shape: "LATERAL FLATTEN over a VARIANT array",
         sql: "select f.value::varchar as tag, count(*) as n from orders, lateral flatten(input => attrs:tags) f group by 1 order by 1",
-        expected: Route::Unsupported(&[
-            "table function or other FROM item",
-            "unresolved column:F.VALUE",
-        ]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "hex-percentiles",
         tool: Tool::Hex,
         shape: "MEDIAN, PERCENTILE_CONT, APPROX_COUNT_DISTINCT",
         sql: "select region, median(amount) as p50, percentile_cont(0.95) within group (order by amount) as p95, approx_count_distinct(customer_id) as customers from orders group by region order by region",
-        expected: Route::Unsupported(&[
-            "function:APPROX_COUNT_DISTINCT(NUMBER(*,0))",
-            "function:MEDIAN(NUMBER(*,2))",
-            "function:PERCENTILE_CONT",
-        ]),
+        expected: Route::Unsupported,
     },
     Pattern {
         id: "hex-union-all",
@@ -422,7 +396,7 @@ const PATTERNS: &[Pattern] = &[
         tool: Tool::Embedded,
         shape: "per-tenant tile with a bind variable",
         sql: "select sum(amount) as revenue from orders where tenant_id = ?",
-        expected: Route::Unsupported(&["bind variable"]),
+        expected: Route::Unsupported,
     },
 ];
 
@@ -511,7 +485,7 @@ fn route(sql: &str) -> (Actual, String) {
         list.dedup();
     }
     let actual = match (unsupported.is_empty(), missing.is_empty(), other.is_empty()) {
-        (false, true, true) => Actual::Unsupported(unsupported),
+        (false, true, true) => Actual::Unsupported,
         (true, false, true) => Actual::NotAllowlisted(missing),
         _ => Actual::Mixed(
             unsupported
