@@ -151,6 +151,9 @@ impl FileCache {
             .acquire_many_owned(permits)
             .await
             .expect("never closed");
+        if self.is_ready(&lease.name) {
+            return Ok(lease);
+        }
         let object = store.get(path).await?;
         let found = u64::try_from(object.bytes.len()).expect("fits in u64");
         if found != bytes {

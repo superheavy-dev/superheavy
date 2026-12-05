@@ -9,6 +9,8 @@ use crate::Error;
 const BUDGET_BYTES: u64 = 64 << 20;
 const MAX_ENTRIES: usize = 4096;
 
+type Cell = Arc<OnceCell<Arc<[u8]>>>;
+
 /// Table metadata, manifest lists and manifests, kept in memory by object path. The mirror
 /// writes each of them once under a new name and never rewrites it, so a copy read once stays
 /// correct. Concurrent readers of an object that is not kept share one read.
@@ -19,15 +21,43 @@ pub(crate) struct ObjectCache {
 
 #[derive(Default)]
 struct Objects {
-    entries: HashMap<ObjectPath, Slot>,
+    kept: HashMap<ObjectPath, Kept>,
+    flights: HashMap<ObjectPath, Cell>,
     bytes: u64,
     tick: u64,
 }
 
-struct Slot {
-    cell: Arc<OnceCell<Arc<[u8]>>>,
-    bytes: u64,
+struct Kept {
+    contents: Arc<[u8]>,
     last_used: u64,
+}
+
+struct Flight<'a> {
+    cache: &'a ObjectCache,
+    path: &'a ObjectPath,
+    cell: Option<Cell>,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.state.lock().expect("not poisoned");
+        let Some(cell) = self.cell.take() else {
+            return;
+        };
+        let ours = state
+            .flights
+            .get(self.path)
+            .is_some_and(|shared| Arc::ptr_eq(shared, &cell));
+        let done = cell.initialized();
+        drop(cell);
+        let last = state
+            .flights
+            .get(self.path)
+            .is_some_and(|shared| Arc::strong_count(shared) == 1);
+        if ours && (done || last) {
+            state.flights.remove(self.path);
+        }
+    }
 }
 
 impl ObjectCache {
@@ -36,53 +66,58 @@ impl ObjectCache {
         store: &S,
         path: &ObjectPath,
     ) -> Result<Arc<[u8]>, Error> {
-        let cell = {
+        let flight = {
             let mut state = self.state.lock().expect("not poisoned");
             state.tick += 1;
             let tick = state.tick;
-            let slot = state.entries.entry(path.clone()).or_insert_with(|| Slot {
-                cell: Arc::default(),
-                bytes: 0,
-                last_used: tick,
-            });
-            slot.last_used = tick;
-            slot.cell.clone()
+            if let Some(kept) = state.kept.get_mut(path) {
+                kept.last_used = tick;
+                return Ok(kept.contents.clone());
+            }
+            Flight {
+                cache: self,
+                path,
+                cell: Some(state.flights.entry(path.clone()).or_default().clone()),
+            }
         };
-        let read = cell
+        let contents = flight
+            .cell
+            .as_ref()
+            .expect("taken only on drop")
             .get_or_try_init(|| async { Ok::<_, Error>(Arc::from(store.get(path).await?.bytes)) })
-            .await
-            .cloned();
+            .await?
+            .clone();
+        self.keep(path, &contents);
+        drop(flight);
+        Ok(contents)
+    }
+
+    fn keep(&self, path: &ObjectPath, contents: &Arc<[u8]>) {
+        let bytes = u64::try_from(contents.len()).expect("fits in u64");
         let mut state = self.state.lock().expect("not poisoned");
-        let own = state
-            .entries
-            .get(path)
-            .is_some_and(|slot| Arc::ptr_eq(&slot.cell, &cell));
-        match &read {
-            Ok(bytes) if own => {
-                let slot = state.entries.get_mut(path).expect("just found");
-                if slot.bytes == 0 {
-                    slot.bytes = u64::try_from(bytes.len()).expect("fits in u64").max(1);
-                    let added = slot.bytes;
-                    state.bytes += added;
-                }
-            }
-            Err(_) if own && !cell.initialized() => {
-                state.entries.remove(path);
-            }
-            _ => {}
+        if bytes > BUDGET_BYTES || state.kept.contains_key(path) {
+            return;
         }
-        while state.bytes > BUDGET_BYTES || state.entries.len() > MAX_ENTRIES {
+        while state.bytes + bytes > BUDGET_BYTES || state.kept.len() >= MAX_ENTRIES {
             let Some(oldest) = state
-                .entries
+                .kept
                 .iter()
-                .min_by_key(|(_, slot)| slot.last_used)
+                .min_by_key(|(_, kept)| kept.last_used)
                 .map(|(path, _)| path.clone())
             else {
                 break;
             };
-            let slot = state.entries.remove(&oldest).expect("just found");
-            state.bytes -= slot.bytes;
+            let evicted = state.kept.remove(&oldest).expect("just found");
+            state.bytes -= u64::try_from(evicted.contents.len()).expect("fits in u64");
         }
-        read
+        let last_used = state.tick;
+        state.bytes += bytes;
+        state.kept.insert(
+            path.clone(),
+            Kept {
+                contents: contents.clone(),
+                last_used,
+            },
+        );
     }
 }
