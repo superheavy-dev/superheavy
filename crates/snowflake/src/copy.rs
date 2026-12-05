@@ -6,8 +6,10 @@ use superheavy_core::{
 };
 
 use crate::classes::{ClassKey, ClassSession};
+use crate::iceberg::{self, Copied, ICEBERG_KIND, IcebergCopy};
+use crate::metadata::TableFacts;
 use crate::siblings::{self, Census, Standing};
-use crate::source::{SnowflakeSource, SourceError, case_stable, quote, server_now};
+use crate::source::{Observation, SnowflakeSource, SourceError, case_stable, quote, server_now};
 use crate::stage::{Landing, Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
@@ -53,6 +55,35 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         table: &TableRef,
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
+        match self.copy_held(table, staging, false).await? {
+            Copied::Outcome(outcome) => Ok(outcome),
+            Copied::Iceberg(_) => Err(SourceError::Unexpected(
+                "a copy read an Iceberg table in place".into(),
+            )),
+        }
+    }
+
+    /// Copies `table` as [`superheavy_core::SourceAdapter::full_copy`] does, except that a
+    /// Snowflake-managed Iceberg table is not unloaded. When it passes every check a copy makes,
+    /// SHOW ICEBERG TABLES reports Snowflake manages it without a name mapping, its retention time
+    /// is at least a day and no policy hides a column, it returns [`Copied::Iceberg`] with the
+    /// metadata file Snowflake wrote for the version its opening and closing reads saw, for the
+    /// caller to verify and serve in place; otherwise it is judged ineligible. Each staged copy
+    /// carries the table's loss as a copy does and ends when its controller reports it.
+    pub async fn copy_in_place(
+        &self,
+        table: &TableRef,
+        staging: &ObjectPath,
+    ) -> Result<Copied, SourceError> {
+        self.copy_held(table, staging, true).await
+    }
+
+    async fn copy_held(
+        &self,
+        table: &TableRef,
+        staging: &ObjectPath,
+        in_place: bool,
+    ) -> Result<Copied, SourceError> {
         let path = self.path(table)?.map(Clone::clone);
         let claimed = self
             .census
@@ -66,8 +97,15 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             claimed: claimed.is_some(),
             staged: false,
         };
-        let mut outcome = self.copy_once(table, None, staging).await.map(|(o, _)| o);
-        if let Ok(CopyOutcome::Staged(staged)) = &mut outcome {
+        let mut outcome = self
+            .copy_once(table, None, staging, in_place)
+            .await
+            .map(|(o, _)| o);
+        if let Ok(
+            Copied::Outcome(CopyOutcome::Staged(staged))
+            | Copied::Iceberg(IcebergCopy { staged, .. }),
+        ) = &mut outcome
+        {
             staged.lost_since = claimed.map(|lost| lost.since);
             held.staged = true;
         }
@@ -80,7 +118,15 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         serve_as: &Ident,
         staging: &ObjectPath,
     ) -> Result<(CopyOutcome, Option<ClassKey>), SourceError> {
-        self.copy_once(table, Some(serve_as), staging).await
+        match self
+            .copy_once(table, Some(serve_as), staging, false)
+            .await?
+        {
+            (Copied::Outcome(outcome), key) => Ok((outcome, key)),
+            (Copied::Iceberg(_), _) => Err(SourceError::Unexpected(
+                "a class copy read an Iceberg table in place".into(),
+            )),
+        }
     }
 
     async fn copy_once(
@@ -88,7 +134,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         table: &TableRef,
         serve_as: Option<&Ident>,
         staging: &ObjectPath,
-    ) -> Result<(CopyOutcome, Option<ClassKey>), SourceError> {
+        in_place: bool,
+    ) -> Result<(Copied, Option<ClassKey>), SourceError> {
         self.require_containers_listed()?;
         let path = self.path(table)?;
         let owned = path.map(Clone::clone);
@@ -140,6 +187,14 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 (facts, Some(tests))
             }
         };
+        if in_place
+            && serve_as.is_none()
+            && before.facts.table.unsupported_kind.as_deref() == Some(ICEBERG_KIND)
+        {
+            return Box::pin(self.read_in_place(table, path, &before, &copied))
+                .await
+                .map(|copied| (copied, None));
+        }
         let session = serve_as
             .zip(tests.as_ref())
             .map(|(role, tests)| ClassSession {
@@ -153,7 +208,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 return self
                     .verdict(table, &before, reasons)
                     .await
-                    .map(|o| (o, None));
+                    .map(|o| (Copied::Outcome(o), None));
             }
         };
         let time_travel = before.facts.table.retention_days > 0;
@@ -180,7 +235,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return self
                 .verdict(table, &before, precision)
                 .await
-                .map(|o| (o, judged_as));
+                .map(|o| (Copied::Outcome(o), judged_as));
         }
 
         let prefix = uuid::Uuid::new_v4().to_string();
@@ -253,7 +308,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         }
         held.keep = true;
         Ok((
-            CopyOutcome::Staged(StagedCopy {
+            Copied::Outcome(CopyOutcome::Staged(StagedCopy {
                 lost_since: None,
                 read_at,
                 before: before_version,
@@ -264,9 +319,100 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 rows,
                 bytes,
                 files,
-            }),
+            })),
             unloaded_as,
         ))
+    }
+
+    async fn read_in_place(
+        &self,
+        table: &TableRef,
+        path: [&Ident; 3],
+        before: &Observation,
+        copied: &TableFacts,
+    ) -> Result<Copied, SourceError> {
+        let refused = |reason: String| {
+            vec![Ineligible::UnsupportedObject {
+                kind: format!("{ICEBERG_KIND} that is not served in place: {reason}"),
+            }]
+        };
+        let judged = async |reasons| {
+            self.verdict(table, before, reasons)
+                .await
+                .map(Copied::Outcome)
+        };
+        if copied.columns != before.facts.columns {
+            return judged(refused("a policy hides columns that its files hold".into())).await;
+        }
+        if before.facts.table.retention_days == 0 {
+            return judged(refused(
+                "its retention time is 0 days, so Snowflake may delete the files of a replaced \
+                 snapshot while the mirror serves it"
+                    .into(),
+            ))
+            .await;
+        }
+        let mut facts = before.facts.clone();
+        facts.table.unsupported_kind = None;
+        let columns = match facts.mirror_columns() {
+            Ok(columns) => columns,
+            Err(reasons) => return judged(reasons).await,
+        };
+        let check_case = !case_stable(path);
+        if check_case {
+            self.require_case_sensitive_identifiers().await?;
+        }
+        if let Err(reason) = iceberg::read_managed(&self.client, path).await? {
+            return judged(refused(reason)).await;
+        }
+        let read_at = server_now(&self.client).await?;
+        let metadata = iceberg::read_metadata_location(&self.client, path).await?;
+        if check_case {
+            self.require_case_sensitive_identifiers().await?;
+        }
+        let (_, observed) = Box::pin(self.observe_policies(std::slice::from_ref(table))).await?;
+        let Some(Some(after)) = observed.into_iter().next() else {
+            return Err(SourceError::ChangedDuringCopy(table.clone()));
+        };
+        let version = before.data_version();
+        if after.policies != before.policies
+            || after.facts != before.facts
+            || after.data_version() != version
+        {
+            return Err(SourceError::ChangedDuringCopy(table.clone()));
+        }
+        if self.require_unshared(table, &after).await? && after.policies.is_some() {
+            return Err(SourceError::Policies {
+                table: table.clone(),
+                reason:
+                    "another table shares its created_on, so a policy state cannot tell the two apart"
+                        .into(),
+            });
+        }
+        let metadata = match metadata {
+            Ok(metadata) => metadata,
+            Err(reason) => {
+                return Ok(Copied::Outcome(CopyOutcome::Ineligible {
+                    version,
+                    reasons: refused(reason),
+                }));
+            }
+        };
+        Ok(Copied::Iceberg(IcebergCopy {
+            staged: StagedCopy {
+                lost_since: None,
+                read_at,
+                before: version.clone(),
+                before_at: before.at,
+                after: version,
+                after_at: after.at,
+                columns,
+                rows: after.facts.table.rows,
+                bytes: 0,
+                files: Vec::new(),
+            },
+            metadata,
+        }))
     }
 
     async fn sub_microsecond(

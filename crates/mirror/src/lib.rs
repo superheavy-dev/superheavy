@@ -1,3 +1,4 @@
+mod adopt;
 mod iceberg;
 mod local;
 mod rewrite;
@@ -5,6 +6,7 @@ mod stats;
 
 use std::path::Path;
 
+pub use adopt::{AdoptError, Adopted, Verified, adopt};
 pub use local::{LocalCopy, build_local_copy, local_copy, lock_local_copies};
 
 use sha2::{Digest, Sha256};

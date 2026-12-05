@@ -232,6 +232,7 @@ pub async fn list_tables(
             Err(Error::Statement { .. }) => continue,
             Err(e) => return Err(e),
         };
+        let mut in_place = None;
         for row in rows {
             let [
                 schema,
@@ -254,9 +255,25 @@ pub async fn list_tables(
             }
             let flag = |value: &Option<String>| value.as_deref() == Some("Y");
             let mut kinds = Vec::new();
+            if flag(iceberg) {
+                if in_place.is_none() {
+                    in_place = Some(iceberg_in_place(client, database).await?);
+                }
+                if let Err(reason) = in_place
+                    .as_ref()
+                    .and_then(|listed| listed.get(&(schema.clone(), name.clone())))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Err("SHOW ICEBERG TABLES does not list it exactly once".into())
+                    })
+                {
+                    kinds.push(format!(
+                        "Iceberg table that is not served in place: {reason}"
+                    ));
+                }
+            }
             for (set, what) in [
                 (flag(hybrid), "hybrid table"),
-                (flag(iceberg), "Iceberg table"),
                 (flag(dynamic), "dynamic table"),
                 (flag(external), "external table"),
                 (flag(event), "event table"),
@@ -295,6 +312,39 @@ pub async fn list_tables(
 }
 
 type Rows = Vec<Vec<Option<String>>>;
+
+async fn iceberg_in_place(
+    client: &Client,
+    database: &str,
+) -> Result<BTreeMap<(String, String), Result<(), String>>, Error> {
+    let sql = format!(
+        r#"show iceberg tables in database {} limit {SHOW_PAGE} ->> select "schema_name", "name", "catalog_name", "iceberg_table_type", "name_mapping" from $1"#,
+        quote(database)
+    );
+    let rows = match client.query(&sql, &[]).await {
+        Ok(rows) if rows.len() < SHOW_PAGE => rows,
+        Ok(_) | Err(Error::Statement { .. }) => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
+    };
+    let mut listed: BTreeMap<(String, String), Result<(), String>> = BTreeMap::new();
+    let mut repeated = BTreeSet::new();
+    for row in &rows {
+        let [schema, name, catalog, table_type, mapping] = fixed::<5>(row, "Iceberg tables")?;
+        let key = (text(schema, "schema_name")?, text(name, "name")?);
+        let judged = crate::iceberg::managed_in_place(
+            catalog.as_deref(),
+            table_type.as_deref(),
+            mapping.as_deref(),
+        );
+        if listed.insert(key.clone(), judged).is_some() {
+            repeated.insert(key);
+        }
+    }
+    for key in repeated {
+        listed.remove(&key);
+    }
+    Ok(listed)
+}
 
 trait Show {
     async fn tables(
@@ -1245,5 +1295,106 @@ mod tests {
     fn literals_and_identifiers_are_escaped() {
         assert_eq!(quote(r#"a"b"#), r#""a""b""#);
         assert_eq!(string_literal(r"it's\x"), r"'it''s\\x'");
+    }
+
+    fn answer(rows: &[&[Option<&str>]]) -> crate::Rows {
+        crate::Rows {
+            columns: vec!["c".into(); rows.first().map_or(0, |r| r.len())],
+            rows: rows
+                .iter()
+                .map(|r| r.iter().map(|c| c.map(str::to_owned)).collect())
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_iceberg_tables_snowflake_manages_without_a_name_mapping_stay_eligible() {
+        let (client, requests) = crate::fake::fake_account(|sql| {
+            Ok(if sql.starts_with("show databases") {
+                answer(&[&[Some("SALES"), Some("STANDARD")]])
+            } else if sql.starts_with("show tables in database") {
+                let table = |name, iceberg| {
+                    [
+                        Some("PUBLIC"),
+                        Some(name),
+                        Some("2026-11-30T00:00:00.000000000Z"),
+                        Some("TABLE"),
+                        Some("10"),
+                        Some("4096"),
+                        Some("1"),
+                        Some("N"),
+                        Some(iceberg),
+                        Some("N"),
+                        Some("N"),
+                        Some("N"),
+                    ]
+                };
+                answer(&[
+                    &table("ORDERS", "Y"),
+                    &table("CUSTOMERS", "Y"),
+                    &table("MAPPED", "Y"),
+                    &table("UNLISTED", "Y"),
+                    &table("RETURNS", "N"),
+                ])
+            } else if sql.starts_with(r#"show iceberg tables in database "SALES""#) {
+                answer(&[
+                    &[
+                        Some("PUBLIC"),
+                        Some("ORDERS"),
+                        Some("SNOWFLAKE"),
+                        Some("NOT ICEBERG"),
+                        None,
+                    ],
+                    &[
+                        Some("PUBLIC"),
+                        Some("CUSTOMERS"),
+                        Some("GLUE"),
+                        Some("UNMANAGED"),
+                        None,
+                    ],
+                    &[
+                        Some("PUBLIC"),
+                        Some("MAPPED"),
+                        Some("SNOWFLAKE"),
+                        Some("NOT ICEBERG"),
+                        Some(r#"[{"field-id":1,"names":["id"]}]"#),
+                    ],
+                ])
+            } else {
+                return Err(format!("002003 unexpected {sql}"));
+            })
+        })
+        .await;
+        let table = |name: &str| TableRef {
+            source: source(),
+            path: ["SALES", "PUBLIC", name].map(|p| Ident(p.into())).to_vec(),
+        };
+        let wanted: BTreeSet<TableRef> = ["ORDERS", "CUSTOMERS", "MAPPED", "UNLISTED", "RETURNS"]
+            .into_iter()
+            .map(table)
+            .collect();
+        let listed = list_tables(&client, &wanted).await.unwrap();
+        let in_place = |name: &str| {
+            listed[&table(name)].ineligible.iter().any(|reason| {
+                matches!(reason, Ineligible::UnsupportedObject { kind }
+                    if kind.starts_with("Iceberg table that is not served in place: "))
+            })
+        };
+        assert!(listed[&table("ORDERS")].ineligible.is_empty());
+        assert!(listed[&table("RETURNS")].ineligible.is_empty());
+        for refused in ["CUSTOMERS", "MAPPED", "UNLISTED"] {
+            assert!(
+                in_place(refused),
+                "{refused}: {:?}",
+                listed[&table(refused)]
+            );
+        }
+        let iceberg_listings = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with("show iceberg tables"))
+            .count();
+        assert_eq!(iceberg_listings, 1);
     }
 }

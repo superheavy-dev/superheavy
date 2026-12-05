@@ -76,6 +76,15 @@ then suspends SNOWFLAKE_WAREHOUSE when no statement runs or waits on it, so the 
 no idle time while the round writes the mirror; without OPERATE on the warehouse, run says so
 once in the event log and leaves it to its AUTO_SUSPEND.
 
+A Snowflake-managed Iceberg table whose files sit under the mirror's own S3 bucket and prefix is
+served in place instead of unloaded: each copy reads the metadata file Snowflake writes for the
+table between two reads of its version, and commits it only when every file it names is in the
+store, the snapshot has no delete files, its schema never changed and holds the table's columns in
+the types the mirror would write, and its row count matches. Otherwise, and for an Iceberg table
+another catalog manages, one with a name mapping, one with a retention time of 0 days or one a
+policy hides a column of, the table is judged ineligible and stays live. Reading the metadata file
+location needs OWNERSHIP of the table, and SHOW ICEBERG TABLES needs SELECT on it.
+
 A table under a row access policy whose body depends only on role context is served from one
 copy per role class. SNOWFLAKE_SERVE_AS_ROLES lists, comma-separated and as Snowflake stores
 their names, the roles whose sessions may read such tables from the mirror, typically the role a

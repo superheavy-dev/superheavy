@@ -640,7 +640,7 @@ impl Table<'_> {
     }
 }
 
-fn iceberg_type(ty: &MirrorType) -> String {
+pub(crate) fn iceberg_type(ty: &MirrorType) -> String {
     match ty {
         MirrorType::Boolean => "boolean".into(),
         MirrorType::Decimal { precision, scale } => format!("decimal({precision}, {scale})"),

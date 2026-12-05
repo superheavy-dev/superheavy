@@ -1255,6 +1255,8 @@ mod tests {
         rows_after_first_read: Option<&'static str>,
         token_after_first_read: Option<&'static str>,
         containers: Containers,
+        iceberg_listing: [Option<&'static str>; 3],
+        iceberg_information: Result<&'static str, &'static str>,
     }
 
     type Containers = std::sync::Arc<std::sync::Mutex<Listing>>;
@@ -1344,6 +1346,10 @@ mod tests {
                 ))),
                 rows_after_first_read: None,
                 token_after_first_read: None,
+                iceberg_listing: [Some("SNOWFLAKE"), Some("NOT ICEBERG"), None],
+                iceberg_information: Ok(
+                    r#"{"metadataLocation":"s3://lake/A.x1/metadata/00002-b.metadata.json","status":"success"}"#,
+                ),
             }
         }
     }
@@ -1471,6 +1477,20 @@ mod tests {
                     }));
                     let row: Vec<&str> = row.iter().map(String::as_str).collect();
                     rows(&["NOW"], &[&row])
+                } else if sql.starts_with("SHOW ICEBERG TABLES LIKE '") {
+                    let name = sql.split('\'').nth(1).unwrap();
+                    let [catalog, table_type, mapping] = account.iceberg_listing;
+                    rows(
+                        &["name", "catalog_name", "iceberg_table_type", "name_mapping"],
+                        &[&[
+                            name,
+                            catalog.unwrap_or("null"),
+                            table_type.unwrap(),
+                            mapping.unwrap_or(""),
+                        ]],
+                    )
+                } else if sql.starts_with("SELECT SYSTEM$GET_ICEBERG_TABLE_INFORMATION(") {
+                    rows(&["INFO"], &[&[account.iceberg_information?]])
                 } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
                     rows(&["status"], &[])
                 } else if sql.starts_with("COPY INTO") {
@@ -2775,6 +2795,246 @@ mod tests {
     }
 
     const X_TYPE: &str = r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#;
+
+    fn iceberg(mut account: Account) -> Account {
+        for rows in [
+            account.schema_tables.as_mut().unwrap(),
+            &mut account.account_tables,
+        ] {
+            let flag = rows.columns.iter().position(|c| c == "is_iceberg").unwrap();
+            for row in &mut rows.rows {
+                row[flag] = Some("Y".into());
+            }
+        }
+        account
+    }
+
+    fn with_retention(mut account: Account, days: &str) -> Account {
+        let rows = account.schema_tables.as_mut().unwrap();
+        let column = rows
+            .columns
+            .iter()
+            .position(|c| c == "retention_time")
+            .unwrap();
+        for row in &mut rows.rows {
+            row[column] = Some(days.into());
+        }
+        account
+    }
+
+    fn asked(requests: &crate::fake::Requests, prefix: &str) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with(prefix))
+            .count()
+    }
+
+    const INFORMATION: &str =
+        r#"SELECT SYSTEM$GET_ICEBERG_TABLE_INFORMATION('"SUPERHEAVY_TEST"."M2_ADAPTER"."A"')"#;
+
+    #[tokio::test]
+    async fn a_snowflake_managed_iceberg_table_is_read_in_place_between_two_equal_versions() {
+        let (source, requests) = source(iceberg(one_table_account("A", false))).await;
+        let t = table("M2_ADAPTER", "A");
+        let polled = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        let copied = source
+            .copy_in_place(&t, &ObjectPath("staging".into()))
+            .await
+            .unwrap();
+        let crate::Copied::Iceberg(iceberg) = copied else {
+            panic!("{copied:?}")
+        };
+        assert_eq!(
+            iceberg.metadata,
+            "s3://lake/A.x1/metadata/00002-b.metadata.json"
+        );
+        let staged = iceberg.staged;
+        assert!(staged.files.is_empty());
+        assert_eq!(staged.bytes, 0);
+        assert_eq!(staged.rows, 0);
+        assert_eq!(staged.before, version(&polled[0]));
+        assert_eq!(staged.after, staged.before);
+        assert!(staged.before_at <= staged.read_at && staged.read_at <= staged.after_at);
+        assert_eq!(
+            staged
+                .columns
+                .iter()
+                .map(|c| c.name.0.as_str())
+                .collect::<Vec<_>>(),
+            ["X"]
+        );
+        assert_eq!(asked(&requests, "COPY INTO"), 0);
+        assert_eq!(asked(&requests, INFORMATION), 1);
+        let requests = requests.lock().unwrap();
+        let listed = requests
+            .iter()
+            .position(|sql| sql.starts_with("SHOW ICEBERG TABLES LIKE 'A' IN SCHEMA"))
+            .unwrap();
+        let located = requests.iter().position(|sql| sql == INFORMATION).unwrap();
+        let closing = requests
+            .iter()
+            .rposition(|sql| sql.starts_with("SHOW TABLES IN SCHEMA"))
+            .unwrap();
+        assert!(listed < located && located < closing, "{requests:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_plain_copy_never_reads_an_iceberg_table_in_place() {
+        let (source, requests) = source(iceberg(one_table_account("A", false))).await;
+        let t = table("M2_ADAPTER", "A");
+        match source.full_copy(&t, &ObjectPath("staging".into())).await {
+            Ok(CopyOutcome::Ineligible { reasons, .. }) => assert_eq!(
+                reasons,
+                [Ineligible::UnsupportedObject {
+                    kind: "ICEBERG TABLE".into()
+                }]
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(asked(&requests, "SHOW ICEBERG TABLES"), 0);
+        assert_eq!(asked(&requests, INFORMATION), 0);
+        assert_eq!(asked(&requests, "COPY INTO"), 0);
+    }
+
+    async fn refused_in_place(account: Account) -> (Vec<Ineligible>, crate::fake::Requests) {
+        let (source, requests) = source(account).await;
+        let t = table("M2_ADAPTER", "A");
+        let polled = source.poll(std::slice::from_ref(&t)).await.unwrap();
+        match source
+            .copy_in_place(&t, &ObjectPath("staging".into()))
+            .await
+        {
+            Ok(crate::Copied::Outcome(CopyOutcome::Ineligible {
+                version: judged,
+                reasons,
+            })) => {
+                assert_eq!(judged, version(&polled[0]));
+                assert_eq!(asked(&requests, "COPY INTO"), 0);
+                (reasons, requests)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn not_in_place(reasons: &[Ineligible]) -> bool {
+        matches!(reasons, [Ineligible::UnsupportedObject { kind }]
+            if kind.starts_with("ICEBERG TABLE that is not served in place: "))
+    }
+
+    #[tokio::test]
+    async fn an_iceberg_table_another_catalog_manages_or_that_maps_names_is_judged_ineligible() {
+        for listing in [
+            [Some("GLUE_CATALOG"), Some("UNMANAGED"), None],
+            [Some("SNOWFLAKE"), Some("UNMANAGED"), None],
+            [
+                Some("SNOWFLAKE"),
+                Some("NOT ICEBERG"),
+                Some(r#"[{"field-id":1,"names":["x"]}]"#),
+            ],
+        ] {
+            let (reasons, requests) = refused_in_place(Account {
+                iceberg_listing: listing,
+                ..iceberg(one_table_account("A", false))
+            })
+            .await;
+            assert!(not_in_place(&reasons), "{listing:?}: {reasons:?}");
+            assert_eq!(asked(&requests, INFORMATION), 0, "{listing:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_iceberg_table_whose_metadata_location_cannot_be_read_is_judged_ineligible() {
+        for information in [
+            Err("003001 Insufficient privileges to operate on table"),
+            Ok(r#"{"metadataLocation":"","status":"failure"}"#),
+        ] {
+            let (reasons, _) = refused_in_place(Account {
+                iceberg_information: information,
+                ..iceberg(one_table_account("A", false))
+            })
+            .await;
+            assert!(not_in_place(&reasons), "{information:?}: {reasons:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_iceberg_table_without_retention_is_judged_ineligible_before_its_files_are_named() {
+        let (reasons, requests) =
+            refused_in_place(with_retention(iceberg(one_table_account("A", false)), "0")).await;
+        assert!(not_in_place(&reasons), "{reasons:?}");
+        assert_eq!(asked(&requests, INFORMATION), 0);
+    }
+
+    #[tokio::test]
+    async fn an_iceberg_table_a_policy_hides_a_column_of_is_judged_ineligible() {
+        let t = table("M2_ADAPTER", "A");
+        let (source, requests) = source(Account {
+            more_columns_of_a: &["SSN"],
+            ..iceberg(created_at(one_table_account("A", false), "0.000000100"))
+        })
+        .await;
+        let source = source.with_policy_states(Duration::from_secs(60));
+        superheavy_core::policy::PolicyStates::new(&source.store)
+            .write(&policy_state(&t, 200, &["X", "SSN"], &["SSN"]))
+            .await
+            .unwrap();
+        source.poll(std::slice::from_ref(&t)).await.unwrap();
+        match source
+            .copy_in_place(&t, &ObjectPath("staging".into()))
+            .await
+        {
+            Ok(crate::Copied::Outcome(CopyOutcome::Ineligible { reasons, .. })) => {
+                assert!(not_in_place(&reasons), "{reasons:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(asked(&requests, INFORMATION), 0);
+        assert_eq!(asked(&requests, "COPY INTO"), 0);
+    }
+
+    #[tokio::test]
+    async fn an_iceberg_table_recreated_or_written_while_read_in_place_is_not_staged() {
+        let (recreated, _) = source(iceberg(one_table_account("A", true))).await;
+        let t = table("M2_ADAPTER", "A");
+        assert!(matches!(
+            recreated.copy_in_place(&t, &ObjectPath("staging".into())).await,
+            Err(SourceError::ChangedDuringCopy(changed)) if changed == t
+        ));
+
+        let (source, requests) = source(Account {
+            token_after_first_read: Some("8"),
+            ..iceberg(one_table_account("A", false))
+        })
+        .await;
+        assert!(matches!(
+            source.copy_in_place(&t, &ObjectPath("staging".into())).await,
+            Err(SourceError::ChangedDuringCopy(changed)) if changed == t
+        ));
+        assert_eq!(asked(&requests, INFORMATION), 1);
+    }
+
+    #[tokio::test]
+    async fn an_iceberg_table_sharing_its_created_on_and_token_with_a_clone_is_not_read_in_place() {
+        let mut account = iceberg(one_table_account("A", false));
+        let name = account
+            .account_tables
+            .columns
+            .iter()
+            .position(|c| c == "name")
+            .unwrap();
+        let mut sibling = account.account_tables.rows[0].clone();
+        sibling[name] = Some("B".into());
+        account.account_tables.rows.push(sibling);
+        let (source, requests) = source(account).await;
+        let t = table("M2_ADAPTER", "A");
+        assert!(matches!(
+            source.copy_in_place(&t, &ObjectPath("staging".into())).await,
+            Err(SourceError::SharedVersion(refused)) if refused == t
+        ));
+        assert_eq!(asked(&requests, INFORMATION), 0);
+    }
 
     fn policy_state(
         t: &TableRef,
