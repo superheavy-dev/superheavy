@@ -1,0 +1,131 @@
+---
+title: "Policy-protected tables"
+---
+
+Superheavy serves a table that carries Snowflake masking, projection or row access policies only
+when the mirror returns the same values and rows Snowflake returns to the session that asked.
+Every other query on the table goes to Snowflake. This page lists what Superheavy serves, the
+grants it needs, how long a policy or privilege change takes to reach the front door, and what
+stays live.
+
+## Reading policies
+
+`superheavy sync run` reads the policies of every approved table every 60 seconds, as
+`SNOWFLAKE_USER` in `SNOWFLAKE_POLICY_ROLE` (or in `SNOWFLAKE_ROLE` when that is not set), and
+stores one policy state per table beside the mirror. The front door reads only that state.
+
+The policy role needs:
+
+- APPLY MASKING POLICY, APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY, APPLY PROJECTION
+  POLICY and APPLY JOIN POLICY on the account, held directly or through a granted role.
+  Snowflake returns an empty policy list, not an error, to a role without them, so Superheavy
+  tests the privileges on every cycle and treats a cycle it cannot prove complete as unknown.
+- USAGE on each database and schema, and a privilege such as REFERENCES on each table it checks.
+- SELECT on each mapping table a row access policy body reads.
+
+The APPLY privileges also let a role attach and detach policies, so grant them to a role used
+only for reading policies.
+
+## Masking and projection policies
+
+The mirror holds the table without the columns a masking or projection policy reaches, directly
+or through a tag. The front door serves a query only when it never names one of those columns, in
+any clause, view expansion or `*`. A query that names one goes to Snowflake, including a filter,
+count or count distinct on a column under a projection policy.
+
+The unprotected columns hold the same values for every role, so one copy serves every user the
+describe-only check admits. The `USING` columns of a conditional mask stay servable; only the
+masked column is excluded. A table is served only from a copy that holds exactly the columns its
+latest policy state leaves servable, so a table that gains a column goes to Snowflake until a
+policy cycle and a copy both include the new column.
+
+## Row access policies and serve-as roles
+
+A row access policy whose body depends only on role context gives the same rows to every session
+that holds the same roles it tests. Superheavy keeps one copy of such a table per class of
+sessions and serves each session only from the copy of its own class.
+
+A body is role-only when it is built from its signature arguments, literals, `CURRENT_ROLE()`,
+`IS_ROLE_IN_SESSION` on a role literal or a mapping-table column, `AND`, `OR`, `NOT`,
+comparisons, `IS` tests, `IN`, `CASE`, `COALESCE`, and `EXISTS` or `IN` subqueries over
+plain tables built from the same. `CURRENT_ROLE()` is compared only for equality with role
+literals or mapping-table columns. Arguments and mapping-table columns are text, number or
+boolean, and every comparison has operands of one type, so no session parameter can change the
+rows.
+
+### The serve-as grant
+
+Superheavy copies a row-access table only for the roles you list in `SNOWFLAKE_SERVE_AS_ROLES`,
+comma-separated and spelled as Snowflake stores them, typically the role a BI tool connects with.
+Each listed role must be granted to `SNOWFLAKE_USER` and must be able to write to the sync stage:
+
+```sql
+GRANT ROLE BI_READER TO USER SUPERHEAVY_SYNC;
+```
+
+The grant gives the sync user everything that role can read, in every database, not only the
+mirrored tables. List only roles whose read access the sync user may hold.
+
+For each table, Superheavy groups the serve-as roles by the class key K: the result of every role
+test the policy body makes. Roles with equal K see the same rows and share one copy. Superheavy
+copies each class under its first role with secondary roles off, probes K before and after the
+unload, and commits the copy only when both probes agree.
+
+A row-access table with no serve-as role stays live, and so does a session whose K matches no
+copy.
+
+### The role probe
+
+Before the front door serves a statement from a class copy, it learns the session's K by running
+`SELECT CURRENT_ROLE(), IS_ROLE_IN_SESSION('<role>'), ...` on the user's own session. The probe
+needs no warehouse and appears in the session's query history. The front door reuses K for 5
+seconds and probes again after login, `USE ROLE` and `USE SECONDARY ROLES`.
+
+Once Superheavy has answered a statement in a session or run a probe in it, `LAST_QUERY_ID` and
+`RESULT_SCAN` in that session return an error, because they would no longer name the queries the
+client ran.
+
+## Detection windows
+
+A change made in Snowflake reaches the front door after the delays below. Until then the front
+door can serve answers from before the change. Rows already exported to your cloud's storage stay
+there after a policy or grant changes.
+
+| Change | Window |
+| --- | --- |
+| Masking or projection policy attached, directly or by tag | Policy poll interval (60 s) with a directory store; policy poll interval + 5 s with an S3 store |
+| Row access policy attached, its body changed, or an aggregation or join policy attached | Policy poll interval (60 s) with a directory store; policy poll interval + 5 s with an S3 store |
+| Mapping table a row access body reads changed | Up to the table's freshness tolerance (300 s by default), as for any changed table |
+| `GRANT`, `REVOKE`, `USE ROLE` or `USE SECONDARY ROLES` through the front door | Immediate: every cached decision, class key and stored state is dropped, and a statement whose routing overlapped the change goes to Snowflake |
+| Privilege or role change made outside the front door, a disabled user or an expired token | Up to 5 s, the lifetime of a describe-only decision and a class key |
+| Write through the front door to a mirrored table | Immediate: the table goes to Snowflake until a copy read after the write exists |
+| Policy detached | The column or table becomes servable after the next copy that includes it |
+
+With an S3 store, the front door reuses each table's policy state and copy state for up to 5
+seconds after reading them, which adds 5 seconds to the windows that depend on stored state,
+including write fences recorded in the table state. A directory store is read for every
+statement.
+
+## What stays live
+
+Superheavy sends a query to Snowflake, which answers it under its own policies, when it reaches:
+
+- An aggregation policy, a join policy, an inactive row access policy or a policy kind the poller
+  does not know.
+- A row access body outside the list above, including `CURRENT_USER`, `CURRENT_ACCOUNT`,
+  `SYS_CONTEXT`, `SYSTEM$GET_TAG_ON_CURRENT_*`, `INVOKER_ROLE`, `IS_GRANTED_TO_INVOKER_ROLE`,
+  `IS_DATABASE_ROLE_IN_SESSION`, user-defined and memoizable functions, session variables, time
+  functions and comparisons between different types.
+- A secure view.
+- A column a masking or projection policy reaches.
+- A row-access table for a session whose K matches no class copy, or whose role probe fails.
+- A table whose policy state is missing or unknown: a cycle could not prove the policy role sees
+  every policy, or a read failed.
+- A table whose copy does not hold exactly the columns its policy state leaves servable.
+- A table whose policy state is older than 150 seconds, which happens when two policy cycles in a
+  row do not complete.
+- A table fenced by a write that the copy does not include yet.
+
+Superheavy fails closed: when it cannot prove a table's policies, privileges or copy, the query
+goes to Snowflake. A query Snowflake rejects in the describe-only check goes to Snowflake as well,
+and the client gets Snowflake's own error.
