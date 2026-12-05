@@ -100,12 +100,12 @@ fn constructs_outside_the_tested_domain_are_refused_with_a_reason() {
 fn the_shipped_allowlist_admits_only_recorded_constructs() {
     let proven = run("select id from orders where amount > 10 order by id");
     assert!(Allowlist::shipped().admit(&proven).is_ok());
-    let unproven = run("select upper(name) from customers");
+    let unproven = run("select ltrim(name) from customers");
     assert!(unproven.outcome.is_ok());
     let refusals = Allowlist::shipped().admit(&unproven).unwrap_err();
     assert_eq!(
         refusals.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        ["not-allowlisted:fn:UPPER(VARCHAR)"]
+        ["not-allowlisted:fn:LTRIM(VARCHAR)"]
     );
 }
 

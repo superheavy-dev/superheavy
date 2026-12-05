@@ -486,6 +486,12 @@ pub struct Query {
 /// list filters, COUNT(DISTINCT)). Indices below it keep the general corpus unchanged.
 pub const BI_START: u64 = 1 << 32;
 
+/// The first index of the second BI-tool corpus: AND filters, text comparisons with dates,
+/// case-insensitive filters, IFF and ZEROIFNULL measures, percent-of-total and running totals,
+/// UNION ALL, ROLLUP and GROUPING SETS, TO_CHAR month labels and TIMESTAMP_NTZ(9) casts.
+/// Indices below it keep both earlier corpora unchanged.
+pub const BI_FILTERS_START: u64 = 1 << 33;
+
 pub fn query(seed: u64, index: u64) -> Query {
     let mut rng = Rng::new(seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let variant = &VARIANTS[(index % VARIANTS.len() as u64) as usize];
@@ -493,7 +499,9 @@ pub fn query(seed: u64, index: u64) -> Query {
         rng: &mut rng,
         join: false,
     };
-    let (sql, ordered) = if index >= BI_START {
+    let (sql, ordered) = if index >= BI_FILTERS_START {
+        generator.bi_filters_statement()
+    } else if index >= BI_START {
         let monday_weeks = variant.session().week_start <= 1;
         generator.bi_statement(monday_weeks)
     } else {
@@ -1402,6 +1410,211 @@ impl Gen<'_> {
             0 | 1 => self.bi_grouped(monday_weeks),
             2 => self.bi_chained(monday_weeks),
             _ => self.bi_rows(monday_weeks),
+        }
+    }
+
+    fn bi_filter_predicate(&mut self) -> String {
+        (*self.rng.pick(&[
+            "s.qty > 0 AND s.city <> 'Boston'",
+            "s.store_id <= 1 AND s.price IS NOT NULL",
+            "s.sold_on BETWEEN '2024-01-01' AND '2024-02-29'",
+            "s.sold_on NOT BETWEEN '2023-12-31' AND '2024-01-31' OR s.sold_on IS NULL",
+            "UPPER(s.city) = 'BOSTON' OR LOWER(s.note) LIKE '%wrap%'",
+            "s.city <> 'New York' AND s.qty <= 2 AND s.price > 0",
+            "(s.qty <= 2 AND s.store_id <= 1) OR s.note IS NULL",
+            "LOWER(s.city) LIKE '%o%' AND s.id <= 4",
+        ]))
+        .into()
+    }
+
+    fn bi_filters_dimension(&mut self) -> String {
+        (*self.rng.pick(&[
+            "s.city",
+            "UPPER(s.city)",
+            "LOWER(s.note)",
+            "s.sold_on",
+            "s.sold_at",
+            "DATE_TRUNC('month', s.sold_at)",
+            "CAST(s.sold_at AS TIMESTAMP_NTZ)",
+            "DATE_TRUNC('day', CAST(s.shipped_on AS TIMESTAMP_NTZ))",
+            "FLOOR(s.price / 50.0) * 50.0",
+            "CASE WHEN s.price > 10 THEN 1 ELSE 0 END",
+            "IFF(s.qty > 2, 'many', 'few')",
+        ]))
+        .into()
+    }
+
+    fn bi_filters_measure(&mut self, dimension: &str) -> String {
+        let guarded = ["/", "UPPER", "LOWER"]
+            .iter()
+            .any(|g| dimension.contains(g));
+        match self.rng.below(8) {
+            5 if guarded => "COUNT(*)".into(),
+            0 => "SUM(s.price) / SUM(SUM(s.price)) OVER ()".into(),
+            1 => "ZEROIFNULL(SUM(s.price))".into(),
+            2 => "IFF(SUM(s.price) > 100, 'large', 'small')".into(),
+            3 => (*self.rng.pick(&["MIN(s.sold_on)", "MAX(s.shipped_on)"])).into(),
+            4 => "COUNT(*)".into(),
+            5 => format!(
+                "SUM(SUM(s.price)) OVER (ORDER BY {dimension}{} {})",
+                self.rng.pick(&["", " ASC", " DESC"]),
+                self.rng.pick(&[
+                    "ROWS UNBOUNDED PRECEDING",
+                    "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+                    "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                ])
+            ),
+            6 => "MIN(COUNT(*)) OVER ()".into(),
+            _ => "SUM(s.price)".into(),
+        }
+    }
+
+    fn bi_filters_grouped(&mut self) -> (String, bool) {
+        let dimension = self.bi_filters_dimension();
+        let measures: Vec<String> = (0..1 + self.rng.below(2))
+            .map(|_| self.bi_filters_measure(&dimension))
+            .collect();
+        let mut sql = format!("SELECT {dimension} AS d");
+        for (i, m) in measures.iter().enumerate() {
+            sql.push_str(&format!(", {m} AS m{i}"));
+        }
+        sql.push_str(" FROM sales s");
+        if !self.rng.one_in(3) {
+            sql.push_str(&format!(" WHERE {}", self.bi_filter_predicate()));
+        }
+        sql.push_str(&format!(" GROUP BY {dimension}"));
+        let ordered = !self.rng.one_in(4);
+        if ordered {
+            sql.push_str(self.rng.pick(&[" ORDER BY d", " ORDER BY 1 DESC"]));
+            self.bi_end(&mut sql);
+        }
+        (sql, ordered)
+    }
+
+    fn bi_filters_rows(&mut self) -> (String, bool) {
+        let items: Vec<&str> = (0..1 + self.rng.below(3))
+            .map(|_| {
+                *self.rng.pick(&[
+                    "CASE WHEN s.price > 10 THEN 1 ELSE 0 END",
+                    "MIN(s.qty) OVER (PARTITION BY s.city)",
+                    "MIN(s.store_id) OVER (PARTITION BY s.sold_on)",
+                    "UPPER(s.city)",
+                    "LOWER(s.note)",
+                    "IFF(s.qty > 2, 'many', 'few')",
+                    "ZEROIFNULL(s.price)",
+                    "FLOOR(s.price / 50.0) * 50.0",
+                    "TO_CHAR(s.sold_at, 'YYYY-MM')",
+                    "CAST(s.sold_at AS TIMESTAMP_NTZ)",
+                    "s.price / 4.25",
+                    "(s.qty <= 2 AND s.price > 0)",
+                ])
+            })
+            .collect();
+        let items: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(i, e)| format!("{e} AS c{i}"))
+            .collect();
+        let mut sql = format!("SELECT s.id, {} FROM sales s", items.join(", "));
+        if !self.rng.one_in(3) {
+            sql.push_str(&format!(" WHERE {}", self.bi_filter_predicate()));
+        }
+        let ordered = !self.rng.one_in(4);
+        if ordered {
+            sql.push_str(" ORDER BY s.id");
+            self.bi_end(&mut sql);
+        }
+        (sql, ordered)
+    }
+
+    fn bi_filters_union(&mut self) -> (String, bool) {
+        let (a, b) = (self.bi_filter_predicate(), self.bi_filter_predicate());
+        let mut sql = format!(
+            "SELECT 'first' AS segment, SUM(s.price) AS revenue FROM sales s WHERE {a} UNION ALL SELECT 'second', SUM(s.price) FROM sales s WHERE {b}"
+        );
+        let ordered = !self.rng.one_in(3);
+        if ordered {
+            sql.push_str(" ORDER BY segment");
+        }
+        (sql, ordered)
+    }
+
+    fn bi_filters_grouping_sets(&mut self) -> (String, bool) {
+        let sets = *self.rng.pick(&[
+            "ROLLUP (s.city, s.note)",
+            "GROUPING SETS ((s.city, s.note), (s.city), ())",
+            "GROUPING SETS ((s.city), (s.note))",
+        ]);
+        let mut sql = String::from(
+            "SELECT s.city AS a, s.note AS b, SUM(s.price) AS m, GROUPING(s.city, s.note) AS g FROM sales s",
+        );
+        if self.rng.one_in(2) {
+            sql.push_str(&format!(" WHERE {}", self.bi_filter_predicate()));
+        }
+        sql.push_str(&format!(" GROUP BY {sets}"));
+        let ordered = !self.rng.one_in(3);
+        if ordered {
+            sql.push_str(" ORDER BY 4, 1, 2");
+            if self.rng.one_in(2) {
+                sql.push_str(" LIMIT 25001");
+            }
+        }
+        (sql, ordered)
+    }
+
+    fn bi_filters_month_label(&mut self) -> (String, bool) {
+        let column = *self.rng.pick(&["s.sold_at", "s.shipped_at"]);
+        let mut sql = format!(
+            "SELECT TO_CHAR(DATE_TRUNC('month', {column}), 'YYYY-MM') AS m, COUNT(*) AS n FROM sales s"
+        );
+        if self.rng.one_in(2) {
+            sql.push_str(&format!(" WHERE {}", self.bi_filter_predicate()));
+        }
+        sql.push_str(&format!(" GROUP BY DATE_TRUNC('month', {column})"));
+        let ordered = !self.rng.one_in(4);
+        if ordered {
+            sql.push_str(" ORDER BY 1 DESC");
+            self.bi_end(&mut sql);
+        }
+        (sql, ordered)
+    }
+
+    fn bi_filters_moving_average(&mut self) -> (String, bool) {
+        let dimension = self.bi_filters_dimension();
+        let mut inner = format!("SELECT {dimension} AS d, SUM(s.price) AS m FROM sales s");
+        if self.rng.one_in(2) {
+            inner.push_str(&format!(" WHERE {}", self.bi_filter_predicate()));
+        }
+        inner.push_str(self.rng.pick(&[" GROUP BY 1", " GROUP BY d"]));
+        let frame = *self.rng.pick(&[
+            "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW",
+            "ROWS UNBOUNDED PRECEDING",
+            "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING",
+        ]);
+        let window = *self.rng.pick(&["AVG(m)", "SUM(m)"]);
+        let mut sql = if self.rng.one_in(2) {
+            format!(
+                "WITH q1 AS ({inner}) SELECT d, m, {window} OVER (ORDER BY d {frame}) AS w FROM q1"
+            )
+        } else {
+            format!("SELECT x.d, {window} OVER (ORDER BY x.d DESC {frame}) AS w FROM ({inner}) x")
+        };
+        let ordered = !self.rng.one_in(4);
+        if ordered {
+            sql.push_str(" ORDER BY 1 DESC");
+            self.bi_end(&mut sql);
+        }
+        (sql, ordered)
+    }
+
+    fn bi_filters_statement(&mut self) -> (String, bool) {
+        match self.rng.below(9) {
+            0..=2 => self.bi_filters_grouped(),
+            3 | 4 => self.bi_filters_rows(),
+            5 => self.bi_filters_union(),
+            6 => self.bi_filters_grouping_sets(),
+            7 => self.bi_filters_moving_average(),
+            _ => self.bi_filters_month_label(),
         }
     }
 

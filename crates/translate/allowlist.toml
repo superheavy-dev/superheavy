@@ -1,4 +1,8 @@
 [[entry]]
+construct = "cast(DATE->TIMESTAMP_NTZ(9))"
+cases = ["bi-filters-and-measures/metabase-day-of-cast-timestamp"]
+
+[[entry]]
 construct = "cast(NUMBER(*,0)->BOOLEAN)"
 cases = ["boolean-strings/number-to-boolean"]
 
@@ -25,6 +29,10 @@ cases = ["round/float-argument"]
 [[entry]]
 construct = "cast(NUMBER(*,8)->NUMBER(*,2))"
 cases = ["arithmetic-scale/cast-to-number-scale"]
+
+[[entry]]
+construct = "cast(TIMESTAMP_NTZ(6)->TIMESTAMP_NTZ(9))"
+cases = ["bi-filters-and-measures/cast-to-timestamp-group-and-sort"]
 
 [[entry]]
 construct = "cast(VARCHAR->BOOLEAN)"
@@ -77,6 +85,10 @@ cases = ["division/avg-of-integers"]
 [[entry]]
 construct = "fn:AVG(NUMBER(*,2))"
 cases = ["division/avg-of-decimals"]
+
+[[entry]]
+construct = "fn:AVG(NUMBER(*,2)) OVER ROWS"
+cases = ["bi-filters-and-measures/moving-average-over-a-grouped-cte", "bi-filters-and-measures/running-total-over-a-grouped-derived-table", "bi-filters-and-measures/windowed-average-truncates"]
 
 [[entry]]
 construct = "fn:CEIL(NUMBER(*,1))"
@@ -139,6 +151,10 @@ construct = "fn:DATE_TRUNC[day](TIMESTAMP_NTZ(6))"
 cases = ["bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-timestamps"]
 
 [[entry]]
+construct = "fn:DATE_TRUNC[day](TIMESTAMP_NTZ(9))"
+cases = ["bi-filters-and-measures/metabase-day-of-cast-timestamp"]
+
+[[entry]]
 construct = "fn:DATE_TRUNC[hour](TIMESTAMP_NTZ(6))"
 cases = ["bi-shapes/date-trunc-double-quoted-units", "bi-shapes/date-trunc-unit-aliases", "bi-shapes/date-trunc-units-on-timestamps"]
 
@@ -191,12 +207,40 @@ construct = "fn:FLOOR(NUMBER(*,1))"
 cases = ["round/floor-and-ceil"]
 
 [[entry]]
+construct = "fn:FLOOR(NUMBER(*,8))"
+cases = ["bi-filters-and-measures/metabase-binning"]
+
+[[entry]]
+construct = "fn:GROUPING(VARCHAR,VARCHAR)"
+cases = ["bi-filters-and-measures/grouping-sets-with-grouping"]
+
+[[entry]]
+construct = "fn:IFF(BOOLEAN,VARCHAR,VARCHAR)"
+cases = ["bi-filters-and-measures/hex-snowflake-functions"]
+
+[[entry]]
 construct = "fn:LENGTH(VARCHAR)"
 cases = ["strings/length-combining-character"]
 
 [[entry]]
+construct = "fn:LOWER(VARCHAR)"
+cases = ["bi-filters-and-measures/case-mapping-ascii-word", "bi-filters-and-measures/lower-contains", "bi-filters-and-measures/lower-values"]
+
+[[entry]]
+construct = "fn:MAX(DATE)"
+cases = ["bi-filters-and-measures/hex-snowflake-functions", "bi-filters-and-measures/zeroifnull-and-date-extremes"]
+
+[[entry]]
 construct = "fn:MAX(NUMBER(*,2))"
 cases = ["null-ordering/min-max-ignore-nulls"]
+
+[[entry]]
+construct = "fn:MIN(DATE)"
+cases = ["bi-filters-and-measures/hex-snowflake-functions", "bi-filters-and-measures/zeroifnull-and-date-extremes"]
+
+[[entry]]
+construct = "fn:MIN(NUMBER(*,0)) OVER"
+cases = ["bi-filters-and-measures/looker-pivot", "bi-filters-and-measures/min-over-partition"]
 
 [[entry]]
 construct = "fn:MIN(NUMBER(*,2))"
@@ -259,12 +303,28 @@ construct = "fn:SUM(NUMBER(*,2)) OVER"
 cases = ["window-and-limit/running-sum-default-frame"]
 
 [[entry]]
+construct = "fn:SUM(NUMBER(*,2)) OVER ROWS"
+cases = ["bi-filters-and-measures/cumulative-sum-over-groups", "bi-filters-and-measures/moving-sum-over-two-keys"]
+
+[[entry]]
+construct = "fn:TO_CHAR[YYYY-MM](TIMESTAMP_NTZ(6))"
+cases = ["bi-filters-and-measures/to-char-month"]
+
+[[entry]]
 construct = "fn:TRIM(VARCHAR)"
 cases = ["strings/trim-spaces-only"]
 
 [[entry]]
+construct = "fn:UPPER(VARCHAR)"
+cases = ["bi-filters-and-measures/case-mapping-ascii-word", "bi-filters-and-measures/upper-filter", "bi-filters-and-measures/upper-values"]
+
+[[entry]]
 construct = "fn:YEAR(DATE)"
 cases = ["timestamps/date-parts"]
+
+[[entry]]
+construct = "fn:ZEROIFNULL(NUMBER(*,2))"
+cases = ["bi-filters-and-measures/hex-snowflake-functions", "bi-filters-and-measures/zeroifnull-and-date-extremes"]
 
 [[entry]]
 construct = "from:1"
@@ -291,8 +351,24 @@ construct = "group(NUMBER(*,0))"
 cases = ["bi-shapes/group-by-integer"]
 
 [[entry]]
+construct = "group(TIMESTAMP_NTZ(6))"
+cases = ["bi-filters-and-measures/timestamp-group-and-sort", "bi-filters-and-measures/to-char-month"]
+
+[[entry]]
+construct = "group(TIMESTAMP_NTZ(9))"
+cases = ["bi-filters-and-measures/cast-to-timestamp-group-and-sort", "bi-filters-and-measures/metabase-day-of-cast-timestamp"]
+
+[[entry]]
 construct = "group(VARCHAR)"
 cases = ["identifiers/select-alias-in-where-and-group-by", "policy-columns/aggregate-over-unmasked-columns", "policy-columns/join-on-unmasked-columns", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties"]
+
+[[entry]]
+construct = "group:GROUPING SETS"
+cases = ["bi-filters-and-measures/grouping-sets-with-grouping"]
+
+[[entry]]
+construct = "group:ROLLUP"
+cases = ["bi-filters-and-measures/rollup-subtotals"]
 
 [[entry]]
 construct = "join:JOIN"
@@ -375,6 +451,10 @@ construct = "op:/(NUMBER(*,2),NUMBER(*,0))"
 cases = ["division/scale-2-by-integer"]
 
 [[entry]]
+construct = "op:/(NUMBER(*,2),NUMBER(*,2))"
+cases = ["bi-filters-and-measures/percent-of-total"]
+
+[[entry]]
 construct = "op:/(NUMBER(*,2),NUMBER(*,8))"
 cases = ["division/number-by-number-with-scale"]
 
@@ -385,6 +465,14 @@ cases = ["division/scale-8-by-integer"]
 [[entry]]
 construct = "op:<(NUMBER(*,2),NUMBER(*,0))"
 cases = ["window-and-limit/set-operations"]
+
+[[entry]]
+construct = "op:<=(NUMBER(*,0),NUMBER(*,0))"
+cases = ["bi-filters-and-measures/embedded-rank-filter", "bi-filters-and-measures/integer-comparisons", "bi-filters-and-measures/looker-pivot"]
+
+[[entry]]
+construct = "op:<>(VARCHAR,VARCHAR)"
+cases = ["bi-filters-and-measures/text-not-equal", "bi-filters-and-measures/union-all-measures"]
 
 [[entry]]
 construct = "op:=(FLOAT,FLOAT)"
@@ -417,6 +505,18 @@ cases = ["window-and-limit/set-operations"]
 [[entry]]
 construct = "op:>(NUMBER(*,6),NUMBER(*,6))"
 cases = ["division/division-in-a-filter"]
+
+[[entry]]
+construct = "op:AND"
+cases = ["bi-filters-and-measures/and-filter", "bi-filters-and-measures/and-three-valued", "bi-filters-and-measures/integer-comparisons"]
+
+[[entry]]
+construct = "op:BETWEEN(DATE,DATE)"
+cases = ["bi-filters-and-measures/between-date-strings", "bi-filters-and-measures/not-between-date-strings"]
+
+[[entry]]
+construct = "op:CASE(NUMBER(*,0))"
+cases = ["bi-filters-and-measures/case-to-integer", "bi-filters-and-measures/looker-pivot"]
 
 [[entry]]
 construct = "op:CASE(VARCHAR)"
@@ -475,6 +575,10 @@ construct = "set:INTERSECT(VARCHAR)"
 cases = ["window-and-limit/set-operations"]
 
 [[entry]]
+construct = "set:UNION ALL(NUMBER(*,2))"
+cases = ["bi-filters-and-measures/union-all-measures"]
+
+[[entry]]
 construct = "set:UNION ALL(VARCHAR)"
 cases = ["window-and-limit/set-operations"]
 
@@ -495,9 +599,21 @@ construct = "sort(NUMBER(*,2))"
 cases = ["null-ordering/asc-default", "null-ordering/asc-nulls-first", "null-ordering/desc-default", "null-ordering/desc-nulls-last", "null-ordering/session-nulls-first-asc", "null-ordering/session-nulls-first-desc", "null-ordering/window-rank-desc", "window-and-limit/limit-that-cuts-ties", "window-and-limit/qualify-rank", "window-and-limit/rank-with-ties", "window-and-limit/running-sum-default-frame"]
 
 [[entry]]
+construct = "sort(TIMESTAMP_NTZ(6))"
+cases = ["bi-filters-and-measures/timestamp-group-and-sort"]
+
+[[entry]]
+construct = "sort(TIMESTAMP_NTZ(9))"
+cases = ["bi-filters-and-measures/cast-to-timestamp-group-and-sort", "bi-filters-and-measures/metabase-day-of-cast-timestamp"]
+
+[[entry]]
 construct = "sort(VARCHAR)"
 cases = ["collation/binary-varchar-order"]
 
 [[entry]]
 construct = "try_cast(VARCHAR->BOOLEAN)"
 cases = ["boolean-strings/try-cast"]
+
+[[entry]]
+construct = "window frame:ROWS"
+cases = ["bi-filters-and-measures/cumulative-sum-over-groups", "bi-filters-and-measures/moving-sum-over-two-keys"]
