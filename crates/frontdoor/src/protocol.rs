@@ -403,13 +403,11 @@ impl QueryRequest<'_> {
     /// What, beyond its text, keeps the request off the mirror, as telemetry names it: an option
     /// [`QueryRequest::qualified`] reports, or else bind values that could not be put into the text.
     pub fn option(&self) -> &'static str {
-        if self.bind_stage.is_some() {
-            "bind_var"
-        } else if self.async_exec {
+        if self.async_exec {
             "async_exec"
         } else if self.describe_only {
             "describe_only"
-        } else if self.parameterized() {
+        } else if self.bind_stage.is_none() && self.parameterized() {
             "statement_parameters"
         } else {
             "bind_var"
