@@ -231,13 +231,7 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
 enum Ty {
     Null,
     Of(SqlType),
-    /// The session's wall clock as CURRENT_TIMESTAMP reads it, to the second. It only moves by
-    /// whole days, months or years, or casts to TIMESTAMP_NTZ, on its way into a
-    /// day-or-coarser DATE_TRUNC.
     WallClock,
-    /// A day-or-coarser DATE_TRUNC of the wall clock: a TIMESTAMP_NTZ(9) that depends only on
-    /// the session's date, and is compared, cast to DATE or TIMESTAMP_NTZ, moved by whole
-    /// days, months or years, or truncated again, and nothing else.
     DayBucket,
     Refused,
 }

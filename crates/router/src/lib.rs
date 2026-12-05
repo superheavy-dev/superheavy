@@ -292,8 +292,6 @@ struct Writes {
     unplaced: Unplaced,
 }
 
-/// Writes that returned while the source's clock was unknown. Each is placed at the first
-/// upper bound known after it, which no instant of the write can be later than.
 #[derive(Default)]
 struct Unplaced {
     any: bool,
