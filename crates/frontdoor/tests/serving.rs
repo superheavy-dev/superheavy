@@ -916,43 +916,97 @@ async fn a_limit_that_may_have_cut_rows_goes_live() {
     let client = Client::login(&door).await;
     client.warm().await;
     live_because(&client.query(cut).await, "limit_reached");
-    live_because(&client.query(exact).await, "limit_reached");
-    let answer = client.query(whole).await;
-    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
-    let mut rows: Vec<String> = answer.json["data"]["rowset"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r[0].as_str().unwrap().to_owned())
-        .collect();
-    rows.sort();
-    assert_eq!(rows, ["EAST", "NORTH", "WEST", "WEST"]);
+    for sql in [whole, exact] {
+        let answer = client.query(sql).await;
+        assert!(
+            mirrored(&answer),
+            "{sql}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        let mut rows: Vec<String> = answer.json["data"]["rowset"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[0].as_str().unwrap().to_owned())
+            .collect();
+        rows.sort();
+        assert_eq!(rows, ["EAST", "NORTH", "WEST", "WEST"], "{sql}");
+        assert_eq!(snowflake.ran(sql), 0, "{sql}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fetch_is_served_only_when_it_cut_no_rows() {
+async fn limit_and_fetch_are_served_only_when_they_cut_no_rows() {
     let (_dir, _mirror, snowflake, door) = setup("json").await;
-    let cut = "select region from orders order by region fetch next 2 rows only";
-    let exact = "select region from orders order by region fetch first 4 rows only";
-    let whole = "select region from orders order by region offset 0 rows fetch next 10 rows only";
-    let bare = "select region from orders order by region fetch 10";
-    for sql in [cut, exact, whole, bare] {
-        snowflake.describes(sql, json!([column("REGION", "text", None)]));
+    let region = json!([column("REGION", "text", None)]);
+    let total = json!([column("TOTAL", "fixed", Some((18, 0)))]);
+    let three = "region <> 'NORTH'";
+    let two = "region = 'WEST'";
+    let served = vec![
+        (
+            "select count(*) as total from orders fetch next 1 rows only".to_owned(),
+            total.clone(),
+            json!([["4"]]),
+        ),
+        (
+            "select count(*) as total from orders limit 1".to_owned(),
+            total.clone(),
+            json!([["4"]]),
+        ),
+        (
+            format!("select region from orders where {two} order by region fetch next 2 rows only"),
+            region.clone(),
+            json!([["WEST"], ["WEST"]]),
+        ),
+        (
+            format!("select region from orders where {two} order by region limit 2"),
+            region.clone(),
+            json!([["WEST"], ["WEST"]]),
+        ),
+        (
+            "select region from orders order by region fetch 10".to_owned(),
+            region.clone(),
+            json!([["EAST"], ["NORTH"], ["WEST"], ["WEST"]]),
+        ),
+        (
+            "select region from orders where region = 'SOUTH' fetch next 0 rows only".to_owned(),
+            region.clone(),
+            json!([]),
+        ),
+    ];
+    let cut = [
+        format!("select region from orders where {three} order by region fetch next 2 rows only"),
+        format!("select region from orders where {three} order by region limit 2"),
+        "select region from orders fetch next 0 rows only".to_owned(),
+        "select region from orders limit 0".to_owned(),
+    ];
+    for (sql, rowtype, _) in &served {
+        snowflake.describes(sql, rowtype.clone());
     }
+    for sql in &cut {
+        snowflake.describes(sql, region.clone());
+    }
+    let offset = "select region from orders order by region offset 0 rows fetch next 10 rows only";
+    snowflake.describes(offset, region.clone());
     let client = Client::login(&door).await;
     client.warm().await;
-    live_because(&client.query(cut).await, "limit_reached");
-    live_because(&client.query(exact).await, "limit_reached");
-    assert_eq!(snowflake.ran(cut), 1);
-    assert_eq!(snowflake.ran(exact), 1);
-    let answer = client.query(bare).await;
-    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
-    assert_eq!(
-        answer.json["data"]["rowset"],
-        json!([["EAST"], ["NORTH"], ["WEST"], ["WEST"]])
-    );
-    assert_eq!(snowflake.ran(bare), 0);
-    live_because(&client.query(whole).await, "unsupported:OFFSET");
+    for (sql, _, rows) in &served {
+        let answer = client.query(sql).await;
+        assert!(
+            mirrored(&answer),
+            "{sql}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        assert_eq!(answer.json["data"]["rowset"], *rows, "{sql}");
+        assert_eq!(snowflake.ran(sql), 0, "{sql}");
+    }
+    for sql in &cut {
+        live_because(&client.query(sql).await, "limit_reached");
+        assert_eq!(snowflake.ran(sql), 1, "{sql}");
+    }
+    live_because(&client.query(offset).await, "unsupported:OFFSET");
 }
 
 #[tokio::test(flavor = "multi_thread")]

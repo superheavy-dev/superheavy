@@ -71,7 +71,7 @@ rows = [
 name = "limit-that-cuts-ties"
 sql = "SELECT id FROM sales ORDER BY amount DESC LIMIT 1"
 expect = "recorded"
-documented = "either 1 or 2; the router serves it only when fewer rows than the LIMIT come back"
+documented = "either 1 or 2; the router serves it only when the query has no more rows than the LIMIT"
 
 [case.snowflake]
 version = "10.43.102"

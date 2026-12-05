@@ -543,6 +543,9 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let session = params::session(cx.database, cx.schema, &parameters);
         let translation = translate(sql, &session, &second);
         let servable = self.admit(&translation)?;
+        if servable.row_limit() != statement::top_limit(sql) {
+            return Err("unsupported:row limit".into());
+        }
         if second.resolved() != tables {
             return Err("mirror_changed".into());
         }
@@ -613,7 +616,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let key = Key::of(&(
             &identity,
             &normalized,
-            servable.sql(),
+            servable.run_sql(),
             &snapshot_parts,
             &policies,
             &class_keys,
@@ -649,12 +652,13 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             .unwrap_or(DEFAULT_TIME_ZONE);
         let batches = self
             .worker
-            .run(time_zone, servable.sql(), &pins)
+            .run(time_zone, servable.run_sql(), &pins)
             .await
             .map_err(|_| "engine_error".to_string())?;
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        if let Some(limit) = statement::top_limit(sql)
-            && rows as u64 >= limit
+        if servable
+            .row_limit()
+            .is_some_and(|limit| rows as u64 > limit)
         {
             return Err("limit_reached".into());
         }

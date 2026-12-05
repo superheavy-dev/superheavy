@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::translate::{Construct, OutputColumn, Refusal, Translation};
+use crate::translate::{Construct, OutputColumn, Probe, Refusal, Translation};
 
 /// The constructs the differential suite has proven equal to Snowflake, each with the recorded
 /// cases that prove it.
@@ -63,6 +63,7 @@ impl Allowlist {
         }
         Ok(Servable {
             sql: candidate.unproven_sql().to_string(),
+            probe: candidate.probe.clone(),
             output: candidate.output().to_vec(),
         })
     }
@@ -72,12 +73,26 @@ impl Allowlist {
 #[derive(Clone, Debug)]
 pub struct Servable {
     sql: String,
+    probe: Option<Probe>,
     output: Vec<OutputColumn>,
 }
 
 impl Servable {
     pub fn sql(&self) -> &str {
         &self.sql
+    }
+
+    /// The statement to run to serve: [Servable::sql] with the outermost LIMIT, FETCH or TOP
+    /// raised by one row.
+    pub fn run_sql(&self) -> &str {
+        self.probe.as_ref().map_or(&self.sql, |p| &p.sql)
+    }
+
+    /// The row count the outermost LIMIT, FETCH or TOP asks for. When [Servable::run_sql]
+    /// returns more rows than this, the limit cut rows Snowflake may pick differently and the
+    /// result must not be served; otherwise it is the whole answer.
+    pub fn row_limit(&self) -> Option<u64> {
+        self.probe.as_ref().map(|p| p.row_limit)
     }
 
     pub fn output(&self) -> &[OutputColumn] {
