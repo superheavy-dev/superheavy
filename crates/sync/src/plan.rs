@@ -10,10 +10,7 @@ use superheavy_core::selection::{
 use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{CreatedOnSibling, ListedTable, Window, parse_table_name, table_name};
 
-/// How stale a mirrored table may be and still be served, unless its plan entry sets another
-/// value.
 pub const DEFAULT_TOLERANCE_SECONDS: u64 = 300;
-/// The tightest tolerance a plan entry may set.
 pub const TIGHTEST_TOLERANCE_SECONDS: u64 = 60;
 
 fn default_tolerance() -> u64 {
@@ -77,7 +74,6 @@ pub struct PlanTable {
     pub bytes: Option<u64>,
     pub layout: PlanLayout,
     pub approved: Option<Approval>,
-    /// Seconds the table may lag Snowflake and still be served.
     #[serde(default = "default_tolerance")]
     pub tolerance_seconds: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -414,8 +410,6 @@ impl Plan {
         })
     }
 
-    /// Keeps each table's tolerance, and the approvals of tables whose identity, selection and
-    /// layout are unchanged. Returns the tables whose approval was dropped.
     pub fn carry_approvals(&mut self, previous: &Plan) -> Vec<String> {
         let mut dropped = Vec::new();
         for old in &previous.tables {
@@ -440,9 +434,6 @@ impl Plan {
         dropped
     }
 
-    /// The interval to poll the approved tables at: `configured`, or a third of the tightest
-    /// approved tolerance when that is shorter, so a table stays servable through one failed
-    /// poll.
     pub fn poll_every(&self, configured: Duration) -> Result<Duration, String> {
         match self
             .tables
@@ -457,8 +448,6 @@ impl Plan {
         }
     }
 
-    /// [`Plan::poll_every`] over the approved tolerances it accepts, so a re-plan can price
-    /// copies while a refused tolerance is being fixed.
     pub fn poll_every_ignoring_refused(&self, configured: Duration) -> Duration {
         self.tables
             .iter()

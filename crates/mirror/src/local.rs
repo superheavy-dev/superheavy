@@ -24,7 +24,6 @@ pub struct LocalCopy {
 /// files' row order, so it is sorted like them. Each `index_on` column gets an ART index. The
 /// database records the snapshot it holds in `superheavy.snapshot(snapshot_id,
 /// sequence_number)`. Each snapshot gets its own file, `<table uuid>/<sequence number>.duckdb`,
-/// sequence_number)`. Each snapshot gets its own file, `<table uuid>/<sequence number>.duckdb`,
 /// built under a name of its own and never changed once installed. Installing never replaces
 /// a copy of the same or a later snapshot, so a slow or abandoned build cannot roll the table
 /// back; it fails with [`Error::Superseded`] instead. Copies older than the one this call

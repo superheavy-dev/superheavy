@@ -15,23 +15,13 @@ use superheavy_snowflake::{
     class_version,
 };
 
-/// What the daemon serves beyond the approved tables themselves.
 #[derive(Default)]
 pub(crate) struct Serving {
-    /// Reads the policies of every approved table and stores them beside the mirror.
     pub policies: Option<PolicyPoller>,
-    /// The roles whose sessions read row access tables from class copies.
     pub serve_as: Vec<Ident>,
-    /// The warehouse copies run on, suspended once a copy round staged its copies.
     pub warehouse: Option<Warehouse>,
 }
 
-/// The daemon's source: Snowflake, where each approved table under a row access policy whose
-/// body depends only on role context also stands for one table per class of the serve-as
-/// roles, named by [`class_table`]. A class table's version is the [`class_version`] of its
-/// table's, so a poll confirms its copy only while the table, the policy body and the class are
-/// unchanged; every poll also reads the change tokens of the mapping tables the policy reads, and
-/// a token the policy cycle did not record makes the class table changed.
 pub(crate) struct DaemonSource<S> {
     source: SnowflakeSource<S>,
     store: S,
@@ -42,8 +32,6 @@ pub(crate) struct DaemonSource<S> {
     report: Box<dyn Fn(Json) + Send + Sync>,
 }
 
-/// Each class table's hold on its table's census loss: a class copy claims the loss when it
-/// begins and settles it for its class alone when it commits.
 #[derive(Default)]
 struct Losses {
     claimed: BTreeMap<TableRef, Loss>,
@@ -58,11 +46,8 @@ struct Class {
     role: Ident,
 }
 
-/// The class tables one refresh found.
 pub(crate) struct Refresh {
-    /// Each class table to poll and copy, with its table.
     pub derived: BTreeMap<TableRef, TableRef>,
-    /// Stored class tables of approved tables that no current class names.
     pub retired: Vec<TableRef>,
 }
 
@@ -89,11 +74,6 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
         &self.source
     }
 
-    /// Reads the classes of every approved table under a role-only row access policy. A table
-    /// whose policies or classes cannot be read has no class table polled or copied until they
-    /// can, so no poll confirms a class it could not check, and none is retired; a stored class
-    /// table of an approved table is retired once its table's policies and classes are read and
-    /// no current class names it.
     pub(crate) async fn refresh(&self, approved: &[TableRef]) -> Refresh {
         let stored: Vec<TableRef> = match FileCatalog::new(self.store.clone()).tables().await {
             Ok(tables) => tables.into_iter().filter_map(|(_, t)| t.ok()).collect(),
@@ -130,8 +110,6 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
         refresh
     }
 
-    /// The class tables `table` has now, or why they cannot be known: `Err(None)` while its
-    /// policies are unknown.
     async fn classes(&self, table: &TableRef) -> Result<BTreeMap<TableRef, Class>, Option<String>> {
         if self.serve_as.is_empty() {
             return Ok(BTreeMap::new());
@@ -163,8 +141,6 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             .collect())
     }
 
-    /// The row access policy the policy poller last read on `table`, or `None` while its
-    /// policies are unknown.
     async fn row_access(&self, table: &TableRef) -> Option<Option<RowAccess>> {
         match PolicyStates::new(&self.store).read(table).await {
             Ok(Some(state)) => match state.policies {
@@ -358,8 +334,6 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
         Ok(copied.copy?.outcome)
     }
 
-    /// The loss of `class`'s table, until a copy of `table` that began after the census raised
-    /// it commits, except while such a copy runs.
     fn lost_since(&self, table: &TableRef, class: &Class) -> Option<SourceInstant> {
         let loss = self.source.loss(&class.table)?;
         let losses = self.losses.lock().expect("lock poisoned");
@@ -368,8 +342,6 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
     }
 }
 
-/// Appended to a class version while a mapping table its policy reads holds another change token
-/// than the policy cycle recorded, so the class copy counts as changed.
 const MAPPING_MOVED: &[u8] = b"/mapping-moved";
 
 fn mapping_tables(access: &RowAccess) -> &[MappingTable] {
@@ -379,7 +351,6 @@ fn mapping_tables(access: &RowAccess) -> &[MappingTable] {
     }
 }
 
-/// Whether `table` is a class table of `of`.
 fn class_of(table: &TableRef, of: &TableRef) -> bool {
     table.source == of.source
         && table.path.len() == of.path.len() + 1
@@ -394,8 +365,6 @@ fn names(table: &TableRef) -> Vec<String> {
     table.path.iter().map(|i| i.0.clone()).collect()
 }
 
-/// The warehouse a copy round's statements run on. Suspending it as soon as the round's
-/// Snowflake work is done stops the credits it would bill idling until its AUTO_SUSPEND.
 pub(crate) struct Warehouse {
     client: Client,
     name: String,
@@ -411,9 +380,6 @@ impl Warehouse {
         }
     }
 
-    /// Suspends the warehouse when it runs and queues no statement, and returns the event that
-    /// reports it. A role without OPERATE on the warehouse is told so once; the warehouse is
-    /// then left to its AUTO_SUSPEND.
     async fn suspend(&self) -> Option<Json> {
         if self.refused.load(Ordering::SeqCst) {
             return None;
@@ -504,6 +470,6 @@ impl Warehouse {
     }
 }
 
-/// Snowflake's error code for a statement the role lacks a privilege for, such as ALTER
-/// WAREHOUSE ... SUSPEND without OPERATE.
+// Snowflake: 003001 is the error code for a statement the role lacks a privilege for, such as
+// ALTER WAREHOUSE ... SUSPEND without OPERATE.
 const INSUFFICIENT_PRIVILEGES: &str = "003001";
