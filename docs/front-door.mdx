@@ -28,7 +28,13 @@ superheavy front-door front-door.toml
 ```
 
 ```python
-snowflake.connector.connect(account="myorg-myaccount", host="127.0.0.1", port=8085, protocol="http", ...)
+import snowflake.connector
+
+conn = snowflake.connector.connect(
+    account="myorg-myaccount", user="analyst",
+    authenticator="SNOWFLAKE_JWT", private_key_file="/path/to/analyst.p8",
+    host="127.0.0.1", port=8085, protocol="http",
+)
 ```
 
 [Connect clients](/connect) has the settings for each driver and BI tool.

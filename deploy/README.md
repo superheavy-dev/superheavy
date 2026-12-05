@@ -83,10 +83,15 @@ cluster's log pipeline, and keeps cached data files and spill on an `emptyDir` s
 `frontDoor.workDir.sizeLimit`. Sync keeps its state on a persistent volume and runs as exactly
 one replica.
 
-To send every query live to Snowflake, run the bypass in each front-door pod:
+To send every query live to Snowflake, run the bypass in every front-door pod. Each pod keeps the
+switch in its own `emptyDir`, so a pod that starts later serves from the mirror until you run it
+there too:
 
 ```sh
-kubectl -n superheavy exec deploy/superheavy-front-door -- /usr/local/bin/superheavy bypass on /etc/superheavy/front-door.toml
+for pod in $(kubectl -n superheavy get pods -o name \
+    -l app.kubernetes.io/instance=superheavy,app.kubernetes.io/component=front-door); do
+  kubectl -n superheavy exec "$pod" -- /usr/local/bin/superheavy bypass on /etc/superheavy/front-door.toml
+done
 ```
 
 ## 5. Watch it

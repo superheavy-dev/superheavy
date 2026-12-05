@@ -94,9 +94,11 @@ Use `eks_pod_identity_cluster_name` instead for EKS Pod Identity, or `ecs_tasks 
 task roles. The outputs are `bucket`, `bucket_arn`, `mirror_url`, `reader_role_arn`,
 `writer_role_arn` and `snowflake_role_arn`.
 
-The storage integration needs the role to exist, so the module is applied twice: once to create
-the role, then again with `snowflake_iam_user_arn` and `snowflake_external_id` set from
-`DESC INTEGRATION`. [`deploy/README.md`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/README.md)
+The module is applied twice. The first apply creates the bucket and the front-door and sync roles.
+Then create the storage integration in Snowflake with the role ARN the second apply will create,
+`arn:aws:iam::<account>:role/<name>-snowflake-stage` (`name` defaults to `superheavy`), and the
+`mirror_url` output as its allowed location. The second apply, with `snowflake_iam_user_arn` and
+`snowflake_external_id` set from `DESC INTEGRATION`, creates the role Snowflake assumes. [`deploy/README.md`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/README.md)
 has the SQL for each step.
 
 ## Kubernetes
@@ -127,10 +129,14 @@ is a complete example. The chart serves metrics on port 9090 and uses `/healthz`
 It does not run the dashboard or `superheavy pgwire`; run those from the same image with their
 own configuration.
 
-To send every query live, run the bypass in each front-door pod:
+To send every query live, run the bypass in every front-door pod. Each pod keeps the switch in its
+own `work_dir`, so a pod that starts later serves from the mirror until you run it there too:
 
 ```sh
-kubectl -n superheavy exec deploy/superheavy-front-door -- /usr/local/bin/superheavy bypass on /etc/superheavy/front-door.toml
+for pod in $(kubectl -n superheavy get pods -o name \
+    -l app.kubernetes.io/instance=superheavy,app.kubernetes.io/component=front-door); do
+  kubectl -n superheavy exec "$pod" -- /usr/local/bin/superheavy bypass on /etc/superheavy/front-door.toml
+done
 ```
 
 ## Sizing

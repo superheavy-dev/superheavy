@@ -34,9 +34,28 @@ every flag.
 
 ## 3. Plan and approve the mirror
 
-`superheavy sync` signs in with a key pair, an unencrypted PKCS#8 PEM file. Set the connection, with a role that holds the
-`SNOWFLAKE.GOVERNANCE_VIEWER` and `SNOWFLAKE.USAGE_VIEWER` database roles and can read the
-tables:
+`superheavy sync` signs in with a key pair, an unencrypted PKCS#8 PEM file. Its role reads the
+access logs, reads every policy on the tables it checks, and creates the stage that copies unload
+to. Snowflake hides policies from a role without the `APPLY ... POLICY` privileges, and sync then
+blocks every table. Run this once as `ACCOUNTADMIN`, with your names:
+
+```sql
+create role superheavy_sync;
+grant database role snowflake.usage_viewer to role superheavy_sync;
+grant database role snowflake.governance_viewer to role superheavy_sync;
+grant apply masking policy, apply row access policy, apply aggregation policy,
+  apply projection policy, apply join policy on account to role superheavy_sync;
+grant usage, operate on warehouse superheavy_xs to role superheavy_sync;
+grant usage on database sales to role superheavy_sync;
+grant usage on all schemas in database sales to role superheavy_sync;
+grant select, references on all tables in database sales to role superheavy_sync;
+grant create stage on schema sales.superheavy to role superheavy_sync;
+grant role superheavy_sync to user superheavy_sync;
+```
+
+The `APPLY` privileges can also change policies. To keep them off the role that reads data, grant
+them to a second role and name it in `SNOWFLAKE_POLICY_ROLE`; `superheavy sync --help` lists what
+that role needs. Then set the connection:
 
 ```sh
 export SNOWFLAKE_ACCOUNT=myorg-myaccount SNOWFLAKE_USER=superheavy_sync \
@@ -63,8 +82,9 @@ superheavy sync run --root sync
 ```
 
 `sync run` copies the approved tables, polls Snowflake for changes every 60 seconds, and copies a
-table again when it changes. Without `SUPERHEAVY_S3_BUCKET` it unloads through an internal stage
-in `SNOWFLAKE_SCHEMA` and keeps the mirror in `sync/store`. Every poll, copy and commit is
+table again when it changes. Without `SUPERHEAVY_S3_BUCKET` it creates the internal stage
+`SYNC_STAGE` in `SNOWFLAKE_DATABASE.SNOWFLAKE_SCHEMA` when it is missing, unloads through it,
+and keeps the mirror in `sync/store`. Every poll, copy and commit is
 appended to `sync/events.jsonl`. Leave it running.
 
 ## 5. Start a front door

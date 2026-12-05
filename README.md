@@ -53,7 +53,8 @@ Estimate the savings with a read-only role ([setup SQL](docs/estimate.mdx)):
 superheavy estimate --credit-price 2.60 --html superheavy-estimate.html
 ```
 
-Plan and approve the tables to mirror, and keep them fresh, with `SNOWFLAKE_ACCOUNT`,
+Plan and approve the tables to mirror, and keep them fresh, with the role from the
+[quickstart's setup SQL](docs/quickstart.mdx#3-plan-and-approve-the-mirror) and `SNOWFLAKE_ACCOUNT`,
 `SNOWFLAKE_USER`, `SNOWFLAKE_PRIVATE_KEY_PATH`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE`,
 `SNOWFLAKE_DATABASE` and `SNOWFLAKE_SCHEMA` set:
 
@@ -90,7 +91,13 @@ superheavy front-door front-door.toml
 Then point a driver's host, port and protocol at it, keeping the account name:
 
 ```python
-snowflake.connector.connect(account="myorg-myaccount", host="127.0.0.1", port=8085, protocol="http", ...)
+import snowflake.connector
+
+conn = snowflake.connector.connect(
+    account="myorg-myaccount", user="analyst",
+    authenticator="SNOWFLAKE_JWT", private_key_file="/path/to/analyst.p8",
+    host="127.0.0.1", port=8085, protocol="http",
+)
 ```
 
 [Quickstart](docs/quickstart.mdx) walks through each step.

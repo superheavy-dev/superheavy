@@ -40,11 +40,16 @@ variable.
 
 A Snowflake-managed Iceberg table whose files are under the mirror's own S3 bucket and prefix is
 served in place, with no unload. Each copy reads the metadata file Snowflake writes for the table
-and commits it when:
+and commits its current snapshot when:
 
-- every file it names is in the store,
-- the snapshot has no delete files,
-- the table's schema never changed and holds its columns in the types the mirror would write, and
+- the metadata is Iceberg format version 2, and its `location` is the table directory the
+  metadata file sits under,
+- every file it names is below that location and present in the store,
+- the table has had one schema in every version, holding its columns in order in the types the
+  mirror would write,
+- every data file is Parquet, holds exactly those fields by name, field ID and Parquet type, in
+  order, and has the size and row count its manifest records,
+- the snapshot has no delete files, and
 - its row count matches Snowflake's.
 
 Otherwise the table stays on Snowflake, as do Iceberg tables another catalog manages, tables with a
