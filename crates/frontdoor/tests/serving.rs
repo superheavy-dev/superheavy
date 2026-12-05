@@ -567,6 +567,11 @@ impl Client {
     }
 
     async fn query(&self, sql: &str) -> Answer {
+        self.request(json!({"sqlText": sql, "asyncExec": false}))
+            .await
+    }
+
+    async fn request(&self, body: Json) -> Answer {
         let response = self
             .http
             .post(format!(
@@ -575,7 +580,7 @@ impl Client {
                 uuid::Uuid::new_v4()
             ))
             .header("authorization", "Snowflake Token=\"token-1\"")
-            .json(&json!({"sqlText": sql, "asyncExec": false}))
+            .json(&body)
             .send()
             .await
             .unwrap();
@@ -2811,4 +2816,91 @@ async fn fallback_telemetry_carries_no_name_literal_comment_or_function_from_the
     for word in ["secret", "orders", "amount", "region", "4242", "comment"] {
         assert!(!sent.contains(word), "{word} in {sent}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_bind_values_are_answered_from_the_mirror_and_unsafe_ones_go_live() {
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let sql = "select id, region from orders where region = ? or id = ? order by id";
+    let bound = |region: &str, id: &str| {
+        json!({"sqlText": sql, "asyncExec": false, "bindings": {
+            "1": {"type": "TEXT", "value": region},
+            "2": {"type": "FIXED", "value": id},
+        }})
+    };
+    let cases = [
+        (
+            "WEST",
+            "2",
+            "select id, region from orders where region = ('WEST') or id = (2) order by id",
+            json!([["1", "WEST"], ["2", "EAST"], ["3", "WEST"]]),
+        ),
+        (
+            "EAST",
+            "4",
+            "select id, region from orders where region = ('EAST') or id = (4) order by id",
+            json!([["2", "EAST"], ["4", "NORTH"]]),
+        ),
+        (
+            "WEST' or '1' = '1",
+            "0",
+            "select id, region from orders where region = ('WEST'' or ''1'' = ''1') or id = (0) order by id",
+            json!([]),
+        ),
+        (
+            "\\' or 1 = 1 --",
+            "0",
+            "select id, region from orders where region = ('\\\\'' or 1 = 1 --') or id = (0) order by id",
+            json!([]),
+        ),
+        (
+            "NORTH",
+            "-1",
+            "select id, region from orders where region = ('NORTH') or id = (-1) order by id",
+            json!([["4", "NORTH"]]),
+        ),
+    ];
+    for (region, id, text, rows) in &cases {
+        snowflake.describes(
+            text,
+            json!([
+                column("ID", "fixed", Some((38, 0))),
+                column("REGION", "text", None)
+            ]),
+        );
+        let answer = client.request(bound(region, id)).await;
+        assert!(
+            mirrored(&answer),
+            "{region}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        assert_eq!(answer.json["data"]["rowset"], *rows, "{region}");
+    }
+    let received = snowflake.received();
+    for (_, _, text, _) in &cases {
+        assert!(
+            received.iter().all(|r| r.sql != *text || r.describe_only),
+            "{text}"
+        );
+    }
+    let unsafe_requests = [
+        json!({"sqlText": sql, "bindings": {"1": {"type": "TEXT", "value": ["WEST", "EAST"]}, "2": {"type": "FIXED", "value": ["1", "2"]}}}),
+        json!({"sqlText": sql, "bindings": {"1": {"type": "VARIANT", "value": "\"WEST\""}, "2": {"type": "FIXED", "value": "1"}}}),
+        json!({"sqlText": "select id from orders where id = ?", "bindings": {"1": {"type": "FIXED", "value": "1"}, "2": {"type": "FIXED", "value": "2"}}}),
+        json!({"sqlText": "select ? as id from orders", "bindings": {"1": {"type": "FIXED", "value": "1"}}}),
+        json!({"sqlText": sql, "bindStage": "@stage/b", "bindings": {"1": {"type": "TEXT", "value": "WEST"}, "2": {"type": "FIXED", "value": "1"}}}),
+    ];
+    for request in &unsafe_requests {
+        let answer = client.request(request.clone()).await;
+        live_because(&answer, "session:request_options");
+    }
+    let report = door.fallbacks.report().expect("queries were routed");
+    assert_eq!(
+        report.fallbacks.get("bind_var").copied(),
+        Some(unsafe_requests.len() as u64),
+        "{report:?}"
+    );
 }

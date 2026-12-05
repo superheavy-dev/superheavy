@@ -2,6 +2,7 @@
 //! forwards every request to Snowflake unchanged, keeps the session map and writes the audit log.
 
 pub mod audit;
+pub mod bind;
 pub mod config;
 mod edge;
 pub mod protocol;
@@ -766,9 +767,15 @@ impl Shared {
                         shared: self,
                         headers,
                     };
+                    let bound = match request.bindings() {
+                        None => Ok(Cow::Borrowed(&*sql_text)),
+                        Some(bindings) => bind::bind(&sql_text, bindings).map(Cow::Owned),
+                    };
                     let block = session.serving_block().or_else(|| {
-                        (request.async_exec || request.qualified()).then_some("request_options")
+                        (request.async_exec || request.qualified() || bound.is_err())
+                            .then_some("request_options")
                     });
+                    let sql = bound.as_deref().unwrap_or(&*sql_text);
                     let bypassed = switched_on(self.bypass.as_deref()).await;
                     let served = match (block, &effect) {
                         _ if bypassed => {
@@ -780,8 +787,7 @@ impl Shared {
                             None
                         }
                         (None, Kind::Query) => {
-                            let Decision { route, ran } =
-                                router.serve(&sql_text, &cx, &upstream).await;
+                            let Decision { route, ran } = router.serve(sql, &cx, &upstream).await;
                             if ran {
                                 self.mark_local(&session.id, request_id.as_deref(), "statement")
                                     .await?;
@@ -795,9 +801,9 @@ impl Shared {
                             }
                         }
                         (None, _) => {
-                            metadata = router.metadata_key(&sql_text, &cx);
+                            metadata = router.metadata_key(sql, &cx);
                             if let Some(key) = metadata
-                                && let Some(body) = router.metadata(key, &sql_text, &upstream).await
+                                && let Some(body) = router.metadata(key, sql, &upstream).await
                             {
                                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
                                 self.mark_local(&session.id, request_id.as_deref(), "metadata")
