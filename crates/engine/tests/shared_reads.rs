@@ -116,6 +116,41 @@ mod cache {
         }
 
         #[tokio::test]
+        async fn hedge_must_not_fire_while_the_leader_waits_for_memory() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(tmp.path().into(), MIB).unwrap();
+            let reserved = cache
+                .downloads
+                .clone()
+                .acquire_many_owned(DOWNLOAD_MIB)
+                .await
+                .unwrap();
+            let calls = &AtomicUsize::new(0);
+            let store = Store(move |_| async move {
+                calls.fetch_add(1, SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(body(vec![7]))
+            });
+            let path = ObjectPath("shared.parquet".into());
+            let mut leader = Box::pin(cache.fetch(&store, &path, 1));
+            pending_once(leader.as_mut()).await;
+            let mut reader = Box::pin(cache.fetch(&store, &path, 1));
+            pending_once(reader.as_mut()).await;
+            tokio::time::sleep(HEDGE_BASE + Duration::from_millis(50)).await;
+            pending_once(reader.as_mut()).await;
+            assert_eq!(calls.load(SeqCst), 0);
+            drop(reserved);
+            let (leader, reader) = tokio::join!(leader, reader);
+            assert_eq!(std::fs::read(leader.unwrap().path()).unwrap(), [7]);
+            assert_eq!(std::fs::read(reader.unwrap().path()).unwrap(), [7]);
+            assert_eq!(
+                calls.load(SeqCst),
+                1,
+                "the leader waited on download memory, not on the store, yet the reader issued its own GET"
+            );
+        }
+
+        #[tokio::test]
         async fn queued_hedge_must_reuse_file_installed_while_awaiting_permit() {
             let tmp = tempfile::tempdir().unwrap();
             let cache = FileCache::open(tmp.path().into(), MIB).unwrap();

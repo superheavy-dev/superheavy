@@ -41,11 +41,26 @@ struct Entry {
     ready: bool,
     gate: Arc<tokio::sync::Mutex<()>>,
     published: watch::Sender<bool>,
+    fetching: Arc<watch::Sender<bool>>,
 }
 
 enum Leased {
     Ready,
-    Download(Arc<tokio::sync::Mutex<()>>, watch::Receiver<bool>),
+    Download(Download),
+}
+
+struct Download {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    published: watch::Receiver<bool>,
+    fetching: Arc<watch::Sender<bool>>,
+}
+
+struct Fetching(Arc<watch::Sender<bool>>);
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 /// A cached file that is not evicted while the lease is held.
@@ -106,6 +121,7 @@ impl FileCache {
                     ready: true,
                     gate: Arc::default(),
                     published: watch::Sender::new(true),
+                    fetching: Arc::new(watch::Sender::new(false)),
                 },
             );
         }
@@ -135,16 +151,31 @@ impl FileCache {
             cache: self.clone(),
             name,
         };
-        let (gate, published) = match leased {
+        let Download {
+            gate,
+            published,
+            fetching,
+        } = match leased {
             Leased::Ready => return Ok(lease),
-            Leased::Download(gate, published) => (gate, published),
+            Leased::Download(download) => download,
         };
         let hedge = HEDGE_BASE + Duration::from_secs(bytes / HEDGE_BYTES_PER_SEC);
         let permits = u32::try_from(bytes.div_ceil(MIB))
             .unwrap_or(u32::MAX)
             .clamp(1, DOWNLOAD_MIB);
         let download = async {
-            let turn = tokio::time::timeout(hedge, gate.lock_owned()).await.ok();
+            let mut started = fetching.subscribe();
+            let turn = tokio::select! {
+                biased;
+                turn = gate.lock_owned() => Some(turn),
+                () = async {
+                    if started.wait_for(|fetching| *fetching).await.is_ok() {
+                        tokio::time::sleep(hedge).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => None,
+            };
             if *published.borrow() {
                 return Ok(None);
             }
@@ -157,6 +188,10 @@ impl FileCache {
             if *published.borrow() {
                 return Ok(None);
             }
+            let _fetching = turn.is_some().then(|| {
+                fetching.send_replace(true);
+                Fetching(fetching.clone())
+            });
             let object = store.get(path).await?;
             Ok::<_, Error>(Some((object, permit, turn)))
         };
@@ -234,7 +269,11 @@ impl FileCache {
                 return Ok(if entry.ready {
                     Leased::Ready
                 } else {
-                    Leased::Download(entry.gate.clone(), entry.published.subscribe())
+                    Leased::Download(Download {
+                        gate: entry.gate.clone(),
+                        published: entry.published.subscribe(),
+                        fetching: entry.fetching.clone(),
+                    })
                 });
             }
             if entry.leases > 0 {
@@ -252,7 +291,11 @@ impl FileCache {
         state.used += bytes;
         let gate = Arc::<tokio::sync::Mutex<()>>::default();
         let published = watch::Sender::new(false);
-        let receiver = published.subscribe();
+        let download = Download {
+            gate: gate.clone(),
+            published: published.subscribe(),
+            fetching: Arc::new(watch::Sender::new(false)),
+        };
         state.entries.insert(
             name.to_owned(),
             Entry {
@@ -260,11 +303,12 @@ impl FileCache {
                 last_used: tick,
                 leases: 1,
                 ready: false,
-                gate: gate.clone(),
+                gate,
                 published,
+                fetching: download.fetching.clone(),
             },
         );
-        Ok(Leased::Download(gate, receiver))
+        Ok(Leased::Download(download))
     }
 
     fn evict(&self, state: &mut State) {
