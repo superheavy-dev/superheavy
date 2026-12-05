@@ -12,8 +12,6 @@ pub(crate) fn display(table: &TableRef) -> String {
         .join(".")
 }
 
-/// The byte range of `sql` a parser span covers. sqlparser counts lines and columns from 1, in
-/// characters.
 pub(crate) fn range(sql: &str, span: Span) -> Option<Range<usize>> {
     let start = offset(sql, span.start)?;
     let end = offset(sql, span.end)?;

@@ -1,12 +1,8 @@
-//! Postgres frontend/backend protocol 3.0 framing, from
-//! https://www.postgresql.org/docs/current/protocol-message-formats.html.
-
 use std::collections::BTreeMap;
 
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The largest message a client may send. Statements and bind values beyond it are refused.
 const MAX_MESSAGE: usize = 16 << 20;
 
 pub(crate) const SSL_REQUEST: i32 = 80_877_103;
@@ -18,7 +14,6 @@ pub(crate) enum Startup {
     Ssl,
     GssEnc,
     Cancel,
-    /// Protocol 3.x with its minor version and parameters.
     Start(u16, BTreeMap<String, String>),
     Unsupported,
 }
@@ -87,7 +82,6 @@ pub(crate) enum Frontend {
     Other,
 }
 
-/// Reads one message, or `None` at end of stream.
 pub(crate) async fn read<S: AsyncRead + Unpin>(
     stream: &mut S,
 ) -> std::io::Result<Option<Frontend>> {
@@ -218,7 +212,6 @@ fn u32_of(b: &mut &[u8]) -> std::io::Result<u32> {
     Ok(b.get_u32())
 }
 
-/// A column of a row description.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub name: String,
@@ -226,7 +219,6 @@ pub(crate) struct Field {
     pub size: i16,
 }
 
-/// Backend messages, buffered until [`Out::flush`].
 #[derive(Default)]
 pub(crate) struct Out {
     buf: BytesMut,
@@ -367,8 +359,6 @@ impl Out {
     }
 }
 
-/// The format of column `i` under a Bind's result format codes: none means text, one applies to
-/// every column, otherwise one per column.
 pub(crate) fn format_of(formats: &[i16], i: usize) -> i16 {
     match formats {
         [] => 0,

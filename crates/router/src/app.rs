@@ -1,9 +1,3 @@
-//! Answers for applications that query the mirror directly, with no Snowflake session behind
-//! them. A statement is answered as a Snowflake session with default parameters would see it,
-//! under the same translation, allowlist, policy and freshness rules as a front-door statement,
-//! except that no table under a row access policy is read: with no Snowflake session there is
-//! no role to choose the policy's copy by.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,6 +1,3 @@
-//! What a statement asks of the session: a read from the mirror, a transaction boundary, a
-//! setting, or something Superheavy refuses.
-
 use sqlparser::ast::{
     ContextModifier, Expr, FunctionArguments, Ident, ObjectName, SelectItem, Set, SetExpr,
     Statement, TransactionIsolationLevel, TransactionMode, Value,
@@ -8,12 +5,10 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-/// The server version clients are told, which sets the protocol features they use.
 pub(crate) const SERVER_VERSION: &str = "16.0";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Command {
-    /// A SELECT the mirror answers.
     Mirror,
     Begin,
     Commit,
@@ -26,7 +21,6 @@ pub(crate) enum Command {
         settings: Vec<(Setting, String)>,
     },
     Show(Setting),
-    /// A SELECT of session functions, answered from the session.
     Functions(Vec<Function>),
     Discard,
     Refuse(&'static str, String),
@@ -83,7 +77,6 @@ impl Setting {
         })
     }
 
-    /// The name Postgres reports the setting under.
     pub fn name(self) -> &'static str {
         match self {
             Self::ApplicationName => "application_name",
@@ -108,7 +101,6 @@ impl Setting {
         }
     }
 
-    /// Whether Postgres reports a change to the setting with a ParameterStatus message.
     pub fn reported(self) -> bool {
         matches!(
             self,
@@ -143,8 +135,6 @@ impl Function {
     }
 }
 
-/// What `sql`, one statement, asks for. A statement Postgres's grammar does not parse goes to
-/// the mirror, which refuses anything but a SELECT it can answer.
 pub(crate) fn command(sql: &str) -> Command {
     let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
         return Command::Mirror;
@@ -208,8 +198,6 @@ pub(crate) fn command(sql: &str) -> Command {
     }
 }
 
-/// Whether a statement names a relation of Postgres's system catalog, which Superheavy does not
-/// have: a schema-qualified name in `pg_catalog` or `information_schema`, or a `pg_` table.
 fn reads_catalog(statement: &Statement) -> bool {
     sqlparser::ast::visit_relations(statement, |name| {
         let parts: Vec<String> = name
@@ -323,8 +311,6 @@ fn value_text(expr: &Expr) -> String {
     }
 }
 
-/// The value a setting takes, or why it cannot: Superheavy sends values one way, so a setting
-/// that would change how they are written is accepted only at that value.
 fn checked(setting: Setting, value: &str) -> Result<String, Command> {
     let lower = value.trim().to_ascii_lowercase();
     let refuse = || {

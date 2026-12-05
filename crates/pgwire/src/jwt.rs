@@ -4,7 +4,6 @@ use serde_json::{Map, Value as Json};
 
 use crate::config::{Signing, Tenancy};
 
-/// How far the token issuer's clock may be from this host's.
 const LEEWAY_SECONDS: u64 = 5;
 
 /// Verifies the tokens a tenant's application presents and reads the tenant they name.
@@ -16,7 +15,6 @@ pub struct Verifier {
 
 enum Keys {
     One(DecodingKey),
-    /// A JWKS: each key with its `kid`.
     Set(Vec<(Option<String>, DecodingKey)>),
 }
 

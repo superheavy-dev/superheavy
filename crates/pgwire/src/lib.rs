@@ -48,18 +48,12 @@ const CACHE_BYTES: u64 = 8 << 30;
 
 const MEMORY_LIMIT_BYTES: u64 = 4 << 30;
 
-/// How far this host's clock may be from Snowflake's. A host kept in sync by NTP is within
-/// milliseconds; a staleness is measured to the latest instant the source may have reached.
 const CLOCK_SKEW: Duration = Duration::from_secs(1);
 
-/// Buffered output is written once it passes this size.
 const FLUSH_BYTES: usize = 64 << 10;
 
-/// How long `accept` waits after failing, as it fails again at once while the process is out of
-/// file descriptors.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-/// How long a refused connection may take to read its refusal before it is dropped.
 const REFUSAL_LINGER: Duration = Duration::from_secs(1);
 
 type MirrorRouter = Router<MirrorStore, Worker, HostClock>;
@@ -281,7 +275,6 @@ impl superheavy_router::Worker for Worker {
     }
 }
 
-/// The source's clock, bounded by this host's within [`CLOCK_SKEW`].
 struct HostClock;
 
 impl HostClock {
@@ -306,7 +299,6 @@ impl SourceClock for HostClock {
     }
 }
 
-/// Tells a connection past the cap that the server is full, then lets it close.
 async fn refuse(mut stream: TcpStream) {
     let mut out = Out::default();
     out.error("FATAL", "53300", "sorry, too many clients already");
@@ -320,7 +312,6 @@ async fn refuse(mut stream: TcpStream) {
     .await;
 }
 
-/// Fails with `TimedOut` once `deadline` passes before `step` completes.
 async fn before<T>(
     deadline: Instant,
     step: impl Future<Output = std::io::Result<T>>,
@@ -379,7 +370,6 @@ impl Transaction {
     }
 }
 
-/// A statement error: SQLSTATE and message.
 type Failure = (&'static str, String);
 
 struct Prepared {
@@ -387,7 +377,6 @@ struct Prepared {
     command: Command,
     placeholders: Placeholders,
     types: Vec<u32>,
-    /// The result columns, for a statement that returns rows.
     output: Option<Vec<OutputColumn>>,
     fields: Option<Vec<Field>>,
 }
@@ -396,7 +385,6 @@ struct Portal {
     statement: Arc<Prepared>,
     values: Vec<Bound>,
     results: Vec<i16>,
-    /// Rows not yet sent, once the portal ran.
     pending: Option<VecDeque<Row>>,
     tag: String,
 }
@@ -420,7 +408,6 @@ struct Session<S> {
     skipping: bool,
 }
 
-/// The session settings a statement can change and later statements read.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Settings {
     time_zone: String,
@@ -457,8 +444,6 @@ fn first_schema(path: &str) -> Option<String> {
         )
 }
 
-/// An identifier as Snowflake reads it unquoted: a name with no upper-case letter is folded
-/// to upper case, as a Postgres client writes unquoted names in lower case.
 fn snowflake_name(name: &str) -> String {
     let unquoted = name
         .chars()
@@ -681,8 +666,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         self.skipping = true;
     }
 
-    /// Runs a simple-protocol query string, one statement after another until one fails.
-    /// Returns false when the connection must close.
     async fn simple(&mut self, sql: &str) -> bool {
         let statements = split(sql);
         if statements.is_empty() {
@@ -844,7 +827,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         Ok(())
     }
 
-    /// Returns Ok(false) when the connection must close.
     async fn execute(&mut self, name: &str, max_rows: i32) -> Result<bool, Failure> {
         let Some(mut portal) = self.portals.remove(name) else {
             return Err(("34000", format!("portal \"{name}\" does not exist")));
@@ -893,8 +875,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
     }
 
-    /// Makes `settings` current and reports each reported setting it changes, as Postgres
-    /// does when a transaction or savepoint ends.
     fn restore(&mut self, settings: Settings) {
         let before = std::mem::replace(&mut self.settings, settings);
         if before.time_zone != self.settings.time_zone {
@@ -909,8 +889,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
     }
 
-    /// Whether the connection's token still lets it read; when it does not, queues the error
-    /// that ends the session.
     fn authorized(&mut self) -> bool {
         let Some(tenancy) = &self.shared.tenancy else {
             return true;
@@ -928,7 +906,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
     }
 
-    /// Runs a portal's statement and queues its rows. `Err(None)` closes the connection.
     async fn run_portal(&mut self, portal: &mut Portal) -> Result<(), Option<Failure>> {
         let statement = portal.statement.clone();
         if self.transaction == Transaction::Failed
@@ -1142,7 +1119,6 @@ fn text_field(name: &str) -> Field {
     }
 }
 
-/// The SQLSTATE and message for a statement the mirror does not answer.
 fn refused(reason: String) -> Failure {
     let kind = reason.split(':').next().unwrap_or_default();
     let code = match kind {
@@ -1166,7 +1142,6 @@ fn refused(reason: String) -> Failure {
     )
 }
 
-/// The statements of a simple-protocol query string, split at top-level semicolons.
 fn split(sql: &str) -> Vec<&str> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let Ok(tokens) =

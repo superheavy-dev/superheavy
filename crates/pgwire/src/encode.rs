@@ -1,7 +1,3 @@
-//! Result values in Postgres's text and binary formats, from
-//! https://www.postgresql.org/docs/current/protocol-overview.html#PROTOCOL-FORMAT-CODES and the
-//! send/recv functions of each type in the Postgres source.
-
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -14,7 +10,6 @@ use superheavy_translate::{OutputColumn, SqlType};
 
 use crate::protocol::{Field, format_of};
 
-/// One result row, each value encoded or NULL.
 pub(crate) type Row = Vec<Option<Vec<u8>>>;
 
 pub(crate) const BOOL: u32 = 16;
@@ -33,12 +28,9 @@ pub(crate) const TIMESTAMP: u32 = 1114;
 pub(crate) const TIMESTAMPTZ: u32 = 1184;
 pub(crate) const NUMERIC: u32 = 1700;
 
-/// Microseconds from the Unix epoch to 2000-01-01, the Postgres epoch.
 const POSTGRES_EPOCH_MICROS: i64 = 946_684_800_000_000;
 const POSTGRES_EPOCH_DAYS: i32 = 10_957;
 
-/// The Postgres type a Snowflake result type is sent as. A NUMBER with no scale and at most
-/// 18 digits always fits a bigint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PgType {
     Bool,
@@ -99,8 +91,6 @@ impl PgType {
     }
 }
 
-/// The row description of `output`. Snowflake folds unquoted names to upper case and Postgres
-/// to lower case, so a name with no lower-case letter is described in lower case.
 pub(crate) fn fields(output: &[OutputColumn]) -> Vec<Field> {
     output
         .iter()
@@ -120,7 +110,6 @@ pub(crate) fn fields(output: &[OutputColumn]) -> Vec<Field> {
         .collect()
 }
 
-/// Every row of `batches`, each value in the format `formats` asks for its column.
 pub(crate) fn rows(
     output: &[OutputColumn],
     batches: &[RecordBatch],
@@ -388,7 +377,6 @@ fn timestamp_micros(array: &dyn Array, i: usize) -> Option<i64> {
     }
 }
 
-/// `.ffffff` without trailing zeros, or nothing for a whole second, as Postgres prints it.
 fn fraction(micros: i64) -> String {
     if micros == 0 {
         return String::new();
@@ -423,8 +411,6 @@ pub(crate) fn numeric_text(unscaled: i128, scale: u32) -> String {
     }
 }
 
-/// Postgres's binary numeric: digit count, weight of the first base-10000 digit, sign, display
-/// scale, then the base-10000 digits with leading and trailing zero digits dropped.
 pub(crate) fn numeric_binary(unscaled: i128, scale: u32) -> Vec<u8> {
     let text = numeric_text(unscaled, scale);
     let text = text.trim_start_matches('-');

@@ -10,14 +10,6 @@ use superheavy_router::Relation;
 
 use crate::text::{display, range};
 
-/// Rewrites the engine statement `sql` so that every read of a relation in `relations` reads
-/// only the rows whose tenant column, as `column` names it for the table, equals `tenant`.
-///
-/// Each reference to a relation is replaced in place by a subquery that filters it, kept under
-/// the reference's alias or name. DuckDB's own parser then reads the rewritten statement, and it
-/// is accepted only when DuckDB sees exactly as many references to the relations as were
-/// replaced, each the only table of a subquery identical to the filter DuckDB parses on its own,
-/// whose predicate compares the tenant column with `tenant`.
 pub(crate) fn scope(
     sql: &str,
     relations: &[Relation<'_>],
@@ -69,7 +61,6 @@ struct Scoped {
     column: String,
 }
 
-/// DuckDB reads a string literal's characters literally, doubling only the quote.
 fn filter(scoped: &Scoped, tenant: &str) -> String {
     format!(
         "SELECT * FROM {} WHERE {} = '{}'",
@@ -157,7 +148,6 @@ impl Visitor for References<'_> {
 static DUCKDB: std::sync::LazyLock<std::sync::Mutex<Option<duckdb::Connection>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(duckdb::Connection::open_in_memory().ok()));
 
-/// DuckDB's syntax tree of one SELECT, without source positions.
 fn duckdb_tree(sql: &str) -> Result<Json, String> {
     let unverified = || "tenant_scope:unverified".to_string();
     let serialized: String = DUCKDB
@@ -225,8 +215,6 @@ fn verify(
     Ok(())
 }
 
-/// What a scoped statement reads: references to the relations, filters around them, and table
-/// functions, which DuckDB lets name a relation in a string the rewrite cannot see.
 #[derive(Default)]
 struct Counts {
     tables: usize,

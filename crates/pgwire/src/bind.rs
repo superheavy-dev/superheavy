@@ -1,5 +1,3 @@
-//! Bind values of the extended query protocol, put into the statement as Snowflake literals.
-
 use std::ops::{ControlFlow, Range};
 
 use sqlparser::ast::{
@@ -15,10 +13,8 @@ use crate::encode::{
 };
 use crate::text::range;
 
-/// The highest parameter number Postgres accepts in one statement.
 const MAX_PARAMETERS: usize = 65_535;
 
-/// One bind value.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Bound {
     Null,
@@ -31,27 +27,20 @@ pub(crate) enum Bound {
     Timestamp(jiff::civil::DateTime),
 }
 
-/// The placeholders `$1`..`$n` of a statement.
 #[derive(Clone, Debug)]
 pub(crate) struct Placeholders {
-    /// Each placeholder's number, from 1, where it is in the statement, and where a `::type`
-    /// cast that follows it ends.
     found: Vec<(usize, Range<usize>, Option<usize>)>,
     /// The highest number.
     pub count: usize,
 }
 
 impl Placeholders {
-    /// Whether every occurrence of parameter `n` carries a one-word `::type` cast, which then
-    /// only types the parameter: the value is bound as a literal of that type in its place.
     fn absorbs(&self, n: usize) -> bool {
         let mut occurrences = self.found.iter().filter(|(m, _, _)| *m == n).peekable();
         occurrences.peek().is_some() && occurrences.all(|(_, _, cast)| cast.is_some())
     }
 }
 
-/// Type names a `::` cast on a placeholder may absorb, each one word and the type the
-/// parameter takes from it.
 const ABSORBED_TYPES: &[&str] = &[
     "bigint",
     "int8",
@@ -73,8 +62,6 @@ const ABSORBED_TYPES: &[&str] = &[
     "decimal",
 ];
 
-/// The placeholders of `sql`, read from its Snowflake tokens so that a `$1` in a string or
-/// comment is not one. Only `$n` placeholders are accepted.
 pub(crate) fn placeholders(sql: &str) -> Result<Placeholders, String> {
     let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
         .tokenize_with_location()
@@ -128,8 +115,6 @@ pub(crate) fn placeholders(sql: &str) -> Result<Placeholders, String> {
     Ok(Placeholders { found, count })
 }
 
-/// The type of each parameter: the type the client declared, else the type a placeholder is
-/// cast to, else text.
 pub(crate) fn types(
     sql: &str,
     placeholders: &Placeholders,
@@ -194,7 +179,6 @@ fn cast_type(ty: &DataType) -> Option<u32> {
     })
 }
 
-/// Reads one bind value of type `oid` in `format` (0 text, 1 binary).
 pub(crate) fn decode(oid: u32, format: i16, value: Option<&[u8]>) -> Result<Bound, String> {
     let Some(raw) = value else {
         return Ok(Bound::Null);
@@ -289,7 +273,6 @@ fn plain_decimal(s: &str) -> Option<String> {
     })
 }
 
-/// Postgres's binary numeric as decimal text; NaN and infinities are refused.
 fn numeric_from_binary(raw: &[u8]) -> Option<String> {
     let word = |i: usize| -> Option<u16> {
         Some(u16::from_be_bytes(
@@ -337,7 +320,6 @@ fn numeric_from_binary(raw: &[u8]) -> Option<String> {
     })
 }
 
-/// The Snowflake literal a value is bound as.
 fn literal(value: &Bound) -> String {
     match value {
         Bound::Null => "NULL".into(),
@@ -354,7 +336,6 @@ fn literal(value: &Bound) -> String {
     }
 }
 
-/// A value of each type that stands for any value of it when a statement is described.
 pub(crate) fn representative(oid: u32) -> Bound {
     match oid {
         BOOL => Bound::Bool(true),
@@ -367,12 +348,6 @@ pub(crate) fn representative(oid: u32) -> Bound {
     }
 }
 
-/// `sql` with each placeholder replaced by its value as a parenthesized Snowflake literal.
-///
-/// A placeholder may not stand in a select list, GROUP BY, ORDER BY, LIMIT, OFFSET, FETCH or
-/// TOP, where a value could change a result column's type or be read as a column position. The
-/// bound text is accepted only when it parses to exactly the statement's own syntax tree with
-/// each placeholder replaced by its literal, so no value can change the statement's shape.
 pub(crate) fn bind(
     sql: &str,
     placeholders: &Placeholders,
