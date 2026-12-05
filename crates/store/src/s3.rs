@@ -1,10 +1,15 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
+use aws_config::environment::EnvironmentVariableCredentialsProvider;
+use aws_config::meta::credentials::CredentialsProviderChain;
 use aws_config::meta::region::RegionProviderChain;
 use aws_config::{BehaviorVersion, ConfigLoader, Region};
-use aws_credential_types::provider::{ProvideCredentials as _, SharedCredentialsProvider};
+use aws_credential_types::Credentials;
+use aws_credential_types::provider::error::CredentialsError;
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
+use aws_runtime::env_config::file::EnvConfigFiles;
 use futures_util::TryStreamExt;
 use object_store::CredentialProvider;
 use object_store::aws::{AmazonS3Builder, AwsCredential};
@@ -32,8 +37,12 @@ pub struct S3Store {
 
 impl S3Store {
     pub async fn new(name: &str, prefix: &str) -> Result<Self, StoreError> {
+        let process = off_runtime(credential_process(EnvConfigFiles::default()))
+            .await
+            .map_err(|e| StoreError::Other(Box::new(e)))?;
         Self::configured(
             aws_config::defaults(BehaviorVersion::latest()),
+            process,
             name,
             prefix,
         )
@@ -42,6 +51,7 @@ impl S3Store {
 
     async fn configured(
         loader: ConfigLoader,
+        process: Option<String>,
         name: &str,
         prefix: &str,
     ) -> Result<Self, StoreError> {
@@ -58,6 +68,16 @@ impl S3Store {
             builder = builder.with_region(region.as_ref());
         }
         if let Some(chain) = config.credentials_provider() {
+            let chain = match process {
+                Some(command) => SharedCredentialsProvider::new(
+                    CredentialsProviderChain::first_try(
+                        "Environment",
+                        EnvironmentVariableCredentialsProvider::new(),
+                    )
+                    .or_else("CredentialProcess", CredentialProcess(command)),
+                ),
+                None => SharedCredentialsProvider::new(OffRuntime(chain)),
+            };
             builder = builder.with_credentials(Arc::new(Renewing::new(chain, TIMING)));
         }
         Self::with_client(Arc::new(builder.build().map_err(convert)?), name, prefix)
@@ -209,18 +229,11 @@ impl Inner {
     }
 
     async fn fetch(&self) -> object_store::Result<Arc<AwsCredential>> {
-        let chain = self.chain.clone();
         let timeout = self.timing.timeout;
-        let fetched = tokio::time::timeout(
-            timeout,
-            off_runtime(
-                async move { tokio::time::timeout(timeout, chain.provide_credentials()).await },
-            ),
-        )
-        .await;
+        let fetched = tokio::time::timeout(timeout, self.chain.provide_credentials()).await;
         let now = SystemTime::now();
         let message = match fetched {
-            Ok(Ok(Ok(Ok(fresh)))) if fresh.expiry().is_none_or(|expiry| now < expiry) => {
+            Ok(Ok(fresh)) if fresh.expiry().is_none_or(|expiry| now < expiry) => {
                 let credential = Arc::new(AwsCredential {
                     key_id: fresh.access_key_id().to_owned(),
                     secret_key: fresh.secret_access_key().to_owned(),
@@ -234,12 +247,9 @@ impl Inner {
                 state.failed = None;
                 return Ok(credential);
             }
-            Ok(Ok(Ok(Ok(_)))) => {
-                "the provider returned credentials that have already expired".to_owned()
-            }
-            Ok(Ok(Ok(Err(e)))) => chain_message(&e),
-            Ok(Err(e)) => e.to_string(),
-            Ok(Ok(Err(_))) | Err(_) => format!("the provider did not answer within {timeout:?}"),
+            Ok(Ok(_)) => "the provider returned credentials that have already expired".to_owned(),
+            Ok(Err(e)) => chain_message(&e),
+            Err(_) => format!("the provider did not answer within {timeout:?}"),
         };
         self.state
             .lock()
@@ -288,13 +298,152 @@ impl CredentialProvider for Renewing {
     }
 }
 
-/// Runs `work` on a blocking thread: the AWS SDK reads profile, SSO and sign-in files with
-/// blocking I/O inside its async providers, which would stall a current-thread runtime.
+static AWS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("aws-credentials")
+        .enable_all()
+        .build()
+        .expect("the AWS credentials runtime starts")
+});
+
+/// Runs `work` on a runtime of its own, and stops it when the returned future is dropped: the
+/// AWS SDK reads profile, SSO and sign-in files with blocking I/O inside its async providers,
+/// which would stall a current-thread runtime, and its timers must outlive the caller's runtime
+/// while it shuts down.
 async fn off_runtime<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || runtime.block_on(work)).await
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(AWS_RUNTIME.spawn(work));
+    (&mut task.0).await
+}
+
+#[derive(Debug)]
+struct OffRuntime(SharedCredentialsProvider);
+
+impl ProvideCredentials for OffRuntime {
+    fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        let chain = self.0.clone();
+        future::ProvideCredentials::new(async move {
+            off_runtime(async move { chain.provide_credentials().await })
+                .await
+                .map_err(CredentialsError::provider_error)?
+        })
+    }
+}
+
+/// The selected profile's `credential_process` when the AWS default chain would run it
+/// directly, with no role, SSO, sign-in or web identity settings taking precedence.
+async fn credential_process(files: EnvConfigFiles) -> Option<String> {
+    let profiles = aws_config::profile::load(
+        &aws_types::os_shim_internal::Fs::real(),
+        &aws_types::os_shim_internal::Env::real(),
+        &files,
+        None,
+    )
+    .await
+    .ok()?;
+    let profile = profiles.get_profile(profiles.selected_profile())?;
+    let preceding = [
+        "role_arn",
+        "credential_source",
+        "web_identity_token_file",
+        "sso_account_id",
+        "sso_region",
+        "sso_role_name",
+        "sso_start_url",
+        "sso_session",
+        "login_session",
+    ];
+    if preceding.iter().any(|key| profile.get(key).is_some()) {
+        return None;
+    }
+    profile.get("credential_process").map(str::to_owned)
+}
+
+/// A profile's `credential_process`, run with `sh -c` and parsed as the AWS CLI does. The
+/// process is killed when its fetch is dropped, such as on a timeout; the AWS SDK's own
+/// provider leaves it running.
+#[derive(Debug)]
+struct CredentialProcess(String);
+
+impl CredentialProcess {
+    async fn run(&self) -> Result<Credentials, String> {
+        let output = tokio::process::Command::new("sh")
+            .args(["-c", &self.0])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| format!("credential_process could not start: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "credential_process failed with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        process_credentials(&output.stdout)
+    }
+}
+
+impl ProvideCredentials for CredentialProcess {
+    fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        future::ProvideCredentials::new(async move {
+            self.run().await.map_err(CredentialsError::provider_error)
+        })
+    }
+}
+
+fn process_credentials(stdout: &[u8]) -> Result<Credentials, String> {
+    let printed: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(stdout)
+        .map_err(|e| format!("credential_process did not print a JSON object: {e}"))?;
+    let text = |name: &str| match printed
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+    {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!(
+            "credential_process printed a {name} that is not a string"
+        )),
+    };
+    let version = printed
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("Version"))
+        .and_then(|(_, value)| value.as_i64());
+    if version != Some(1) {
+        return Err("credential_process must print \"Version\": 1".to_owned());
+    }
+    let required =
+        |name: &str| text(name)?.ok_or_else(|| format!("credential_process printed no {name}"));
+    let expiry = text("Expiration")?
+        .map(|at| {
+            aws_smithy_types::DateTime::from_str(&at, aws_smithy_types::date_time::Format::DateTime)
+                .ok()
+                .and_then(|at| SystemTime::try_from(at).ok())
+                .ok_or_else(|| format!("credential_process printed an Expiration {at:?} that is not an RFC 3339 time"))
+        })
+        .transpose()?;
+    Ok(Credentials::new(
+        required("AccessKeyId")?,
+        required("SecretAccessKey")?,
+        text("SessionToken")?,
+        expiry,
+        "CredentialProcess",
+    ))
 }
 
 fn convert(e: object_store::Error) -> StoreError {
@@ -917,7 +1066,7 @@ mod tests {
             .unwrap();
         let started = std::time::Instant::now();
         let (store, ticked) = runtime.block_on(async {
-            tokio::join!(S3Store::configured(loader, "b", "p"), async {
+            tokio::join!(S3Store::configured(loader, None, "b", "p"), async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 started.elapsed()
             })
@@ -935,5 +1084,136 @@ mod tests {
             assert_eq!(renewing.get_credential().await.unwrap().key_id, "KEY0");
         }
         assert_eq!(issued.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_refresh_still_running_when_its_runtime_shuts_down_ends_quietly() {
+        static SHUTDOWN_PANICS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        static HOOK: std::sync::Once = std::sync::Once::new();
+        HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let message = info.payload_as_str().unwrap_or_default();
+                if message.contains("shutdown") || message.contains("shut down") {
+                    SHUTDOWN_PANICS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                previous(info);
+            }));
+        });
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sdk = SharedCredentialsProvider::new(Scripted {
+            steps: std::sync::Mutex::new(
+                [
+                    (Duration::ZERO, Outcome::Lasting(Duration::from_secs(60))),
+                    (
+                        Duration::from_secs(60),
+                        Outcome::Lasting(Duration::from_secs(60)),
+                    ),
+                ]
+                .into(),
+            ),
+            calls: Arc::clone(&calls),
+            issued: Issued::default(),
+        });
+        let renewing = Renewing::new(
+            SharedCredentialsProvider::new(OffRuntime(sdk)),
+            Timing {
+                early: Duration::from_secs(120),
+                ..TIMING
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            renewing.get_credential().await.unwrap();
+            renewing.get_credential().await.unwrap();
+            tokio::time::sleep(ms(200)).await;
+        });
+        let started = std::time::Instant::now();
+        drop(runtime);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(SHUTDOWN_PANICS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn alive(pid: &str) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&output.stdout);
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
+    }
+
+    #[tokio::test]
+    async fn a_credential_process_that_times_out_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let command = format!("echo $$ > '{}'; exec sleep 30", pid.display());
+        let renewing = Renewing::new(
+            SharedCredentialsProvider::new(CredentialProcess(command)),
+            Timing {
+                timeout: ms(500),
+                ..TIMING
+            },
+        );
+        let error = renewing.get_credential().await.unwrap_err().to_string();
+        assert!(error.contains("did not answer"), "{error}");
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive(pid.trim()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(ms(50)).await;
+        }
+        assert!(
+            !alive(pid.trim()),
+            "credential_process {} still runs",
+            pid.trim()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_credential_process_is_read_as_the_aws_cli_reads_it() {
+        let printed = r#"{"version": 1, "accessKeyId": "AKIDPROC", "SecretAccessKey": "s", "SessionToken": "t", "Expiration": "2030-01-02T03:04:05Z"}"#;
+        let fresh = CredentialProcess(format!("printf '%s' '{printed}'"))
+            .provide_credentials()
+            .await
+            .unwrap();
+        assert_eq!(fresh.access_key_id(), "AKIDPROC");
+        assert_eq!(fresh.secret_access_key(), "s");
+        assert_eq!(fresh.session_token(), Some("t"));
+        assert_eq!(
+            fresh.expiry(),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_893_553_445))
+        );
+        for (command, expected) in [
+            ("exit 3", "failed"),
+            (
+                "echo '{\"AccessKeyId\": \"A\", \"SecretAccessKey\": \"s\"}'",
+                "Version",
+            ),
+            (
+                "echo '{\"Version\": 1, \"SecretAccessKey\": \"s\"}'",
+                "AccessKeyId",
+            ),
+            (
+                "echo '{\"Version\": 1, \"AccessKeyId\": \"A\", \"SecretAccessKey\": \"s\", \"Expiration\": \"soon\"}'",
+                "Expiration",
+            ),
+        ] {
+            let error = CredentialProcess(command.to_owned())
+                .provide_credentials()
+                .await
+                .unwrap_err();
+            let message = chain_message(&error);
+            assert!(message.contains(expected), "{command}: {message}");
+        }
     }
 }

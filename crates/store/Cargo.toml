@@ -12,15 +12,18 @@ publish.workspace = true
 async-trait = "0.1.92"
 aws-config = { version = "1.13", features = ["credentials-login"] }
 aws-credential-types = "1.3"
+aws-runtime = "1.10"
+aws-smithy-types = "1.9"
+aws-types = "1.7"
 futures-util = "0.3"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
+serde_json.workspace = true
 sha2.workspace = true
 superheavy-core.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "sync"] }
 uuid.workspace = true
 
 [dev-dependencies]
-aws-runtime = "1.10"
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 
