@@ -288,3 +288,171 @@ fn an_unexpected_describe_row_is_a_shape_error_not_a_classification() {
         Err(Rejection::Shape(_))
     ));
 }
+
+fn region_map(database_role_column: &str) -> BTreeMap<TableRef, TableColumns> {
+    BTreeMap::from([(
+        name("DB.SEC.REGION_MAP"),
+        TableColumns::from([
+            (
+                Ident(database_role_column.into()),
+                "VARCHAR(16777216)".into(),
+            ),
+            (Ident("REGION".into()), "VARCHAR(16777216)".into()),
+        ]),
+    )])
+}
+
+#[test]
+fn database_role_literals_and_columns_join_roles_p_apart_from_account_roles() {
+    let body = classify(
+        &name("DB.SEC.P"),
+        &describe(
+            "P",
+            "(R VARCHAR)",
+            "IS_ROLE_IN_SESSION('ADMIN') OR IS_DATABASE_ROLE_IN_SESSION('SH_DBR') OR r = 'APAC' \
+             OR EXISTS (SELECT 1 FROM REGION_MAP d WHERE d.region = r \
+             AND is_database_role_in_session(d.dbrole))",
+        ),
+    )
+    .unwrap();
+    let column = MappingColumn {
+        table: name("DB.SEC.REGION_MAP"),
+        column: Ident("DBROLE".into()),
+    };
+    assert_eq!(body.literal_roles(), &BTreeSet::from(["ADMIN".into()]));
+    assert!(body.role_columns().is_empty());
+    assert_eq!(
+        body.literal_database_roles(),
+        &BTreeSet::from(["SH_DBR".into()])
+    );
+    assert_eq!(
+        body.database_role_columns(),
+        &BTreeSet::from([column.clone()])
+    );
+    assert_eq!(body.name_columns(), BTreeSet::from([column.clone()]));
+    let values = BTreeMap::from([(
+        column,
+        BTreeSet::from(["EMEA_ANALYST".into(), "AMER_ANALYST".into()]),
+    )]);
+    let role_only = body.confirm(&region_map("DBROLE"), &values).unwrap();
+    assert_eq!(role_only.roles(), &BTreeSet::from(["ADMIN".into()]));
+    assert_eq!(
+        role_only.database_roles(),
+        &BTreeSet::from([
+            "AMER_ANALYST".into(),
+            "EMEA_ANALYST".into(),
+            "SH_DBR".into()
+        ])
+    );
+    assert!(!role_only.tests_current_role());
+}
+
+#[test]
+fn one_mapping_column_can_name_account_roles_and_database_roles() {
+    let body = classify(
+        &name("DB.SEC.P"),
+        &describe(
+            "P",
+            "(R VARCHAR)",
+            "EXISTS (SELECT 1 FROM REGION_MAP d WHERE d.region = r \
+             AND (IS_ROLE_IN_SESSION(d.name) OR IS_DATABASE_ROLE_IN_SESSION(d.name)))",
+        ),
+    )
+    .unwrap();
+    let column = MappingColumn {
+        table: name("DB.SEC.REGION_MAP"),
+        column: Ident("NAME".into()),
+    };
+    assert_eq!(body.role_columns(), &BTreeSet::from([column.clone()]));
+    assert_eq!(
+        body.database_role_columns(),
+        &BTreeSet::from([column.clone()])
+    );
+    let values = BTreeMap::from([(column, BTreeSet::from(["WEST".into()]))]);
+    let role_only = body.confirm(&region_map("NAME"), &values).unwrap();
+    assert_eq!(role_only.roles(), &BTreeSet::from(["WEST".into()]));
+    assert_eq!(role_only.database_roles(), &BTreeSet::from(["WEST".into()]));
+}
+
+#[test]
+fn a_body_without_database_roles_tests_none() {
+    let body = classify(
+        &name("DB.SEC.P"),
+        &describe("P", "(R VARCHAR)", "IS_ROLE_IN_SESSION('ADMIN')"),
+    )
+    .unwrap();
+    let role_only = body.confirm(&BTreeMap::new(), &BTreeMap::new()).unwrap();
+    assert!(role_only.database_roles().is_empty());
+}
+
+#[test]
+fn a_qualified_database_role_is_unclassifiable_as_a_literal_or_a_mapped_value() {
+    for literal in [
+        "DB.SH_DBR",
+        "OTHER.SH_DBR",
+        "\"DB\".SH_DBR",
+        "DB.\"Analyst.East\"",
+        ".",
+    ] {
+        let result = classify(
+            &name("DB.SEC.P"),
+            &describe(
+                "P",
+                "(R VARCHAR)",
+                &format!("IS_DATABASE_ROLE_IN_SESSION('{literal}')"),
+            ),
+        );
+        assert!(
+            matches!(result, Err(Rejection::Unclassifiable(_))),
+            "{literal}: {result:?}"
+        );
+    }
+    let body = classify(
+        &name("DB.SEC.P"),
+        &describe(
+            "P",
+            "(R VARCHAR)",
+            "EXISTS (SELECT 1 FROM REGION_MAP d WHERE d.region = r \
+             AND IS_DATABASE_ROLE_IN_SESSION(d.dbrole))",
+        ),
+    )
+    .unwrap();
+    let column = MappingColumn {
+        table: name("DB.SEC.REGION_MAP"),
+        column: Ident("DBROLE".into()),
+    };
+    let values = BTreeMap::from([(
+        column,
+        BTreeSet::from(["EMEA_ANALYST".into(), "DB.AMER_ANALYST".into()]),
+    )]);
+    assert!(matches!(
+        body.confirm(&region_map("DBROLE"), &values),
+        Err(Rejection::Unclassifiable(_))
+    ));
+}
+
+#[test]
+fn is_database_role_in_session_takes_only_a_role_literal_or_a_mapping_column() {
+    for body in [
+        "IS_DATABASE_ROLE_IN_SESSION(r)",
+        "IS_DATABASE_ROLE_IN_SESSION(CURRENT_ROLE())",
+        "IS_DATABASE_ROLE_IN_SESSION('A', 'B')",
+        "IS_DATABASE_ROLE_IN_SESSION()",
+        "IS_DATABASE_ROLE_IN_SESSION(UPPER('a'))",
+        "IS_DATABASE_ROLE_IN_SESSION('A' || 'B')",
+        "IS_DATABASE_ROLE_IN_SESSION(NULL)",
+        "IS_DATABASE_ROLE_IN_SESSION(1)",
+        "\"IS_DATABASE_ROLE_IN_SESSION\"('A')",
+        "SNOWFLAKE.CORE.IS_DATABASE_ROLE_IN_SESSION('A')",
+        "IS_DATABASE_ROLE_IN_SESSION('A') = 1",
+        "IS_APPLICATION_ROLE_IN_SESSION('A')",
+        "IS_DATABASE_ROLE_IN_SESSION(role => 'A')",
+    ] {
+        let result = classify(&name("DB.SEC.P"), &describe("P", "(R VARCHAR)", body))
+            .and_then(|b| b.confirm(&BTreeMap::new(), &BTreeMap::new()));
+        assert!(
+            matches!(result, Err(Rejection::Unclassifiable(_))),
+            "{body}: {result:?}"
+        );
+    }
+}

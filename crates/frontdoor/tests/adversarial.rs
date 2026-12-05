@@ -249,13 +249,13 @@ impl Mirror {
     ) {
         self.policy_state(
             target,
-            TablePolicies::Read(ReadPolicies {
+            TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 0,
                 columns: policy_columns(table),
                 excluded: excluded.iter().map(|c| Ident((*c).into())).collect(),
                 live: BTreeSet::new(),
                 row_access,
-            }),
+            })),
         )
         .await;
     }
@@ -699,6 +699,7 @@ fn region_policy(body_hash: &str) -> RowAccess {
         },
         body_hash: body_hash.into(),
         classification: Classification::RoleOnly {
+            database_roles: Default::default(),
             roles: BTreeSet::from(["WEST_READER".to_string()]),
             tests_current_role: false,
             mapping_tables: vec![],
@@ -710,6 +711,7 @@ fn key(west: bool) -> ClassKey {
     ClassKey {
         in_session: BTreeMap::from([("WEST_READER".to_string(), west)]),
         current_role: CurrentRole::Untested,
+        database_roles_in_session: Default::default(),
     }
 }
 

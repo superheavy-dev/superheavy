@@ -618,20 +618,29 @@ async fn the_reader_role_gets_each_table_s_excluded_columns_live_policies_and_ro
             .collect::<Vec<_>>(),
         ["ID", "REGION", "EMAIL", "PHONE", "AMOUNT"]
     );
-    for t in ["MT", "DT"] {
-        let row_access = read(&states[t]).row_access.as_ref().unwrap();
-        assert!(
-            matches!(
-                row_access.classification,
-                Classification::Unclassifiable { .. }
-            ),
-            "{t}"
-        );
-    }
+    let row_access = read(&states["MT"]).row_access.as_ref().unwrap();
+    assert!(matches!(
+        row_access.classification,
+        Classification::Unclassifiable { .. }
+    ));
+    assert_eq!(
+        read(&states["DT"])
+            .row_access
+            .as_ref()
+            .unwrap()
+            .classification,
+        Classification::RoleOnly {
+            roles: BTreeSet::new(),
+            database_roles: BTreeSet::from(["REGION_DB_ROLE".to_string()]),
+            tests_current_role: false,
+            mapping_tables: vec![],
+        }
+    );
     let row_access = read(&states["ORD"]).row_access.as_ref().unwrap();
     assert_eq!(row_access.policy, table("RAP_REGION"));
     let Classification::RoleOnly {
         roles,
+        database_roles,
         tests_current_role,
         mapping_tables,
     } = &row_access.classification
@@ -642,6 +651,7 @@ async fn the_reader_role_gets_each_table_s_excluded_columns_live_policies_and_ro
         roles,
         &BTreeSet::from(["EXECUTIVE", "SALES_AMER", "SALES_EMEA"].map(String::from))
     );
+    assert!(database_roles.is_empty());
     assert!(!tests_current_role);
     assert_eq!(
         mapping_tables,

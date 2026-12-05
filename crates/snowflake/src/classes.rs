@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +21,10 @@ pub struct ClassKey {
     /// IS_ROLE_IN_SESSION for every role in Roles(P).
     pub in_session: BTreeMap<String, bool>,
     pub current_role: CurrentRole,
+    /// IS_DATABASE_ROLE_IN_SESSION for every database role in Roles(P), probed while the
+    /// protected table's database is the session's current database.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub database_roles_in_session: BTreeMap<String, bool>,
 }
 
 /// CURRENT_ROLE() as far as the body can tell it apart.
@@ -100,21 +104,32 @@ fn under_class(outcome: CopyOutcome, key: &ClassKey) -> CopyOutcome {
 }
 
 /// A session of one serve-as role with no secondary roles, probed for its K before and after
-/// its statements.
+/// its statements. When the body tests database roles, the protected table's database is the
+/// session's current database.
 pub(crate) struct ClassSession<'a> {
     pub role: &'a Ident,
     pub tests: &'a RoleTests,
+    pub database: &'a Ident,
 }
 
 impl ClassSession<'_> {
     fn probe(&self) -> String {
+        let roles = self
+            .tests
+            .roles
+            .iter()
+            .map(|r| format!("IS_ROLE_IN_SESSION({})", literal(r)));
+        let database_roles = self
+            .tests
+            .database_roles
+            .iter()
+            .map(|r| format!("IS_DATABASE_ROLE_IN_SESSION({})", literal(r)));
+        let database =
+            (!self.tests.database_roles.is_empty()).then(|| "CURRENT_DATABASE()".to_string());
         std::iter::once("CURRENT_ROLE()".to_string())
-            .chain(
-                self.tests
-                    .roles
-                    .iter()
-                    .map(|r| format!("IS_ROLE_IN_SESSION({})", literal(r))),
-            )
+            .chain(roles)
+            .chain(database)
+            .chain(database_roles)
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -122,37 +137,57 @@ impl ClassSession<'_> {
     fn key(&self, rows: &Rows) -> Result<ClassKey, SourceError> {
         let unexpected = || {
             SourceError::Unexpected(format!(
-                "role probe for {} roles returned {:?}",
+                "role probe for {} roles and {} database roles returned {:?}",
                 self.tests.roles.len(),
+                self.tests.database_roles.len(),
                 rows.rows
             ))
         };
         let [row] = rows.rows.as_slice() else {
             return Err(unexpected());
         };
-        let Some((Some(current), held)) = row.split_first() else {
+        let Some((Some(current), rest)) = row.split_first() else {
             return Err(unexpected());
         };
-        if held.len() != self.tests.roles.len() {
+        if rest.len() < self.tests.roles.len() {
             return Err(unexpected());
         }
+        let (held, rest) = rest.split_at(self.tests.roles.len());
+        let database_held = match rest {
+            [] if self.tests.database_roles.is_empty() => &[][..],
+            [database, held @ ..]
+                if !self.tests.database_roles.is_empty()
+                    && held.len() == self.tests.database_roles.len() =>
+            {
+                if database.as_deref() != Some(self.database.0.as_str()) {
+                    return Err(SourceError::Unexpected(format!(
+                        "the session for serve-as role {:?} has current database {database:?}, not {:?}",
+                        self.role.0, self.database.0
+                    )));
+                }
+                held
+            }
+            _ => return Err(unexpected()),
+        };
         if *current != self.role.0 {
             return Err(SourceError::Unexpected(format!(
                 "the session for serve-as role {:?} runs as {current:?}",
                 self.role.0
             )));
         }
-        let in_session = self
-            .tests
-            .roles
-            .iter()
-            .zip(held)
-            .map(|(role, held)| match held.as_deref() {
-                Some("true") => Ok((role.clone(), true)),
-                Some("false") => Ok((role.clone(), false)),
-                _ => Err(unexpected()),
-            })
-            .collect::<Result<_, _>>()?;
+        let tested = |roles: &BTreeSet<String>, held: &[Option<String>]| {
+            roles
+                .iter()
+                .zip(held)
+                .map(|(role, held)| match held.as_deref() {
+                    Some("true") => Ok((role.clone(), true)),
+                    Some("false") => Ok((role.clone(), false)),
+                    _ => Err(unexpected()),
+                })
+                .collect::<Result<BTreeMap<_, _>, _>>()
+        };
+        let in_session = tested(&self.tests.roles, held)?;
+        let database_roles_in_session = tested(&self.tests.database_roles, database_held)?;
         let current_role = match (
             self.tests.tests_current_role,
             self.tests.roles.contains(current),
@@ -164,6 +199,7 @@ impl ClassSession<'_> {
         Ok(ClassKey {
             in_session,
             current_role,
+            database_roles_in_session,
         })
     }
 
@@ -175,21 +211,23 @@ impl ClassSession<'_> {
         statements: &[&str],
     ) -> Result<(Vec<Rows>, ClassKey), SourceError> {
         let use_role = format!("USE ROLE {}", quote(self.role));
+        let use_database = format!("USE DATABASE {}", quote(self.database));
         let probe = format!("SELECT {}", self.probe());
-        let mut all = vec![
-            use_role.as_str(),
-            "USE SECONDARY ROLES NONE",
-            probe.as_str(),
-        ];
+        let mut all = vec![use_role.as_str(), "USE SECONDARY ROLES NONE"];
+        if !self.tests.database_roles.is_empty() {
+            all.push(&use_database);
+        }
+        all.push(&probe);
+        let probed = all.len() - 1;
         all.extend_from_slice(statements);
         all.push(&probe);
         let mut results = client.query_session(&all).await?;
         let after = self.key(&results.pop().expect("one result per statement"))?;
-        let before = self.key(&results[2])?;
+        let before = self.key(&results[probed])?;
         if before != after {
             return Err(SourceError::ClassChanged(self.role.clone()));
         }
-        Ok((results.split_off(3), before))
+        Ok((results.split_off(probed + 1), before))
     }
 }
 
@@ -302,12 +340,14 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         table: &TableRef,
         serve_as: &[Ident],
     ) -> Result<BTreeMap<ClassKey, Vec<Ident>>, SourceError> {
+        let [database, ..] = self.path(table)?;
         let tests = self.role_tests(table).await?;
         let mut classes: BTreeMap<ClassKey, Vec<Ident>> = BTreeMap::new();
         for role in serve_as {
             let session = ClassSession {
                 role,
                 tests: &tests,
+                database,
             };
             let (_, key) = session.run(&self.client, &[]).await?;
             classes.entry(key).or_default().push(role.clone());
@@ -405,7 +445,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let policies = observed
             .policies
             .ok_or_else(|| refused("the source reads no policy states".into()))?;
-        let (_, tests) = policies.class_facts(&observed.facts).map_err(refused)?;
+        let (_, tests) = policies
+            .class_facts(table, &observed.facts)
+            .map_err(refused)?;
         Ok(tests)
     }
 }

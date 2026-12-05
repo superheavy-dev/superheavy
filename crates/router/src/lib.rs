@@ -42,7 +42,7 @@ use base64::Engine as _;
 use serde_json::Value as Json;
 use superheavy_core::policy::{Classification, PolicyState, PolicyStates, ReadPolicies};
 use superheavy_core::{
-    Catalog as _, FileCatalog, MirrorTable, ObjectStore, Reading, SnapshotId, SourceId,
+    Catalog as _, FileCatalog, Ident, MirrorTable, ObjectStore, Reading, SnapshotId, SourceId,
     SourceInstant, TableRef,
 };
 use superheavy_snowflake::{
@@ -285,6 +285,16 @@ pub struct Router<S, W, C> {
 struct Writes {
     names: HashMap<String, SourceInstant>,
     any: Option<SourceInstant>,
+}
+
+/// What a role-only row access policy tests about a session, and the protected table's
+/// database when it tests database roles, which the session must have current.
+#[derive(Clone, Copy)]
+struct RoleTests<'a> {
+    roles: &'a BTreeSet<String>,
+    tests_current_role: bool,
+    database_roles: &'a BTreeSet<String>,
+    database: Option<&'a Ident>,
 }
 
 struct Table {
@@ -719,12 +729,29 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                     }
                     Classification::RoleOnly {
                         roles,
+                        database_roles,
                         tests_current_role,
                         ..
                     } => {
-                        let key = self
-                            .class_key(cx, roles, *tests_current_role, upstream, ran)
-                            .await?;
+                        if !access.database_roles_resolve_in(table) {
+                            return Err(format!("class_database_scope:{name}"));
+                        }
+                        let database = (!database_roles.is_empty())
+                            .then(|| {
+                                table
+                                    .path
+                                    .first()
+                                    .filter(|d| cx.database == Some(d.0.as_str()))
+                                    .ok_or_else(|| format!("class_database:{name}"))
+                            })
+                            .transpose()?;
+                        let tests = RoleTests {
+                            roles,
+                            tests_current_role: *tests_current_role,
+                            database_roles,
+                            database,
+                        };
+                        let key = self.class_key(cx, &tests, upstream, ran).await?;
                         (class_table(table, access, &key), Some(key))
                     }
                 },
@@ -764,28 +791,42 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     async fn class_key(
         &self,
         cx: &Context<'_>,
-        roles: &BTreeSet<String>,
-        tests_current_role: bool,
+        tests: &RoleTests<'_>,
         upstream: &impl Upstream,
         ran: &mut bool,
     ) -> Result<ClassKey, String> {
+        let RoleTests {
+            roles,
+            tests_current_role,
+            database_roles,
+            database,
+        } = *tests;
         let key = Key::of(&(
             cx.session,
             cx.role,
             cx.secondary_roles,
             roles,
             tests_current_role,
+            database_roles,
+            database,
         ));
         if let Some(found) = self.classes.get(&key) {
             return Ok(found);
         }
+        let test = |function: &str, role: &str| {
+            format!(
+                "IFF({function}('{}'), 'TRUE', 'FALSE')",
+                role.replace('\\', "\\\\").replace('\'', "''")
+            )
+        };
         let probe = std::iter::once("CURRENT_ROLE()".to_string())
-            .chain(roles.iter().map(|r| {
-                format!(
-                    "IFF(IS_ROLE_IN_SESSION('{}'), 'TRUE', 'FALSE')",
-                    r.replace('\\', "\\\\").replace('\'', "''")
-                )
-            }))
+            .chain(roles.iter().map(|r| test("IS_ROLE_IN_SESSION", r)))
+            .chain(database.map(|_| "CURRENT_DATABASE()".to_string()))
+            .chain(
+                database_roles
+                    .iter()
+                    .map(|r| test("IS_DATABASE_ROLE_IN_SESSION", r)),
+            )
             .collect::<Vec<_>>()
             .join(", ");
         *ran = true;
@@ -797,21 +838,37 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let [row] = rows.as_slice() else {
             return Err("role_probe:unreadable".into());
         };
-        let Some((Some(current), held)) = row.split_first() else {
+        let Some((Some(current), rest)) = row.split_first() else {
             return Err("role_probe:unreadable".into());
         };
-        if held.len() != roles.len() {
+        let Some((held, rest)) = rest.split_at_checked(roles.len()) else {
             return Err("role_probe:unreadable".into());
-        }
-        let in_session = roles
-            .iter()
-            .zip(held)
-            .map(|(role, held)| match held.as_deref() {
-                Some("TRUE") => Ok((role.clone(), true)),
-                Some("FALSE") => Ok((role.clone(), false)),
-                _ => Err("role_probe:unreadable".to_string()),
-            })
-            .collect::<Result<_, _>>()?;
+        };
+        let database_held = match (database, rest) {
+            (None, []) => &[][..],
+            (Some(database), [current_database, held @ ..])
+                if held.len() == database_roles.len() =>
+            {
+                if current_database.as_deref() != Some(database.0.as_str()) {
+                    return Err("context_mismatch".into());
+                }
+                held
+            }
+            _ => return Err("role_probe:unreadable".into()),
+        };
+        let tested = |roles: &BTreeSet<String>, held: &[Option<String>]| {
+            roles
+                .iter()
+                .zip(held)
+                .map(|(role, held)| match held.as_deref() {
+                    Some("TRUE") => Ok((role.clone(), true)),
+                    Some("FALSE") => Ok((role.clone(), false)),
+                    _ => Err("role_probe:unreadable".to_string()),
+                })
+                .collect::<Result<BTreeMap<_, _>, _>>()
+        };
+        let in_session = tested(roles, held)?;
+        let database_roles_in_session = tested(database_roles, database_held)?;
         let current_role = match (tests_current_role, roles.contains(current)) {
             (false, _) => CurrentRole::Untested,
             (true, true) => CurrentRole::Named(current.clone()),
@@ -823,6 +880,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let found = ClassKey {
             in_session,
             current_role,
+            database_roles_in_session,
         };
         self.classes.insert(key, found.clone(), 1, BTreeSet::new());
         Ok(found)

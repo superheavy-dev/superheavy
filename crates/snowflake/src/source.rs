@@ -1195,6 +1195,9 @@ mod tests {
         /// IS_ROLE_IN_SESSION(tested) in a session whose current role is `current`, before and
         /// after the first COPY INTO.
         in_session: fn(current: &str, tested: &str, after_copy: bool) -> bool,
+        /// IS_DATABASE_ROLE_IN_SESSION(tested) in a session whose current role is `current`
+        /// and whose current database is `database`.
+        in_database_session: fn(current: &str, database: &str, tested: &str) -> bool,
         resolve_role: fn(&str) -> String,
         /// The row count SHOW TABLES reports from its second read on.
         rows_after_first_read: Option<&'static str>,
@@ -1281,6 +1284,7 @@ mod tests {
                 column_added_after_first_read: false,
                 more_columns_of_a: &[],
                 in_session: |_, _, _| false,
+                in_database_session: |_, _, _| false,
                 resolve_role: str::to_owned,
                 containers: std::sync::Arc::new(std::sync::Mutex::new((
                     Ok(databases(&[("SUPERHEAVY_TEST", "0.000000001", None)])),
@@ -1312,6 +1316,7 @@ mod tests {
         let column_reads = std::sync::atomic::AtomicUsize::new(0);
         let token_reads = std::sync::atomic::AtomicUsize::new(0);
         let current_role = std::sync::Mutex::new("R".to_string());
+        let current_database = std::sync::Mutex::new(None::<String>);
         let copied = std::sync::atomic::AtomicBool::new(false);
         let (client, requests) = crate::fake::fake_account(move |sql| {
             Ok(if sql == CLOCK {
@@ -1412,16 +1417,40 @@ mod tests {
                 rows(&["status"], &[])
             } else if sql == "USE SECONDARY ROLES NONE" {
                 rows(&["status"], &[])
+            } else if let Some(database) = sql.strip_prefix("USE DATABASE ") {
+                *current_database.lock().unwrap() = Some(database.trim_matches('"').to_string());
+                rows(&["status"], &[])
             } else if let Some(tests) = sql.strip_prefix("SELECT CURRENT_ROLE()") {
                 let current = current_role.lock().unwrap().clone();
                 let after_copy = copied.load(std::sync::atomic::Ordering::SeqCst);
-                let mut row = vec![current.clone()];
+                let (tests, database_tests) = tests
+                    .split_once(", CURRENT_DATABASE()")
+                    .map_or((tests, None), |(r, d)| (r, Some(d)));
+                let mut row = vec![Some(current.clone())];
                 for tested in tests.split("IS_ROLE_IN_SESSION('").skip(1) {
                     let tested = tested.split('\'').next().unwrap();
-                    row.push((account.in_session)(&current, tested, after_copy).to_string());
+                    row.push(Some(
+                        (account.in_session)(&current, tested, after_copy).to_string(),
+                    ));
                 }
-                let row: Vec<&str> = row.iter().map(String::as_str).collect();
-                rows(&["CURRENT_ROLE()"], &[&row])
+                if let Some(database_tests) = database_tests {
+                    let database = current_database.lock().unwrap().clone();
+                    row.push(database.clone());
+                    for tested in database_tests
+                        .split("IS_DATABASE_ROLE_IN_SESSION('")
+                        .skip(1)
+                    {
+                        let tested = tested.split('\'').next().unwrap();
+                        let held = database.as_deref().is_some_and(|database| {
+                            (account.in_database_session)(&current, database, tested)
+                        });
+                        row.push(Some(held.to_string()));
+                    }
+                }
+                Rows {
+                    columns: vec!["CURRENT_ROLE()".to_string()],
+                    rows: vec![row],
+                }
             } else {
                 panic!("unexpected statement {sql}")
             })
@@ -2704,7 +2733,7 @@ mod tests {
             table: t.clone(),
             read_from: SourceInstant(read_from),
             read_until: SourceInstant(read_from + 1),
-            policies: TablePolicies::Read(ReadPolicies {
+            policies: TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 100,
                 columns: columns
                     .iter()
@@ -2713,7 +2742,7 @@ mod tests {
                 excluded: excluded.iter().map(|c| Ident(c.to_string())).collect(),
                 live: Default::default(),
                 row_access: None,
-            }),
+            })),
         }
     }
 
@@ -2976,6 +3005,7 @@ mod tests {
                 policy: table("M2_ADAPTER", "BY_REGION"),
                 body_hash: body_hash.into(),
                 classification: Classification::RoleOnly {
+                    database_roles: Default::default(),
                     roles: ["ADMIN", "EAST", "WEST"].map(String::from).into(),
                     tests_current_role,
                     mapping_tables: vec![MappingTable {
@@ -2996,11 +3026,12 @@ mod tests {
         SnowflakeSource<superheavy_store::MemoryStore>,
         crate::fake::Requests,
     ) {
-        class_source_with_mapping_sibling(in_session, state, false, true).await
+        class_source_with_mapping_sibling(in_session, |_, _, _| false, state, false, true).await
     }
 
     async fn class_source_with_mapping_sibling(
         in_session: fn(&str, &str, bool) -> bool,
+        in_database_session: fn(&str, &str, &str) -> bool,
         state: superheavy_core::policy::PolicyState,
         mapping_sibling: bool,
         census_contains_mapping: bool,
@@ -3028,6 +3059,7 @@ mod tests {
         account.account_tables = with_dropped_on(listed);
         let (source, requests) = source(Account {
             in_session,
+            in_database_session,
             ..account
         })
         .await;
@@ -3068,6 +3100,7 @@ mod tests {
                 .map(|r| (r.to_string(), held.contains(&r)))
                 .into(),
             current_role: crate::CurrentRole::Untested,
+            database_roles_in_session: Default::default(),
         };
         let shared: Vec<(crate::ClassKey, Vec<Ident>)> = copies
             .iter()
@@ -3110,6 +3143,128 @@ mod tests {
             assert!(requests[at - 2].starts_with("SELECT CURRENT_ROLE()"));
             assert!(requests[at + 1].starts_with("SELECT CURRENT_ROLE()"));
         }
+    }
+
+    fn east_analysts(current: &str, database: &str, tested: &str) -> bool {
+        current == "BI_EAST" && database == "SUPERHEAVY_TEST" && tested == "EAST_ANALYST"
+    }
+
+    #[tokio::test]
+    async fn database_role_classes_are_probed_and_unloaded_in_the_tables_database() {
+        use superheavy_core::policy::{Classification, TablePolicies};
+        let t = table("M2_ADAPTER", "A");
+        let mut state = class_state(&t, false, "7", "h1");
+        if let TablePolicies::Read(read) = &mut state.policies
+            && let Some(Classification::RoleOnly {
+                roles,
+                database_roles,
+                ..
+            }) = read.row_access.as_mut().map(|r| &mut r.classification)
+        {
+            *roles = BTreeSet::from(["WEST".to_string()]);
+            *database_roles = BTreeSet::from(["EAST_ANALYST".to_string()]);
+        }
+        let (source, requests) =
+            class_source_with_mapping_sibling(regions, east_analysts, state, false, true).await;
+        let copies = source
+            .class_copies(&t, &roles(&["BI_WEST", "BI_EAST"]), staging)
+            .await
+            .unwrap();
+        let key = |west: bool, east: bool| crate::ClassKey {
+            in_session: BTreeMap::from([("WEST".to_string(), west)]),
+            current_role: crate::CurrentRole::Untested,
+            database_roles_in_session: BTreeMap::from([("EAST_ANALYST".to_string(), east)]),
+        };
+        let keys: Vec<(crate::ClassKey, Vec<Ident>)> = copies
+            .iter()
+            .map(|c| (c.copy.as_ref().unwrap().key.clone(), c.roles.clone()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (key(false, true), roles(&["BI_EAST"])),
+                (key(true, false), roles(&["BI_WEST"])),
+            ]
+        );
+        let requests = requests.lock().unwrap();
+        let copies_at: Vec<usize> = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, sql)| sql.starts_with("COPY INTO"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(copies_at.len(), 2);
+        let probe = "SELECT CURRENT_ROLE(), IS_ROLE_IN_SESSION('WEST'), CURRENT_DATABASE(), \
+                     IS_DATABASE_ROLE_IN_SESSION('EAST_ANALYST')";
+        for (at, role) in copies_at.into_iter().zip(["BI_EAST", "BI_WEST"]) {
+            assert_eq!(requests[at - 5], format!("USE ROLE \"{role}\""));
+            assert_eq!(requests[at - 4], "USE SECONDARY ROLES NONE");
+            assert_eq!(requests[at - 3], "USE DATABASE \"SUPERHEAVY_TEST\"");
+            assert_eq!(requests[at - 2], probe);
+            assert_eq!(requests[at + 1], probe);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_class_session_whose_current_database_leaves_the_tables_fails_its_probe() {
+        use superheavy_core::policy::{Classification, TablePolicies};
+        let t = table("M2_ADAPTER", "A");
+        let mut state = class_state(&t, false, "7", "h1");
+        if let TablePolicies::Read(read) = &mut state.policies
+            && let Some(Classification::RoleOnly { database_roles, .. }) =
+                read.row_access.as_mut().map(|r| &mut r.classification)
+        {
+            *database_roles = BTreeSet::from(["EAST_ANALYST".to_string()]);
+        }
+        let other = TableRef {
+            source: t.source.clone(),
+            path: ["OTHER_DB", "M2_ADAPTER", "A"]
+                .map(|p| Ident(p.into()))
+                .to_vec(),
+        };
+        let (source, requests) =
+            class_source_with_mapping_sibling(regions, east_analysts, state, false, true).await;
+        let session_tests = crate::protected::RoleTests {
+            roles: BTreeSet::new(),
+            database_roles: BTreeSet::from(["EAST_ANALYST".to_string()]),
+            tests_current_role: false,
+            mapping_tables: Vec::new(),
+        };
+        let session = crate::classes::ClassSession {
+            role: &Ident("BI_EAST".into()),
+            tests: &session_tests,
+            database: &other.path[0],
+        };
+        let result = session
+            .run(&source.client, &["USE DATABASE \"SUPERHEAVY_TEST\""])
+            .await;
+        assert!(
+            matches!(&result, Err(SourceError::Unexpected(why)) if why.contains("current database")),
+            "{result:?}"
+        );
+        assert_eq!(unload(&requests), None);
+    }
+
+    #[tokio::test]
+    async fn a_database_role_policy_stored_in_another_database_stages_no_class() {
+        use superheavy_core::policy::{Classification, TablePolicies};
+        let t = table("M2_ADAPTER", "A");
+        let mut state = class_state(&t, false, "7", "h1");
+        if let TablePolicies::Read(read) = &mut state.policies
+            && let Some(access) = read.row_access.as_mut()
+            && let Classification::RoleOnly { database_roles, .. } = &mut access.classification
+        {
+            *database_roles = BTreeSet::from(["EAST_ANALYST".to_string()]);
+            access.policy.path[0] = Ident("GOVERNANCE".into());
+        }
+        let (source, requests) =
+            class_source_with_mapping_sibling(regions, east_analysts, state, false, true).await;
+        let refused = source.class_copies(&t, &roles(&["BI_EAST"]), staging).await;
+        assert!(
+            matches!(&refused, Err(SourceError::Policies { reason, .. }) if reason.contains("outside the table's database")),
+            "{refused:?}"
+        );
+        assert_eq!(unload(&requests), None);
     }
 
     #[tokio::test]
@@ -3249,6 +3404,7 @@ mod tests {
         let key = crate::ClassKey {
             in_session: [("EAST".to_string(), true)].into(),
             current_role: crate::CurrentRole::Untested,
+            database_roles_in_session: Default::default(),
         };
         let first = crate::class_version(&poll().await, &key);
         states

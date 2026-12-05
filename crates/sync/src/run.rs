@@ -3130,6 +3130,7 @@ mod tests {
             },
             body_hash: body_hash.into(),
             classification: Classification::RoleOnly {
+                database_roles: Default::default(),
                 roles: REGION_ROLES.map(String::from).into(),
                 tests_current_role: false,
                 mapping_tables: Vec::new(),
@@ -3148,13 +3149,13 @@ mod tests {
             table: table(),
             read_from: superheavy_core::SourceInstant(now()),
             read_until: superheavy_core::SourceInstant(now() + 1),
-            policies: TablePolicies::Read(ReadPolicies {
+            policies: TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 1_796_344_995_933_000_000,
                 columns,
                 excluded: BTreeSet::new(),
                 live: BTreeSet::new(),
                 row_access: access,
-            }),
+            })),
         }
     }
 
@@ -3162,6 +3163,7 @@ mod tests {
         superheavy_snowflake::ClassKey {
             in_session: REGION_ROLES.map(|r| (r.to_string(), r == held)).into(),
             current_role: superheavy_snowflake::CurrentRole::Untested,
+            database_roles_in_session: Default::default(),
         }
     }
 

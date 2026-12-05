@@ -141,13 +141,19 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 (policies.copied_facts(&before.facts).map_err(refused)?, None)
             }
             (Some(policies), Some(_)) => {
-                let (facts, tests) = policies.class_facts(&before.facts).map_err(refused)?;
+                let (facts, tests) = policies
+                    .class_facts(table, &before.facts)
+                    .map_err(refused)?;
                 (facts, Some(tests))
             }
         };
         let session = serve_as
             .zip(tests.as_ref())
-            .map(|(role, tests)| ClassSession { role, tests });
+            .map(|(role, tests)| ClassSession {
+                role,
+                tests,
+                database: path[0],
+            });
         let columns = match copied.mirror_columns() {
             Ok(columns) => columns,
             Err(reasons) => {

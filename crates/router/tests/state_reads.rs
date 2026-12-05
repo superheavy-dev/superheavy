@@ -177,13 +177,13 @@ async fn policies(store: &Store, policies: TablePolicies) {
 }
 
 fn servable() -> TablePolicies {
-    TablePolicies::Read(ReadPolicies {
+    TablePolicies::Read(Box::new(ReadPolicies {
         created_on: 0,
         columns: columns(),
         excluded: BTreeSet::new(),
         live: BTreeSet::new(),
         row_access: None,
-    })
+    }))
 }
 
 async fn mirror(ttl: Duration) -> (Store, Router<Store, Engine, Clock>) {

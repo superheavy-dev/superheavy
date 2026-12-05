@@ -27,7 +27,7 @@ pub enum TablePolicies {
     Unknown {
         reason: String,
     },
-    Read(ReadPolicies),
+    Read(Box<ReadPolicies>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +68,10 @@ pub enum Classification {
     RoleOnly {
         /// Roles(P): every role name the body can test.
         roles: BTreeSet<String>,
+        /// The database roles in Roles(P), which Snowflake resolves against the protected
+        /// table's database.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        database_roles: BTreeSet<String>,
         /// Whether the body calls CURRENT_ROLE(), so a session's class key includes its
         /// current role.
         tests_current_role: bool,
@@ -76,6 +80,28 @@ pub enum Classification {
     },
     /// The table stays live.
     Unclassifiable { reason: String },
+}
+
+impl RowAccess {
+    /// Whether every database role the policy tests is known to resolve in `table`'s
+    /// database: true when it tests none, or when the policy and every table its body reads
+    /// are in `table`'s database. Otherwise the table is served live.
+    pub fn database_roles_resolve_in(&self, table: &TableRef) -> bool {
+        let Classification::RoleOnly {
+            database_roles,
+            mapping_tables,
+            ..
+        } = &self.classification
+        else {
+            return true;
+        };
+        let database = table.path.first();
+        database_roles.is_empty()
+            || (self.policy.path.first() == database
+                && mapping_tables
+                    .iter()
+                    .all(|m| m.table.path.first() == database))
+    }
 }
 
 /// A table a row access policy body reads, and its version when the poller read its role
@@ -181,13 +207,13 @@ mod tests {
             table: table(),
             read_from: SourceInstant(at),
             read_until: SourceInstant(at + 1),
-            policies: TablePolicies::Read(ReadPolicies {
+            policies: TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 0,
                 columns: vec![(Ident("ID".into()), "NUMBER(38,0)".into())],
                 excluded: BTreeSet::new(),
                 live: BTreeSet::new(),
                 row_access: None,
-            }),
+            })),
         }
     }
 
