@@ -896,10 +896,7 @@ impl Binder<'_> {
             .map(|f| self.fetch(f, &limit, over_select));
         sql.push_str(&limit);
         if let Some(Some(n)) = fetch {
-            sql = format!(
-                "{sql} LIMIT (SELECT CASE WHEN count(*) > {n} THEN error('{UNANSWERABLE}: FETCH {n} ROWS cuts rows the ORDER BY may not fix') ELSE {n} END FROM ({sql} LIMIT {}))",
-                n + 1
-            );
+            sql.push_str(&format!(" LIMIT {n}"));
         }
         self.ctx.ctes.pop();
         if !with.is_empty() {
@@ -946,8 +943,8 @@ impl Binder<'_> {
         sql
     }
 
-    /// The row count of a FETCH this query can answer. Snowflake picks rows among ties at the
-    /// cut, so the DuckDB statement raises [UNANSWERABLE] whenever FETCH drops a row.
+    /// The row count of a FETCH this query can answer, served as a LIMIT under the same
+    /// router check that sends a LIMIT that may have cut rows to Snowflake.
     fn fetch(&mut self, fetch: &ast::Fetch, limit: &str, over_select: bool) -> Option<i64> {
         let n = fetch.quantity.as_ref().and_then(integer_literal);
         if n.is_none() {

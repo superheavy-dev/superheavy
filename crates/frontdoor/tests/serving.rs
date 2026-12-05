@@ -930,6 +930,32 @@ async fn a_limit_that_may_have_cut_rows_goes_live() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_is_served_only_when_it_cut_no_rows() {
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
+    let cut = "select region from orders order by region fetch next 2 rows only";
+    let exact = "select region from orders order by region fetch first 4 rows only";
+    let whole = "select region from orders order by region offset 0 rows fetch next 10 rows only";
+    let bare = "select region from orders order by region fetch 10";
+    for sql in [cut, exact, whole, bare] {
+        snowflake.describes(sql, json!([column("REGION", "text", None)]));
+    }
+    let client = Client::login(&door).await;
+    client.warm().await;
+    live_because(&client.query(cut).await, "limit_reached");
+    live_because(&client.query(exact).await, "limit_reached");
+    assert_eq!(snowflake.ran(cut), 1);
+    assert_eq!(snowflake.ran(exact), 1);
+    let answer = client.query(bare).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(
+        answer.json["data"]["rowset"],
+        json!([["EAST"], ["NORTH"], ["WEST"], ["WEST"]])
+    );
+    assert_eq!(snowflake.ran(bare), 0);
+    live_because(&client.query(whole).await, "unsupported:OFFSET");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn non_default_date_and_timestamp_formats_go_live() {
     for (name, value) in [
         ("DATE_OUTPUT_FORMAT", "MM/DD/YYYY"),
