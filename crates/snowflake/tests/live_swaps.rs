@@ -124,6 +124,7 @@ impl Live {
     }
 
     async fn texts(&self, staged: &StagedCopy) -> Vec<String> {
+        self.source.round_staged().await;
         let mut texts = Vec::new();
         for file in &staged.files {
             let bytes = self.source.store().get(file).await.unwrap().bytes;

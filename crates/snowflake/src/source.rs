@@ -9,11 +9,12 @@ use superheavy_core::{
 
 use crate::metadata::{self, ListedContainer, ShowColumn, TableFacts};
 use crate::siblings::{self, Census, Container, ListedTable, Standing, Within};
+use crate::stage::Landing;
 use crate::{Client, Rows, Stage};
 
-const TOKENS_PER_SELECT: usize = 100;
+pub(crate) const TOKENS_PER_SELECT: usize = 100;
 const SHOW_LIMIT: usize = 10_000;
-const DOES_NOT_EXIST: [&str; 2] = ["002003", "002043"];
+pub(crate) const DOES_NOT_EXIST: [&str; 2] = ["002003", "002043"];
 const SERVER_NOW: &str = "DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
 
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +104,7 @@ pub struct SnowflakeSource<S> {
     pub(crate) census: Mutex<Option<Census>>,
     counts: Mutex<Counts>,
     pub(crate) policy_states: Option<Duration>,
+    pub(crate) landings: Mutex<Vec<(Landing, bool)>>,
 }
 
 /// Row counts polls read after their token reads, each waiting for the next poll of its table.
@@ -174,6 +176,7 @@ impl<S> SnowflakeSource<S> {
             sibling_check_every: Duration::from_secs(60),
             census: Mutex::new(None),
             counts: Mutex::default(),
+            landings: Mutex::default(),
             policy_states: None,
         }
     }
@@ -1082,6 +1085,19 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         };
         if settled {
             self.counts.lock().expect("counts lock").lose(path);
+        }
+    }
+
+    /// Downloads into the store the files that copies staged on an internal stage since the
+    /// last round, and removes from the stage what every attempt unloaded there. Before this, a
+    /// staged copy's files on an internal stage are not in the store.
+    async fn round_staged(&self) {
+        let landings = std::mem::take(&mut *self.landings.lock().expect("landings lock"));
+        for (landing, keep) in landings {
+            let _ = self
+                .stage
+                .land(&self.client, &self.http, &self.store, landing, keep)
+                .await;
         }
     }
 }

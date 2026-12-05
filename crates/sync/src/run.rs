@@ -20,8 +20,10 @@ use superheavy_mirror::{
     Destination, Resources, Snapshot, build_local_copy, local_copy, lock_local_copies,
     write_snapshot,
 };
-use superheavy_snowflake::{PolicyPoller, SnowflakeSource};
+use superheavy_snowflake::SnowflakeSource;
 use superheavy_store::{DirectoryStore, S3Store};
+
+use crate::classes::{DaemonSource, Serving};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
@@ -98,7 +100,7 @@ pub(crate) async fn run<S: MirrorStore>(
     approved: BTreeMap<TableRef, Layout>,
     store: S,
     source: impl FnOnce(S) -> SnowflakeSource<S>,
-    policies: Option<PolicyPoller>,
+    serving: Serving,
     timing: Timing,
     stop: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn Error>> {
@@ -134,7 +136,15 @@ pub(crate) async fn run<S: MirrorStore>(
             .into());
         }
     }
-    let source = source(store.clone());
+    let Serving {
+        policies,
+        serve_as,
+        warehouse,
+    } = serving;
+    let source = DaemonSource::new(source(store.clone()), store.clone(), serve_as, warehouse, {
+        let log = log.clone();
+        move |line| log.write(line)
+    });
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let resumed_from = catalog
         .latest_poll(&source_id)
@@ -229,7 +239,24 @@ pub(crate) async fn run<S: MirrorStore>(
         let mut stopped = stopped.clone();
         loop {
             let next = Instant::now() + timing.poll_every;
-            if let Err(e) = controller.copy().await {
+            let refreshed = Box::pin(source.refresh(&tables)).await;
+            let classes: Vec<TableRef> = refreshed.derived.keys().cloned().collect();
+            controller.derive(refreshed.derived);
+            for table in &refreshed.retired {
+                match controller.withdraw(table).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        log.write(json!({ "event": "class_withdrawn", "table": names(table) }))
+                    }
+                    Err(e) => log.write(json!({
+                        "event": "error",
+                        "during": "classes",
+                        "table": names(table),
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+            if let Err(e) = Box::pin(controller.copy()).await {
                 log.write(json!({ "event": "error", "during": "copy", "error": e.to_string() }));
             }
             let built: Vec<(Snapshot, superheavy_mirror::Layout)> = {
@@ -280,7 +307,7 @@ pub(crate) async fn run<S: MirrorStore>(
                     }),
                 });
             }
-            for table in &tables {
+            for table in tables.iter().chain(&classes) {
                 match local_catalog.load(table).await {
                     Ok(state) => {
                         let committed = state
@@ -302,8 +329,8 @@ pub(crate) async fn run<S: MirrorStore>(
     };
     let census = async {
         loop {
-            let next = Instant::now() + source.sibling_check_interval();
-            log.write(match source.check_siblings(&tables).await {
+            let next = Instant::now() + source.snowflake().sibling_check_interval();
+            log.write(match source.snowflake().check_siblings(&tables).await {
                 Ok(()) => json!({ "event": "census" }),
                 Err(e) => json!({ "event": "census", "error": e.to_string() }),
             });
@@ -632,8 +659,9 @@ mod tests {
 
     use arrow_array::{ArrayRef, Decimal128Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
+    use superheavy_core::policy::{PolicyState, ReadPolicies, TablePolicies};
     use superheavy_core::{Ident, ObjectStore, PutMode, SourceId, StoreError};
-    use superheavy_snowflake::{Rows, Stage, StageKind};
+    use superheavy_snowflake::{Rows, Stage, StageKind, class_table};
 
     use super::*;
 
@@ -835,6 +863,32 @@ mod tests {
         others: &'static [&'static str],
         /// Writes an unloaded file to its store key, instead of the directory store.
         unload_to: Option<Unload>,
+        /// Sessions of serve-as roles, and the rows an unload under each role reads.
+        roles: Option<Roles>,
+        /// Whether USE ROLE fails, as for a serve-as role no longer granted.
+        deny_role: Arc<AtomicBool>,
+        /// How ALTER WAREHOUSE ... SUSPEND answers: `Ok` or the error it fails with. SHOW
+        /// WAREHOUSES lists SYNC_WH, started and idle, when set.
+        suspend: Option<Result<(), String>>,
+        /// Records every statement, in the order the account receives it.
+        trace: Option<Trace>,
+        /// The change token of D.S.M, when it differs from the other tables'.
+        mapping_token: Option<Arc<AtomicU64>>,
+        /// Whether SHOW SCHEMAS HISTORY lists a second live schema created with S, as after an
+        /// UNDROP and a RENAME.
+        undropped: Option<Arc<AtomicBool>>,
+        /// Fails only the unloads that read this table of D.S.
+        fail_copy_from: Option<&'static str>,
+    }
+
+    type Trace = Arc<Mutex<Vec<String>>>;
+
+    #[derive(Clone)]
+    struct Roles {
+        current: Arc<Mutex<String>>,
+        /// IS_ROLE_IN_SESSION(tested) in a session of the current role.
+        in_session: fn(current: &str, tested: &str) -> bool,
+        rows: fn(current: &str) -> Vec<(i128, &'static str)>,
     }
 
     type Unload = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
@@ -848,6 +902,13 @@ mod tests {
                 fail_copy: Arc::default(),
                 others: &[],
                 unload_to: None,
+                roles: None,
+                deny_role: Arc::default(),
+                suspend: None,
+                trace: None,
+                mapping_token: None,
+                undropped: None,
+                fail_copy_from: None,
             }
         }
     }
@@ -872,10 +933,18 @@ mod tests {
         let loaded = staged_file(&ROWS);
         let changed = staged_file(&CHANGED_ROWS);
         superheavy_snowflake::fake::fake_account(move |sql| {
-            let file = if knobs.renamed.load(Ordering::SeqCst) {
-                &changed
-            } else {
-                &loaded
+            if let Some(trace) = &knobs.trace {
+                trace.lock().unwrap().push(format!("sql:{sql}"));
+            }
+            let unloading = sql.starts_with("COPY INTO");
+            let class_file = knobs.roles.as_ref().filter(|_| unloading).map(|roles| {
+                let rows = (roles.rows)(&roles.current.lock().unwrap());
+                (staged_file(&rows), rows.len())
+            });
+            let (file, copied_rows) = match &class_file {
+                Some((file, rows)) => (file, *rows),
+                None if knobs.renamed.load(Ordering::SeqCst) => (&changed, 3),
+                None => (&loaded, 3),
             };
             let token = knobs.token.load(Ordering::SeqCst);
             Ok(if sql == CLOCK {
@@ -899,6 +968,37 @@ mod tests {
                 rows(
                     &["created_on", "name", "dropped_on", "retention_time"],
                     &[&[Some("1796344000.000"), Some("D"), None, Some("1")]],
+                )
+            } else if sql == "SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT 10000"
+                && knobs
+                    .undropped
+                    .as_ref()
+                    .is_some_and(|u| u.load(Ordering::SeqCst))
+            {
+                rows(
+                    &[
+                        "created_on",
+                        "name",
+                        "database_name",
+                        "dropped_on",
+                        "retention_time",
+                    ],
+                    &[
+                        &[
+                            Some("1796344001.000"),
+                            Some("S"),
+                            Some("D"),
+                            None,
+                            Some("1"),
+                        ],
+                        &[
+                            Some("1796344001.000"),
+                            Some("S_RENAMED"),
+                            Some("D"),
+                            None,
+                            Some("1"),
+                        ],
+                    ],
                 )
             } else if sql == "SHOW SCHEMAS HISTORY IN ACCOUNT LIMIT 10000" {
                 rows(
@@ -937,7 +1037,12 @@ mod tests {
                 listed
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
                 let mut row = vec![now().to_string()];
-                row.extend(calls.split(", ").map(|_| token.to_string()));
+                row.extend(calls.split(", ").map(|call| {
+                    match (&knobs.mapping_token, call.contains("\"M\"")) {
+                        (Some(mapping), true) => mapping.load(Ordering::SeqCst).to_string(),
+                        _ => token.to_string(),
+                    }
+                }));
                 let row: Vec<Option<&str>> = row.iter().map(|v| Some(v.as_str())).collect();
                 rows(&["NOW"], &[&row])
             } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
@@ -947,7 +1052,11 @@ mod tests {
                 .and_then(|rest| rest.split_once("/ FROM "))
                 .map(|(target, _)| target)
             {
-                if knobs.fail_copy.load(Ordering::SeqCst) {
+                if knobs.fail_copy.load(Ordering::SeqCst)
+                    || knobs
+                        .fail_copy_from
+                        .is_some_and(|name| sql.contains(&format!("\"S\".\"{name}\"")))
+                {
                     return Err("000604".into());
                 }
                 if let Some(unload_to) = &knobs.unload_to {
@@ -963,10 +1072,48 @@ mod tests {
                     .unwrap();
                 }
                 let size = file.len().to_string();
+                let count = copied_rows.to_string();
                 rows(
                     &["FILE_NAME", "FILE_SIZE", "ROW_COUNT"],
-                    &[&[Some("data_0_0_0.snappy.parquet"), Some(&size), Some("3")]],
+                    &[&[Some("data_0_0_0.snappy.parquet"), Some(&size), Some(&count)]],
                 )
+            } else if let (Some(roles), Some(role)) = (&knobs.roles, sql.strip_prefix("USE ROLE "))
+            {
+                if knobs.deny_role.load(Ordering::SeqCst) {
+                    return Err("003001 role is unavailable".into());
+                }
+                *roles.current.lock().unwrap() = role.trim_matches('"').to_string();
+                rows(&["status"], &[])
+            } else if knobs.roles.is_some() && sql == "USE SECONDARY ROLES NONE" {
+                rows(&["status"], &[])
+            } else if let (Some(roles), Some(tests)) =
+                (&knobs.roles, sql.strip_prefix("SELECT CURRENT_ROLE()"))
+            {
+                let current = roles.current.lock().unwrap().clone();
+                let mut row = vec![current.clone()];
+                for tested in tests.split("IS_ROLE_IN_SESSION('").skip(1) {
+                    let tested = tested.split('\'').next().unwrap();
+                    row.push((roles.in_session)(&current, tested).to_string());
+                }
+                let row: Vec<Option<&str>> = row.iter().map(|v| Some(v.as_str())).collect();
+                rows(&["CURRENT_ROLE()"], &[&row])
+            } else if knobs.suspend.is_some() && sql == "SHOW WAREHOUSES LIKE 'SYNC_WH'" {
+                rows(
+                    &["name", "state", "type", "size", "running", "queued"],
+                    &[&[
+                        Some("SYNC_WH"),
+                        Some("STARTED"),
+                        Some("STANDARD"),
+                        Some("X-Small"),
+                        Some("0"),
+                        Some("0"),
+                    ]],
+                )
+            } else if let (Some(answer), "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND") =
+                (&knobs.suspend, sql)
+            {
+                answer.clone()?;
+                rows(&["status"], &[&[Some("Statement executed successfully.")]])
             } else if sql == "select current_organization_name() || '-' || current_account_name()" {
                 rows(&["ACCOUNT"], &[&[Some("acct")]])
             } else if sql.starts_with("CREATE STAGE IF NOT EXISTS") {
@@ -1084,7 +1231,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
-            None,
+            Serving::default(),
             timing,
             stop,
         );
@@ -1252,7 +1399,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
-            None,
+            Serving::default(),
             Timing {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
@@ -1339,7 +1486,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
-            None,
+            Serving::default(),
             Timing {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(60),
@@ -1429,7 +1576,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
-            None,
+            Serving::default(),
             Timing {
                 poll_every: Duration::from_millis(40),
                 poll_timeout: Duration::from_secs(2),
@@ -2158,7 +2305,7 @@ mod tests {
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
-            None,
+            Serving::default(),
             Timing {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
@@ -2616,7 +2763,7 @@ mod tests {
             approved,
             directory_store(&root).unwrap(),
             |store| SnowflakeSource::new(client(), source, store, stage),
-            None,
+            Serving::default(),
             Timing {
                 poll_every: Duration::from_secs(5),
                 poll_timeout: Duration::from_secs(120),
@@ -2661,5 +2808,1132 @@ mod tests {
         assert!(claimed.iter().any(|at| *at > read_at), "{claimed:?}");
         eprintln!("events: {}", root.join("events.jsonl").display());
         sql(format!("DROP TABLE {qualified}.RUN_T")).await;
+    }
+
+    /// The directory store under ROOT, recording each mirror write in TRACE beside the
+    /// statements the account receives.
+    #[derive(Clone)]
+    struct Traced {
+        store: DirectoryStore,
+        trace: Trace,
+    }
+
+    impl ObjectStore for Traced {
+        async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+            if path.0.starts_with("_superheavy/staging/") && path.0.ends_with(".parquet") {
+                self.trace.lock().unwrap().push(format!("get:{}", path.0));
+            }
+            self.store.get(path).await
+        }
+
+        async fn put(
+            &self,
+            path: &ObjectPath,
+            bytes: Vec<u8>,
+            mode: PutMode,
+        ) -> Result<superheavy_core::ETag, StoreError> {
+            self.trace.lock().unwrap().push(format!("put:{}", path.0));
+            self.store.put(path, bytes, mode).await
+        }
+
+        async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+            self.store.list(prefix).await
+        }
+
+        async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+            self.store.delete(path).await
+        }
+    }
+
+    impl MirrorStore for Traced {
+        fn url(&self) -> String {
+            self.store.url()
+        }
+    }
+
+    fn approved_tables(names: &[&str]) -> BTreeMap<TableRef, Layout> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    TableRef {
+                        source: SourceId("acct".into()),
+                        path: ["D", "S", name].map(|p| Ident(p.into())).to_vec(),
+                    },
+                    Layout {
+                        sort: vec![Ident("ID".into())],
+                        index: vec![Ident("ID".into())],
+                    },
+                )
+            })
+            .collect()
+    }
+
+    async fn serve<S: MirrorStore>(
+        root: &Path,
+        approved: BTreeMap<TableRef, Layout>,
+        store: S,
+        client: superheavy_snowflake::Client,
+        serving: Serving,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), Box<dyn Error>> {
+        run(
+            root,
+            approved,
+            store,
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .with_policy_states(crate::policies::POLICY_MAX_AGE)
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            serving,
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(2),
+            },
+            stop,
+        )
+        .await
+    }
+
+    /// The statements and mirror writes of the copy round that made the first commit: from
+    /// the first COPY INTO to the first write of that round's mirror snapshot.
+    fn first_round(trace: &[String]) -> &[String] {
+        let start = trace
+            .iter()
+            .position(|t| t.starts_with("sql:COPY INTO"))
+            .expect("a copy ran");
+        let end = trace
+            .iter()
+            .position(|t| t.starts_with("put:mirror/"))
+            .expect("a snapshot was written");
+        &trace[start..=end]
+    }
+
+    async fn batched_round(suspend: Result<(), String>) -> (Vec<Json>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let trace = Trace::default();
+        let mut knobs = Knobs::new();
+        knobs.others = &["U"];
+        knobs.suspend = Some(suspend);
+        knobs.trace = Some(trace.clone());
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let serving = Serving {
+            policies: None,
+            serve_as: Vec::new(),
+            warehouse: Some(crate::classes::Warehouse::new(
+                client.clone(),
+                "SYNC_WH".into(),
+            )),
+        };
+        let store = Traced {
+            store: directory_store(root).unwrap(),
+            trace: trace.clone(),
+        };
+        let stop = wait_for(root, |log| {
+            kind(log, "commit").len() >= 2 && !kind(log, "warehouse_suspend").is_empty()
+        });
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(
+                root,
+                approved_tables(&["T", "U"]),
+                store,
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                serving,
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                stop,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        let trace = trace.lock().unwrap().clone();
+        (events(root), trace)
+    }
+
+    #[tokio::test]
+    async fn a_round_unloads_every_table_back_to_back_then_suspends_before_writing_the_mirror() {
+        let (log, trace) = batched_round(Ok(())).await;
+        let round = first_round(&trace);
+        let unloads: Vec<&String> = round
+            .iter()
+            .filter(|t| t.starts_with("sql:COPY INTO"))
+            .collect();
+        assert_eq!(unloads.len(), 2, "{round:#?}");
+        let suspend = round
+            .iter()
+            .position(|t| t == "sql:ALTER WAREHOUSE \"SYNC_WH\" SUSPEND")
+            .expect("the round suspends the warehouse before writing the mirror");
+        let last_unload = round
+            .iter()
+            .rposition(|t| t.starts_with("sql:COPY INTO"))
+            .unwrap();
+        assert!(last_unload < suspend, "{round:#?}");
+        let suspended = kind(&log, "warehouse_suspend");
+        assert_eq!(suspended[0]["suspended"], true, "{suspended:#?}");
+        assert_eq!(suspended[0]["warehouse"], "SYNC_WH");
+        let commits = kind(&log, "commit");
+        let tables: BTreeSet<String> = commits.iter().map(|c| c["table"].to_string()).collect();
+        assert_eq!(tables.len(), 2, "{commits:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_role_without_operate_is_told_once_and_the_copies_still_commit() {
+        let (log, trace) = batched_round(Err(
+            "003001 Insufficient privileges to operate on warehouse 'SYNC_WH'".into(),
+        ))
+        .await;
+        let suspends = kind(&log, "warehouse_suspend");
+        assert_eq!(suspends.len(), 1, "{suspends:#?}");
+        assert_eq!(suspends[0]["suspended"], false);
+        assert_eq!(suspends[0]["until_restart"], true);
+        assert!(
+            suspends[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("Insufficient privileges")
+        );
+        assert!(kind(&log, "error").is_empty(), "{log:#?}");
+        let tables: BTreeSet<String> = kind(&log, "commit")
+            .iter()
+            .map(|c| c["table"].to_string())
+            .collect();
+        assert_eq!(tables.len(), 2);
+        assert!(
+            kind(&log, "copy")
+                .iter()
+                .all(|c| c["result"] == "committed")
+        );
+        let tries = trace
+            .iter()
+            .filter(|t| t.starts_with("sql:ALTER WAREHOUSE"))
+            .count();
+        assert_eq!(tries, 1);
+    }
+
+    #[tokio::test]
+    async fn a_round_reads_no_staged_file_before_its_last_unload() {
+        let (_, trace) = batched_round(Ok(())).await;
+        let round = first_round(&trace);
+        let last_unload = round
+            .iter()
+            .rposition(|t| t.starts_with("sql:COPY INTO"))
+            .expect("the round runs COPY INTO");
+        let first_get = round
+            .iter()
+            .position(|t| t.starts_with("get:_superheavy/staging/"))
+            .expect("the round reads staged Parquet");
+        assert!(
+            last_unload < first_get,
+            "first staged Parquet read is event {first_get}; last COPY INTO is event {last_unload}: {round:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_warehouse_is_left_running_and_a_refused_suspend_is_not_retried() {
+        use superheavy_core::SourceAdapter;
+
+        let shows = Arc::new(AtomicU64::new(0));
+        let alters = Arc::new(AtomicU64::new(0));
+        let (client, _) = superheavy_snowflake::fake::fake_account({
+            let (shows, alters) = (shows.clone(), alters.clone());
+            move |sql| match sql {
+                "SHOW WAREHOUSES LIKE 'SYNC_WH'" => {
+                    let (running, queued) = match shows.fetch_add(1, Ordering::SeqCst) {
+                        0 => ("1", "0"),
+                        1 => ("0", "1"),
+                        _ => ("0", "0"),
+                    };
+                    Ok(rows(
+                        &["name", "state", "running", "queued"],
+                        &[&[
+                            Some("SYNC_WH"),
+                            Some("STARTED"),
+                            Some(running),
+                            Some(queued),
+                        ]],
+                    ))
+                }
+                "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND" => {
+                    alters.fetch_add(1, Ordering::SeqCst);
+                    Err("003001 Insufficient privileges to operate on warehouse 'SYNC_WH'".into())
+                }
+                other => panic!("unexpected statement: {other}"),
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = directory_store(dir.path()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let source = DaemonSource::new(
+            SnowflakeSource::new(
+                client.clone(),
+                SourceId("acct".into()),
+                store.clone(),
+                external_stage(),
+            ),
+            store,
+            Vec::new(),
+            Some(crate::classes::Warehouse::new(client, "SYNC_WH".into())),
+            {
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event)
+            },
+        );
+        source.round_staged().await;
+        source.round_staged().await;
+        assert_eq!(alters.load(Ordering::SeqCst), 0);
+        source.round_staged().await;
+        source.round_staged().await;
+        assert_eq!(shows.load(Ordering::SeqCst), 3);
+        assert_eq!(alters.load(Ordering::SeqCst), 1);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2]["until_restart"], true);
+    }
+
+    const REGION_ROLES: [&str; 2] = ["EAST", "WEST"];
+
+    fn regions(current: &str, tested: &str) -> bool {
+        matches!(
+            (current, tested),
+            ("BI_EAST" | "BI_EAST_2", "EAST") | ("BI_WEST", "WEST")
+        )
+    }
+
+    fn region_rows(current: &str) -> Vec<(i128, &'static str)> {
+        match current {
+            "BI_WEST" => vec![(1, "Seattle"), (3, "Denver")],
+            "BI_EAST" | "BI_EAST_2" => vec![(2, "Boston")],
+            other => panic!("an unload ran as {other}"),
+        }
+    }
+
+    fn by_region(body_hash: &str) -> superheavy_core::policy::RowAccess {
+        use superheavy_core::policy::{Classification, RowAccess};
+        RowAccess {
+            policy: TableRef {
+                source: SourceId("acct".into()),
+                path: ["D", "S", "BY_REGION"].map(|p| Ident(p.into())).to_vec(),
+            },
+            body_hash: body_hash.into(),
+            classification: Classification::RoleOnly {
+                roles: REGION_ROLES.map(String::from).into(),
+                tests_current_role: false,
+                mapping_tables: Vec::new(),
+            },
+        }
+    }
+
+    /// T's policies as the policy poller reads them now: its two columns and ACCESS.
+    fn policies_now(access: Option<superheavy_core::policy::RowAccess>) -> PolicyState {
+        let columns = show_columns()
+            .rows
+            .iter()
+            .map(|row| (Ident(row[2].clone().unwrap()), row[3].clone().unwrap()))
+            .collect();
+        PolicyState {
+            table: table(),
+            read_from: superheavy_core::SourceInstant(now()),
+            read_until: superheavy_core::SourceInstant(now() + 1),
+            policies: TablePolicies::Read(ReadPolicies {
+                created_on: 1_796_344_995_933_000_000,
+                columns,
+                excluded: BTreeSet::new(),
+                live: BTreeSet::new(),
+                row_access: access,
+            }),
+        }
+    }
+
+    fn class(held: &str) -> superheavy_snowflake::ClassKey {
+        superheavy_snowflake::ClassKey {
+            in_session: REGION_ROLES.map(|r| (r.to_string(), r == held)).into(),
+            current_role: superheavy_snowflake::CurrentRole::Untested,
+        }
+    }
+
+    fn names_of(table: &TableRef) -> Json {
+        json!(names(table))
+    }
+
+    /// Whether the log holds a commit of TABLE and, after it, a poll that confirmed that copy
+    /// past its read.
+    fn confirmed(log: &[Json], table: &TableRef) -> bool {
+        let names = names_of(table);
+        let Some((at, read_at)) = log
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e["event"] == "commit" && e["table"] == names)
+            .map(|(i, e)| (i, e["read_at"].as_i64().unwrap()))
+        else {
+            return false;
+        };
+        log[at..].iter().any(|e| {
+            e["event"] == "poll"
+                && e["tables"].as_array().unwrap().iter().any(|t| {
+                    t["table"] == names
+                        && t["confirmed_now"] == true
+                        && t["confirmed_at"].as_i64() > Some(read_at)
+                })
+        })
+    }
+
+    fn rows_of(log: &[Json], table: &TableRef) -> Vec<(String, String)> {
+        let names = names_of(table);
+        let local = log
+            .iter()
+            .rev()
+            .find(|e| e["event"] == "local_copy" && e["table"] == names && e["error"].is_null())
+            .expect("a local copy of the class");
+        let db = duckdb::Connection::open(local["path"].as_str().unwrap()).unwrap();
+        let name = table.path.last().unwrap().0.clone();
+        let mut rows: Vec<(String, String)> = db
+            .prepare(&format!(
+                "SELECT CAST(\"ID\" AS VARCHAR), \"NAME\" FROM \"{name}\""
+            ))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn pairs(rows: &[(i128, &str)]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_class_whose_roles_cannot_be_probed_is_neither_polled_nor_confirmed() {
+        use superheavy_core::{Observed, SourceAdapter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = directory_store(root).unwrap();
+        let access = by_region("h1");
+        PolicyStates::new(&store)
+            .write(&policies_now(Some(access.clone())))
+            .await
+            .unwrap();
+        let mut knobs = Knobs::new();
+        knobs.roles = Some(Roles {
+            current: Arc::new(Mutex::new("R".into())),
+            in_session: regions,
+            rows: region_rows,
+        });
+        let deny_role = knobs.deny_role.clone();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let source = DaemonSource::new(
+            SnowflakeSource::new(
+                client,
+                SourceId("acct".into()),
+                store.clone(),
+                external_stage(),
+            )
+            .with_policy_states(crate::policies::POLICY_MAX_AGE),
+            store,
+            vec![Ident("BI_WEST".into())],
+            None,
+            {
+                let reported = reported.clone();
+                move |event| reported.lock().unwrap().push(event)
+            },
+        );
+        let base = table();
+        source
+            .snowflake()
+            .check_siblings(std::slice::from_ref(&base))
+            .await
+            .unwrap();
+        let class_table = class_table(&base, &access, &class("WEST"));
+        let first = source.refresh(std::slice::from_ref(&base)).await;
+        assert_eq!(first.derived.get(&class_table), Some(&base));
+        let first = source
+            .poll(std::slice::from_ref(&class_table))
+            .await
+            .unwrap();
+        let Observed::Present { .. } = &first[0].observed else {
+            panic!("class should be present before the role is unavailable");
+        };
+        assert!(first[0].confirms, "{first:?}");
+
+        deny_role.store(true, Ordering::SeqCst);
+        let refresh = source.refresh(std::slice::from_ref(&base)).await;
+        assert!(
+            reported
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event["during"] == "classes")
+        );
+        assert!(
+            !refresh.derived.contains_key(&class_table),
+            "a class whose K cannot be read is still polled: {:?}",
+            refresh.derived
+        );
+        assert!(refresh.retired.is_empty(), "{:?}", refresh.retired);
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+    }
+
+    #[tokio::test]
+    async fn row_access_classes_are_copied_under_class_table_confirmed_and_withdrawn_on_a_policy_change()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = directory_store(root).unwrap();
+        let states = PolicyStates::new(&store);
+        states
+            .write(&policies_now(Some(by_region("h1"))))
+            .await
+            .unwrap();
+        let trace = Trace::default();
+        let mut knobs = Knobs::new();
+        knobs.trace = Some(trace.clone());
+        knobs.roles = Some(Roles {
+            current: Arc::new(Mutex::new("R".into())),
+            in_session: regions,
+            rows: region_rows,
+        });
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let serving = Serving {
+            policies: None,
+            serve_as: ["BI_WEST", "BI_EAST", "BI_EAST_2"]
+                .map(|r| Ident(r.into()))
+                .to_vec(),
+            warehouse: None,
+        };
+        let old_west = class_table(&table(), &by_region("h1"), &class("WEST"));
+        let old_east = class_table(&table(), &by_region("h1"), &class("EAST"));
+        let new_west = class_table(&table(), &by_region("h2"), &class("WEST"));
+        let new_east = class_table(&table(), &by_region("h2"), &class("EAST"));
+        let first_log = Arc::new(Mutex::new(Vec::new()));
+        let first_rows = Arc::new(Mutex::new(Vec::new()));
+        let stop = {
+            let (first_log, first_rows) = (first_log.clone(), first_rows.clone());
+            let (old_west, old_east) = (old_west.clone(), old_east.clone());
+            let (new_west, new_east) = (new_west.clone(), new_east.clone());
+            let states_store = store.clone();
+            async move {
+                wait_for(root, |log| {
+                    confirmed(log, &old_west)
+                        && confirmed(log, &old_east)
+                        && kind(log, "local_copy").len() >= 2
+                })
+                .await;
+                let first = events(root);
+                *first_rows.lock().unwrap() =
+                    vec![rows_of(&first, &old_west), rows_of(&first, &old_east)];
+                *first_log.lock().unwrap() = first;
+                PolicyStates::new(&states_store)
+                    .write(&policies_now(Some(by_region("h2"))))
+                    .await
+                    .unwrap();
+                wait_for(root, |log| {
+                    kind(log, "class_withdrawn").len() == 2
+                        && confirmed(log, &new_west)
+                        && confirmed(log, &new_east)
+                })
+                .await;
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            serve(root, approved_table(), store.clone(), client, serving, stop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+
+        let first = first_log.lock().unwrap().clone();
+        assert_eq!(
+            *first_rows.lock().unwrap(),
+            [
+                pairs(&region_rows("BI_WEST")),
+                pairs(&region_rows("BI_EAST"))
+            ]
+        );
+        let classes: BTreeSet<String> = kind(&first, "commit")
+            .iter()
+            .map(|c| c["table"].to_string())
+            .collect();
+        assert_eq!(
+            classes,
+            BTreeSet::from([
+                names_of(&old_west).to_string(),
+                names_of(&old_east).to_string()
+            ]),
+            "only the classes commit, never the table every role reads differently"
+        );
+
+        let all = events(root);
+        let catalog = FileCatalog::new(store.clone());
+        for retired in [&old_west, &old_east] {
+            let state = catalog.load(retired).await.unwrap().unwrap().0;
+            assert!(state.copy.is_none(), "{retired:?} still holds a copy");
+            assert!(local_copies(&root.join("local").join(retired.key())).is_empty());
+        }
+        let withdrawn: BTreeSet<String> = kind(&all, "class_withdrawn")
+            .iter()
+            .map(|w| w["table"].to_string())
+            .collect();
+        assert_eq!(
+            withdrawn,
+            BTreeSet::from([
+                names_of(&old_west).to_string(),
+                names_of(&old_east).to_string()
+            ])
+        );
+        assert_eq!(rows_of(&all, &new_west), pairs(&region_rows("BI_WEST")));
+        assert_eq!(rows_of(&all, &new_east), pairs(&region_rows("BI_EAST")));
+        let mut role = None;
+        let mut unloaded_as = BTreeSet::new();
+        for statement in trace.lock().unwrap().iter() {
+            if let Some(name) = statement.strip_prefix("sql:USE ROLE ") {
+                role = Some(name.to_string());
+            }
+            if statement.starts_with("sql:COPY INTO") {
+                unloaded_as.insert(role.clone().expect("every class unload runs as a role"));
+            }
+        }
+        assert_eq!(
+            unloaded_as,
+            BTreeSet::from(["\"BI_EAST\"".to_string(), "\"BI_WEST\"".to_string()]),
+            "each class unloads once per copy under its first serve-as role alone"
+        );
+        assert!(
+            catalog
+                .load(&table())
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .copy
+                .is_none()
+        );
+    }
+
+    const M_CREATED_ON: i64 = 1_796_345_010_933_000_000;
+
+    fn mapped_by_region(token: &str) -> superheavy_core::policy::RowAccess {
+        use superheavy_core::policy::{Classification, MappingTable};
+        let mut access = by_region("h1");
+        if let Classification::RoleOnly { mapping_tables, .. } = &mut access.classification {
+            mapping_tables.push(MappingTable {
+                table: TableRef {
+                    source: SourceId("acct".into()),
+                    path: ["D", "S", "M"].map(|p| Ident(p.into())).to_vec(),
+                },
+                created_on: M_CREATED_ON,
+                change_token: token.into(),
+            });
+        }
+        access
+    }
+
+    /// Every instant after `after` at which a poll confirmed `table`'s copy.
+    fn confirmations_after(log: &[Json], table: &TableRef, after: i64) -> Vec<i64> {
+        let names = names_of(table);
+        log.iter()
+            .filter(|e| e["event"] == "poll")
+            .flat_map(|e| e["tables"].as_array().cloned().unwrap_or_default())
+            .filter(|t| t["table"] == names && t["confirmed_now"] == true)
+            .filter_map(|t| t["confirmed_at"].as_i64())
+            .filter(|at| *at > after)
+            .collect()
+    }
+
+    fn commits_of(log: &[Json], table: &TableRef) -> Vec<Json> {
+        let names = names_of(table);
+        kind(log, "commit")
+            .into_iter()
+            .filter(|c| c["table"] == names)
+            .cloned()
+            .collect()
+    }
+
+    fn regional_roles() -> Option<Roles> {
+        Some(Roles {
+            current: Arc::new(Mutex::new("R".into())),
+            in_session: regions,
+            rows: region_rows,
+        })
+    }
+
+    fn west_and_east() -> Vec<Ident> {
+        ["BI_WEST", "BI_EAST"].map(|r| Ident(r.into())).to_vec()
+    }
+
+    /// A write to a mapping table the policy body reads changes which rows each class may read,
+    /// so it ends every class copy's confirmations at once. The policy state is
+    /// left as the last policy cycle wrote it, as during the up to 60 s before the next cycle.
+    #[tokio::test]
+    async fn a_mapping_table_write_ends_class_confirmations_before_the_next_policy_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = directory_store(root).unwrap();
+        let access = mapped_by_region("7");
+        PolicyStates::new(&store)
+            .write(&policies_now(Some(access.clone())))
+            .await
+            .unwrap();
+        let mapping = Arc::new(AtomicU64::new(7));
+        let mut knobs = Knobs::new();
+        knobs.others = &["M"];
+        knobs.roles = regional_roles();
+        knobs.mapping_token = Some(mapping.clone());
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let serving = Serving {
+            policies: None,
+            serve_as: west_and_east(),
+            warehouse: None,
+        };
+        let west = class_table(&table(), &access, &class("WEST"));
+        let changed_at = Arc::new(Mutex::new(0i64));
+        let stop = {
+            let (west, changed_at, mapping) = (west.clone(), changed_at.clone(), mapping.clone());
+            async move {
+                wait_for(root, |log| confirmed(log, &west)).await;
+                mapping.store(8, Ordering::SeqCst);
+                *changed_at.lock().unwrap() = now();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            serve(root, approved_table(), store.clone(), client, serving, stop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        let changed_at = *changed_at.lock().unwrap();
+        let stale = confirmations_after(&events(root), &west, changed_at);
+        assert!(
+            stale.is_empty(),
+            "{} polls confirmed the WEST class copy after its mapping table changed at {changed_at}: {stale:?}",
+            stale.len()
+        );
+    }
+
+    /// A plain table whose schema was undropped is copied again and its new copy is
+    /// confirmed.
+    #[tokio::test]
+    async fn a_plain_table_recovers_from_an_undropped_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        PolicyStates::new(&directory_store(root).unwrap())
+            .write(&policies_now(None))
+            .await
+            .unwrap();
+        let undropped = Arc::new(AtomicBool::new(false));
+        let mut knobs = Knobs::new();
+        knobs.undropped = Some(undropped.clone());
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let lost_at = Arc::new(Mutex::new(0i64));
+        let recovered = Arc::new(AtomicBool::new(false));
+        let stop = {
+            let (lost_at, recovered, undropped) =
+                (lost_at.clone(), recovered.clone(), undropped.clone());
+            async move {
+                wait_for(root, |log| confirmed(log, &table())).await;
+                undropped.store(true, Ordering::SeqCst);
+                let at = now();
+                *lost_at.lock().unwrap() = at;
+                let back = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    wait_for(root, |log| {
+                        commits_of(log, &table())
+                            .iter()
+                            .any(|c| c["read_at"].as_i64() > Some(at))
+                            && confirmed(log, &table())
+                    }),
+                )
+                .await
+                .is_ok();
+                recovered.store(back, Ordering::SeqCst);
+            }
+        };
+        let ran = tokio::time::timeout(
+            Duration::from_secs(30),
+            serve(
+                root,
+                approved_table(),
+                directory_store(root).unwrap(),
+                client,
+                Serving::default(),
+                stop,
+            ),
+        )
+        .await;
+        let log = events(root);
+        ran.unwrap().unwrap();
+        assert!(
+            recovered.load(Ordering::SeqCst),
+            "the plain table never recovered: {} commits",
+            commits_of(&log, &table()).len()
+        );
+    }
+
+    /// The same undropped schema under a row access table: each class copy settles the loss for
+    /// its class, so it is copied again once and then confirmed.
+    #[tokio::test]
+    async fn class_copies_recover_from_an_undropped_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = directory_store(root).unwrap();
+        let access = by_region("h1");
+        PolicyStates::new(&store)
+            .write(&policies_now(Some(access.clone())))
+            .await
+            .unwrap();
+        let undropped = Arc::new(AtomicBool::new(false));
+        let mut knobs = Knobs::new();
+        knobs.roles = regional_roles();
+        knobs.undropped = Some(undropped.clone());
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let serving = Serving {
+            policies: None,
+            serve_as: west_and_east(),
+            warehouse: None,
+        };
+        let west = class_table(&table(), &access, &class("WEST"));
+        let lost_at = Arc::new(Mutex::new(0i64));
+        let recovered = Arc::new(AtomicBool::new(false));
+        let stop = {
+            let (west, lost_at, recovered, undropped) = (
+                west.clone(),
+                lost_at.clone(),
+                recovered.clone(),
+                undropped.clone(),
+            );
+            async move {
+                wait_for(root, |log| confirmed(log, &west)).await;
+                undropped.store(true, Ordering::SeqCst);
+                let at = now();
+                *lost_at.lock().unwrap() = at;
+                let back = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    wait_for(root, |log| {
+                        commits_of(log, &west)
+                            .iter()
+                            .any(|c| c["read_at"].as_i64() > Some(at))
+                            && confirmed(log, &west)
+                    }),
+                )
+                .await
+                .is_ok();
+                recovered.store(back, Ordering::SeqCst);
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            serve(root, approved_table(), store.clone(), client, serving, stop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = events(root);
+        let at = *lost_at.lock().unwrap();
+        let after: Vec<Json> = commits_of(&log, &west)
+            .into_iter()
+            .filter(|c| c["read_at"].as_i64() > Some(at))
+            .collect();
+        assert!(
+            recovered.load(Ordering::SeqCst),
+            "the WEST class copy was committed {} times in the 10 s after the loss and never confirmed",
+            after.len()
+        );
+    }
+
+    /// Once the policy poller reports the table's policies unknown, no class copy is
+    /// confirmed, recopied or withdrawn on the strength of the old state.
+    #[tokio::test]
+    async fn an_unknown_policy_state_neither_confirms_nor_overwrites_a_class_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = directory_store(root).unwrap();
+        let access = by_region("h1");
+        PolicyStates::new(&store)
+            .write(&policies_now(Some(access.clone())))
+            .await
+            .unwrap();
+        let mut knobs = Knobs::new();
+        knobs.roles = regional_roles();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let serving = Serving {
+            policies: None,
+            serve_as: west_and_east(),
+            warehouse: None,
+        };
+        let west = class_table(&table(), &access, &class("WEST"));
+        let east = class_table(&table(), &access, &class("EAST"));
+        let changed_at = Arc::new(Mutex::new(0i64));
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let stop = {
+            let (west, east, changed_at, before) = (
+                west.clone(),
+                east.clone(),
+                changed_at.clone(),
+                before.clone(),
+            );
+            let states_store = store.clone();
+            async move {
+                wait_for(root, |log| confirmed(log, &west) && confirmed(log, &east)).await;
+                let catalog = FileCatalog::new(states_store.clone());
+                for t in [&west, &east] {
+                    let copy = catalog.load(t).await.unwrap().unwrap().0.copy.unwrap();
+                    before.lock().unwrap().push(copy.mirror.snapshot.0);
+                }
+                let mut unknown = policies_now(None);
+                unknown.policies = TablePolicies::Unknown {
+                    reason: "privileges".into(),
+                };
+                *changed_at.lock().unwrap() = now();
+                PolicyStates::new(&states_store)
+                    .write(&unknown)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            serve(root, approved_table(), store.clone(), client, serving, stop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = events(root);
+        let at = *changed_at.lock().unwrap();
+        let catalog = FileCatalog::new(store.clone());
+        let before = before.lock().unwrap().clone();
+        for (t, snapshot) in [&west, &east].into_iter().zip(before.iter()) {
+            assert!(confirmations_after(&log, t, at + 1_000_000_000).is_empty());
+            let state = catalog.load(t).await.unwrap().unwrap().0;
+            assert_eq!(state.copy.map(|c| c.mirror.snapshot.0), Some(*snapshot));
+        }
+        assert!(kind(&log, "class_withdrawn").is_empty());
+    }
+
+    /// A store whose mirror writes fail for one table's key.
+    #[derive(Clone)]
+    struct FailingWrites {
+        store: DirectoryStore,
+        key: String,
+    }
+
+    impl ObjectStore for FailingWrites {
+        async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+            self.store.get(path).await
+        }
+
+        async fn put(
+            &self,
+            path: &ObjectPath,
+            bytes: Vec<u8>,
+            mode: PutMode,
+        ) -> Result<superheavy_core::ETag, StoreError> {
+            if path.0.starts_with("mirror/") && path.0.contains(&self.key) {
+                return Err(StoreError::Other("injected mirror write failure".into()));
+            }
+            self.store.put(path, bytes, mode).await
+        }
+
+        async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+            self.store.list(prefix).await
+        }
+
+        async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+            self.store.delete(path).await
+        }
+    }
+
+    impl MirrorStore for FailingWrites {
+        fn url(&self) -> String {
+            self.store.url()
+        }
+    }
+
+    fn plain(name: &str) -> TableRef {
+        TableRef {
+            source: SourceId("acct".into()),
+            path: ["D", "S", name].map(|p| Ident(p.into())).to_vec(),
+        }
+    }
+
+    /// One unload of a round fails; the other table still commits and is confirmed, the
+    /// failed one holds no copy, no staged object outlives the round and the warehouse is still
+    /// suspended once.
+    #[tokio::test]
+    async fn one_failed_unload_leaves_the_rest_of_the_round_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let trace = Trace::default();
+        let mut knobs = Knobs::new();
+        knobs.others = &["U"];
+        knobs.suspend = Some(Ok(()));
+        knobs.trace = Some(trace.clone());
+        knobs.fail_copy_from = Some("T");
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let serving = Serving {
+            policies: None,
+            serve_as: Vec::new(),
+            warehouse: Some(crate::classes::Warehouse::new(
+                client.clone(),
+                "SYNC_WH".into(),
+            )),
+        };
+        let stop = wait_for(root, |log| {
+            confirmed(log, &plain("U"))
+                && kind(log, "copy")
+                    .iter()
+                    .filter(|c| c["table"] == names_of(&plain("T")))
+                    .count()
+                    >= 2
+        });
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            run(
+                root,
+                approved_tables(&["T", "U"]),
+                directory_store(root).unwrap(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                serving,
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                stop,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = events(root);
+        let catalog = FileCatalog::new(directory_store(root).unwrap());
+        assert!(
+            catalog
+                .load(&plain("T"))
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .copy
+                .is_none()
+        );
+        assert!(commits_of(&log, &plain("T")).is_empty());
+        assert!(
+            kind(&log, "copy")
+                .iter()
+                .filter(|c| c["table"] == names_of(&plain("T")))
+                .all(|c| c["result"] != "committed")
+        );
+        let staged = directory_store(root)
+            .unwrap()
+            .list(&ObjectPath("_superheavy/staging/".into()))
+            .await
+            .unwrap();
+        assert!(staged.is_empty(), "{staged:?}");
+        assert!(!kind(&log, "warehouse_suspend").is_empty());
+        let trace = trace.lock().unwrap();
+        let suspends = trace.iter().filter(|t| t.contains("SUSPEND")).count();
+        assert!(suspends >= 1);
+    }
+
+    /// The mirror write of one staged copy fails after the round staged both. The other
+    /// commits, the failed table holds no copy and is never confirmed, and no pending record says
+    /// it committed.
+    #[tokio::test]
+    async fn a_failed_mirror_write_mid_round_confirms_nothing_uncommitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut knobs = Knobs::new();
+        knobs.others = &["U"];
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let store = FailingWrites {
+            store: directory_store(root).unwrap(),
+            key: plain("T").key(),
+        };
+        let stop = wait_for(root, |log| {
+            confirmed(log, &plain("U"))
+                && kind(log, "copy")
+                    .iter()
+                    .filter(|c| c["table"] == names_of(&plain("T")))
+                    .count()
+                    >= 2
+        });
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            run(
+                root,
+                approved_tables(&["T", "U"]),
+                store,
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                stop,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = events(root);
+        let t = plain("T");
+        let catalog = FileCatalog::new(directory_store(root).unwrap());
+        assert!(catalog.load(&t).await.unwrap().unwrap().0.copy.is_none());
+        assert!(commits_of(&log, &t).is_empty());
+        assert!(confirmations_after(&log, &t, 0).is_empty());
+        assert!(
+            kind(&log, "copy")
+                .iter()
+                .filter(|c| c["table"] == names_of(&t))
+                .all(|c| c["result"] != "committed"),
+            "{:#?}",
+            kind(&log, "copy")
+        );
+        let pending = directory_store(root)
+            .unwrap()
+            .list(&ObjectPath("_superheavy/pending-copies/".into()))
+            .await
+            .unwrap();
+        assert!(pending.is_empty(), "{pending:?}");
     }
 }

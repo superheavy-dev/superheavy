@@ -2,12 +2,17 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use superheavy_core::policy::RowAccess;
-use superheavy_core::{CopyOutcome, Ident, ObjectPath, ObjectStore, SourceVersion, TableRef};
+use superheavy_core::policy::{MappingTable, RowAccess};
+use superheavy_core::{
+    CopyOutcome, Ident, ObjectPath, ObjectStore, SourceInstant, SourceVersion, TableRef,
+};
 
 use crate::Rows;
 use crate::protected::RoleTests;
-use crate::source::{SnowflakeSource, SourceError, literal, quote, read_tokens, server_now};
+use crate::source::{
+    DOES_NOT_EXIST, SnowflakeSource, SourceError, TOKENS_PER_SELECT, literal, quote, read_tokens,
+    server_now,
+};
 
 /// K: everything a row access policy whose body depends only on role context can learn about a
 /// session. Sessions with equal K read equal rows.
@@ -188,7 +193,75 @@ impl ClassSession<'_> {
     }
 }
 
+/// A loss the sibling census holds for a table: from `since` the table may have been other data
+/// without its version changing, until a copy that began after the census raised the loss
+/// commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loss {
+    pub since: SourceInstant,
+    raised: u64,
+}
+
 impl<S: ObjectStore + Sync> SnowflakeSource<S> {
+    /// The loss the census holds for `table`, whether or not a copy claimed it.
+    pub fn loss(&self, table: &TableRef) -> Option<Loss> {
+        let path = self.path(table).ok()?.map(Clone::clone);
+        let census = self.census.lock().expect("census lock");
+        census.as_ref()?.lost.get(&path).map(|lost| Loss {
+            since: lost.since,
+            raised: lost.raised,
+        })
+    }
+
+    /// Whether each of `mappings` still holds the change token the policy cycle recorded, read
+    /// after `after`. A mapping table that no longer exists has changed.
+    pub async fn mappings_unchanged(
+        &self,
+        mappings: &[MappingTable],
+        after: SourceInstant,
+    ) -> Result<Vec<bool>, SourceError> {
+        let paths = mappings
+            .iter()
+            .map(|m| self.path(&m.table))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut unchanged = Vec::with_capacity(mappings.len());
+        for (batch, paths) in mappings
+            .chunks(TOKENS_PER_SELECT)
+            .zip(paths.chunks(TOKENS_PER_SELECT))
+        {
+            let tokens = match read_tokens(&self.client, after, paths).await {
+                Ok((_, tokens)) => tokens.into_iter().map(Some).collect(),
+                Err(SourceError::Snowflake(crate::Error::Statement { code, .. }))
+                    if DOES_NOT_EXIST.contains(&code.as_str()) =>
+                {
+                    let mut tokens = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        tokens.push(
+                            match read_tokens(&self.client, after, std::slice::from_ref(path)).await
+                            {
+                                Ok((_, mut token)) => token.pop(),
+                                Err(SourceError::Snowflake(crate::Error::Statement {
+                                    code,
+                                    ..
+                                })) if DOES_NOT_EXIST.contains(&code.as_str()) => None,
+                                Err(e) => return Err(e),
+                            },
+                        );
+                    }
+                    tokens
+                }
+                Err(e) => return Err(e),
+            };
+            unchanged.extend(
+                batch
+                    .iter()
+                    .zip(tokens)
+                    .map(|(m, token)| token.as_ref() == Some(&m.change_token)),
+            );
+        }
+        Ok(unchanged)
+    }
+
     /// Copies `table`, which carries a row access policy whose body depends only on role
     /// context, once per class of `serve_as`: each role's K is probed in a session of that
     /// role alone, roles with equal K share one copy taken under the first of them into
@@ -201,16 +274,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         serve_as: &[Ident],
         staging: impl Fn(&ClassKey) -> ObjectPath,
     ) -> Result<Vec<ClassCopies>, SourceError> {
-        let tests = self.role_tests(table).await?;
-        let mut classes: BTreeMap<ClassKey, Vec<Ident>> = BTreeMap::new();
-        for role in serve_as {
-            let session = ClassSession {
-                role,
-                tests: &tests,
-            };
-            let (_, key) = session.run(&self.client, &[]).await?;
-            classes.entry(key).or_default().push(role.clone());
-        }
+        let classes = self.class_keys(table, serve_as).await?;
         let mut copies = Vec::new();
         for (key, roles) in classes {
             let copy = match self.class_copy(table, &roles[0], &staging(&key)).await {
@@ -228,6 +292,27 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             copies.push(ClassCopies { key, roles, copy });
         }
         Ok(copies)
+    }
+
+    /// The classes of `serve_as` for `table`, which carries a row access policy whose body
+    /// depends only on role context: each role's K, probed in a session of that role alone, with
+    /// the roles that share it in `serve_as` order.
+    pub async fn class_keys(
+        &self,
+        table: &TableRef,
+        serve_as: &[Ident],
+    ) -> Result<BTreeMap<ClassKey, Vec<Ident>>, SourceError> {
+        let tests = self.role_tests(table).await?;
+        let mut classes: BTreeMap<ClassKey, Vec<Ident>> = BTreeMap::new();
+        for role in serve_as {
+            let session = ClassSession {
+                role,
+                tests: &tests,
+            };
+            let (_, key) = session.run(&self.client, &[]).await?;
+            classes.entry(key).or_default().push(role.clone());
+        }
+        Ok(classes)
     }
 
     /// Fails unless every table the body reads is still the object, at the change token, the

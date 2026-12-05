@@ -28,6 +28,45 @@ pub(crate) struct Unloaded {
     pub rows: u64,
 }
 
+/// Files an internal stage holds for a staged copy, which the copy round downloads into the
+/// store once its last statement ran.
+pub(crate) struct Landing {
+    prefix: String,
+    downloads: Vec<Download>,
+}
+
+struct Download {
+    name: String,
+    url: String,
+    path: ObjectPath,
+}
+
+async fn download<S: ObjectStore + Sync>(
+    http: &reqwest::Client,
+    store: &S,
+    downloads: &[Download],
+) -> Result<(), SourceError> {
+    for file in downloads {
+        let response = http
+            .get(&file.url)
+            .send()
+            .await
+            .map_err(crate::Error::from)?;
+        if !response.status().is_success() {
+            return Err(SourceError::Unexpected(format!(
+                "downloading {} returned HTTP {}",
+                file.name,
+                response.status()
+            )));
+        }
+        let bytes = response.bytes().await.map_err(crate::Error::from)?;
+        store
+            .put(&file.path, bytes.to_vec(), PutMode::Overwrite)
+            .await?;
+    }
+    Ok(())
+}
+
 impl Stage {
     /// The statement an administrator runs once to create the stage.
     pub fn create_statement(&self) -> String {
@@ -73,15 +112,18 @@ impl Stage {
         })
     }
 
-    pub(crate) async fn land<S: ObjectStore + Sync>(
+    /// The store paths of the unloaded `files` under `staging`, and for an internal stage the
+    /// downloads that put them there. Files an external stage unloaded straight into the store
+    /// are checked by name only, so no staged data is read while the copy round still has
+    /// statements to run; the writer checks every file's bytes and rows before any commit.
+    pub(crate) async fn locate<S: ObjectStore + Sync>(
         &self,
         client: &Client,
-        http: &reqwest::Client,
         store: &S,
         prefix: &str,
         files: &[Unloaded],
         staging: &ObjectPath,
-    ) -> Result<Vec<ObjectPath>, SourceError> {
+    ) -> Result<(Vec<ObjectPath>, Option<Landing>), SourceError> {
         let paths: Vec<ObjectPath> = files
             .iter()
             .map(|f| {
@@ -93,7 +135,7 @@ impl Stage {
             })
             .collect();
         if files.is_empty() {
-            return Ok(paths);
+            return Ok((paths, None));
         }
         if let StageKind::External { .. } = self.kind {
             let mut expected = paths.clone();
@@ -109,16 +151,7 @@ impl Stage {
                     "the store holds {listed:?} after an unload that reported {expected:?}"
                 )));
             }
-            for (file, path) in files.iter().zip(&paths) {
-                let size = store.get(path).await?.bytes.len() as u64;
-                if size != file.size {
-                    return Err(SourceError::Unexpected(format!(
-                        "{} has {size} bytes, COPY INTO reported {}",
-                        file.name, file.size
-                    )));
-                }
-            }
-            return Ok(paths);
+            return Ok((paths, None));
         }
         let stage = format!("@{}", self.qualified());
         let urls: Vec<String> = files
@@ -143,30 +176,44 @@ impl Stage {
                 )));
             }
         };
+        let mut downloads = Vec::with_capacity(files.len());
         for ((file, url), path) in files.iter().zip(urls).zip(&paths) {
             let Some(url) = url else {
                 return Err(SourceError::Unexpected(format!("no URL for {}", file.name)));
             };
-            let response = http.get(url).send().await.map_err(crate::Error::from)?;
-            if !response.status().is_success() {
-                return Err(SourceError::Unexpected(format!(
-                    "downloading {} returned HTTP {}",
-                    file.name,
-                    response.status()
-                )));
-            }
-            let bytes = response.bytes().await.map_err(crate::Error::from)?;
-            if bytes.len() as u64 != file.size {
-                return Err(SourceError::Unexpected(format!(
-                    "{} has {} bytes, COPY INTO reported {}",
-                    file.name,
-                    bytes.len(),
-                    file.size
-                )));
-            }
-            store.put(path, bytes.to_vec(), PutMode::Overwrite).await?;
+            downloads.push(Download {
+                name: file.name.clone(),
+                url: url.clone(),
+                path: path.clone(),
+            });
         }
-        Ok(paths)
+        Ok((
+            paths,
+            Some(Landing {
+                prefix: prefix.to_string(),
+                downloads,
+            }),
+        ))
+    }
+
+    /// Downloads the files of `landing` into the store when `keep`, stopping at the first that
+    /// fails, then removes them from the stage. A copy whose files did not all land fails in
+    /// the writer, which reads every one.
+    pub(crate) async fn land<S: ObjectStore + Sync>(
+        &self,
+        client: &Client,
+        http: &reqwest::Client,
+        store: &S,
+        landing: Landing,
+        keep: bool,
+    ) -> Result<(), SourceError> {
+        let landed = if keep {
+            download(http, store, &landing.downloads).await
+        } else {
+            Ok(())
+        };
+        let cleared = self.clear(client, &landing.prefix).await;
+        landed.and(cleared)
     }
 
     pub(crate) async fn clear(&self, client: &Client, prefix: &str) -> Result<(), SourceError> {
@@ -269,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_external_unload_lands_only_its_own_files_at_their_reported_sizes() {
+    async fn an_external_unload_lands_exactly_the_files_it_reported() {
         let stage = Stage {
             database: Ident("D".into()),
             schema: Ident("S".into()),
@@ -303,32 +350,135 @@ mod tests {
             size,
             rows: 1,
         };
-        let land = |files: Vec<Unloaded>| {
+        let locate = |files: Vec<Unloaded>| {
             let (client, store, stage, staging) = (&client, &store, &stage, &staging);
             async move {
                 stage
-                    .land(
-                        client,
-                        &reqwest::Client::new(),
-                        store,
-                        "p1",
-                        &files,
-                        staging,
-                    )
+                    .locate(client, store, "p1", &files, staging)
                     .await
+                    .map(|(paths, landing)| {
+                        assert!(landing.is_none());
+                        paths
+                    })
             }
         };
         assert_eq!(
-            land(vec![file("data_0.parquet", 3)]).await.unwrap(),
+            locate(vec![file("data_0.parquet", 3)]).await.unwrap(),
             [ObjectPath("staging/t/p1/data_0.parquet".into())]
         );
-        for files in [
-            vec![file("data_0.parquet", 4)],
-            vec![file("data_0.parquet", 3), file("data_1.parquet", 3)],
-        ] {
-            assert!(land(files).await.is_err());
-        }
+        assert!(
+            locate(vec![file("data_0.parquet", 3), file("data_1.parquet", 3)])
+                .await
+                .is_err()
+        );
         put("staging/t/p1/stray.parquet", b"x").await.unwrap();
-        assert!(land(vec![file("data_0.parquet", 3)]).await.is_err());
+        assert!(locate(vec![file("data_0.parquet", 3)]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_internal_unload_downloads_only_when_landed_and_clears_the_stage_after() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        let downloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn({
+            let downloads = downloads.clone();
+            async move {
+                loop {
+                    let (mut stream, _) = http.accept().await.unwrap();
+                    downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request).await.unwrap();
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let (client, requests) = crate::fake::fake_account(move |sql| {
+            if sql.starts_with("SELECT GET_PRESIGNED_URL(") {
+                Ok(Rows {
+                    columns: vec!["URL".into()],
+                    rows: vec![vec![Some(format!("{base}/data_0.parquet"))]],
+                })
+            } else if sql.starts_with("REMOVE @") {
+                Ok(Rows {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                })
+            } else {
+                Err(format!("unexpected {sql}"))
+            }
+        })
+        .await;
+        let stage = Stage {
+            database: Ident("D".into()),
+            schema: Ident("S".into()),
+            name: Ident("X".into()),
+            kind: StageKind::Internal,
+        };
+        let store = superheavy_store::MemoryStore::default();
+        let staging = ObjectPath("staging/t".into());
+        let files = [Unloaded {
+            name: "data_0.parquet".into(),
+            size: 3,
+            rows: 1,
+        }];
+        let path = ObjectPath("staging/t/p1/data_0.parquet".into());
+        let removed = || {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.starts_with("REMOVE @"))
+                .count()
+        };
+
+        let (paths, landing) = stage
+            .locate(&client, &store, "p1", &files, &staging)
+            .await
+            .unwrap();
+        assert_eq!(paths, std::slice::from_ref(&path));
+        assert_eq!(downloads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(store.get(&path).await.is_err());
+        assert_eq!(removed(), 0);
+        stage
+            .land(
+                &client,
+                &reqwest::Client::new(),
+                &store,
+                landing.unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get(&path).await.unwrap().bytes, b"abc");
+        assert_eq!(removed(), 1);
+
+        let (_, landing) = stage
+            .locate(&client, &store, "p2", &files, &staging)
+            .await
+            .unwrap();
+        stage
+            .land(
+                &client,
+                &reqwest::Client::new(),
+                &store,
+                landing.unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(downloads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            store
+                .get(&ObjectPath("staging/t/p2/data_0.parquet".into()))
+                .await
+                .is_err()
+        );
+        assert_eq!(removed(), 2);
     }
 }

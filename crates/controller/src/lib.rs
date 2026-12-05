@@ -3,7 +3,13 @@
 //!
 //! [`Controller::poll`] and [`Controller::copy`] run concurrently, so a slow copy never delays
 //! the polls that confirm every other table: [`Controller::run`] polls on an interval while one
-//! copy at a time runs beside it. One poll and one copy run at a time per controller.
+//! copy round at a time runs beside it. One poll and one copy round run at a time per controller.
+//! A round first stages every copy it makes, one at a time, and only then writes and commits
+//! them, so the source's work for the round runs back to back.
+//!
+//! Besides the approved tables, the controller polls and copies the tables
+//! [`Controller::derive`] names, each laid out as the approved table it derives from: an
+//! adapter answers for a derived table as for a table of its own.
 //!
 //! A poll that fails or goes unanswered past the poll timeout may still have read the source,
 //! so every table counts as changed from the send of the last answered poll and is copied again.
@@ -309,6 +315,7 @@ pub struct Controller<A, C, S, W> {
     guard_events: AtomicU64,
     events: Box<dyn Fn(&Event) + Send + Sync>,
     withdrawing: Box<WithdrawalHook>,
+    derived: Mutex<BTreeMap<TableRef, TableRef>>,
 }
 
 type WithdrawalHook = dyn Fn(&TableRef, SnapshotId) + Send + Sync;
@@ -390,6 +397,7 @@ where
             guard_events: AtomicU64::new(0),
             events: Box::new(|_| {}),
             withdrawing: Box::new(|_, _| {}),
+            derived: Mutex::default(),
         })
     }
 
@@ -409,6 +417,59 @@ where
     ) -> Self {
         self.withdrawing = Box::new(hook);
         self
+    }
+
+    /// Polls and copies `derived` from the next poll and copy round on, in place of the tables
+    /// derived before: each derived table maps to the approved table whose layout its copies
+    /// take. A table no longer derived keeps its stored state; [`Controller::withdraw`] takes
+    /// its copy out of service.
+    pub fn derive(&self, derived: BTreeMap<TableRef, TableRef>) {
+        assert!(
+            derived
+                .iter()
+                .all(|(table, base)| table.source == self.source
+                    && self.approved.contains_key(base)
+                    && !self.approved.contains_key(table))
+        );
+        *self.derived.lock().expect("lock poisoned") = derived;
+    }
+
+    /// Withdraws `table`'s committed copy, so no reader serves it and no poll confirms it
+    /// again, after the withdrawal hook took it out of service, and returns whether it held
+    /// one. Only the controller that holds the epoch withdraws, and never during its own copy
+    /// round.
+    pub async fn withdraw(&self, table: &TableRef) -> Result<bool, ControllerError> {
+        let _copying = self.copier.lock().await;
+        loop {
+            if !self.holds_epoch().await? {
+                return Ok(false);
+            }
+            let Some((mut state, token)) = self.catalog.load(table).await? else {
+                return Ok(false);
+            };
+            let Some(copy) = &state.copy else {
+                return Ok(false);
+            };
+            (self.withdrawing)(table, copy.mirror.snapshot);
+            state.copy = None;
+            state.copying = None;
+            state.revision += 1;
+            match self.catalog.commit(&state, Some(&token)).await {
+                Ok(_) => return Ok(true),
+                Err(CatalogError::Conflict(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// The approved and derived tables, in order, each with the layout its copies take.
+    fn tables(&self) -> Vec<(TableRef, Layout)> {
+        let derived = self.derived.lock().expect("lock poisoned");
+        let mut tables: BTreeMap<TableRef, Layout> = self.approved.clone();
+        for (table, base) in derived.iter() {
+            tables.insert(table.clone(), self.approved[base].clone());
+        }
+        tables.into_iter().collect()
     }
 
     /// The number of guard events this controller recorded. An event detected again after a
@@ -471,7 +532,7 @@ where
         poller.unsure_publish = None;
         let latest = latest.map(|(record, _)| record);
 
-        let tables: Vec<TableRef> = self.approved.keys().cloned().collect();
+        let tables: Vec<TableRef> = self.tables().into_iter().map(|(t, _)| t).collect();
         let sent = poller.last_sent.unwrap_or(SourceInstant(i64::MIN));
         let polls = match tokio::time::timeout(self.config.poll_timeout, self.adapter.poll(&tables))
             .await
@@ -628,26 +689,43 @@ where
         failed.map_or(Ok(()), Err)
     }
 
-    /// Copies, one at a time, every table that needs a copy, against the latest poll this
-    /// controller published. A table whose copy fails is skipped until the next round, and the
-    /// round returns the first such error after every other table had its turn.
+    /// Copies every table that needs a copy, against the latest poll this controller
+    /// published. The round stages the copies one at a time, reports to the adapter that it
+    /// staged its last one, and then writes and commits them in the same order. A table whose
+    /// copy fails is skipped until the next round, and the round returns the first such error
+    /// after every other table had its turn.
     pub async fn copy(&self) -> Result<(), ControllerError> {
         let _copying = self.copier.lock().await;
         if !self.holds_epoch().await? {
             return Ok(());
         }
         self.settle_pending_copies().await?;
+        let tables = self.tables();
         let mut failed = None;
-        for table in self.approved.keys() {
+        let mut begun = Vec::new();
+        for (table, layout) in &tables {
             let polled = self
                 .published
                 .lock()
                 .expect("lock poisoned")
                 .get(table)
                 .cloned();
-            if let Some(polled) = polled
-                && let Err(e) = self.copy_table(table, &polled).await
-            {
+            let Some(polled) = polled else {
+                continue;
+            };
+            match self.stage(table, layout, &polled).await {
+                Ok(Some(copy)) => begun.push(copy),
+                Ok(None) => {}
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        if !begun.is_empty() {
+            self.adapter.round_staged().await;
+        }
+        for copy in begun {
+            if let Err(e) = self.finish(copy).await {
                 failed.get_or_insert(e);
             }
         }
@@ -769,8 +847,8 @@ where
             since: sent.0,
             reason,
         });
-        for table in self.approved.keys() {
-            self.lose_table(table, sent, latest).await?;
+        for (table, _) in self.tables() {
+            self.lose_table(&table, sent, latest).await?;
         }
         Ok(())
     }
@@ -834,7 +912,13 @@ where
         }
     }
 
-    async fn copy_table(&self, table: &TableRef, polled: &Polled) -> Result<(), ControllerError> {
+    /// Begins a copy of `table` and stages it, or returns `None` when the table needs none.
+    async fn stage<'a>(
+        &'a self,
+        table: &'a TableRef,
+        layout: &'a Layout,
+        polled: &Polled,
+    ) -> Result<Option<Begun<'a, A>>, ControllerError> {
         let (mut state, token) = match self.catalog.load(table).await? {
             Some((state, token)) => (state, Some(token)),
             None => (TableState::new(table.clone(), polled.at), None),
@@ -855,10 +939,10 @@ where
                     )
         });
         if !unwithdrawn && (refused_now || (!state.needs_copy() && judged_now)) {
-            return Ok(());
+            return Ok(None);
         }
         if !self.holds_epoch().await? {
-            return Ok(());
+            return Ok(None);
         }
         let id = uuid::Uuid::new_v4().to_string();
         state.begin_copy(polled.at);
@@ -870,7 +954,7 @@ where
         }
         let token = match self.catalog.commit(&state, token.as_ref()).await {
             Ok(token) => token,
-            Err(CatalogError::Conflict(_)) => return Ok(()),
+            Err(CatalogError::Conflict(_)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
 
@@ -893,14 +977,45 @@ where
             result: CopyResult::SourceFailed,
             error: None,
         };
-        let mut ended = CopyEnded {
+        let ended = CopyEnded {
             adapter: &self.adapter,
             table,
             committed: false,
         };
-        let finished = self
-            .copy_staged(table, &attempt, &staging, state, &mut record)
+        let opened = self
+            .open(table, &attempt, &staging, state, &mut record)
             .await;
+        Ok(Some(Begun {
+            table,
+            layout,
+            attempt,
+            staging,
+            record,
+            ended,
+            opened,
+        }))
+    }
+
+    /// Writes and commits what `begun` staged, if anything, then ends the attempt: deletes its
+    /// staged files, reports it and stores its record.
+    async fn finish(&self, begun: Begun<'_, A>) -> Result<(), ControllerError> {
+        let Begun {
+            table,
+            layout,
+            attempt,
+            staging,
+            mut record,
+            mut ended,
+            opened,
+        } = begun;
+        let finished = match opened {
+            Ok(Some(opened)) => {
+                self.write(table, layout, &attempt, opened, &mut record)
+                    .await
+            }
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
         ended.committed = record.result == CopyResult::Committed;
         drop(ended);
         let cleaned = self.delete_prefix(&staging).await;
@@ -913,7 +1028,7 @@ where
         if record.result != CopyResult::Committed && !self.holds_epoch().await? {
             return Ok(());
         }
-        let instant = record.read_at.unwrap_or(polled.at.0);
+        let instant = record.read_at.unwrap_or(attempt.polled.at.0);
         self.put_record(COPIES, &record, instant).await?;
         if record.snapshot.is_some() {
             self.delete(&record_path(PENDING_COPIES, table, instant, &attempt.id))
@@ -922,21 +1037,23 @@ where
         Ok(())
     }
 
-    async fn copy_staged(
+    /// Stages the copy and records its opening read, or returns `None` when there is nothing
+    /// to write.
+    async fn open(
         &self,
         table: &TableRef,
         attempt: &Attempt,
         staging: &ObjectPath,
         state: TableState,
         record: &mut CopyRecord,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<Opened>, ControllerError> {
         let started = Instant::now();
         let copied = self.adapter.full_copy(table, staging).await;
         record.copy_seconds = started.elapsed().as_secs_f64();
         let staged = match copied {
             Err(e) => {
                 record.error = Some(e.to_string());
-                return Ok(());
+                return Ok(None);
             }
             Ok(CopyOutcome::Ineligible { version, reasons }) => {
                 record.result = CopyResult::Ineligible;
@@ -960,9 +1077,9 @@ where
                     )
                     .await?;
                 }
-                return self
-                    .record_verdict(table, &version, attempt.polled.at, &reasons)
-                    .await;
+                self.record_verdict(table, &version, attempt.polled.at, &reasons)
+                    .await?;
+                return Ok(None);
             }
             Ok(CopyOutcome::Staged(staged)) => staged,
         };
@@ -998,7 +1115,7 @@ where
                 self.lose_table(table, since, latest.as_ref()).await?;
             }
             record.result = CopyResult::Refused;
-            return Ok(());
+            return Ok(None);
         };
         record.read_at = Some(staged.read_at.0);
         record.staged_rows = Some(staged.rows);
@@ -1021,15 +1138,32 @@ where
             }
             self.report_check(Some((check, fired)));
             if fired {
-                return Ok(());
+                return Ok(None);
             }
         }
+        Ok(Some(Opened {
+            staged,
+            state: *state,
+            token,
+        }))
+    }
 
+    /// Writes the snapshot of a staged copy and commits it as the table's mirror.
+    async fn write(
+        &self,
+        table: &TableRef,
+        layout: &Layout,
+        attempt: &Attempt,
+        opened: Opened,
+        record: &mut CopyRecord,
+    ) -> Result<(), ControllerError> {
+        let Opened {
+            staged,
+            state,
+            token,
+        } = opened;
         let started = Instant::now();
-        let written = self
-            .writer
-            .write(&staged, &self.approved[table], table)
-            .await;
+        let written = self.writer.write(&staged, layout, table).await;
         record.write_seconds = Some(started.elapsed().as_secs_f64());
         let written = match written {
             Ok(written) => written,
@@ -1070,7 +1204,7 @@ where
                 .is_some_and(|copy| copy.mirror.snapshot == snapshot)
         };
         record.result = match self
-            .store_attempt(table, attempt, *state, token, commit, landed)
+            .store_attempt(table, attempt, state, token, commit, landed)
             .await?
         {
             Stored::Yes(..) => {
@@ -1088,7 +1222,6 @@ where
         };
         Ok(())
     }
-
     async fn store_attempt(
         &self,
         table: &TableRef,
@@ -1363,6 +1496,24 @@ impl<A: SourceAdapter> Drop for CopyEnded<'_, A> {
 struct Attempt {
     id: String,
     polled: Polled,
+    token: CommitToken,
+}
+
+/// A copy attempt between its stage and its write.
+struct Begun<'a, A: SourceAdapter> {
+    table: &'a TableRef,
+    layout: &'a Layout,
+    attempt: Attempt,
+    staging: ObjectPath,
+    record: CopyRecord,
+    ended: CopyEnded<'a, A>,
+    opened: Result<Option<Opened>, ControllerError>,
+}
+
+/// A staged copy whose opening read the table's state holds.
+struct Opened {
+    staged: StagedCopy,
+    state: TableState,
     token: CommitToken,
 }
 

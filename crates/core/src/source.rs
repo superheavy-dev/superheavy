@@ -110,6 +110,14 @@ pub trait SourceAdapter {
     /// Reports that the attempt that called [`SourceAdapter::full_copy`] for `table` ended,
     /// and whether its copy committed. A copy is running until then.
     fn copy_ended(&self, _table: &TableRef, _committed: bool) {}
+
+    /// Reports that a copy round made its last [`SourceAdapter::full_copy`] call: the round
+    /// reads nothing more from the source before it writes and commits what it staged. An adapter
+    /// may leave moving a staged copy's files into the store until here, so a staged copy's
+    /// [`StagedCopy::files`] are readable only once this returns.
+    fn round_staged(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 impl<T: SourceAdapter + Sync> SourceAdapter for &T {
@@ -132,5 +140,9 @@ impl<T: SourceAdapter + Sync> SourceAdapter for &T {
 
     fn copy_ended(&self, table: &TableRef, committed: bool) {
         (**self).copy_ended(table, committed);
+    }
+
+    fn round_staged(&self) -> impl Future<Output = ()> + Send {
+        (**self).round_staged()
     }
 }
