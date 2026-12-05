@@ -1,13 +1,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use superheavy_core::{ObjectPath, ObjectStore};
+use tokio::sync::{Semaphore, watch};
 
 use crate::Error;
 
 const SUFFIX: &str = ".parquet";
+
+const MIB: u64 = 1 << 20;
+const DOWNLOAD_MIB: u32 = 512;
+const HEDGE_BASE: Duration = Duration::from_secs(1);
+const HEDGE_BYTES_PER_SEC: u64 = 32 * MIB;
 
 /// Whole data files copied to local disk. Data files are never rewritten in place, so a file
 /// cached under its object path stays correct for as long as it is kept.
@@ -15,6 +22,7 @@ pub(crate) struct FileCache {
     dir: PathBuf,
     budget: u64,
     state: Mutex<State>,
+    downloads: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -29,13 +37,30 @@ struct Entry {
     last_used: u64,
     leases: usize,
     /// Whether the file is in place. A lease on an entry that is not yet in place belongs to a
-    /// reader downloading it.
+    /// reader downloading it or waiting for another reader's download.
     ready: bool,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    published: watch::Sender<bool>,
+    fetching: Arc<watch::Sender<bool>>,
 }
 
 enum Leased {
     Ready,
-    Download,
+    Download(Download),
+}
+
+struct Download {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    published: watch::Receiver<bool>,
+    fetching: Arc<watch::Sender<bool>>,
+}
+
+struct Fetching(Arc<watch::Sender<bool>>);
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 /// A cached file that is not evicted while the lease is held.
@@ -94,6 +119,9 @@ impl FileCache {
                     last_used,
                     leases: 0,
                     ready: true,
+                    gate: Arc::default(),
+                    published: watch::Sender::new(true),
+                    fetching: Arc::new(watch::Sender::new(false)),
                 },
             );
         }
@@ -101,6 +129,7 @@ impl FileCache {
             dir,
             budget,
             state: Mutex::new(State::default()),
+            downloads: Arc::new(Semaphore::new(DOWNLOAD_MIB as usize)),
         });
         cache.evict(&mut state);
         *cache.state.lock().expect("not poisoned") = state;
@@ -108,7 +137,8 @@ impl FileCache {
     }
 
     /// Returns the local copy of the data file at `path`, which holds `bytes` bytes, and
-    /// downloads it first if it is not cached.
+    /// downloads it first if it is not cached. Concurrent readers of a file that is not cached
+    /// share one download unless it stalls.
     pub(crate) async fn fetch<S: ObjectStore>(
         self: &Arc<Self>,
         store: &S,
@@ -121,10 +151,72 @@ impl FileCache {
             cache: self.clone(),
             name,
         };
-        if let Leased::Ready = leased {
-            return Ok(lease);
-        }
-        let object = store.get(path).await?;
+        let Download {
+            gate,
+            published,
+            fetching,
+        } = match leased {
+            Leased::Ready => return Ok(lease),
+            Leased::Download(download) => download,
+        };
+        let hedge = HEDGE_BASE + Duration::from_secs(bytes / HEDGE_BYTES_PER_SEC);
+        let permits = u32::try_from(bytes.div_ceil(MIB))
+            .unwrap_or(u32::MAX)
+            .clamp(1, DOWNLOAD_MIB);
+        let download = async {
+            let mut started = fetching.subscribe();
+            let turn = tokio::select! {
+                biased;
+                turn = gate.lock_owned() => Some(turn),
+                () = async {
+                    loop {
+                        if *started.borrow_and_update() {
+                            tokio::select! {
+                                biased;
+                                changed = started.changed() => {
+                                    if changed.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                                () = tokio::time::sleep(hedge) => return,
+                            }
+                        } else if started.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => None,
+            };
+            if *published.borrow() {
+                return Ok(None);
+            }
+            let permit = self
+                .downloads
+                .clone()
+                .acquire_many_owned(permits)
+                .await
+                .expect("never closed");
+            if *published.borrow() {
+                return Ok(None);
+            }
+            let _fetching = turn.is_some().then(|| {
+                fetching.send_replace(true);
+                Fetching(fetching.clone())
+            });
+            let object = store.get(path).await?;
+            Ok::<_, Error>(Some((object, permit, turn)))
+        };
+        let mut waiting = published.clone();
+        let downloaded = tokio::select! {
+            biased;
+            downloaded = download => downloaded,
+            Ok(_) = waiting.wait_for(|published| *published) => return Ok(lease),
+        };
+        let (object, permit, turn) = match downloaded {
+            Ok(Some(downloaded)) => downloaded,
+            Ok(None) => return Ok(lease),
+            Err(_) if *published.borrow() => return Ok(lease),
+            Err(e) => return Err(e),
+        };
         let found = u64::try_from(object.bytes.len()).expect("fits in u64");
         if found != bytes {
             return Err(Error::FileSize {
@@ -135,9 +227,13 @@ impl FileCache {
         }
         let cache = self.clone();
         let name = lease.name.clone();
-        tokio::task::spawn_blocking(move || cache.install(&name, &object.bytes))
-            .await
-            .map_err(std::io::Error::other)??;
+        tokio::task::spawn_blocking(move || {
+            let installed = cache.install(&name, &object.bytes);
+            drop((permit, turn));
+            installed
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         Ok(lease)
     }
 
@@ -161,6 +257,7 @@ impl FileCache {
         match state.entries.get_mut(name) {
             Some(entry) => {
                 entry.ready = true;
+                entry.published.send_replace(true);
                 entry.last_used = tick;
                 self.evict(&mut state);
             }
@@ -182,7 +279,11 @@ impl FileCache {
                 return Ok(if entry.ready {
                     Leased::Ready
                 } else {
-                    Leased::Download
+                    Leased::Download(Download {
+                        gate: entry.gate.clone(),
+                        published: entry.published.subscribe(),
+                        fetching: entry.fetching.clone(),
+                    })
                 });
             }
             if entry.leases > 0 {
@@ -198,6 +299,13 @@ impl FileCache {
             remove(&self.dir.join(name));
         }
         state.used += bytes;
+        let gate = Arc::<tokio::sync::Mutex<()>>::default();
+        let published = watch::Sender::new(false);
+        let download = Download {
+            gate: gate.clone(),
+            published: published.subscribe(),
+            fetching: Arc::new(watch::Sender::new(false)),
+        };
         state.entries.insert(
             name.to_owned(),
             Entry {
@@ -205,9 +313,12 @@ impl FileCache {
                 last_used: tick,
                 leases: 1,
                 ready: false,
+                gate,
+                published,
+                fetching: download.fetching.clone(),
             },
         );
-        Ok(Leased::Download)
+        Ok(Leased::Download(download))
     }
 
     fn evict(&self, state: &mut State) {

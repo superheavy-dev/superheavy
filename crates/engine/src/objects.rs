@@ -1,0 +1,123 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use superheavy_core::{ObjectPath, ObjectStore};
+use tokio::sync::OnceCell;
+
+use crate::Error;
+
+const BUDGET_BYTES: u64 = 64 << 20;
+const MAX_ENTRIES: usize = 4096;
+
+type Cell = Arc<OnceCell<Arc<[u8]>>>;
+
+/// Table metadata, manifest lists and manifests, kept in memory by object path. The mirror
+/// writes each of them once under a new name and never rewrites it, so a copy read once stays
+/// correct. Concurrent readers of an object that is not kept share one read.
+#[derive(Default)]
+pub(crate) struct ObjectCache {
+    state: Mutex<Objects>,
+}
+
+#[derive(Default)]
+struct Objects {
+    kept: HashMap<ObjectPath, Kept>,
+    flights: HashMap<ObjectPath, Cell>,
+    bytes: u64,
+    tick: u64,
+}
+
+struct Kept {
+    contents: Arc<[u8]>,
+    last_used: u64,
+}
+
+struct Flight<'a> {
+    cache: &'a ObjectCache,
+    path: &'a ObjectPath,
+    cell: Option<Cell>,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.state.lock().expect("not poisoned");
+        let Some(cell) = self.cell.take() else {
+            return;
+        };
+        let ours = state
+            .flights
+            .get(self.path)
+            .is_some_and(|shared| Arc::ptr_eq(shared, &cell));
+        let done = cell.initialized();
+        drop(cell);
+        let last = state
+            .flights
+            .get(self.path)
+            .is_some_and(|shared| Arc::strong_count(shared) == 1);
+        if ours && (done || last) {
+            state.flights.remove(self.path);
+        }
+    }
+}
+
+impl ObjectCache {
+    pub(crate) async fn get<S: ObjectStore>(
+        &self,
+        store: &S,
+        path: &ObjectPath,
+    ) -> Result<Arc<[u8]>, Error> {
+        let flight = {
+            let mut state = self.state.lock().expect("not poisoned");
+            state.tick += 1;
+            let tick = state.tick;
+            if let Some(kept) = state.kept.get_mut(path) {
+                kept.last_used = tick;
+                return Ok(kept.contents.clone());
+            }
+            Flight {
+                cache: self,
+                path,
+                cell: Some(state.flights.entry(path.clone()).or_default().clone()),
+            }
+        };
+        let contents = flight
+            .cell
+            .as_ref()
+            .expect("taken only on drop")
+            .get_or_try_init(|| async { Ok::<_, Error>(Arc::from(store.get(path).await?.bytes)) })
+            .await?
+            .clone();
+        self.keep(path, &contents);
+        drop(flight);
+        Ok(contents)
+    }
+
+    fn keep(&self, path: &ObjectPath, contents: &Arc<[u8]>) {
+        let bytes = u64::try_from(contents.len()).expect("fits in u64");
+        let mut state = self.state.lock().expect("not poisoned");
+        if bytes > BUDGET_BYTES || state.kept.contains_key(path) {
+            return;
+        }
+        while state.bytes + bytes > BUDGET_BYTES || state.kept.len() >= MAX_ENTRIES {
+            let Some(oldest) = state
+                .kept
+                .iter()
+                .min_by_key(|(_, kept)| kept.last_used)
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            let evicted = state.kept.remove(&oldest).expect("just found");
+            state.bytes -= u64::try_from(evicted.contents.len()).expect("fits in u64");
+        }
+        let last_used = state.tick;
+        state.bytes += bytes;
+        state.kept.insert(
+            path.clone(),
+            Kept {
+                contents: contents.clone(),
+                last_used,
+            },
+        );
+    }
+}
