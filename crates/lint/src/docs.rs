@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::{Comment, Kind, Source};
 
 const MARK: &str = "superheavy_doc_";
-const LEVELS: &str = "#![warn(missing_docs, unreachable_pub)]";
+const LEVELS: &str = "#![cfg_attr(not(test), warn(missing_docs, unreachable_pub))]";
 
 pub fn in_library(relative: &Path) -> bool {
     let parts: Vec<&str> = relative.iter().filter_map(|part| part.to_str()).collect();
@@ -175,12 +175,15 @@ fn marked(text: &str, sites: &[(usize, &Comment)]) -> Result<String, String> {
                 .find(|(_, ids)| ids[0] == id)
                 .map(|(_, ids)| {
                     let names: Vec<String> = ids.iter().map(|id| format!("{MARK}{id}")).collect();
-                    format!("#![warn(missing_docs, reason = \"{}\")] ", names.join(" "))
+                    format!(
+                        "#![cfg_attr(not(test), warn(missing_docs, reason = \"{}\"))] ",
+                        names.join(" ")
+                    )
                 })
                 .unwrap_or_default();
-            format!("{tag}#![allow({MARK}{id})]")
+            format!("{tag}#![cfg_attr(not(test), allow({MARK}{id}))]")
         } else {
-            format!("#[allow({MARK}{id})]")
+            format!("#[cfg_attr(not(test), allow({MARK}{id}))]")
         };
         inserts.push((comment.start, 1, mark));
     }
@@ -286,21 +289,15 @@ fn attribute(tokens: &[TokenTree]) -> Option<(usize, Option<usize>)> {
         }
         _ => return None,
     };
-    let inside: Vec<TokenTree> = body.stream().into_iter().collect();
-    let mark = match inside.as_slice() {
-        [TokenTree::Ident(allow), TokenTree::Group(list)] if allow == "allow" => {
-            let names: Vec<TokenTree> = list.stream().into_iter().collect();
-            match names.as_slice() {
-                [TokenTree::Ident(name)] => name
-                    .to_string()
-                    .strip_prefix(MARK)
-                    .and_then(|id| id.parse().ok()),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    Some((length, mark))
+    Some((length, mark(body.stream())))
+}
+
+fn mark(stream: TokenStream) -> Option<usize> {
+    stream.into_iter().find_map(|token| match token {
+        TokenTree::Ident(name) => name.to_string().strip_prefix(MARK)?.parse().ok(),
+        TokenTree::Group(group) => mark(group.stream()),
+        TokenTree::Punct(_) | TokenTree::Literal(_) => None,
+    })
 }
 
 #[derive(Default)]
@@ -347,7 +344,7 @@ fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
     command.args([
         "check",
         "--workspace",
-        "--lib",
+        "--all-targets",
         "--quiet",
         "--message-format=json",
     ]);
@@ -373,6 +370,12 @@ fn compile(copy: &Path, target: &Path) -> Result<Report, String> {
         let text = diagnostic["message"].as_str().unwrap_or("");
         if diagnostic["level"] == "error" {
             errors.push(diagnostic["rendered"].as_str().unwrap_or(text).to_string());
+            continue;
+        }
+        let library = message["target"]["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"));
+        if !library {
             continue;
         }
         let Some(span) = diagnostic["spans"]
