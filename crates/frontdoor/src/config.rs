@@ -12,6 +12,8 @@ use serde::Deserialize;
 /// audit_log = "audit.jsonl"
 /// # Optional: a directory shared by every front door on this host that serves the same clients.
 /// session_store = "sessions"
+/// # Optional: serve /metrics and /healthz over plain HTTP on this address.
+/// metrics = "0.0.0.0:9090"
 ///
 /// [clients]
 /// allow = ["127.0.0.1/32", "::1/128"]
@@ -45,6 +47,10 @@ pub struct Config {
     pub snowflake: url::Url,
     pub audit_log: PathBuf,
     pub session_store: Option<PathBuf>,
+    /// Where to serve Prometheus metrics at `/metrics` and a health check at `/healthz`, over
+    /// plain HTTP to any peer. Neither answer carries names, SQL, data or credentials: only the
+    /// counts in [crate::metrics::Metrics] and whether the bypass is on.
+    pub metrics: Option<SocketAddr>,
     pub clients: Clients,
     pub tls: Option<Tls>,
     pub mirror: Option<Mirror>,

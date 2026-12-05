@@ -226,6 +226,9 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
                 () = &mut stop => return Ok(()),
             };
             println!("front door listening on {}", front_door.local_addr());
+            if let Some(addr) = front_door.metrics_addr() {
+                println!("metrics on http://{addr}/metrics");
+            }
             let front_door_fallbacks = front_door.fallbacks();
             let telemetry = match &root {
                 Some(root) => Telemetry::start_in_root(Product::FrontDoor, root),

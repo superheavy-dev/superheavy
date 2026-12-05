@@ -4,6 +4,7 @@
 pub mod audit;
 pub mod config;
 mod edge;
+pub mod metrics;
 pub mod protocol;
 pub mod serving;
 pub mod session;
@@ -108,6 +109,7 @@ pub enum Error {
 
 pub struct FrontDoor {
     listener: TcpListener,
+    metrics_listener: Option<TcpListener>,
     shared: Arc<Shared>,
 }
 
@@ -122,6 +124,7 @@ struct Shared {
     router: Option<Arc<MirrorRouter>>,
     bypass: Option<PathBuf>,
     fallbacks: Arc<Fallbacks>,
+    metrics: Arc<metrics::Metrics>,
 }
 
 impl FrontDoor {
@@ -141,6 +144,14 @@ impl FrontDoor {
                 .map_err(|e| Error::Listen(config.listen, e))?,
             uuid::Uuid::new_v4()
         );
+        let metrics_listener = match config.metrics {
+            Some(addr) => Some(
+                TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| Error::Listen(addr, e))?,
+            ),
+            None => None,
+        };
         let bypass = config.mirror.as_ref().map(config::Mirror::bypass_file);
         let router = match &config.mirror {
             Some(mirror) => {
@@ -172,6 +183,7 @@ impl FrontDoor {
             .build();
         Ok(Self {
             listener,
+            metrics_listener,
             shared: Arc::new(Shared {
                 edge,
                 http: Client::builder(TokioExecutor::new()).build(connector.clone()),
@@ -183,6 +195,7 @@ impl FrontDoor {
                 router,
                 bypass,
                 fallbacks: Arc::default(),
+                metrics: Arc::default(),
             }),
         })
     }
@@ -198,9 +211,26 @@ impl FrontDoor {
             .expect("a bound listener has an address")
     }
 
+    /// The address `/metrics` and `/healthz` are served on, when the configuration names one.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_listener.as_ref().map(|listener| {
+            listener
+                .local_addr()
+                .expect("a bound listener has an address")
+        })
+    }
+
     /// Serves clients until the process ends. A client that disconnects does not stop the front
     /// door from recording Snowflake's answer to a statement it already forwarded.
     pub async fn serve(self) {
+        let mut metrics_server = tokio::task::JoinSet::new();
+        if let Some(listener) = self.metrics_listener {
+            metrics_server.spawn(metrics::serve(
+                listener,
+                self.shared.metrics.clone(),
+                self.shared.bypass.clone(),
+            ));
+        }
         loop {
             let Ok((stream, peer)) = self.listener.accept().await else {
                 continue;
@@ -294,6 +324,11 @@ enum Answer {
 }
 
 impl Shared {
+    fn count_live(&self, reason: &str) {
+        self.fallbacks.live(reason);
+        self.metrics.live(reason);
+    }
+
     async fn read_body(
         mut body: Incoming,
         limit: usize,
@@ -830,6 +865,7 @@ impl Shared {
                         self.mark_local(&session.id, None, "").await?;
                         if routed {
                             self.fallbacks.served();
+                            self.metrics.served();
                         }
                         return Err(answered(served.body.into(), "mirror"));
                     }
@@ -840,8 +876,8 @@ impl Shared {
                 self.audit.write(&event).map_err(|_| audit_unavailable())?;
                 match live.as_deref() {
                     Some(_) if !routed => {}
-                    Some("session:request_options") => self.fallbacks.live(request.option()),
-                    Some(reason) => self.fallbacks.live(reason),
+                    Some("session:request_options") => self.count_live(request.option()),
+                    Some(reason) => self.count_live(reason),
                     None => {}
                 }
                 Sent::Statement {
