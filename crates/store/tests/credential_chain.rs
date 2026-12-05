@@ -131,6 +131,11 @@ async fn child() {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
+        "shutdown" => {
+            put(&store, 1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return;
+        }
         "failure" => {
             for round in 0..2 {
                 for key in 1..5 {
@@ -222,6 +227,8 @@ impl Chain {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("panicked"), "{stderr}");
         self
     }
 }
@@ -249,41 +256,111 @@ async fn a_role_refresh_that_never_answers_does_not_hold_up_puts() {
     assert_eq!(chain.sts_calls.load(Ordering::SeqCst), 2);
 }
 
+struct Process {
+    dir: tempfile::TempDir,
+    config: String,
+}
+
+impl Process {
+    fn answering_once() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("credentials.sh");
+        let expiration = dir.path().join("expiration");
+        let calls = dir.path().join("calls");
+        let pids = dir.path().join("pids");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ >> '{pids}'\necho x >> '{calls}'\nif [ \"$(wc -l < '{calls}')\" -gt 1 ]; then exec sleep 30; fi\nprintf '{{\"Version\":1,\"AccessKeyId\":\"PROC0\",\"SecretAccessKey\":\"s\",\"SessionToken\":\"t\",\"Expiration\":\"%s\"}}' \"$(cat '{expiration}')\"\n",
+                calls = calls.display(),
+                pids = pids.display(),
+                expiration = expiration.display(),
+            ),
+        )
+        .unwrap();
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(&expiration, soon_stale()).unwrap();
+        let config = format!(
+            "[profile process]\ncredential_process = {}\n",
+            script.display()
+        );
+        Self { dir, config }
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn alive(pid: &str) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_credential_process_that_never_answers_does_not_hold_up_puts() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("credentials.sh");
-    let expiration = dir.path().join("expiration");
-    let calls = dir.path().join("calls");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho x >> '{calls}'\nif [ \"$(wc -l < '{calls}')\" -gt 1 ]; then exec sleep 30; fi\nprintf '{{\"Version\":1,\"AccessKeyId\":\"PROC0\",\"SecretAccessKey\":\"s\",\"SessionToken\":\"t\",\"Expiration\":\"%s\"}}' \"$(cat '{expiration}')\"\n",
-            calls = calls.display(),
-            expiration = expiration.display(),
-        ),
-    )
-    .unwrap();
-    assert!(
-        Command::new("chmod")
-            .arg("+x")
-            .arg(&script)
-            .status()
-            .unwrap()
-            .success()
-    );
-    std::fs::write(&expiration, soon_stale()).unwrap();
-    let config = format!(
-        "[profile process]\ncredential_process = {}\n",
-        script.display()
-    );
-    let chain = Chain::new("hang", "process", &config, None)
+    let process = Process::answering_once();
+    let chain = Chain::new("hang", "process", &process.config, None)
         .await
         .run()
         .await;
     assert_eq!(chain.s3_requests.load(Ordering::SeqCst), 4);
-    let invocations = std::fs::read_to_string(&calls).unwrap().lines().count();
-    assert_eq!(invocations, 2);
+    assert_eq!(process.lines("calls").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_process_still_running_at_shutdown_is_killed() {
+    let process = Process::answering_once();
+    Chain::new("shutdown", "process", &process.config, None)
+        .await
+        .run()
+        .await;
+    let pids = process.lines("pids");
+    assert_eq!(pids.len(), 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pids.iter().any(|pid| alive(pid)) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let running: Vec<_> = pids.iter().filter(|pid| alive(pid)).collect();
+    assert!(running.is_empty(), "still running: {running:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_refresh_still_running_at_shutdown_ends_quietly() {
+    let chain = Chain::new("shutdown", "chained", CHAINED, Some(sts_once_then(|| None)))
+        .await
+        .run()
+        .await;
+    assert_eq!(chain.s3_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(chain.sts_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_keys_take_precedence_over_a_credential_process() {
+    let process = Process::answering_once();
+    let mut chain = Chain::new("hang", "process", &process.config, None).await;
+    chain
+        .command
+        .env("AWS_ACCESS_KEY_ID", "ENVKEY")
+        .env("AWS_SECRET_ACCESS_KEY", "secret");
+    let chain = chain.run().await;
+    assert_eq!(chain.s3_requests.load(Ordering::SeqCst), 4);
+    assert!(process.lines("calls").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
