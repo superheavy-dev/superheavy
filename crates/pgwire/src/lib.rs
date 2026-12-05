@@ -29,8 +29,10 @@ use superheavy_frontdoor::serving::MirrorStore;
 use superheavy_router::{AppSession, Config as RouterConfig, Router, SourceClock};
 use superheavy_store::{DirectoryStore, S3Store};
 use superheavy_translate::{Allowlist, OutputColumn};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 use crate::bind::{Bound, Placeholders};
@@ -52,6 +54,13 @@ const CLOCK_SKEW: Duration = Duration::from_secs(1);
 
 /// Buffered output is written once it passes this size.
 const FLUSH_BYTES: usize = 64 << 10;
+
+/// How long `accept` waits after failing, as it fails again at once while the process is out of
+/// file descriptors.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// How long a refused connection may take to read its refusal before it is dropped.
+const REFUSAL_LINGER: Duration = Duration::from_secs(1);
 
 type MirrorRouter = Router<MirrorStore, Worker, HostClock>;
 
@@ -79,11 +88,13 @@ pub enum Error {
 
 pub struct Server {
     listener: TcpListener,
+    connections: Arc<Semaphore>,
     shared: Arc<Shared>,
 }
 
 struct Shared {
     router: Arc<MirrorRouter>,
+    authentication_timeout: Duration,
     tls: Option<TlsAcceptor>,
     tenancy: Option<Tenants>,
     processes: AtomicI32,
@@ -128,8 +139,10 @@ impl Server {
             .map_err(|e| Error::Listen(config.listen, e))?;
         Ok(Self {
             listener,
+            connections: Arc::new(Semaphore::new(config.max_connections)),
             shared: Arc::new(Shared {
                 router,
+                authentication_timeout: Duration::from_secs(config.authentication_timeout_seconds),
                 tls,
                 tenancy,
                 processes: AtomicI32::new(1),
@@ -145,12 +158,21 @@ impl Server {
 
     pub async fn serve(self) {
         loop {
-            let Ok((stream, _)) = self.listener.accept().await else {
+            let stream = match self.listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = self.connections.clone().try_acquire_owned() else {
+                tokio::spawn(refuse(stream));
                 continue;
             };
             let shared = self.shared.clone();
             tokio::spawn(async move {
                 let _ = connection(shared, stream).await;
+                drop(permit);
             });
         }
     }
@@ -284,26 +306,51 @@ impl SourceClock for HostClock {
     }
 }
 
+/// Tells a connection past the cap that the server is full, then lets it close.
+async fn refuse(mut stream: TcpStream) {
+    let mut out = Out::default();
+    out.error("FATAL", "53300", "sorry, too many clients already");
+    let _ = tokio::time::timeout(REFUSAL_LINGER, async {
+        out.flush(&mut stream).await?;
+        stream.shutdown().await?;
+        let mut sink = [0; 1024];
+        while stream.read(&mut sink).await? > 0 {}
+        std::io::Result::Ok(())
+    })
+    .await;
+}
+
+/// Fails with `TimedOut` once `deadline` passes before `step` completes.
+async fn before<T>(
+    deadline: Instant,
+    step: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout_at(deadline, step)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
 async fn connection(shared: Arc<Shared>, mut stream: TcpStream) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
+    let deadline = Instant::now() + shared.authentication_timeout;
     loop {
-        match protocol::read_startup(&mut stream).await? {
+        match before(deadline, protocol::read_startup(&mut stream)).await? {
             Startup::Ssl => match &shared.tls {
                 Some(acceptor) => {
-                    stream.write_all(b"S").await?;
-                    let mut tls = acceptor.accept(stream).await?;
-                    return match protocol::read_startup(&mut tls).await? {
+                    before(deadline, stream.write_all(b"S")).await?;
+                    let mut tls = before(deadline, acceptor.accept(stream)).await?;
+                    return match before(deadline, protocol::read_startup(&mut tls)).await? {
                         Startup::Start(minor, params) => {
-                            Session::start(shared, tls, minor, params, true).await
+                            Session::start(shared, tls, minor, params, true, deadline).await
                         }
                         _ => Ok(()),
                     };
                 }
-                None => stream.write_all(b"N").await?,
+                None => before(deadline, stream.write_all(b"N")).await?,
             },
-            Startup::GssEnc => stream.write_all(b"N").await?,
+            Startup::GssEnc => before(deadline, stream.write_all(b"N")).await?,
             Startup::Start(minor, params) => {
-                return Session::start(shared, stream, minor, params, false).await;
+                return Session::start(shared, stream, minor, params, false, deadline).await;
             }
             Startup::Cancel => return Ok(()),
             Startup::Unsupported => {
@@ -362,15 +409,52 @@ struct Session<S> {
     tenant: Option<String>,
     user: String,
     database: Option<String>,
-    schema: Option<String>,
-    time_zone: String,
-    application_name: String,
+    settings: Settings,
+    kept: Settings,
+    begun: Settings,
     process: i32,
     transaction: Transaction,
-    savepoints: Vec<String>,
+    savepoints: Vec<Savepoint>,
     statements: HashMap<String, Arc<Prepared>>,
     portals: HashMap<String, Portal>,
     skipping: bool,
+}
+
+/// The session settings a statement can change and later statements read.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Settings {
+    time_zone: String,
+    application_name: String,
+    schema: Option<String>,
+}
+
+impl Settings {
+    fn assign(&mut self, setting: Setting, value: &str) {
+        match setting {
+            Setting::TimeZone => value.clone_into(&mut self.time_zone),
+            Setting::ApplicationName => value.clone_into(&mut self.application_name),
+            Setting::SearchPath => self.schema = first_schema(value),
+            _ => {}
+        }
+    }
+}
+
+struct Savepoint {
+    name: String,
+    settings: Settings,
+    kept: Settings,
+}
+
+fn first_schema(path: &str) -> Option<String> {
+    path.split(',')
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty() && *s != "\"$user\"" && *s != "$user")
+        .map(
+            |s| match s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                Some(quoted) => quoted.to_owned(),
+                None => snowflake_name(s),
+            },
+        )
 }
 
 /// An identifier as Snowflake reads it unquoted: a name with no upper-case letter is folded
@@ -397,6 +481,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         minor: u16,
         params: std::collections::BTreeMap<String, String>,
         secure: bool,
+        deadline: Instant,
     ) -> std::io::Result<()> {
         let process = shared.processes.fetch_add(1, Ordering::Relaxed);
         let mut session = Session {
@@ -407,9 +492,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             tenant: None,
             user: params.get("user").cloned().unwrap_or_default(),
             database: params.get("database").map(|d| snowflake_name(d)),
-            schema: Some("PUBLIC".into()),
-            time_zone: "UTC".into(),
-            application_name: params.get("application_name").cloned().unwrap_or_default(),
+            settings: Settings {
+                time_zone: "UTC".into(),
+                application_name: params.get("application_name").cloned().unwrap_or_default(),
+                schema: Some("PUBLIC".into()),
+            },
+            kept: Settings::default(),
+            begun: Settings::default(),
             process,
             transaction: Transaction::Idle,
             savepoints: Vec::new(),
@@ -421,7 +510,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             for option in options.split_whitespace() {
                 let option = option.trim_start_matches("-c").trim_start_matches("--");
                 if let Some(path) = option.strip_prefix("search_path=") {
-                    session.search_path(path);
+                    session.settings.schema = first_schema(path);
                 }
             }
         }
@@ -433,7 +522,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 .collect();
             session.out.negotiate_protocol(0, &unrecognized);
         }
-        if session.authenticate(secure).await? {
+        if before(deadline, session.authenticate(secure)).await? {
             session.run().await?;
         }
         Ok(())
@@ -485,13 +574,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             ("client_encoding", "UTF8".into()),
             ("DateStyle", "ISO, MDY".into()),
             ("IntervalStyle", "postgres".into()),
-            ("TimeZone", self.time_zone.clone()),
+            ("TimeZone", self.settings.time_zone.clone()),
             ("integer_datetimes", "on".into()),
             ("standard_conforming_strings", "on".into()),
             ("is_superuser", "off".into()),
             ("default_transaction_read_only", "on".into()),
             ("in_hot_standby", "off".into()),
-            ("application_name", self.application_name.clone()),
+            ("application_name", self.settings.application_name.clone()),
             ("session_authorization", self.user.clone()),
         ];
         for (name, value) in statuses {
@@ -766,6 +855,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 Err(Some(failure)) => return Err(failure),
                 Err(None) => return Ok(false),
             }
+        } else if portal.statement.command == Command::Mirror && !self.authorized() {
+            return Ok(false);
         }
         let pending = portal.pending.as_mut().expect("the portal ran");
         let limit = usize::try_from(max_rows).ok().filter(|n| *n > 0);
@@ -797,22 +888,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn app_session(&self) -> AppSession<'_> {
         AppSession {
             database: self.database.as_deref(),
-            schema: self.schema.as_deref(),
-            time_zone: &self.time_zone,
+            schema: self.settings.schema.as_deref(),
+            time_zone: &self.settings.time_zone,
         }
     }
 
-    fn search_path(&mut self, path: &str) {
-        self.schema = path
-            .split(',')
-            .map(|s| s.trim())
-            .find(|s| !s.is_empty() && *s != "\"$user\"" && *s != "$user")
-            .map(
-                |s| match s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                    Some(quoted) => quoted.to_owned(),
-                    None => snowflake_name(s),
-                },
+    /// Makes `settings` current and reports each reported setting it changes, as Postgres
+    /// does when a transaction or savepoint ends.
+    fn restore(&mut self, settings: Settings) {
+        let before = std::mem::replace(&mut self.settings, settings);
+        if before.time_zone != self.settings.time_zone {
+            self.out
+                .parameter_status(Setting::TimeZone.name(), &self.settings.time_zone);
+        }
+        if before.application_name != self.settings.application_name {
+            self.out.parameter_status(
+                Setting::ApplicationName.name(),
+                &self.settings.application_name,
             );
+        }
+    }
+
+    /// Whether the connection's token still lets it read; when it does not, queues the error
+    /// that ends the session.
+    fn authorized(&mut self) -> bool {
+        let Some(tenancy) = &self.shared.tenancy else {
+            return true;
+        };
+        match tenancy
+            .verifier
+            .verify(self.token.as_deref().unwrap_or_default())
+        {
+            Ok(_) => true,
+            Err(refusal) => {
+                self.out
+                    .error("FATAL", "28000", &format!("superheavy: {refusal}"));
+                false
+            }
+        }
     }
 
     /// Runs a portal's statement and queues its rows. `Err(None)` closes the connection.
@@ -833,13 +946,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let mut rows = VecDeque::new();
         let tag = match &statement.command {
             Command::Mirror => {
-                if let Some(tenancy) = &self.shared.tenancy {
-                    let token = self.token.as_deref().unwrap_or_default();
-                    if let Err(refusal) = tenancy.verifier.verify(token) {
-                        self.out
-                            .error("FATAL", "28000", &format!("superheavy: {refusal}"));
-                        return Err(None);
-                    }
+                if !self.authorized() {
+                    return Err(None);
                 }
                 let bound = bind::bind(&statement.sql, &statement.placeholders, &portal.values)
                     .map_err(|e| Some(refused(e)))?;
@@ -861,16 +969,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 format!("SELECT {}", rows.len())
             }
             Command::Begin => {
+                if self.transaction == Transaction::Idle {
+                    self.begun = self.settings.clone();
+                    self.kept = self.settings.clone();
+                }
                 self.transaction = Transaction::Open;
                 "BEGIN".into()
             }
             Command::Commit => {
-                let failed = self.transaction == Transaction::Failed;
+                let (tag, settings) = match self.transaction {
+                    Transaction::Idle => ("COMMIT", None),
+                    Transaction::Open => ("COMMIT", Some(self.kept.clone())),
+                    Transaction::Failed => ("ROLLBACK", Some(self.begun.clone())),
+                };
+                if let Some(settings) = settings {
+                    self.restore(settings);
+                }
                 self.transaction = Transaction::Idle;
                 self.savepoints.clear();
-                (if failed { "ROLLBACK" } else { "COMMIT" }).into()
+                tag.into()
             }
             Command::Rollback => {
+                if self.transaction != Transaction::Idle {
+                    self.restore(self.begun.clone());
+                }
                 self.transaction = Transaction::Idle;
                 self.savepoints.clear();
                 "ROLLBACK".into()
@@ -882,11 +1004,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         "SAVEPOINT can only be used in transaction blocks".into(),
                     )));
                 }
-                self.savepoints.push(name.clone());
+                self.savepoints.push(Savepoint {
+                    name: name.clone(),
+                    settings: self.settings.clone(),
+                    kept: self.kept.clone(),
+                });
                 "SAVEPOINT".into()
             }
             Command::Release(name) | Command::RollbackTo(name) => {
-                let Some(at) = self.savepoints.iter().rposition(|s| s == name) else {
+                let Some(at) = self.savepoints.iter().rposition(|s| s.name == *name) else {
                     return Err(Some((
                         "3B001",
                         format!("savepoint \"{name}\" does not exist"),
@@ -897,17 +1023,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     "RELEASE".into()
                 } else {
                     self.savepoints.truncate(at + 1);
+                    let savepoint = &self.savepoints[at];
+                    let (settings, kept) = (savepoint.settings.clone(), savepoint.kept.clone());
+                    self.kept = kept;
+                    self.restore(settings);
                     self.transaction = Transaction::Open;
                     "ROLLBACK".into()
                 }
             }
-            Command::Set(settings) => {
-                for (setting, value) in settings {
-                    match setting {
-                        Setting::TimeZone => self.time_zone.clone_from(value),
-                        Setting::ApplicationName => self.application_name.clone_from(value),
-                        Setting::SearchPath => self.search_path(value),
-                        _ => {}
+            Command::Set { local, settings } => {
+                let applies = !local || self.transaction != Transaction::Idle;
+                for (setting, value) in settings.iter().filter(|_| applies) {
+                    self.settings.assign(*setting, value);
+                    if !local {
+                        self.kept.assign(*setting, value);
                     }
                     if setting.reported() {
                         self.out.parameter_status(setting.name(), value);
@@ -964,13 +1093,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     fn setting(&self, setting: Setting) -> String {
         match setting {
-            Setting::ApplicationName => self.application_name.clone(),
+            Setting::ApplicationName => self.settings.application_name.clone(),
             Setting::ClientEncoding | Setting::ServerEncoding => "UTF8".into(),
             Setting::DateStyle => "ISO, MDY".into(),
             Setting::ExtraFloatDigits => "1".into(),
             Setting::IntervalStyle => "postgres".into(),
-            Setting::TimeZone => self.time_zone.clone(),
-            Setting::SearchPath => self.schema.clone().unwrap_or_default(),
+            Setting::TimeZone => self.settings.time_zone.clone(),
+            Setting::SearchPath => self.settings.schema.clone().unwrap_or_default(),
             Setting::StandardConformingStrings | Setting::IntegerDatetimes => "on".into(),
             Setting::StatementTimeout
             | Setting::LockTimeout
@@ -987,7 +1116,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn function(&self, function: Function) -> String {
         match function {
             Function::Version => format!("PostgreSQL {SERVER_VERSION} (Superheavy)"),
-            Function::CurrentSchema => self.schema.clone().unwrap_or_default(),
+            Function::CurrentSchema => self.settings.schema.clone().unwrap_or_default(),
             Function::CurrentDatabase => self.database.clone().unwrap_or_default(),
             Function::CurrentUser => self.user.clone(),
             Function::BackendPid => self.process.to_string(),

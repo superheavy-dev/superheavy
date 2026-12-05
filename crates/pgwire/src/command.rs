@@ -2,8 +2,8 @@
 //! setting, or something Superheavy refuses.
 
 use sqlparser::ast::{
-    Expr, FunctionArguments, Ident, ObjectName, SelectItem, Set, SetExpr, Statement,
-    TransactionIsolationLevel, TransactionMode, Value,
+    ContextModifier, Expr, FunctionArguments, Ident, ObjectName, SelectItem, Set, SetExpr,
+    Statement, TransactionIsolationLevel, TransactionMode, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -21,7 +21,10 @@ pub(crate) enum Command {
     Savepoint(String),
     Release(String),
     RollbackTo(String),
-    Set(Vec<(Setting, String)>),
+    Set {
+        local: bool,
+        settings: Vec<(Setting, String)>,
+    },
     Show(Setting),
     /// A SELECT of session functions, answered from the session.
     Functions(Vec<Function>),
@@ -244,17 +247,29 @@ fn isolation(modes: &[TransactionMode]) -> Result<(), Command> {
 }
 
 fn set_command(set: &Set) -> Command {
-    let assignments: Vec<(String, &[Expr])> = match set {
+    let (local, assignments): (bool, Vec<(String, &[Expr])>) = match set {
         Set::SingleAssignment {
-            variable, values, ..
-        } => vec![(name(variable), values.as_slice())],
-        Set::SetTimeZone { value, .. } => vec![("timezone".into(), std::slice::from_ref(value))],
+            scope,
+            variable,
+            values,
+            ..
+        } => (
+            *scope == Some(ContextModifier::Local),
+            vec![(name(variable), values.as_slice())],
+        ),
+        Set::SetTimeZone { local, value } => (
+            *local,
+            vec![("timezone".into(), std::slice::from_ref(value))],
+        ),
         Set::SetNames { charset_name, .. } => {
             return value_command(Setting::ClientEncoding, &charset_name.value);
         }
         Set::SetTransaction { modes, .. } => {
             return match isolation(modes) {
-                Ok(()) => Command::Set(Vec::new()),
+                Ok(()) => Command::Set {
+                    local: false,
+                    settings: Vec::new(),
+                },
                 Err(refusal) => refusal,
             };
         }
@@ -274,12 +289,15 @@ fn set_command(set: &Set) -> Command {
             Err(refusal) => return refusal,
         }
     }
-    Command::Set(settings)
+    Command::Set { local, settings }
 }
 
 fn value_command(setting: Setting, value: &str) -> Command {
     match checked(setting, value) {
-        Ok(value) => Command::Set(vec![(setting, value)]),
+        Ok(value) => Command::Set {
+            local: false,
+            settings: vec![(setting, value)],
+        },
         Err(refusal) => refusal,
     }
 }

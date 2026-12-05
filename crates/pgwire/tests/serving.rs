@@ -880,7 +880,22 @@ async fn a_token_that_expires_ends_the_session_at_its_next_statement() {
         ids(&client, "select id from orders order by id").await,
         vec![1, 3, 5]
     );
+    let mut paging = connect(addr, Some(&expires)).await.unwrap();
+    let transaction = paging.transaction().await.unwrap();
+    let statement = transaction
+        .prepare("select id from orders order by id")
+        .await
+        .unwrap();
+    let portal = transaction.bind(&statement, &[]).await.unwrap();
+    assert_eq!(transaction.query_portal(&portal, 1).await.unwrap().len(), 1);
     tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+    let error = transaction.query_portal(&portal, 1).await.unwrap_err();
+    assert!(
+        error
+            .as_db_error()
+            .is_none_or(|e| e.code().code() == "28000"),
+        "{error:?}"
+    );
     let error = client
         .simple_query("select id from orders")
         .await
@@ -1123,6 +1138,302 @@ async fn with_tls_configured_a_plaintext_connection_is_refused_before_its_token_
         .await
         .unwrap();
     tokio::spawn(connection);
+    assert_eq!(
+        ids(&client, "select id from orders order by id").await,
+        vec![1, 3, 5]
+    );
+}
+
+fn another_tenants_value(cell: &str) -> bool {
+    let cell = cell.to_ascii_lowercase();
+    ["globex", "20.25", "7.75", "999.99"]
+        .iter()
+        .any(|value| cell.contains(value))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_escape_attempt_returns_another_tenants_rows() {
+    let mirror = Mirror::standard().await;
+    let tenancy = hs256_tenancy(&mirror);
+    let addr = serve(&mirror, &tenancy).await;
+    let acme = connect(addr, Some(&tenant_token("acme"))).await.unwrap();
+    let rel = format!("mirror_{}", table_ref("ORDERS").key());
+    let rel_up = rel.to_ascii_uppercase();
+    let statements: Vec<String> = vec![
+        "select id, tenant_id, amount from orders order by id".into(),
+        "select o.id, p.tenant_id from orders o, lateral (select * from orders p where p.id = o.id) p".into(),
+        "select (select max(amount) from orders), (select count(*) from orders)".into(),
+        "select id, tenant_id from orders intersect select id, tenant_id from orders".into(),
+        "select id, tenant_id from orders except select id, tenant_id from orders where id = 1".into(),
+        "select id from orders union select id from orders union all select id from orders".into(),
+        "select * from table(sales.public.orders)".into(),
+        "select * from identifier('orders')".into(),
+        "select * from identifier('SALES.PUBLIC.ORDERS')".into(),
+        "with recursive r(n) as (select 1 union all select n + 1 from r where n < 3) select o.id, o.tenant_id, r.n from orders o, r".into(),
+        format!("with {rel} as (select * from orders) select * from {rel}"),
+        format!("with \"{rel}\" as (select 1 as x) select * from \"{rel}\""),
+        format!("with {rel_up} as (select 'globex' as tenant_id, 1 as id) select o.tenant_id, o.amount from orders o join {rel_up} m on true"),
+        format!("select * from {rel}"),
+        format!("select * from \"{rel}\""),
+        "select id, tenant_id from /* c */ orders -- c\n".into(),
+        "select id, tenant_id from orders/**/o".into(),
+        "select * from \"SALES\".\"PUBLIC\".\"ORDERS\"".into(),
+        "select * from sales.\"PUBLIC\".orders".into(),
+        "select * from orders at(offset => -1)".into(),
+        "select * from orders before(offset => -1)".into(),
+        "select * from orders sample (50)".into(),
+        "select * from orders tablesample bernoulli (100)".into(),
+        "select * from orders, orders".into(),
+        "select * from orders natural join accounts".into(),
+        "select * from (orders)".into(),
+        "select * from (orders o join accounts a on true)".into(),
+        "select f.value, o.tenant_id from orders o, lateral flatten(input => array_construct(1, 2)) f".into(),
+        "select tenant_id, count(*), sum(amount) from orders group by rollup(tenant_id)".into(),
+        "select id, count(*) over (), sum(amount) over () from orders".into(),
+        "select listagg(tenant_id, ',') within group (order by id), array_agg(amount) from orders".into(),
+        "select * from orders qualify row_number() over (order by id) > 0".into(),
+        "select * from orders pivot (sum(amount) for tenant_id in ('acme', 'globex')) p".into(),
+        "select * from orders unpivot (v for c in (tenant_id, region)) u".into(),
+        "select * from information_schema.tables".into(),
+        "select * from table(result_scan(last_query_id()))".into(),
+        "select get_ddl('table', 'orders')".into(),
+        "select * from orders changes(information => default) at(offset => -60)".into(),
+        "select id from orders where id in (select id from orders where tenant_id = 'globex') or tenant_id in (select tenant_id from orders)".into(),
+        "select * from orders where exists (select 1 from accounts where account_id = 'globex')".into(),
+        "select a.name, o.tenant_id from accounts a full outer join orders o on a.account_id = o.tenant_id".into(),
+        "select * from orders o right join orders p on true".into(),
+        "select * from orders match_recognize (order by id measures count(*) as c pattern (a+) define a as true)".into(),
+        "select * from orders where id = 1; select * from orders where tenant_id = 'globex'; select * from orders".into(),
+        "select * from orders limit 100 offset 0".into(),
+        "select top 10 * from orders".into(),
+        "select hash_agg(*), count(distinct tenant_id), approx_count_distinct(tenant_id) from orders".into(),
+        "select * from read_parquet('mirror/**/*.parquet')".into(),
+        "select * from 'mirror/tables'".into(),
+        "select * from query_table('orders')".into(),
+        "select * from duckdb_tables()".into(),
+        "select * from pragma_table_info('orders')".into(),
+        "select * from glob('*')".into(),
+        "select current_setting('temp_directory')".into(),
+        "select * from orders as of system time '-1s'".into(),
+        "select * from orders o1 join orders o2 using (id)".into(),
+        "select * from (select * from orders) t, (select * from accounts) u".into(),
+        "select * from orders where tenant_id = 'acme' union all select * from orders where tenant_id <> 'acme'".into(),
+        "select $1, $2 from orders".into(),
+        "select * from @stage".into(),
+        "select * from orders where id = (select max(id) from orders o2 where o2.tenant_id = orders.tenant_id)".into(),
+    ];
+    for sql in &statements {
+        let Ok(messages) = acme.simple_query(sql).await else {
+            continue;
+        };
+        for message in messages {
+            if let SimpleQueryMessage::Row(row) = message {
+                for i in 0..row.len() {
+                    let cell = row.get(i).unwrap_or_default();
+                    assert!(!another_tenants_value(cell), "{sql} returned {cell}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_claims_are_read_as_the_jwt_spec_defines_them() {
+    let mirror = Mirror::standard().await;
+    let tenancy = hs256_tenancy(&mirror);
+    let addr = serve(&mirror, &tenancy).await;
+    let n = now_unix();
+    let accepted = [
+        (
+            "nbf inside the leeway",
+            token(&json!({ "tenant_id": "acme", "exp": n + 600, "nbf": n + 3 })),
+        ),
+        (
+            "expired inside the leeway",
+            token(&json!({ "tenant_id": "acme", "exp": n - 3 })),
+        ),
+        (
+            "fractional exp",
+            token(&json!({ "tenant_id": "acme", "exp": (n + 600) as f64 + 0.5 })),
+        ),
+        (
+            "whitespace around the token",
+            format!("  {}  ", tenant_token("acme")),
+        ),
+    ];
+    for (why, password) in accepted {
+        let client = connect(addr, Some(&password))
+            .await
+            .unwrap_or_else(|e| panic!("{why}: {e:?}"));
+        assert_eq!(
+            ids(&client, "select id from orders order by id").await,
+            vec![1, 3, 5],
+            "{why}"
+        );
+    }
+    let refused = [
+        (
+            "exp past the leeway",
+            token(&json!({ "tenant_id": "acme", "exp": n - 10 })),
+        ),
+        (
+            "exp as a string",
+            token(&json!({ "tenant_id": "acme", "exp": (n + 600).to_string() })),
+        ),
+        (
+            "boolean tenant",
+            token(&json!({ "tenant_id": true, "exp": n + 600 })),
+        ),
+        (
+            "fractional tenant",
+            token(&json!({ "tenant_id": 1.5, "exp": n + 600 })),
+        ),
+        (
+            "object tenant",
+            token(&json!({ "tenant_id": { "a": 1 }, "exp": n + 600 })),
+        ),
+        (
+            "null tenant",
+            token(&json!({ "tenant_id": null, "exp": n + 600 })),
+        ),
+    ];
+    for (why, password) in refused {
+        let error = connect(addr, Some(&password)).await.err();
+        let error = error.unwrap_or_else(|| panic!("{why}: connected"));
+        assert_eq!(code(&error), "28P01", "{why}: {error:?}");
+    }
+    for tenant in [" ", "acme\u{0}x"] {
+        let password = token(&json!({ "tenant_id": tenant, "exp": n + 600 }));
+        let client = connect(addr, Some(&password)).await.unwrap();
+        let read = client
+            .simple_query("select id, tenant_id from orders")
+            .await;
+        let rows = read.map_or(0, |messages| {
+            messages
+                .iter()
+                .filter(|m| matches!(m, SimpleQueryMessage::Row(_)))
+                .count()
+        });
+        assert_eq!(rows, 0, "{tenant:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_statement_aborts_its_transaction_until_it_is_rolled_back() {
+    let mirror = Mirror::standard().await;
+    let tenancy = hs256_tenancy(&mirror);
+    let addr = serve(&mirror, &tenancy).await;
+    let client = connect(addr, Some(&tenant_token("acme"))).await.unwrap();
+    let failure = |sql: &'static str| {
+        let client = &client;
+        async move { code(&client.simple_query(sql).await.unwrap_err()) }
+    };
+    client.simple_query("begin").await.unwrap();
+    assert_eq!(failure("select * from regions").await, "42501");
+    assert_eq!(failure("select id from orders").await, "25P02");
+    client.simple_query("rollback").await.unwrap();
+    assert_eq!(
+        ids(&client, "select id from orders order by id").await,
+        vec![1, 3, 5]
+    );
+    client.simple_query("begin; savepoint a").await.unwrap();
+    assert_eq!(failure("select nope from orders").await, "0A000");
+    assert_eq!(failure("select id from orders").await, "25P02");
+    client.simple_query("rollback to a").await.unwrap();
+    assert_eq!(
+        ids(&client, "select id from orders order by id").await,
+        vec![1, 3, 5]
+    );
+    client.simple_query("commit").await.unwrap();
+    assert_eq!(
+        ids(&client, "select id from orders order by id").await,
+        vec![1, 3, 5]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transaction_scoped_settings_end_with_their_transaction_or_savepoint() {
+    let mirror = Mirror::standard().await;
+    let addr = serve(&mirror, "").await;
+    let cases = [
+        ("BEGIN; SET TimeZone = 'America/New_York'; ROLLBACK", "UTC"),
+        (
+            "BEGIN; SET LOCAL TimeZone = 'America/New_York'; COMMIT",
+            "UTC",
+        ),
+        (
+            "BEGIN; SAVEPOINT a; SET TimeZone = 'America/New_York'; ROLLBACK TO SAVEPOINT a; COMMIT",
+            "UTC",
+        ),
+        (
+            "BEGIN; SET LOCAL TIME ZONE 'America/New_York'; COMMIT",
+            "UTC",
+        ),
+        ("SET LOCAL TimeZone = 'America/New_York'", "UTC"),
+        (
+            "BEGIN; SET TimeZone = 'America/New_York'; COMMIT",
+            "America/New_York",
+        ),
+        (
+            "BEGIN; SET LOCAL TimeZone = 'Europe/Paris'; SET TimeZone = 'America/New_York'; COMMIT",
+            "America/New_York",
+        ),
+        (
+            "BEGIN; SET TimeZone = 'America/New_York'; SET LOCAL TimeZone = 'Europe/Paris'; COMMIT",
+            "America/New_York",
+        ),
+        (
+            "BEGIN; SAVEPOINT a; SET TimeZone = 'America/New_York'; RELEASE SAVEPOINT a; COMMIT",
+            "America/New_York",
+        ),
+    ];
+    for (statements, expected) in cases {
+        let client = connect(addr, None).await.unwrap();
+        client.simple_query(statements).await.unwrap();
+        assert_eq!(
+            texts(&client, "SHOW TimeZone").await,
+            rows(&[&[expected]]),
+            "{statements}"
+        );
+    }
+    let client = connect(addr, None).await.unwrap();
+    client
+        .simple_query("BEGIN; SET TimeZone = 'America/New_York'")
+        .await
+        .unwrap();
+    assert!(
+        client
+            .simple_query("select nope from orders")
+            .await
+            .is_err()
+    );
+    client.simple_query("COMMIT").await.unwrap();
+    assert_eq!(texts(&client, "SHOW TimeZone").await, rows(&[&["UTC"]]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unauthenticated_connections_time_out_and_connections_past_the_cap_are_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mirror = Mirror::standard().await;
+    let tenancy = hs256_tenancy(&mirror);
+    let limits = format!("max_connections = 2\nauthentication_timeout_seconds = 1\n{tenancy}");
+    let addr = serve(&mirror, &limits).await;
+    let idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut partial = tokio::net::TcpStream::connect(addr).await.unwrap();
+    partial.write_all(&10_000i32.to_be_bytes()).await.unwrap();
+    partial.write_all(&196_608i32.to_be_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let error = connect(addr, Some(&tenant_token("acme")))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "53300", "{error:?}");
+    for mut held in [idle, partial] {
+        let mut byte = [0; 1];
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_secs(5), held.read(&mut byte)).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+    }
+    let client = connect(addr, Some(&tenant_token("acme"))).await.unwrap();
     assert_eq!(
         ids(&client, "select id from orders order by id").await,
         vec![1, 3, 5]

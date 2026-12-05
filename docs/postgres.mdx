@@ -42,7 +42,10 @@ tolerance. Anything else fails with an error and returns no rows; nothing is app
 - `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints are accepted. Each statement reads the newest
   copies, which is Postgres's `READ COMMITTED`; other isolation levels are refused.
 - `SET` and `SHOW` accept the settings drivers send at connect, such as `TimeZone`,
-  `application_name`, `client_encoding` and `search_path`.
+  `application_name`, `client_encoding` and `search_path`. As in Postgres, a setting changed
+  inside a transaction is undone by `ROLLBACK` or `ROLLBACK TO SAVEPOINT`, and `SET LOCAL` lasts
+  until the transaction ends, so a pooled connection never carries one request's setting into
+  the next.
 
 Bind parameters (`$1`) are accepted in WHERE, HAVING and JOIN conditions. A parameter's type is the
 one the driver sends, else the type of a `$1::bigint` cast, else text. Values are put into the
@@ -76,10 +79,24 @@ audience = "analytics"
   PEM public key, or a JWKS whose `kid` selects the key).
 - A token is refused when its signature, algorithm, `exp`, `nbf`, issuer or audience does not
   verify, or when its tenant claim is not a non-empty string or an integer. It is checked again
-  before every statement, so a session ends at its token's expiry.
+  before every statement and before each further batch of a suspended portal's rows, so a
+  session ends at its token's expiry.
 - Every table a statement reads is replaced, inside the statement the engine runs, by a subquery
   that keeps only the tenant's rows. DuckDB's own parser then checks that every read of a mirrored
   table sits inside such a subquery comparing the tenant column with the tenant, or the statement
   is refused. Predicates such as `OR 1 = 1`, CTEs, subqueries, joins and unions see only the
   tenant's rows.
 - A table without the tenant column is not read.
+
+## Connection limits
+
+The listener holds at most `max_connections` connections (default 100) and refuses the rest with
+SQLSTATE `53300`, as Postgres does. A connection that has not finished TLS and authentication
+within `authentication_timeout_seconds` (default 60, Postgres's `authentication_timeout`) is
+closed, so clients that open sockets and never authenticate cannot exhaust the server:
+
+```toml
+listen = "0.0.0.0:5433"
+max_connections = 500
+authentication_timeout_seconds = 10
+```

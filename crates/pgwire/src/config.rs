@@ -9,6 +9,10 @@ pub use superheavy_frontdoor::config::{Mirror, Tls};
 ///
 /// ```toml
 /// listen = "127.0.0.1:5433"
+/// # Connections past this many are refused with SQLSTATE 53300.
+/// max_connections = 100
+/// # A connection that has not authenticated this long after it opened is closed.
+/// authentication_timeout_seconds = 60
 ///
 /// # The mirror the sync daemon keeps, as the front door reads it.
 /// [mirror]
@@ -42,9 +46,21 @@ pub use superheavy_frontdoor::config::{Mirror, Tls};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
+    #[serde(default = "max_connections")]
+    pub max_connections: usize,
+    #[serde(default = "authentication_timeout_seconds")]
+    pub authentication_timeout_seconds: u64,
     pub mirror: Mirror,
     pub tls: Option<Tls>,
     pub tenancy: Option<Tenancy>,
+}
+
+fn max_connections() -> usize {
+    100
+}
+
+fn authentication_timeout_seconds() -> u64 {
+    60
 }
 
 #[derive(Debug, Deserialize)]

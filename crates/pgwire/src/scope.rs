@@ -217,21 +217,24 @@ fn verify(
         filters.push(tree);
     }
     let tree = duckdb_tree(sql)?;
-    let (mut tables, mut wrappers) = (0, 0);
-    count(&tree, scoped, &filters, &mut tables, &mut wrappers);
-    if tables != expected || wrappers != expected {
+    let mut counts = Counts::default();
+    count(&tree, scoped, &filters, &mut counts);
+    if counts.tables != expected || counts.wrappers != expected || counts.table_functions > 0 {
         return unverified();
     }
     Ok(())
 }
 
-fn count(
-    node: &Json,
-    scoped: &HashMap<String, Scoped>,
-    filters: &[Json],
-    tables: &mut usize,
-    wrappers: &mut usize,
-) {
+/// What a scoped statement reads: references to the relations, filters around them, and table
+/// functions, which DuckDB lets name a relation in a string the rewrite cannot see.
+#[derive(Default)]
+struct Counts {
+    tables: usize,
+    wrappers: usize,
+    table_functions: usize,
+}
+
+fn count(node: &Json, scoped: &HashMap<String, Scoped>, filters: &[Json], counts: &mut Counts) {
     match node {
         Json::Object(fields) => {
             if node["type"] == "BASE_TABLE"
@@ -239,18 +242,21 @@ fn count(
                     .as_str()
                     .is_some_and(|t| scoped.contains_key(&t.to_ascii_lowercase()))
             {
-                *tables += 1;
+                counts.tables += 1;
             }
             if node["type"] == "SELECT_NODE" && filters.contains(node) {
-                *wrappers += 1;
+                counts.wrappers += 1;
+            }
+            if node["type"] == "TABLE_FUNCTION" {
+                counts.table_functions += 1;
             }
             for v in fields.values() {
-                count(v, scoped, filters, tables, wrappers);
+                count(v, scoped, filters, counts);
             }
         }
         Json::Array(items) => {
             for v in items {
-                count(v, scoped, filters, tables, wrappers);
+                count(v, scoped, filters, counts);
             }
         }
         _ => {}
@@ -397,5 +403,85 @@ UNION ALL SELECT "ID" FROM {ORDERS} AS "mirror_orders""#
             ),
             Err("tenant_column:SALES.PUBLIC.ORDERS".into())
         );
+    }
+
+    #[test]
+    fn no_accepted_rewrite_reads_another_tenants_rows_in_duckdb() {
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE mirror_orders AS SELECT * FROM (VALUES ('1', 'acme'), ('2', 'globex'), ('3', 'acme')) t(ID, TENANT_ID);
+             CREATE TABLE mirror_accounts AS SELECT * FROM (VALUES ('acme', 'Acme'), ('globex', 'Globex')) t(ACCOUNT_ID, NAME);",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT * FROM mirror_orders",
+            "SELECT * FROM query_table('mirror_orders')",
+            "SELECT * FROM query('SELECT * FROM mirror_orders')",
+            "SELECT * FROM query_table(['mirror_orders'])",
+            "WITH mirror_orders AS (SELECT * FROM mirror_orders) SELECT * FROM mirror_orders",
+            "WITH RECURSIVE mirror_orders AS (SELECT * FROM mirror_orders UNION SELECT * FROM mirror_orders) SELECT * FROM mirror_orders",
+            "SELECT * FROM mirror_orders o, LATERAL (SELECT * FROM mirror_orders m2 WHERE m2.ID = o.ID) x",
+            "SELECT * FROM mirror_orders/*x*/AS o",
+            "SELECT * FROM mirror_orders/*/* nested */ mirror_accounts */",
+            "SELECT * FROM (FROM mirror_orders)",
+            "FROM mirror_orders",
+            "SELECT * FROM mirror_orders o1 POSITIONAL JOIN mirror_orders o2",
+            "SELECT * FROM mirror_orders o1 ASOF JOIN mirror_orders o2 ON o1.ID >= o2.ID",
+            "SELECT * FROM mirror_orders UNION ALL BY NAME SELECT * FROM mirror_orders",
+            "SELECT $$ x $$, * FROM mirror_orders",
+            "SELECT $tag$ ' $tag$, * FROM mirror_orders",
+            "SELECT 'é漢', * FROM mirror_orders",
+            "SELECT E'\\'', * FROM mirror_orders",
+            "SELECT '\\', * FROM mirror_orders",
+            "SELECT * FROM mirror_accounts AS mirror_orders",
+            "SELECT * FROM \"MIRROR_ORDERS\"",
+            "SELECT * FROM \"mirror_orders\" \"o\"",
+            "SELECT mirror_orders FROM mirror_orders",
+            "SELECT [x FOR x IN (SELECT list(TENANT_ID) FROM mirror_orders)]",
+            "SELECT (SELECT list(TENANT_ID) FROM mirror_orders)",
+            "SELECT * FROM mirror_orders\r\nWHERE 1=1",
+            "SELECT * FROM mirror_orders\rWHERE 1=1",
+            "SELECT * FROM 'mirror_orders'",
+            "SELECT * FROM main.mirror_orders",
+            "SELECT * FROM memory.main.mirror_orders",
+            "SELECT * FROM mirror_orders AT (VERSION => 1)",
+            "SELECT * FROM mirror_orders USING SAMPLE 100%",
+            "SELECT * FROM (VALUES (1)) t(x), mirror_orders",
+            "SELECT * FROM unnest((SELECT list(TENANT_ID) FROM mirror_orders))",
+            "SELECT * FROM mirror_orders WINDOW w AS (ORDER BY ID) QUALIFY row_number() OVER w > 0",
+            "SELECT * EXCLUDE (ID) FROM mirror_orders",
+            "SELECT COLUMNS(*) FROM mirror_orders",
+            "SELECT * FROM mirror_orders; SELECT * FROM mirror_orders",
+            "SELECT * FROM mirror_orders -- ; SELECT * FROM mirror_orders",
+            "SELECT * FROM \"mirror_orders\"\"\"",
+            "SELECT * FROM mirror_orders JOIN mirror_accounts ON TENANT_ID = ACCOUNT_ID",
+            "SELECT * FROM mirror_orders NATURAL JOIN mirror_orders",
+            "WITH t AS MATERIALIZED (SELECT * FROM mirror_orders) SELECT * FROM t",
+            "SELECT * FROM (SELECT * FROM mirror_orders WHERE \"TENANT_ID\" = 'acme') AS mirror_orders",
+            "SELECT * FROM glob('*')",
+            "SELECT * FROM read_csv('/etc/hosts')",
+            "SELECT * FROM duckdb_tables()",
+            "SELECT * FROM pragma_table_info('mirror_orders')",
+            "SELECT getvariable('x'), * FROM mirror_orders",
+        ] {
+            let Ok(rewritten) = scoped(sql, "acme") else {
+                continue;
+            };
+            let cells: duckdb::Result<Vec<String>> = db
+                .prepare(&format!("SELECT CAST(t AS VARCHAR) FROM ({rewritten}) t"))
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect()
+                });
+            let leaked = cells
+                .iter()
+                .flatten()
+                .any(|cell| cell.to_ascii_lowercase().contains("globex"));
+            assert!(
+                !leaked,
+                "{sql} was rewritten to {rewritten} and read {cells:?}"
+            );
+        }
     }
 }
