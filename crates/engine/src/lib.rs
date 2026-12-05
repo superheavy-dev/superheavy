@@ -5,6 +5,7 @@ mod snapshot;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use futures_util::future::try_join_all;
@@ -63,6 +64,8 @@ pub enum Error {
         expected: u64,
         found: u64,
     },
+    #[error("reading {path:?} from object storage did not finish within {after:?}")]
+    GetTimedOut { path: ObjectPath, after: Duration },
     #[error(transparent)]
     Catalog(#[from] CatalogError),
     #[error(transparent)]
