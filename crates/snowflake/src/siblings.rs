@@ -15,44 +15,15 @@ pub(crate) struct ListedTable {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Container {
     pub within: Within,
-    pub name: Ident,
     /// Nanoseconds since the Unix epoch.
     pub created_on: i64,
     /// Nanoseconds since the Unix epoch, while dropped.
     pub dropped_on: Option<i64>,
-    /// The Time Travel retention the listing reports, in days.
-    pub retention_days: Option<i64>,
 }
 
-const NANOS_PER_DAY: i64 = 86_400_000_000_000;
-
-/// The Time Travel retention SHOW PARAMETERS reports, in days, for a check that found dropped
-/// containers gone after the retention they were listed with. `None` where it could not be read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Retention {
-    /// MIN_DATA_RETENTION_TIME_IN_DAYS in the account.
-    pub min: Option<i64>,
-    /// DATA_RETENTION_TIME_IN_DAYS in the account.
-    pub account: Option<i64>,
-    /// DATA_RETENTION_TIME_IN_DAYS of each live database, by created_on.
-    pub databases: HashMap<i64, Option<i64>>,
-}
-
-impl Retention {
-    /// The longest Time Travel retention `container` can have, or `None` when it cannot be
-    /// bounded. A dropped container cannot be named in SHOW PARAMETERS, so its own setting is
-    /// the one its listing reports. Snowflake retains it for at least
-    /// MIN_DATA_RETENTION_TIME_IN_DAYS, and a container without its own setting inherits its
-    /// parent's, which the listing does not tell apart from one it set.
-    fn longest_days(&self, container: &Container) -> Option<i64> {
-        let parent = match container.within {
-            Within::Account => self.account?,
-            Within::Database(database) => (*self.databases.get(&database)?)?,
-            Within::UnlistedDatabase => return None,
-        };
-        Some(container.retention_days?.max(self.min?).max(parent))
-    }
-}
+/// The longest Time Travel retention Snowflake allows a database or schema, through
+/// DATA_RETENTION_TIME_IN_DAYS or MIN_DATA_RETENTION_TIME_IN_DAYS.
+const MAX_RETENTION: i64 = 90 * 86_400_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Within {
@@ -201,14 +172,14 @@ pub(crate) fn census(
 /// hide it again, all between two checks. So when the containers show any undrop since
 /// `previous`, or either check could not list them, every table of `next` is lost since
 /// `previous`. The first check after a start has no `previous` and marks nothing.
-pub(crate) fn follow(previous: Option<Census>, next: &mut Census, retention: &Retention) {
+pub(crate) fn follow(previous: Option<Census>, next: &mut Census) {
     let Some(previous) = previous else {
         return;
     };
     next.generation = previous.generation + 1;
     next.lost = previous.lost;
     let undropped = match (&previous.containers, &next.containers) {
-        (Some(before), Some(after)) => undropped(before, after, previous.at, retention),
+        (Some(before), Some(after)) => undropped(before, after, previous.at),
         _ => true,
     };
     for (path, checked) in &next.tables {
@@ -258,71 +229,48 @@ fn gained_sibling(before: &Checked, after: &Checked) -> bool {
 /// `since`: a dropped container with a given drop time is gone, or a live container created by
 /// `since` was not live in `before`, as after an UNDROP and a RENAME. A container is told apart
 /// by its created_on, and a schema also by its database's; a rename keeps both. A dropped
-/// container whose longest retention under `retention` ended by `since` can no longer be
-/// undropped, so it does not count when it is gone.
-pub(crate) fn undropped(
-    before: &[Container],
-    after: &[Container],
-    since: SourceInstant,
-    retention: &Retention,
-) -> bool {
+/// container gone from `after` counts unless Snowflake's longest retention had passed since its
+/// drop by `since`. Neither the retention a listing reports nor a parameter read after the drop
+/// bounds the retention it was dropped with: MIN_DATA_RETENTION_TIME_IN_DAYS and a parent's
+/// DATA_RETENTION_TIME_IN_DAYS can be lowered after it. A gone schema whose database `after`
+/// does not list live, and a container `after` lists again with another drop time, count
+/// regardless.
+pub(crate) fn undropped(before: &[Container], after: &[Container], since: SourceInstant) -> bool {
+    type Key = (Within, i64, Option<i64>);
+    let key = |c: &Container| (c.within, c.created_on, c.dropped_on);
+    let counts = |list: &[Container]| {
+        let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
+        for container in list {
+            *counts.entry(key(container)).or_default() += 1;
+        }
+        counts
+    };
     let (was, now) = (counts(before), counts(after));
-    gone(before, &was, &now).any(|c| !ended(c, retention.longest_days(c), since))
-        || now.iter().any(|(k, n)| {
-            let (_, created_on, dropped_on) = *k;
-            dropped_on.is_none() && created_on <= since.0 && count(&was, k) < *n
+    let count = |counts: &BTreeMap<Key, usize>, k: &Key| counts.get(k).copied().unwrap_or_default();
+    let parent_live = |c: &Container| match c.within {
+        Within::Account => true,
+        Within::Database(database) => after.iter().any(|d| {
+            d.within == Within::Account && d.dropped_on.is_none() && d.created_on == database
+        }),
+        Within::UnlistedDatabase => false,
+    };
+    let relisted = |c: &Container| {
+        after.iter().any(|a| {
+            a.within == c.within && a.created_on == c.created_on && a.dropped_on != c.dropped_on
         })
-}
-
-/// The dropped containers of `before` that `after`, a listing taken after `since`, no longer
-/// lists and whose listed retention ended by `since`: those whose purge [`undropped`] judges by
-/// [`Retention`].
-pub(crate) fn gone_after_listed_retention<'a>(
-    before: &'a [Container],
-    after: &[Container],
-    since: SourceInstant,
-) -> Vec<&'a Container> {
-    let (was, now) = (counts(before), counts(after));
-    gone(before, &was, &now)
-        .filter(|c| ended(c, c.retention_days, since))
-        .collect()
-}
-
-type Key = (Within, i64, Option<i64>);
-
-fn key(container: &Container) -> Key {
-    (container.within, container.created_on, container.dropped_on)
-}
-
-fn counts(list: &[Container]) -> BTreeMap<Key, usize> {
-    let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
-    for container in list {
-        *counts.entry(key(container)).or_default() += 1;
-    }
-    counts
-}
-
-fn count(counts: &BTreeMap<Key, usize>, k: &Key) -> usize {
-    counts.get(k).copied().unwrap_or_default()
-}
-
-fn gone<'a>(
-    before: &'a [Container],
-    was: &BTreeMap<Key, usize>,
-    now: &BTreeMap<Key, usize>,
-) -> impl Iterator<Item = &'a Container> {
-    before
-        .iter()
-        .filter(|c| c.dropped_on.is_some() && count(now, &key(c)) < count(was, &key(c)))
-}
-
-fn ended(container: &Container, days: Option<i64>, since: SourceInstant) -> bool {
-    container
-        .dropped_on
-        .zip(days)
-        .is_some_and(|(dropped, days)| {
-            dropped.saturating_add(days.saturating_mul(NANOS_PER_DAY)) <= since.0
-        })
+    };
+    let purged = |c: &Container| {
+        c.dropped_on
+            .is_some_and(|dropped| dropped.saturating_add(MAX_RETENTION) <= since.0)
+            && parent_live(c)
+            && !relisted(c)
+    };
+    before.iter().any(|c| {
+        c.dropped_on.is_some() && count(&now, &key(c)) < count(&was, &key(c)) && !purged(c)
+    }) || now.iter().any(|(k, n)| {
+        let (_, created_on, dropped_on) = *k;
+        dropped_on.is_none() && created_on <= since.0 && count(&was, k) < *n
+    })
 }
 
 /// Holds `path`'s loss back from polls while a copy that starts now runs, and returns it.
@@ -473,7 +421,7 @@ mod tests {
         ];
         let mut first = census(SourceInstant(10), &checked[..2], &before, &tokens);
         first.containers = Some(Vec::new());
-        follow(None, &mut first, &Retention::default());
+        follow(None, &mut first);
         assert!(
             first.lost.is_empty(),
             "the first check has nothing to compare"
@@ -484,7 +432,7 @@ mod tests {
         after.retain(|t| t.path != path("S", "M"));
         let mut second = census(SourceInstant(20), &checked, &after, &tokens);
         second.containers = Some(Vec::new());
-        follow(Some(first), &mut second, &Retention::default());
+        follow(Some(first), &mut second);
         let lost = |census: &Census| {
             let mut lost: Vec<_> = census
                 .lost
@@ -505,7 +453,7 @@ mod tests {
 
         let mut third = census(SourceInstant(30), &checked, &after, &tokens);
         third.containers = Some(Vec::new());
-        follow(Some(second), &mut third, &Retention::default());
+        follow(Some(second), &mut third);
         assert_eq!(lost(&third).len(), 2, "unsettled losses carry over");
     }
 
@@ -523,8 +471,8 @@ mod tests {
         first.containers = Some(Vec::new());
         let mut second = census(SourceInstant(20), &checked, &listed, &tokens("7"));
         second.containers = Some(Vec::new());
-        follow(None, &mut first, &Retention::default());
-        follow(Some(first), &mut second, &Retention::default());
+        follow(None, &mut first);
+        follow(Some(first), &mut second);
         assert_eq!(
             lost_since(&second, &path("S", "A")),
             Some(SourceInstant(10))
@@ -539,7 +487,7 @@ mod tests {
         let check = |at: i64, previous: Option<Census>| {
             let mut next = census(SourceInstant(at), &checked, &listed, &HashMap::new());
             next.containers = previous.is_none().then(Vec::new);
-            follow(previous, &mut next, &Retention::default());
+            follow(previous, &mut next);
             next
         };
         let mut second = check(20, Some(check(10, None)));
@@ -567,6 +515,77 @@ mod tests {
         claim(&mut third, &a).unwrap();
         settle(&mut third, &a, true);
         assert_eq!(lost_since(&third, &a), None);
+    }
+
+    const DAY: i64 = 86_400_000_000_000;
+
+    fn container(within: Within, created_on: i64, dropped_on: Option<i64>) -> Container {
+        Container {
+            within,
+            created_on,
+            dropped_on,
+        }
+    }
+
+    fn database(created_on: i64) -> Container {
+        container(Within::Account, created_on, None)
+    }
+
+    /// A schema of database 1, dropped at `dropped_on`, is gone from the second listing taken
+    /// after `since`.
+    fn gone_schema_is_undropped(within: Within, dropped_on: i64, since: i64) -> bool {
+        let schema = container(within, 5, Some(dropped_on));
+        undropped(&[database(1), schema], &[database(1)], SourceInstant(since))
+    }
+
+    #[test]
+    fn a_gone_container_is_purged_only_once_ninety_days_have_passed_since_its_drop() {
+        let dropped = 10 * DAY;
+        assert!(!gone_schema_is_undropped(
+            Within::Database(1),
+            dropped,
+            dropped + 90 * DAY
+        ));
+        assert!(gone_schema_is_undropped(
+            Within::Database(1),
+            dropped,
+            dropped + 90 * DAY - 1
+        ));
+        let gone_database = |since| {
+            undropped(
+                &[container(Within::Account, 3, Some(dropped))],
+                &[],
+                SourceInstant(since),
+            )
+        };
+        assert!(!gone_database(dropped + 90 * DAY));
+        assert!(gone_database(dropped + 90 * DAY - 1));
+    }
+
+    #[test]
+    fn a_gone_schema_whose_database_is_not_listed_live_is_never_purged() {
+        let long_after = 1_000 * DAY;
+        assert!(gone_schema_is_undropped(
+            Within::Database(2),
+            DAY,
+            long_after
+        ));
+        assert!(gone_schema_is_undropped(
+            Within::UnlistedDatabase,
+            DAY,
+            long_after
+        ));
+    }
+
+    #[test]
+    fn a_container_listed_again_with_another_drop_time_is_never_purged() {
+        let long_after = 1_000 * DAY;
+        let before = [database(1), container(Within::Database(1), 5, Some(DAY))];
+        let after = [
+            database(1),
+            container(Within::Database(1), 5, Some(long_after - 1)),
+        ];
+        assert!(undropped(&before, &after, SourceInstant(long_after)));
     }
 
     #[test]
