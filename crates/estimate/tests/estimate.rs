@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Warehouse};
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
-use superheavy_estimate::report::{csv, rows, statements, text};
+use superheavy_estimate::report::{csv, json, rows, statements, text};
 use superheavy_estimate::{
     Commitment, CreditPrice, Inputs, Share, estimate, plan, solo_resume_factor,
 };
@@ -1177,4 +1177,221 @@ fn the_telemetry_event_holds_the_exact_savings_and_no_names() {
     ] {
         assert!(!sent.contains(name), "{name} was sent: {sent}");
     }
+}
+
+fn warehouse(name: &str, metered_compute: f64, stretches: Vec<Stretch>) -> Warehouse {
+    Warehouse {
+        name: name.into(),
+        metered_compute,
+        attributed_compute: Some(metered_compute / 2.0),
+        auto_suspend: AutoSuspend::Seconds(60),
+        billing: Billing::Uptime,
+        stretches,
+    }
+}
+
+fn at(cluster: u32, start: i64, end: i64, served: bool) -> Stretch {
+    Stretch {
+        cluster,
+        credits_per_hour: 1.0,
+        ..s(start, end, served)
+    }
+}
+
+fn mixed_account() -> Vec<Warehouse> {
+    let mut account = warehouses();
+    account.extend([
+        warehouse(
+            "DASH_WH",
+            1.0,
+            vec![at(1, 0, 10, true), at(1, 1000, 1010, true)],
+        ),
+        warehouse(
+            "POOL_WH",
+            10.0,
+            vec![at(1, 0, 600, false), at(2, 0, 600, true)],
+        ),
+        warehouse(
+            "LOAD_WH",
+            2.0,
+            vec![
+                at(1, 0, 3600, false),
+                at(1, 100, 200, true),
+                at(1, 3000, 3100, true),
+            ],
+        ),
+    ]);
+    account
+}
+
+fn rightsizing_section(report: &str) -> &str {
+    report
+        .split("\n6. Warehouse right-sizing once the served reads move\n")
+        .nth(1)
+        .expect("right-sizing section")
+        .split("\n\n")
+        .next()
+        .expect("section body")
+        .trim_end()
+}
+
+#[test]
+fn the_report_names_each_warehouse_that_suspends_shrinks_or_splits() {
+    let inputs = inputs(Some(Commitment {
+        annual_usd: 1.0,
+        end: "2027-01-01".into(),
+        months_left: 1.0,
+    }));
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &mixed_account());
+    let report = text(&inputs, &plan, &e);
+    let section = rightsizing_section(&report);
+    let lines: Vec<&str> = section.lines().collect();
+    assert_eq!(
+        lines[0],
+        "   Warehouse                       credits a month              saved  Action"
+    );
+    assert_eq!(
+        &lines[1..4],
+        [
+            "   BI_WH                             9.80 to 13.99         $29 to $42  split: served reads leave, it runs for the rest",
+            "   POOL_WH                            2.79 to 2.92           $8 to $9  shrink: peak clusters 2 to 1",
+            "   DASH_WH                            0.59 to 0.85           $2 to $3  suspend: every query on it moves off",
+        ]
+    );
+    assert!(lines[4..].iter().all(|l| !l.contains("_WH")), "{section}");
+    assert!(!section.contains("ETL_WH") && !section.contains("LOAD_WH"));
+    assert!(report.contains("\n7. Capacity commitment"), "{report}");
+}
+
+#[test]
+fn right_sizing_rows_carry_credits_and_dollars_a_month() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &mixed_account());
+    let rows = rows(&inputs, &plan, &e);
+    let got: Vec<(&str, f64, &str)> = rows
+        .iter()
+        .filter(|r| r.section == "rightsizing")
+        .map(|r| (r.item.as_str(), r.value, r.unit))
+        .collect();
+    let bi = 4.0 / 435.0 * MONTHS;
+    let hour = MONTHS / 3600.0;
+    let expected = [
+        (
+            "BI_WH.split_saves_low_credits_per_month",
+            70.0 * bi,
+            "credits/month",
+        ),
+        (
+            "BI_WH.split_saves_low_usd_per_month",
+            70.0 * bi * 3.0,
+            "USD/month",
+        ),
+        (
+            "BI_WH.split_saves_high_credits_per_month",
+            100.0 * bi,
+            "credits/month",
+        ),
+        (
+            "BI_WH.split_saves_high_usd_per_month",
+            100.0 * bi * 3.0,
+            "USD/month",
+        ),
+        ("POOL_WH.shrink_peak_clusters_before", 2.0, "clusters"),
+        ("POOL_WH.shrink_peak_clusters_after", 1.0, "clusters"),
+        (
+            "POOL_WH.shrink_saves_low_credits_per_month",
+            660.0 * hour,
+            "credits/month",
+        ),
+        (
+            "POOL_WH.shrink_saves_low_usd_per_month",
+            660.0 * hour * 3.0,
+            "USD/month",
+        ),
+        (
+            "POOL_WH.shrink_saves_high_credits_per_month",
+            690.0 * hour,
+            "credits/month",
+        ),
+        (
+            "POOL_WH.shrink_saves_high_usd_per_month",
+            690.0 * hour * 3.0,
+            "USD/month",
+        ),
+        (
+            "DASH_WH.suspend_saves_low_credits_per_month",
+            140.0 * hour,
+            "credits/month",
+        ),
+        (
+            "DASH_WH.suspend_saves_low_usd_per_month",
+            140.0 * hour * 3.0,
+            "USD/month",
+        ),
+        (
+            "DASH_WH.suspend_saves_high_credits_per_month",
+            200.0 * hour,
+            "credits/month",
+        ),
+        (
+            "DASH_WH.suspend_saves_high_usd_per_month",
+            200.0 * hour * 3.0,
+            "USD/month",
+        ),
+    ];
+    assert_eq!(got.len(), expected.len(), "{got:?}");
+    for ((item, value, unit), (want_item, want_value, want_unit)) in got.iter().zip(expected) {
+        assert_eq!((*item, *unit), (want_item, want_unit));
+        approx(*value, want_value);
+    }
+
+    let document: serde_json::Value = serde_json::from_str(&json(&rows)).expect("json");
+    let figures = document["figures"].as_array().expect("figures");
+    assert_eq!(figures.len(), rows.len());
+    let suspend = figures
+        .iter()
+        .find(|f| f["item"] == "DASH_WH.suspend_saves_high_usd_per_month")
+        .expect("suspend figure");
+    assert_eq!(suspend["section"], "rightsizing");
+    assert_eq!(suspend["unit"], "USD/month");
+    assert_eq!(
+        suspend["formula"],
+        "DASH_WH.suspend_saves_high_credits_per_month x credit_price"
+    );
+    approx(
+        suspend["value"].as_f64().expect("value"),
+        200.0 * hour * 3.0,
+    );
+    assert!(csv(&rows).contains(
+        "rightsizing,POOL_WH.shrink_peak_clusters_before,2,clusters,most clusters running at once in the uptime replay with every query\n"
+    ));
+}
+
+#[test]
+fn an_account_where_no_warehouse_saves_gets_no_right_sizing() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let mut account = warehouses();
+    account[0]
+        .stretches
+        .iter_mut()
+        .for_each(|s| s.served = false);
+    account.push(warehouse(
+        "LOAD_WH",
+        2.0,
+        vec![at(1, 0, 3600, false), at(1, 100, 200, true)],
+    ));
+    let e = estimate(&inputs, &plan, &account);
+    let report = text(&inputs, &plan, &e);
+    assert_eq!(
+        rightsizing_section(&report),
+        "   None: no warehouse suspends, shrinks or splits without the served reads."
+    );
+    assert!(
+        !rows(&inputs, &plan, &e)
+            .iter()
+            .any(|r| r.section == "rightsizing")
+    );
 }

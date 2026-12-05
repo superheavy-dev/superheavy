@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use superheavy_core::rightsizing::{Assessment, Verdict};
+use superheavy_core::rightsizing::{Action, Assessment, Verdict, recommendations};
 
 use crate::{
     AUTO_SUSPEND_SECONDS, CENSUS_CREDITS, CENSUS_INTERVAL_SECONDS, COPIES_PER_CYCLE,
@@ -64,6 +64,22 @@ fn verdict_label(verdict: &Verdict) -> String {
         Verdict::NeverSuspends => "stays up: AUTO_SUSPEND is off".into(),
         Verdict::Unchanged => "unchanged: no served reads".into(),
         Verdict::NotModelled(reason) => format!("not estimated: {reason}"),
+    }
+}
+
+fn action_key(action: Action) -> &'static str {
+    match action {
+        Action::Suspend => "suspend",
+        Action::Shrink { .. } => "shrink",
+        Action::Split => "split",
+    }
+}
+
+fn action_label(action: Action) -> String {
+    match action {
+        Action::Suspend => "suspend: every query on it moves off".into(),
+        Action::Shrink { from, to } => format!("shrink: peak clusters {from} to {to}"),
+        Action::Split => "split: served reads leave, it runs for the rest".into(),
     }
 }
 
@@ -373,6 +389,45 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         }
     }
 
+    for r in recommendations(&estimate.warehouses) {
+        let key = format!("{}.{}", r.warehouse, action_key(r.action));
+        if let Action::Shrink { from, to } = r.action {
+            rows.push(row(
+                "rightsizing",
+                format!("{key}_peak_clusters_before"),
+                from.into(),
+                "clusters",
+                "most clusters running at once in the uptime replay with every query",
+            ));
+            rows.push(row(
+                "rightsizing",
+                format!("{key}_peak_clusters_after"),
+                to.into(),
+                "clusters",
+                "most clusters running at once in the uptime replay without the served reads",
+            ));
+        }
+        for (end, credits) in [("low", r.saves_compute_low), ("high", r.saves_compute_high)] {
+            rows.push(row(
+                "rightsizing",
+                format!("{key}_saves_{end}_credits_per_month"),
+                estimate.per_month(credits),
+                "credits/month",
+                format!(
+                    "{}.avoided_compute_{end}_credits x months_per_lookback",
+                    r.warehouse
+                ),
+            ));
+            rows.push(row(
+                "rightsizing",
+                format!("{key}_saves_{end}_usd_per_month"),
+                estimate.per_month(credits) * price,
+                "USD/month",
+                format!("{key}_saves_{end}_credits_per_month x credit_price"),
+            ));
+        }
+    }
+
     let saved = estimate.snowflake_saved_credits_per_month();
     let net = estimate.net_usd_per_month(price);
     let range = estimate.avoided_compute_range;
@@ -480,6 +535,24 @@ pub fn csv(rows: &[Row]) -> String {
         );
     }
     out
+}
+
+/// The rows as the JSON document --json prints: {"figures": [row, ...]}.
+pub fn json(rows: &[Row]) -> String {
+    let figures: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "section": r.section,
+                "item": r.item,
+                "value": r.value,
+                "unit": r.unit,
+                "formula": r.formula,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({ "figures": figures }))
+        .expect("rows serialize")
 }
 
 /// Whole dollars with thousands separators; negative amounts keep their sign.
@@ -822,11 +895,51 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
     );
     let _ = writeln!(out, "   logs cannot predict.");
 
+    let _ = writeln!(
+        out,
+        "\n6. Warehouse right-sizing once the served reads move"
+    );
+    let recommended = recommendations(&estimate.warehouses);
+    if recommended.is_empty() {
+        let _ = writeln!(
+            out,
+            "   None: no warehouse suspends, shrinks or splits without the served reads."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "   {:<28} {:>18} {:>18}  Action",
+            "Warehouse", "credits a month", "saved"
+        );
+        for r in &recommended {
+            let _ = writeln!(
+                out,
+                "   {:<28} {:>18} {:>18}  {}",
+                r.warehouse,
+                format!(
+                    "{:.2} to {:.2}",
+                    estimate.per_month(r.saves_compute_low),
+                    estimate.per_month(r.saves_compute_high)
+                ),
+                month_range(r.saves_compute_low, r.saves_compute_high),
+                action_label(r.action)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "   Each saving reaches the bill as the warehouse runs without the served reads; no setting"
+        );
+        let _ = writeln!(
+            out,
+            "   needs changing. Warehouses not listed keep billing as now."
+        );
+    }
+
     if let Some(c) = &estimate.commitment {
         let commitment = inputs.commitment.as_ref().expect("commitment input");
         let _ = writeln!(
             out,
-            "\n6. Capacity commitment ({} a year, ends {}, {:.1} months left), at the low end of the savings",
+            "\n7. Capacity commitment ({} a year, ends {}, {:.1} months left), at the low end of the savings",
             usd(commitment.annual_usd),
             commitment.end,
             commitment.months_left

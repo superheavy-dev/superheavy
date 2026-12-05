@@ -160,6 +160,15 @@ somewhere between 0 and 30 seconds after `AUTO_SUSPEND`. The range is the least 
 compute over that whole interval, found exactly at the delays where runs merge or reach the resume
 minimum rather than by sampling.
 
+**Warehouse right-sizing.** The report names each warehouse that bills less once its served reads
+move: it suspends when every query on it moves off, shrinks when the work left keeps fewer clusters
+running at its peak, and splits when the served reads leave and it runs only for the rest. Each
+line gives the credits and dollars a month it saves, the same range as its line under Warehouses.
+A warehouse that also runs writes or other queries is never listed as suspending, and one whose
+other work keeps it running, that would cost more, or that the replay cannot model is not listed.
+Nothing on a listed warehouse needs changing. The CSV and `--json` output carry the same figures in
+the `rightsizing` section.
+
 **Net range.** The low end takes the least avoided warehouse time, counts no cloud-services saving,
 and charges the sync cost as if every copy paid a resume of its own, 3.9 times the shared price. It also
 subtracts the largest rise in billed cloud services that the
@@ -305,7 +314,10 @@ All dollar figures are per month unless marked.
    estimate changes nothing. Smaller sizes are not estimated: a size change alters runtimes the
    logs cannot predict.
 
-6. Capacity commitment ($120,000 a year, ends 2027-06-30, 6.9 months left), at the low end of the savings
+6. Warehouse right-sizing once the served reads move
+   None: no warehouse suspends, shrinks or splits without the served reads.
+
+7. Capacity commitment ($120,000 a year, ends 2027-06-30, 6.9 months left), at the low end of the savings
    Unused capacity now / after cutover                               $8,681 / $8,681
    Spend above the commitment now / after                                    $0 / $0
    Until the end date: capacity freed but still paid (total)                      $0
