@@ -23,6 +23,12 @@ const NOW: i64 = 1_796_407_200 * SECOND;
 const BY_REGION: &str =
     "select region, sum(amount) as total from orders group by region order by region";
 
+async fn bounded<F: std::future::Future>(paused: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(60), paused)
+        .await
+        .expect("a paused read was never released")
+}
+
 #[derive(Default)]
 struct Counting {
     inner: MemoryStore,
@@ -49,12 +55,12 @@ impl ObjectStore for Store {
         if path.0.starts_with("_superheavy/policies/")
             && self.0.hold_policy.swap(false, Ordering::SeqCst)
         {
-            self.0.release_policy.notified().await;
+            bounded(self.0.release_policy.notified()).await;
         }
         if path.0.starts_with("_superheavy/tables/")
             && self.0.hold_copy.swap(false, Ordering::SeqCst)
         {
-            self.0.release_copy.notified().await;
+            bounded(self.0.release_copy.notified()).await;
         }
         found
     }
@@ -91,7 +97,7 @@ impl Worker for Engine {
         _pins: &[MirrorTable],
     ) -> Result<Vec<RecordBatch>, String> {
         if self.0.0.hold_engine.swap(false, Ordering::SeqCst) {
-            self.0.0.release_engine.notified().await;
+            bounded(self.0.0.release_engine.notified()).await;
         }
         let regions: ArrayRef = Arc::new(StringArray::from(vec!["EAST", "WEST"]));
         let totals: ArrayRef = Arc::new(
