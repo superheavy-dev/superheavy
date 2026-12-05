@@ -48,11 +48,37 @@ struct Binding {
     schema: Json,
 }
 
+struct Bindings(BTreeMap<String, Binding>);
+
+impl<'de> Deserialize<'de> for Bindings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Unique;
+        impl<'de> serde::de::Visitor<'de> for Unique {
+            type Value = Bindings;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map of bindings with distinct keys")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Bindings, A::Error> {
+                let mut bindings = BTreeMap::new();
+                while let Some((key, binding)) = map.next_entry::<String, Binding>()? {
+                    if bindings.insert(key, binding).is_some() {
+                        return Err(serde::de::Error::custom("repeated binding key"));
+                    }
+                }
+                Ok(Bindings(bindings))
+            }
+        }
+        deserializer.deserialize_map(Unique)
+    }
+}
+
 /// The statement text with each placeholder replaced by its bind value as a literal, for a
 /// query whose binds all have a literal of the same Snowflake type.
 pub fn bind(sql: &str, bindings: &RawValue) -> Result<String, Unbound> {
-    let bindings: BTreeMap<String, Binding> =
-        serde_json::from_str(bindings.get()).map_err(|_| Unbound::Shape)?;
+    let Bindings(bindings) = serde_json::from_str(bindings.get()).map_err(|_| Unbound::Shape)?;
     let mut literals = BTreeMap::new();
     for (key, binding) in &bindings {
         let index = key
@@ -731,6 +757,11 @@ mod tests {
                 "select id from t where id in (select ? from u)",
                 one,
                 Unbound::Position,
+            ),
+            (
+                "select a from t where a = ?",
+                r#"{"1": {"type": "FIXED", "value": "1"}, "1": {"type": "FIXED", "value": "2"}}"#,
+                Unbound::Shape,
             ),
             (
                 "select id from t where id = (select b from u order by ? limit 1)",
