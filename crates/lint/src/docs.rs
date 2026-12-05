@@ -367,6 +367,7 @@ fn compile(cargo: &OsStr, copy: &Path, target: &Path, features: &str) -> Result<
         "--workspace",
         "--all-targets",
         "--quiet",
+        "--keep-going",
         "--message-format=json",
     ]);
     if !features.is_empty() {
@@ -395,6 +396,7 @@ fn compile(cargo: &OsStr, copy: &Path, target: &Path, features: &str) -> Result<
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     let mut report = Report::default();
     let mut errors = Vec::new();
+    let mut outside = false;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -404,14 +406,15 @@ fn compile(cargo: &OsStr, copy: &Path, target: &Path, features: &str) -> Result<
         }
         let diagnostic = &message["message"];
         let text = diagnostic["message"].as_str().unwrap_or("");
-        if diagnostic["level"] == "error" {
-            errors.push(diagnostic["rendered"].as_str().unwrap_or(text).to_string());
-            continue;
-        }
         let library = message["target"]["kind"]
             .as_array()
             .is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"));
         if !library {
+            outside |= diagnostic["level"] == "error";
+            continue;
+        }
+        if diagnostic["level"] == "error" {
+            errors.push(diagnostic["rendered"].as_str().unwrap_or(text).to_string());
             continue;
         }
         let Some(span) = diagnostic["spans"]
@@ -450,7 +453,7 @@ fn compile(cargo: &OsStr, copy: &Path, target: &Path, features: &str) -> Result<
             _ => {}
         }
     }
-    if !output.status.success() {
+    if !errors.is_empty() || (!output.status.success() && !outside) {
         return Err(format!(
             "the doc-visibility check could not compile the library crates in {}:\n{}",
             copy.display(),

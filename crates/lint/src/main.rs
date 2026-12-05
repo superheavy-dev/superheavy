@@ -488,6 +488,24 @@ mod tests {
     }
 
     #[test]
+    fn checks_a_module_that_an_integration_test_includes() {
+        let lib = "//! Crate contract.\nmod cache;\npub use cache::Cache;\n";
+        let cache = "/// A cache.\npub struct Cache;\n/// Internal helper.\nfn helper() {}\n";
+        let tests = "mod copy {\n    include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/cache.rs\"));\n}\n#[test]\nfn t() {\n    let _ = copy::Cache;\n}\n";
+        assert_eq!(
+            lint(
+                "include",
+                &[
+                    ("crates/demo/src/lib.rs", lib),
+                    ("crates/demo/src/cache.rs", cache),
+                    ("crates/demo/tests/it.rs", tests),
+                ]
+            ),
+            ["crates/demo/src/cache.rs:3"]
+        );
+    }
+
+    #[test]
     fn accepts_docs_behind_a_cargo_feature_or_its_absence() {
         let lib = "#[cfg(feature = \"extra\")]\n/// Extra contract.\npub fn extra() {}\n#[cfg(not(feature = \"extra\"))]\n/// Plain contract.\npub fn plain() {}\n";
         assert_eq!(
