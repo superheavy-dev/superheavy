@@ -17,6 +17,7 @@ const HEDGE_BASE: Duration = Duration::from_secs(1);
 const HEDGE_BYTES_PER_SEC: u64 = 32 * MIB;
 const GET_BASE: Duration = Duration::from_secs(30);
 const GET_BYTES_PER_SEC: u64 = 8 * MIB;
+const SCALED_BYTES_MAX: u64 = 1 << 30;
 
 pub(crate) struct FileCache {
     dir: PathBuf,
@@ -153,8 +154,9 @@ impl FileCache {
             Leased::Ready => return Ok(lease),
             Leased::Download(download) => download,
         };
-        let hedge = HEDGE_BASE + Duration::from_secs(bytes / HEDGE_BYTES_PER_SEC);
-        let deadline = GET_BASE + Duration::from_secs(bytes / GET_BYTES_PER_SEC);
+        let scaled = bytes.min(SCALED_BYTES_MAX);
+        let hedge = HEDGE_BASE + Duration::from_secs(scaled / HEDGE_BYTES_PER_SEC);
+        let deadline = GET_BASE + Duration::from_secs(scaled / GET_BYTES_PER_SEC);
         let permits = u32::try_from(bytes.div_ceil(MIB))
             .unwrap_or(u32::MAX)
             .clamp(1, DOWNLOAD_MIB);

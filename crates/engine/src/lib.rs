@@ -20,6 +20,7 @@ use objects::ObjectCache;
 use snapshot::Resolved;
 
 const RESOLVED_CAPACITY: usize = 4096;
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a worker may use of its machine.
 #[derive(Clone, Debug)]
@@ -66,6 +67,8 @@ pub enum Error {
     },
     #[error("reading {path:?} from object storage did not finish within {after:?}")]
     GetTimedOut { path: ObjectPath, after: Duration },
+    #[error("loading {table:?} from the catalog did not finish within {after:?}")]
+    CatalogTimedOut { table: TableRef, after: Duration },
     #[error(transparent)]
     Catalog(#[from] CatalogError),
     #[error(transparent)]
@@ -132,10 +135,12 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
     }
 
     async fn resolve(&self, pin: &MirrorTable) -> Result<Arc<Resolved>, Error> {
-        let copy = self
-            .catalog
-            .load(&pin.table)
-            .await?
+        let copy = tokio::time::timeout(CATALOG_TIMEOUT, self.catalog.load(&pin.table))
+            .await
+            .map_err(|_| Error::CatalogTimedOut {
+                table: pin.table.clone(),
+                after: CATALOG_TIMEOUT,
+            })??
             .and_then(|(state, _)| state.copy)
             .ok_or_else(|| Error::NotMirrored(pin.table.clone()))?;
         if copy.mirror.iceberg != pin.iceberg {

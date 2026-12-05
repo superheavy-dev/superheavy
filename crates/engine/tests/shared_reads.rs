@@ -180,6 +180,25 @@ mod cache {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn implausible_manifest_size_cannot_stretch_the_deadline() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = FileCache::open(tmp.path().into(), 1 << 40).unwrap();
+            let store = Store(move |_| async move { std::future::pending().await });
+            let path = ObjectPath("huge.parquet".into());
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(3600),
+                cache.fetch(&store, &path, 1 << 50),
+            )
+            .await
+            .expect("a manifest size must not stretch the GET deadline past an hour");
+            assert_eq!(timed_out_after(&result), Some(Duration::from_secs(158)));
+            assert_eq!(start.elapsed(), Duration::from_secs(158));
+            drop(result);
+            assert_released(&cache);
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn slow_get_that_finishes_inside_its_deadline_succeeds() {
             let tmp = tempfile::tempdir().unwrap();
             let cache = FileCache::open(tmp.path().into(), 1 << 40).unwrap();
@@ -429,6 +448,36 @@ mod objects {
             assert_eq!(start.elapsed(), Duration::from_secs(30));
             assert_eq!(&*cache.get(&store, &path).await.unwrap(), [7]);
             assert_eq!(calls.load(SeqCst), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn readers_queued_on_a_hung_metadata_get_share_its_deadline() {
+            let cache = ObjectCache::default();
+            let calls = &AtomicUsize::new(0);
+            let store = Store(move |_| async move {
+                calls.fetch_add(1, SeqCst);
+                std::future::pending().await
+            });
+            let path = ObjectPath("metadata.json".into());
+            let start = tokio::time::Instant::now();
+            let read = || async {
+                let result = cache.get(&store, &path).await;
+                (result, start.elapsed())
+            };
+            let results = tokio::time::timeout(Duration::from_secs(3600), async {
+                tokio::join!(read(), read(), read(), read())
+            })
+            .await
+            .expect("hung metadata GETs must time out");
+            for (result, elapsed) in [results.0, results.1, results.2, results.3] {
+                assert!(
+                    matches!(result, Err(Error::GetTimedOut { after, .. }) if after == Duration::from_secs(30)),
+                    "expected a GET timeout, got {result:?}"
+                );
+                assert_eq!(elapsed, Duration::from_secs(30));
+            }
+            assert_eq!(calls.load(SeqCst), 1);
+            assert!(cache.state.lock().unwrap().flights.is_empty());
         }
 
         #[tokio::test]
