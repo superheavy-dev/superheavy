@@ -10,9 +10,10 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}/superheavy-drivers"
 jar="$cache/snowflake-jdbc-$version.jar"
 if [ ! -f "$jar" ]; then
     mkdir -p "$cache"
-    curl -fsSL --retry 3 -o "$jar.part" \
+    part="$(mktemp "$jar.XXXXXX")"
+    curl -fsSL --retry 3 -o "$part" \
         "https://repo1.maven.org/maven2/net/snowflake/snowflake-jdbc/$version/snowflake-jdbc-$version.jar"
-    mv "$jar.part" "$jar"
+    mv -f "$part" "$jar"
 fi
 if command -v sha256sum >/dev/null; then
     echo "$sha256  $jar" | sha256sum -c --quiet -

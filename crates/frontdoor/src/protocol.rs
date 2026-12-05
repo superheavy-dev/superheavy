@@ -373,11 +373,13 @@ pub struct QueryRequest<'a> {
     pub bindings: Option<&'a RawValue>,
     #[serde(default, borrow)]
     pub parameters: Option<&'a RawValue>,
+    #[serde(default)]
+    pub bind_stage: Option<String>,
 }
 
 impl QueryRequest<'_> {
     /// Whether the request asks for something beyond running its text as it stands: bind
-    /// values, a describe-only answer, or statement parameters other than ones in
+    /// values or a stage holding them, a describe-only answer, or statement parameters other than ones in
     /// [`RESULT_NEUTRAL`].
     pub fn qualified(&self) -> bool {
         let parameters = self.parameters.is_some_and(|raw| {
@@ -387,12 +389,12 @@ impl QueryRequest<'_> {
                         .all(|k| RESULT_NEUTRAL.contains(&k.to_ascii_uppercase().as_str()))
                 })
         });
-        self.describe_only || given(self.bindings) || parameters
+        self.describe_only || given(self.bindings) || self.bind_stage.is_some() || parameters
     }
 
     /// What, beyond its text, keeps the request off the mirror, as telemetry names it.
     pub fn option(&self) -> &'static str {
-        if given(self.bindings) {
+        if given(self.bindings) || self.bind_stage.is_some() {
             "bind_var"
         } else if self.async_exec {
             "async_exec"
@@ -411,11 +413,10 @@ fn given(raw: Option<&RawValue>) -> bool {
 /// Parameters that change no statement's result, its column metadata or how a driver decodes
 /// it, whether a client sets them for its session or sends them with one statement
 /// (https://docs.snowflake.com/en/sql-reference/parameters): QUERY_TAG labels statements in
-/// Snowflake's query history and USE_CACHED_RESULT only decides whether Snowflake may reuse a
-/// stored result. Snowflake's JDBC driver sends NEW_SQL_FORMAT with every statement; it decides
+/// Snowflake's query history. Snowflake's JDBC driver sends NEW_SQL_FORMAT with every statement; it decides
 /// how Snowflake reads bind values staged for the statement, and a statement with bind values
 /// is never answered from the mirror.
-pub const RESULT_NEUTRAL: &[&str] = &["QUERY_TAG", "USE_CACHED_RESULT", "NEW_SQL_FORMAT"];
+pub const RESULT_NEUTRAL: &[&str] = &["QUERY_TAG", "NEW_SQL_FORMAT"];
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -746,15 +747,17 @@ mod tests {
             r#"{"sqlText": "select 1", "bindings": null, "parameters": {}}"#,
             r#"{"sqlText": "select 1", "bindings": {}, "parameters": null}"#,
             r#"{"sqlText": "select 1", "parameters": {"NEW_SQL_FORMAT": false}}"#,
-            r#"{"sqlText": "select 1", "parameters": {"query_tag": "x", "USE_CACHED_RESULT": false}}"#,
+            r#"{"sqlText": "select 1", "parameters": {"query_tag": "x", "NEW_SQL_FORMAT": false}}"#,
         ] {
             assert!(!qualified(plain), "{plain}");
         }
         for options in [
             r#"{"sqlText": "select ?", "bindings": {"1": {"type": "FIXED", "value": "1"}}}"#,
             r#"{"sqlText": "select 1", "describeOnly": true}"#,
+            r#"{"sqlText": "insert into t values (?)", "bindStage": "@stage/b", "parameters": {"NEW_SQL_FORMAT": true}}"#,
             r#"{"sqlText": "select 1", "parameters": {"NEW_SQL_FORMAT": false, "WEEK_START": 1}}"#,
             r#"{"sqlText": "select 1", "parameters": {"TIMEZONE": "UTC"}}"#,
+            r#"{"sqlText": "select 1", "parameters": {"USE_CACHED_RESULT": false}}"#,
             r#"{"sqlText": "select 1", "parameters": [["QUERY_TAG", "x"]]}"#,
         ] {
             assert!(qualified(options), "{options}");

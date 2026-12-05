@@ -179,13 +179,21 @@ fn session_parameters(tokens: &[Token]) -> Option<Vec<String>> {
         return None;
     };
     let names: Vec<String> = match verb.as_ref() {
-        "SET" => rest
-            .windows(2)
-            .filter_map(|pair| match pair {
-                [Token::Word(name), Token::Equals] => Some(name.to_string()),
-                _ => None,
-            })
-            .collect(),
+        "SET" => {
+            if rest.first() == Some(&Token::Equals)
+                || rest
+                    .windows(2)
+                    .any(|pair| pair[1] == Token::Equals && !matches!(pair[0], Token::Word(_)))
+            {
+                return None;
+            }
+            rest.windows(2)
+                .filter_map(|pair| match pair {
+                    [Token::Word(name), Token::Equals] => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect()
+        }
         "UNSET" => rest
             .iter()
             .filter_map(|t| match t {
@@ -342,6 +350,12 @@ mod tests {
             k("alter session set query_tag = 'autocommit = x', timezone = 'UTC'"),
             alter(&["QUERY_TAG", "TIMEZONE"])
         );
+        for unknown in [
+            "alter session set query_tag = 'x', \"WEEK_START\" = 1",
+            "alter session set = 1",
+        ] {
+            assert_eq!(k(unknown), Kind::Unknown, "{unknown}");
+        }
         assert_eq!(
             k("alter session unset autocommit, week_start"),
             alter(&["AUTOCOMMIT", "WEEK_START"])

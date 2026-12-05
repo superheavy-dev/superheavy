@@ -257,7 +257,7 @@ impl Session {
                 }
                 None => self.unanswered(),
             },
-            Outcome::Succeeded => self.completed(kind),
+            Outcome::Succeeded => self.completed(kind, &response.parameters),
             Outcome::Failed => self.failed(kind, response.code.as_deref()),
             Outcome::Rejected => {}
         }
@@ -284,7 +284,7 @@ impl Session {
             self.observe(response);
         }
         match response.outcome {
-            Outcome::Succeeded => self.completed(&kind),
+            Outcome::Succeeded => self.completed(&kind, &response.parameters),
             Outcome::Failed => self.failed(&kind, response.code.as_deref()),
             Outcome::Running | Outcome::Rejected => unreachable!("checked above"),
         }
@@ -385,7 +385,7 @@ impl Session {
         }
     }
 
-    fn completed(&mut self, kind: &Kind) {
+    fn completed(&mut self, kind: &Kind, reported: &BTreeMap<String, Json>) {
         self.transaction = match kind {
             Kind::Begin => Transaction::Open,
             Kind::Commit | Kind::Rollback => Transaction::Closed,
@@ -410,9 +410,7 @@ impl Session {
             Kind::AlterSession { parameters } => self.unreported_parameters.extend(
                 parameters
                     .iter()
-                    .filter(|p| {
-                        !self.parameters.contains_key(*p) && !RESULT_NEUTRAL.contains(&p.as_str())
-                    })
+                    .filter(|p| !reported.contains_key(*p) && !RESULT_NEUTRAL.contains(&p.as_str()))
                     .cloned(),
             ),
             _ => {}
@@ -801,23 +799,41 @@ mod tests {
         );
         run(
             &mut s,
-            "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
-            Outcome::Succeeded,
-            None,
-        );
-        run(
-            &mut s,
             "alter session unset query_tag",
             Outcome::Succeeded,
             None,
         );
         assert_eq!(s.serving_block(), None);
-        run(
-            &mut s,
+        for sql in [
             "alter session set query_tag = 'x' week_start = 1",
-            Outcome::Succeeded,
-            None,
+            "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
+        ] {
+            let mut s = session();
+            run(&mut s, sql, Outcome::Succeeded, None);
+            assert_eq!(s.serving_block(), Some("parameters_unknown"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_set_parameter_is_known_only_when_the_answer_reports_it() {
+        let sql = "alter session set query_tag = 'a,b', timezone = 'UTC'";
+        let mut s = session();
+        s.parameters.insert(
+            "TIMEZONE".into(),
+            Json::String("America/Los_Angeles".into()),
         );
+        run(&mut s, sql, Outcome::Succeeded, None);
         assert_eq!(s.serving_block(), Some("parameters_unknown"));
+
+        let mut s = session();
+        let statement = classify(sql);
+        s.sent(&statement, false);
+        let mut reported = answer(Outcome::Succeeded, None);
+        reported
+            .parameters
+            .insert("TIMEZONE".into(), Json::String("UTC".into()));
+        s.answered(&statement.kind, &reported, 0);
+        assert_eq!(s.serving_block(), None);
+        assert_eq!(s.parameters["TIMEZONE"], Json::String("UTC".into()));
     }
 }
