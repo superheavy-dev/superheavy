@@ -309,6 +309,29 @@ fn offsets(sql: &str) -> impl Fn(Location) -> Result<usize, Unbound> + '_ {
 
 /// Whether a placeholder appears anywhere but in a WHERE or HAVING condition.
 fn outside_predicates(statement: &Statement) -> bool {
+    struct Local {
+        depth: usize,
+    }
+    impl VisitorMut for Local {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.depth == 0
+                && let Expr::Value(v) = expr
+                && matches!(v.value, Value::Placeholder(_))
+            {
+                v.value = Value::Null;
+            }
+            ControlFlow::Continue(())
+        }
+    }
     struct Strip;
     impl VisitorMut for Strip {
         type Break = ();
@@ -316,8 +339,12 @@ fn outside_predicates(statement: &Statement) -> bool {
             fn strip(body: &mut SetExpr) {
                 match body {
                     SetExpr::Select(select) => {
-                        select.selection = None;
-                        select.having = None;
+                        for predicate in [&mut select.selection, &mut select.having]
+                            .into_iter()
+                            .flatten()
+                        {
+                            let _ = predicate.visit(&mut Local { depth: 0 });
+                        }
                     }
                     SetExpr::SetOperation { left, right, .. } => {
                         strip(left);
@@ -507,6 +534,13 @@ mod tests {
         );
         assert_eq!(
             bound(
+                "select a from (select b from u where c = ?) x where exists (select 1 from v group by d having max(e) = ?)",
+                two
+            ),
+            Ok("select a from (select b from u where c = (1)) x where exists (select 1 from v group by d having max(e) = ('x'))".into())
+        );
+        assert_eq!(
+            bound(
                 "select a\nfrom t\nwhere b = 'é'\n  and a = ? and c = ?",
                 two
             ),
@@ -691,6 +725,26 @@ mod tests {
             (
                 "with q as (select ? as x) select x from q",
                 one,
+                Unbound::Position,
+            ),
+            (
+                "select id from t where id in (select ? from u)",
+                one,
+                Unbound::Position,
+            ),
+            (
+                "select id from t where id = (select b from u order by ? limit 1)",
+                one,
+                Unbound::Position,
+            ),
+            (
+                "select id from t where exists (select 1 from u join v on u.a = v.a and v.b = ?)",
+                one,
+                Unbound::Position,
+            ),
+            (
+                "select id from t where id = ? and id in (select ? from v)",
+                two,
                 Unbound::Position,
             ),
             ("insert into t values (?)", one, Unbound::Statement),
