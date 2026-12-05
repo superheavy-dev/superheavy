@@ -443,9 +443,9 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     }
 
     fn forget_states(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.policy_states.clear();
         self.readings.clear();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     fn written(&self, table: &TableRef) -> Option<SourceInstant> {
