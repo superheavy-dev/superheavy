@@ -1,0 +1,85 @@
+---
+title: "Serve Postgres clients"
+---
+
+`superheavy pgwire` answers the Postgres wire protocol from the mirror the sync daemon keeps, so a
+customer-facing dashboard or an application backend reads mirrored Snowflake tables through
+`psql`, `psycopg`, `asyncpg`, SQLAlchemy, `node-postgres` or `tokio-postgres`, at the engine's
+latency and without a Snowflake warehouse. Write a configuration file:
+
+```toml
+listen = "127.0.0.1:5433"
+
+[mirror]
+source = "MYORG-MYACCOUNT"
+store = "s3://my-bucket/mirror"
+work_dir = "pgwire-worker"
+```
+
+Start it and connect, naming the Snowflake database as the Postgres database:
+
+```sh
+superheavy pgwire pgwire.toml
+psql "host=127.0.0.1 port=5433 user=app dbname=sales"
+```
+
+## What it answers
+
+Statements are read-only SELECTs over mirrored tables, in the SQL Snowflake accepts. Each one is
+answered only when the front door would answer it from the mirror: every construct is on the
+allowlist proven against Snowflake, no column it reads is under a masking or projection policy,
+and every table has a copy equal to Snowflake at one instant within the table's freshness
+tolerance. Anything else fails with an error and returns no rows; nothing is approximated.
+
+- Writes, DDL and `COPY` fail with SQLSTATE `25006`. Statements Superheavy cannot answer fail
+  with `0A000`, a copy past its tolerance with `55000`, and a read the tenant may not make with
+  `42501`.
+- A table under a row access policy is not read: with no Snowflake session there is no role to
+  choose its rows by. Scope it by tenant instead.
+- Results are answered as a Snowflake session with default parameters would see them. Unquoted
+  names fold to upper case as in Snowflake, and an upper-case result column is described in lower
+  case, as Postgres names it.
+- `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints are accepted. Each statement reads the newest
+  copies, which is Postgres's `READ COMMITTED`; other isolation levels are refused.
+- `SET` and `SHOW` accept the settings drivers send at connect, such as `TimeZone`,
+  `application_name`, `client_encoding` and `search_path`.
+
+Bind parameters (`$1`) are accepted in WHERE, HAVING and JOIN conditions. A parameter's type is the
+one the driver sends, else the type of a `$1::bigint` cast, else text. Values are put into the
+statement as literals of their type, and the bound statement is accepted only when it parses to
+the original statement with each placeholder replaced, so no value can change what runs.
+
+## Tenant isolation
+
+Off loopback, the listener requires `[tls]` and `[tenancy]`. With tenancy, every connection sends a
+signed JWT as its password, and every statement reads only the rows whose tenant column equals the
+token's tenant claim:
+
+```toml
+[tls]
+certificate = "pgwire.pem"
+private_key = "pgwire.key"
+
+[tenancy]
+claim = "tenant_id"
+column = "TENANT_ID"
+algorithm = "RS256"
+key = "tenant-tokens.pem"
+issuer = "https://auth.example.com/"
+audience = "analytics"
+
+[tenancy.columns]
+"SALES.PUBLIC.ACCOUNTS" = "ACCOUNT_ID"
+```
+
+- `algorithm` is `HS256` (`key` is a secret of at least 32 bytes), `RS256` or `ES256` (`key` is a
+  PEM public key, or a JWKS whose `kid` selects the key).
+- A token is refused when its signature, algorithm, `exp`, `nbf`, issuer or audience does not
+  verify, or when its tenant claim is not a non-empty string or an integer. It is checked again
+  before every statement, so a session ends at its token's expiry.
+- Every table a statement reads is replaced, inside the statement the engine runs, by a subquery
+  that keeps only the tenant's rows. DuckDB's own parser then checks that every read of a mirrored
+  table sits inside such a subquery comparing the tenant column with the tenant, or the statement
+  is refused. Predicates such as `OR 1 = 1`, CTEs, subqueries, joins and unions see only the
+  tenant's rows.
+- A table without the tenant column is not read.

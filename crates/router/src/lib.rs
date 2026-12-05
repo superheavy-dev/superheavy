@@ -23,6 +23,7 @@
 //! The engine's answer is then served only when it ran without error, an outermost LIMIT did
 //! not stop it, and it encodes exactly in Snowflake's types.
 
+mod app;
 mod cache;
 mod instant;
 mod mirror;
@@ -56,6 +57,7 @@ use crate::mirror::{Names, View};
 use crate::reply::{Described, Encoded, Names as ReplyNames};
 use crate::states::Recent;
 
+pub use crate::app::{Answer, AppSession, Relation};
 pub use crate::statement::{Written, written};
 
 /// The shortest freshness tolerance a table may have. A tolerance at or below one poll

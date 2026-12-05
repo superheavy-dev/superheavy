@@ -28,6 +28,7 @@ superheavy-engine = { path = "crates/engine" }
 superheavy-estimate = { path = "crates/estimate" }
 superheavy-frontdoor = { path = "crates/frontdoor" }
 superheavy-mirror = { path = "crates/mirror" }
+superheavy-pgwire = { path = "crates/pgwire" }
 superheavy-router = { path = "crates/router" }
 superheavy-snowflake = { path = "crates/snowflake" }
 superheavy-store = { path = "crates/store" }

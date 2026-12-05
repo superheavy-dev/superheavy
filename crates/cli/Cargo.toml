@@ -12,6 +12,7 @@ publish.workspace = true
 clap.workspace = true
 superheavy-estimate.workspace = true
 superheavy-frontdoor.workspace = true
+superheavy-pgwire.workspace = true
 superheavy-sync.workspace = true
 superheavy-telemetry.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }

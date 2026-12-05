@@ -23,6 +23,7 @@ binary is on Homebrew (`brew install superheavy-dev/tap/superheavy`) and PyPI, s
 | `superheavy estimate` | Estimates what Superheavy would save on your Snowflake bill. |
 | `superheavy sync plan`, `approve`, `run` | Picks the tables to mirror, records their approval, and keeps the mirror fresh. |
 | `superheavy front-door <config.toml>` | Serves the Snowflake driver protocol and forwards to your account. |
+| `superheavy pgwire <config.toml>` | Answers Postgres clients from the mirror, scoped per tenant by signed tokens. |
 
 ## Development
 
