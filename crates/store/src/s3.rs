@@ -489,7 +489,9 @@ tokio::task_local! {
 }
 
 /// The credential processes one fetch started. Each group leader stays unreaped until the fetch
-/// ends, so its process group ID cannot be reused while a kill may still be sent to it.
+/// ends, so neither its PID nor its process group ID can be reused while a kill may still be sent
+/// to it. The leader is also killed by PID, so one that moved itself into another process group
+/// cannot hold up the reap.
 #[derive(Debug, Default)]
 struct Helpers(std::sync::Mutex<Started>);
 
@@ -553,11 +555,12 @@ impl Helpers {
         for mut leader in std::mem::take(&mut started.leaders) {
             let exited = exited(leader.id()).is_ok_and(|status| status.is_some());
             if (kill || !exited)
-                && let Some(group) = i32::try_from(leader.id())
+                && let Some(pid) = i32::try_from(leader.id())
                     .ok()
                     .and_then(rustix::process::Pid::from_raw)
             {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
             }
             let _ = leader.wait();
         }
@@ -2086,6 +2089,31 @@ mod tests {
         assert_eq!(pids.len(), 4, "{pids:?}");
         let left = left_over(&pids).await;
         assert!(left.is_empty(), "left over: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_role_fetch_kills_a_credential_process_that_left_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = format!(
+            "exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; open(F, q(>>), q({})) or die; print F qq($$\\n); close F; sleep 30'",
+            dir.path().join("pids").display()
+        );
+        let chain = role_from_process(dir.path(), &command).await;
+        let mut fetch = chain.provide_credentials();
+        while pids(dir.path()).is_empty() {
+            tokio::select! {
+                fetched = &mut fetch => panic!("{fetched:?}"),
+                () = tokio::time::sleep(ms(20)) => {}
+            }
+        }
+        let started = std::time::Instant::now();
+        drop(fetch);
+        let took = started.elapsed();
+        let pids = pids(dir.path());
+        assert_eq!(pids.len(), 1, "{pids:?}");
+        let left = left_over(&pids).await;
+        assert!(left.is_empty(), "left over: {left:?}");
+        assert!(took < Duration::from_secs(2), "the drop took {took:?}");
     }
 
     #[tokio::test]
