@@ -4,10 +4,10 @@ use std::fmt::Write as _;
 use superheavy_core::rightsizing::{Assessment, Verdict};
 
 use crate::{
-    CENSUS_CREDITS, CENSUS_INTERVAL_SECONDS, COPY_METADATA_CREDITS, DAYS_PER_MONTH, Estimate,
-    Inputs, POLL_CREDITS, POLL_CREDITS_PER_EXTRA_SCHEMA, POLL_CREDITS_PER_TABLE,
-    POLL_INTERVAL_SECONDS, Plan, Range, SHORT_LOOKBACK_DAYS, Share, Tier, billed_cloud_services,
-    partial_day,
+    AUTO_SUSPEND_SECONDS, CENSUS_CREDITS, CENSUS_INTERVAL_SECONDS, COPIES_PER_CYCLE,
+    COPY_IDLE_SECONDS, COPY_METADATA_CREDITS, DAYS_PER_MONTH, Estimate, Inputs, POLL_CREDITS,
+    POLL_CREDITS_PER_EXTRA_SCHEMA, POLL_CREDITS_PER_TABLE, POLL_INTERVAL_SECONDS, Plan, Range,
+    SHORT_LOOKBACK_DAYS, Share, Tier, UNLOAD_BYTES_PER_MINUTE, billed_cloud_services, partial_day,
 };
 
 const TOP: usize = 10;
@@ -309,7 +309,10 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         "sync_credits_per_day",
         plan.sync_credits_per_day,
         "credits/day",
-        "sum over tables of copies/day x max(unload seconds, 60) x 1 credit/hour / 3600",
+        format!(
+            "sum over tables of copies/day x max(bytes / {:.0} GB/min, {COPY_IDLE_SECONDS} s + {AUTO_SUSPEND_SECONDS} s / min(tables, {COPIES_PER_CYCLE})) x 1 credit/hour / 3600",
+            UNLOAD_BYTES_PER_MINUTE / 1e9
+        ),
     ));
     rows.push(row(
         "plan",

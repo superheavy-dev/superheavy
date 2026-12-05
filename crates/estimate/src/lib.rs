@@ -29,8 +29,22 @@ pub const LIST_CREDIT_PRICE_USD: f64 = 3.0;
 
 /// Sync runs full copies on a dedicated X-Small warehouse, which bills one credit an hour.
 pub const SYNC_CREDITS_PER_HOUR: f64 = 1.0;
-/// Unload throughput measured on an X-Small warehouse.
-pub const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
+/// Unload throughput of one copy in table bytes a minute, measured on TPCH SF10 through a
+/// storage integration on an X-Small warehouse: 11.1 and 11.9 GB/min on LINEITEM, 9.1 and 10.3
+/// on ORDERS. The same copies wrote 1.4 times as many bytes a minute as they read, so a rate
+/// taken from the Parquet they produce would understate the copy.
+pub const UNLOAD_BYTES_PER_MINUTE: f64 = 11e9;
+/// How long the sync warehouse stays up after its last statement. Snowflake checks for
+/// suspension about every 30 seconds, so a resume bills this tail whether or not more work is
+/// waiting, and work that arrives inside it costs no second resume.
+pub const AUTO_SUSPEND_SECONDS: f64 = 60.0;
+/// Billed seconds one copy adds beyond its own unload: while the warehouse waits, the daemon
+/// writes Parquet locally, verifies the objects and reads the copy's metadata. Fitted at 10.4 s
+/// a copy over the 25 resume cycles of a measured churn run.
+pub const COPY_IDLE_SECONDS: f64 = 10.4;
+/// Copies that share one resume when a job writes the mirrored tables together, the mean
+/// occupancy of a resume in the same measured run (7.8 copies over 11 churning tables).
+pub const COPIES_PER_CYCLE: usize = 8;
 /// How often Superheavy polls a mirrored table for changes.
 pub const POLL_INTERVAL_SECONDS: f64 = 60.0;
 /// How often the sync daemon lists the account's tables to find renamed or replaced ones.
@@ -161,18 +175,30 @@ pub struct Plan {
     pub tables: BTreeSet<TableRef>,
     pub hot_set_bytes: u64,
     pub tier: Option<Tier>,
+    /// Credits a day to keep the mirror current: each copy bills its unload time or, if longer,
+    /// its share of the resume it moved in.
     pub sync_credits_per_day: f64,
     /// Cloud-services credits a day the sync daemon spends polling, taking the census and
     /// reading metadata around copies.
     pub daemon_cloud_services_per_day: f64,
 }
 
-pub fn cost_model(price: CreditPrice) -> CostModel {
+/// Billed seconds a copy carries beyond its own unload time: its own stretch of the daemon's
+/// work, plus its share of the warehouse's auto-suspend tail across the copies that share the
+/// resume. One resume carries at most [COPIES_PER_CYCLE] copies.
+pub fn copy_overhead_seconds(tables: usize) -> f64 {
+    let sharing = tables.clamp(1, COPIES_PER_CYCLE) as f64;
+    COPY_IDLE_SECONDS + AUTO_SUSPEND_SECONDS / sharing
+}
+
+/// The sync cost model for a mirror of TABLES tables. A copy bills its own unload time or, if
+/// longer, its share of the resume it moved in.
+pub fn cost_model(price: CreditPrice, tables: usize) -> CostModel {
     CostModel {
         credit_price_usd: price.usd,
         credits_per_hour: SYNC_CREDITS_PER_HOUR,
         unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
-        resume_minimum_seconds: rightsizing::RESUME_MINIMUM_SECONDS,
+        resume_minimum_seconds: copy_overhead_seconds(tables),
         poll_interval_seconds: POLL_INTERVAL_SECONDS,
     }
 }
@@ -207,7 +233,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
             family
         })
         .collect();
-    let model = cost_model(inputs.price);
+    let model = cost_model(inputs.price, facts.len());
     let selection = select(
         &families,
         &facts,

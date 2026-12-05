@@ -178,6 +178,17 @@ With no table mirrored it is zero; for 100 tables in one schema with no copies i
 costs are estimated from one short daemon run on a trial account, and the census grows with the
 number of tables in the account.
 
+**Sync cost.** A copy unloads at the rate an X-Small warehouse moves table bytes to S3, measured
+at 9.1 to 11.9 GB a minute on two SF10 tables; the estimate uses 11 GB a minute. The sync
+warehouse bills from its first statement until Snowflake suspends it, so a resume carries its
+whole `AUTO_SUSPEND` tail and the seconds the daemon spends on S3 and local work while the
+warehouse waits. A copy therefore bills its unload time, or its share of those fixed seconds if
+longer, at one credit an hour. The fixed seconds are shared across the tables that changed
+together, which is the pattern a job writing several tables leaves: in a measured run of 196
+copies over 25 resumes, 7.8 copies shared each resume and 10.4 of the 17.9 fixed seconds a copy
+were the daemon's own work. Tables changed one at a time each pay the whole tail, which the net
+range's doubled sync cost at the low end covers.
+
 ## Worked example
 
 An illustration with round numbers, not an account's real figures. Credits cost $3.

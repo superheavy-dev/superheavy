@@ -191,7 +191,8 @@ fn reads_are_split_by_the_first_rule_that_excludes_them() {
     assert_eq!(plan.served_hashes, BTreeSet::from(["aaa".to_string()]));
     assert_eq!(plan.tables, BTreeSet::from([t("ORDERS")]));
     assert_eq!(plan.tier.expect("tier").instance, "c8gd.xlarge");
-    approx(plan.sync_credits_per_day, 60.0 / 3600.0);
+    let unload_seconds = 10.0 / 11.0 * 60.0;
+    approx(plan.sync_credits_per_day, unload_seconds / 3600.0);
 }
 
 #[test]
@@ -215,7 +216,7 @@ fn net_savings_follow_the_documented_formula() {
     assert_eq!(e.warehouses[1].verdict, Verdict::Unchanged);
 
     let compute_left = 1.0 - avoided / 10.0;
-    let sync_per_day = 60.0 / 3600.0;
+    let sync_per_day = 10.0 / 11.0 * 60.0 / 3600.0;
     let polls = 1440.0 * (9.1e-5 + 5.4e-7) + 144.0 * 4.3e-4 + 7.4e-4;
     approx(plan.daemon_cloud_services_per_day, polls);
     let day_one = (1.0 * (1.0 - 0.15 / 1.2) + polls) - 0.1 * (5.0 * compute_left + sync_per_day);

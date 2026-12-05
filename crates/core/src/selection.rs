@@ -70,7 +70,8 @@ pub struct CostModel {
     pub credit_price_usd: f64,
     pub credits_per_hour: f64,
     pub unload_bytes_per_second: f64,
-    /// The billed minimum for each warehouse resume.
+    /// The least each copy bills, whatever it unloads: a resume's fixed cost shared across the
+    /// copies it carries.
     pub resume_minimum_seconds: f64,
     /// How often the source is polled for changes; at most one copy starts per poll.
     pub poll_interval_seconds: f64,
