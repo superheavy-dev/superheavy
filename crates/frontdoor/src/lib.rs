@@ -13,6 +13,7 @@ pub mod store;
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -118,6 +119,7 @@ struct Shared {
     slots: Budget,
     small: Budget,
     router: Option<Arc<MirrorRouter>>,
+    bypass: Option<PathBuf>,
 }
 
 impl FrontDoor {
@@ -137,10 +139,15 @@ impl FrontDoor {
                 .map_err(|e| Error::Listen(config.listen, e))?,
             uuid::Uuid::new_v4()
         );
+        let bypass = config.mirror.as_ref().map(config::Mirror::bypass_file);
         let router = match &config.mirror {
             Some(mirror) => {
                 let router = Arc::new(serving::router(mirror).await?);
-                router.refresh().await.map_err(Error::Refresh)?;
+                if let Err(e) = router.refresh().await
+                    && !switched_on(bypass.as_deref()).await
+                {
+                    return Err(Error::Refresh(e));
+                }
                 let refreshing = Arc::downgrade(&router);
                 tokio::spawn(async move {
                     loop {
@@ -172,6 +179,7 @@ impl FrontDoor {
                 slots: Budget::new(SLOTS, 1),
                 small: Budget::new(SMALL_BODY_BYTES, CLIENT_SMALL_BODY_BYTES),
                 router,
+                bypass,
             }),
         })
     }
@@ -752,7 +760,12 @@ impl Shared {
                     let block = session.serving_block().or_else(|| {
                         (request.async_exec || request.qualified()).then_some("request_options")
                     });
+                    let bypassed = switched_on(self.bypass.as_deref()).await;
                     let served = match (block, &effect) {
+                        _ if bypassed => {
+                            live = Some("bypass".to_owned());
+                            None
+                        }
                         (Some(block), _) => {
                             live = Some(format!("session:{block}"));
                             None
@@ -1277,6 +1290,16 @@ fn answer_error(code: &str, message: &str) -> Response<Body> {
         .headers_mut()
         .insert(SOURCE_HEADER, HeaderValue::from_static("superheavy"));
     response
+}
+
+async fn switched_on(file: Option<&Path>) -> bool {
+    match file {
+        Some(file) => !matches!(
+            tokio::fs::metadata(file).await,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+        None => false,
+    }
 }
 
 fn drain(mut body: Incoming) {

@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::parser::ValueSource;
@@ -36,6 +36,17 @@ enum Command {
         long_about = "Forward Snowflake driver traffic to the account in a configuration file.\n\nPoint a driver's host and port at the address it prints."
     )]
     FrontDoor {
+        /// The front door's configuration file
+        #[arg(value_name = "CONFIG.TOML")]
+        config: PathBuf,
+    },
+    /// Send every query live to Snowflake, or serve from the mirror again
+    #[command(
+        long_about = "Send every query live to Snowflake, or serve from the mirror again.\n\non makes the front door with this configuration file send every query live to Snowflake from\nits next statement, off resumes serving from the mirror, and status says which is in effect.\nClients stay connected and need no change. The switch persists across restarts."
+    )]
+    Bypass {
+        #[arg(value_parser = ["on", "off", "status"])]
+        action: String,
         /// The front door's configuration file
         #[arg(value_name = "CONFIG.TOML")]
         config: PathBuf,
@@ -89,6 +100,7 @@ fn main() -> ExitCode {
             (days, superheavy_sync::run(command, &mut finished))
         }
         Command::FrontDoor { config } => (None, front_door(config)),
+        Command::Bypass { action, config } => (None, bypass(&action, &config)),
         Command::Telemetry { action } => {
             return superheavy_telemetry::command(std::slice::from_ref(&action));
         }
@@ -205,6 +217,37 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         })
+}
+
+fn bypass(action: &str, config: &Path) -> Result<(), Box<dyn Error>> {
+    let loaded = Config::load(config)?;
+    let Some(mirror) = &loaded.mirror else {
+        return Err(format!(
+            "{} has no [mirror] table, so this front door already sends every query live",
+            config.display()
+        )
+        .into());
+    };
+    let file = mirror.bypass_file();
+    let at = |e: std::io::Error| format!("{}: {e}", file.display());
+    match action {
+        "on" => {
+            std::fs::create_dir_all(&mirror.work_dir)
+                .map_err(|e| format!("{}: {e}", mirror.work_dir.display()))?;
+            std::fs::write(&file, b"").map_err(at)?;
+        }
+        "off" => match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(at(e).into()),
+            _ => {}
+        },
+        _ => {}
+    }
+    if file.try_exists().map_err(at)? {
+        println!("bypass on: every query goes live to Snowflake");
+    } else {
+        println!("bypass off: eligible queries are served from the mirror");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -330,6 +373,55 @@ mod tests {
         };
         assert_eq!(root, PathBuf::from("mirror"));
         assert_eq!(plan, PathBuf::from("superheavy-plan.json"));
+    }
+
+    #[test]
+    fn bypass_takes_an_action_and_one_configuration_file() {
+        assert!(matches!(
+            parse("superheavy bypass on front-door.toml"),
+            Ok(Command::Bypass { action, config })
+                if action == "on" && config.as_os_str() == "front-door.toml"
+        ));
+        assert!(parse("superheavy bypass maybe front-door.toml").is_err());
+        assert!(parse("superheavy bypass on").is_err());
+    }
+
+    #[test]
+    fn bypass_on_and_off_create_and_remove_the_file_the_front_door_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("front-door.toml");
+        std::fs::write(
+            &config,
+            "listen = \"127.0.0.1:0\"\nsnowflake = \"https://acme.snowflakecomputing.com\"\n\
+             audit_log = \"audit.jsonl\"\n[clients]\nallow = []\n\
+             [mirror]\nsource = \"ACME\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n",
+        )
+        .unwrap();
+        let file = dir.path().join("worker").join("bypass");
+        for (action, on) in [
+            ("status", false),
+            ("off", false),
+            ("on", true),
+            ("on", true),
+            ("status", true),
+            ("off", false),
+        ] {
+            bypass(action, &config).unwrap();
+            assert_eq!(file.exists(), on, "{action}");
+        }
+    }
+
+    #[test]
+    fn bypass_without_a_mirror_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("front-door.toml");
+        std::fs::write(
+            &config,
+            "listen = \"127.0.0.1:0\"\nsnowflake = \"https://acme.snowflakecomputing.com\"\n\
+             audit_log = \"audit.jsonl\"\n[clients]\nallow = []\n",
+        )
+        .unwrap();
+        assert!(bypass("on", &config).is_err());
     }
 
     #[test]

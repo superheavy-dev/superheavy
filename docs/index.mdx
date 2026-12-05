@@ -17,6 +17,10 @@ It is in early development and not usable yet.
     The front door speaks the Snowflake driver protocol on its own address and forwards every request
     to your Snowflake account unchanged.
   </Card>
+  <Card title="Roll back to Snowflake" href="/rollback">
+    `superheavy bypass on` sends every query live from the next statement, with no client change.
+    Repointing dbt, Looker, Tableau, Power BI and the drivers takes the front door out of the path.
+  </Card>
   <Card title="Policy-protected tables" href="/policies">
     Superheavy serves tables under masking, projection and role-only row access policies from
     copies that return what Snowflake returns to the session, and sends every other query live.
