@@ -162,6 +162,42 @@ fn pivot_is_refused_outside_one_aggregate_over_a_literal_list() {
     ));
 }
 
+/// Snowflake reads `'\\'` as one backslash and `''` as one quote
+/// (https://docs.snowflake.com/en/sql-reference/data-types-text#escape-sequences-in-single-quoted-string-constants),
+/// so each filter below keeps only the 10.00 row.
+#[test]
+fn pivot_keeps_the_literals_of_its_input() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE orders ("ID" DECIMAL(38,0), "GRP" DECIMAL(38,0), "K" DECIMAL(38,0), "REGION" VARCHAR, "STATUS" VARCHAR, "AMOUNT" DECIMAL(12,2), "ORDERED_ON" DATE, "CREATED_AT" TIMESTAMP);
+        INSERT INTO orders VALUES
+            (1, NULL, NULL, 'WEST', 'open\n', 10, NULL, NULL),
+            (2, NULL, NULL, 'WEST', 'open' || chr(10), 20, NULL, NULL),
+            (3, NULL, NULL, 'WEST', 'two''''quotes', 10, NULL, NULL),
+            (4, NULL, NULL, 'WEST', 'two''quotes', 40, NULL, NULL);"#,
+    )
+    .unwrap();
+    for filter in [r"status = 'open\\n'", "status = 'two''''quotes'"] {
+        let sql = format!(
+            "SELECT * FROM (SELECT id, region, amount FROM orders WHERE {filter}) PIVOT (SUM(amount) FOR region IN ('WEST')) AS p"
+        );
+        let servable = Allowlist::shipped()
+            .admit(&translate(&sql, &session(), &catalog()))
+            .unwrap_or_else(|r| panic!("{sql}: {r:?}"));
+        let sums: Vec<String> = conn
+            .prepare(&format!(
+                r#"SELECT CAST("'WEST'" AS VARCHAR) FROM ({}) AS t"#,
+                servable.sql()
+            ))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(sums, ["10.00"], "{sql}\n{}", servable.sql());
+    }
+}
+
 #[test]
 fn row_number_is_refused_outside_a_qualify_cut() {
     for sql in [

@@ -7,9 +7,7 @@ use superheavy_translate::{Construct, NullOrdering, STABLE_TIME_ZONES, Session, 
 /// Snowflake's TIMEZONE default, from https://docs.snowflake.com/en/sql-reference/parameters.
 pub(crate) const DEFAULT_TIME_ZONE: &str = "America/Los_Angeles";
 
-/// How far Snowflake's clock may be behind the source clock's upper bound. The bound is a
-/// `Date` header rounded up a second plus the time since its request was sent, and Snowflake
-/// answers a query request within about 45 seconds, polling for longer queries.
+/// How much earlier than the source clock's lower bound Snowflake's clock may read.
 const CLOCK_SLACK_BEFORE: i64 = 5 * 60 * 1_000_000_000;
 
 /// How much later than the source clock's upper bound Snowflake could evaluate the statement
@@ -117,9 +115,13 @@ pub(crate) fn needed<'a>(
 }
 
 /// The session's wall clock at `now` in `time_zone`, `YYYY-MM-DD HH:MM:SS`, when the zone is
-/// one whose rules the mirror answers under and every instant Snowflake could evaluate
-/// CURRENT_DATE at falls on the same local day.
-pub(crate) fn wall_clock(time_zone: &str, now: SourceInstant) -> Option<String> {
+/// one whose rules the mirror answers under and every instant from `earliest` to `now` at
+/// which Snowflake could evaluate CURRENT_DATE falls on the same local day.
+pub(crate) fn wall_clock(
+    time_zone: &str,
+    earliest: SourceInstant,
+    now: SourceInstant,
+) -> Option<String> {
     let zone = STABLE_TIME_ZONES
         .iter()
         .find(|z| z.eq_ignore_ascii_case(time_zone))?;
@@ -129,7 +131,10 @@ pub(crate) fn wall_clock(time_zone: &str, now: SourceInstant) -> Option<String> 
             .ok()
             .map(|t| t.to_zoned_datetime(tz.clone()))
     };
-    let earliest = at(now.0.checked_sub(CLOCK_SLACK_BEFORE)?)?;
+    if earliest > now {
+        return None;
+    }
+    let earliest = at(earliest.0.checked_sub(CLOCK_SLACK_BEFORE)?)?;
     let latest = at(now.0.checked_add(CLOCK_SLACK_AFTER)?)?;
     if earliest.date() != latest.date() {
         return None;
@@ -137,12 +142,13 @@ pub(crate) fn wall_clock(time_zone: &str, now: SourceInstant) -> Option<String> 
     Some(at(now.0)?.strftime("%Y-%m-%d %H:%M:%S").to_string())
 }
 
-/// The translator's view of a session in `database` and `schema` with these parameters, at
-/// `now` on the source clock.
+/// The translator's view of a session in `database` and `schema` with these parameters,
+/// with the source clock between `earliest` and `now`.
 pub(crate) fn session(
     database: Option<&str>,
     schema: Option<&str>,
     parameters: &BTreeMap<String, String>,
+    earliest: Option<SourceInstant>,
     now: SourceInstant,
 ) -> Session {
     let mut session = Session::new(
@@ -157,12 +163,15 @@ pub(crate) fn session(
         .get("QUOTED_IDENTIFIERS_IGNORE_CASE")
         .is_some_and(|v| v == "TRUE");
     session.timestamp_mapping = TimestampMapping::Ntz;
-    session.now = wall_clock(
-        parameters
-            .get("TIMEZONE")
-            .map_or(DEFAULT_TIME_ZONE, String::as_str),
-        now,
-    );
+    session.now = earliest.and_then(|earliest| {
+        wall_clock(
+            parameters
+                .get("TIMEZONE")
+                .map_or(DEFAULT_TIME_ZONE, String::as_str),
+            earliest,
+            now,
+        )
+    });
     session
 }
 
@@ -215,15 +224,30 @@ mod tests {
     #[test]
     fn the_wall_clock_is_local_time_in_a_stable_zone() {
         assert_eq!(
-            wall_clock("America/Los_Angeles", instant("2026-03-09T07:30:00Z")).as_deref(),
+            wall_clock(
+                "America/Los_Angeles",
+                instant("2026-03-09T07:30:00Z"),
+                instant("2026-03-09T07:30:00Z")
+            )
+            .as_deref(),
             Some("2026-03-09 00:30:00")
         );
         assert_eq!(
-            wall_clock("AMERICA/NEW_YORK", instant("2026-11-01T05:30:00Z")).as_deref(),
+            wall_clock(
+                "AMERICA/NEW_YORK",
+                instant("2026-11-01T05:30:00Z"),
+                instant("2026-11-01T05:30:00Z")
+            )
+            .as_deref(),
             Some("2026-11-01 01:30:00")
         );
         assert_eq!(
-            wall_clock("UTC", instant("2026-12-31T12:00:00Z")).as_deref(),
+            wall_clock(
+                "UTC",
+                instant("2026-12-31T12:00:00Z"),
+                instant("2026-12-31T12:00:00Z")
+            )
+            .as_deref(),
             Some("2026-12-31 12:00:00")
         );
     }
@@ -239,7 +263,11 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                wall_clock(zone, instant("2026-03-09T12:00:00Z")),
+                wall_clock(
+                    zone,
+                    instant("2026-03-09T12:00:00Z"),
+                    instant("2026-03-09T12:00:00Z")
+                ),
                 None,
                 "{zone}"
             );
@@ -250,13 +278,55 @@ mod tests {
             "2026-03-09T06:59:30Z",
         ] {
             assert_eq!(
-                wall_clock("America/Los_Angeles", instant(utc)),
+                wall_clock("America/Los_Angeles", instant(utc), instant(utc)),
                 None,
                 "{utc}"
             );
         }
-        assert!(wall_clock("America/Los_Angeles", instant("2026-03-09T07:05:01Z")).is_some());
-        assert!(wall_clock("America/Los_Angeles", instant("2026-03-09T06:58:59Z")).is_some());
+        assert!(
+            wall_clock(
+                "America/Los_Angeles",
+                instant("2026-03-09T07:05:01Z"),
+                instant("2026-03-09T07:05:01Z")
+            )
+            .is_some()
+        );
+        assert!(
+            wall_clock(
+                "America/Los_Angeles",
+                instant("2026-03-09T06:58:59Z"),
+                instant("2026-03-09T06:58:59Z")
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_loose_clock_gives_no_wall_clock_when_its_bounds_straddle_a_local_midnight() {
+        let latest = instant("2027-01-01T00:05:16Z");
+        assert_eq!(
+            wall_clock("UTC", instant("2026-12-31T23:59:15Z"), latest),
+            None
+        );
+        assert_eq!(
+            wall_clock("UTC", instant("2027-01-01T00:06:00Z"), latest),
+            None
+        );
+        assert_eq!(
+            wall_clock(
+                "UTC",
+                instant("2027-01-01T06:00:00Z"),
+                instant("2027-01-01T12:00:00Z")
+            )
+            .as_deref(),
+            Some("2027-01-01 12:00:00")
+        );
+    }
+
+    #[test]
+    fn no_wall_clock_without_a_lower_bound() {
+        let at = instant("2026-07-04T12:00:00Z");
+        assert_eq!(session(None, None, &BTreeMap::new(), None, at).now, None);
     }
 
     #[test]
@@ -264,15 +334,19 @@ mod tests {
         let parameters = reported(&[("TIMEZONE", Json::from("Europe/London"))]);
         let at = instant("2026-07-04T12:00:00Z");
         assert_eq!(
-            session(None, None, &parameters, at).now.as_deref(),
+            session(None, None, &parameters, Some(at), at)
+                .now
+                .as_deref(),
             Some("2026-07-04 13:00:00")
         );
         assert_eq!(
-            session(None, None, &BTreeMap::new(), at).now.as_deref(),
+            session(None, None, &BTreeMap::new(), Some(at), at)
+                .now
+                .as_deref(),
             Some("2026-07-04 05:00:00")
         );
         let parameters = reported(&[("TIMEZONE", Json::from("America/Sao_Paulo"))]);
-        assert_eq!(session(None, None, &parameters, at).now, None);
+        assert_eq!(session(None, None, &parameters, Some(at), at).now, None);
     }
 
     #[test]

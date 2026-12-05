@@ -2094,14 +2094,23 @@ impl Binder<'_> {
             })
             .collect();
         let sql = format!(
-            "SELECT {others}, {aggregates} FROM {table} GROUP BY {others}",
+            "SELECT {others}, {aggregates} FROM pivot_input GROUP BY {others}",
             others = others.join(", "),
             aggregates = aggregates.join(", "),
         );
-        match Parser::parse_sql(&SnowflakeDialect {}, &sql).ok()?.pop()? {
-            Statement::Query(query) => Some(*query),
-            _ => None,
-        }
+        let Statement::Query(mut query) =
+            Parser::parse_sql(&SnowflakeDialect {}, &sql).ok()?.pop()?
+        else {
+            return None;
+        };
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            return None;
+        };
+        let [from] = select.from.as_mut_slice() else {
+            return None;
+        };
+        from.relation = table.clone();
+        Some(*query)
     }
 
     fn placeholder_rel(&mut self, alias: &Option<ast::TableAlias>) -> String {

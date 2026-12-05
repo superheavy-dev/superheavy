@@ -88,11 +88,19 @@ impl superheavy_router::Worker for Worker {
     }
 }
 
-/// An upper bound on Snowflake's clock: the latest `Date` header Snowflake sent, rounded up
-/// to the next second, plus the time since the request it answered was sent.
+/// Bounds on Snowflake's clock from the latest `Date` header Snowflake sent: the header
+/// rounded up to the next second plus the time since the request it answered was sent, and
+/// the header plus the time since its response arrived.
 #[derive(Default)]
 pub struct Clock {
-    anchor: Mutex<Option<(i64, Instant)>>,
+    anchor: Mutex<Option<Anchor>>,
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    at: i64,
+    sent: Instant,
+    received: Instant,
 }
 
 impl Clock {
@@ -105,17 +113,35 @@ impl Clock {
         else {
             return;
         };
-        let bound = at.saturating_add(1_000_000_000);
-        *self.anchor.lock().expect("not poisoned") = Some((bound, sent));
+        *self.anchor.lock().expect("not poisoned") = Some(Anchor {
+            at,
+            sent,
+            received: Instant::now(),
+        });
     }
 }
 
 impl SourceClock for Clock {
     fn now(&self) -> Option<SourceInstant> {
-        let (bound, sent) = (*self.anchor.lock().expect("not poisoned"))?;
-        let since = i64::try_from(sent.elapsed().as_nanos()).unwrap_or(i64::MAX);
-        Some(SourceInstant(bound.saturating_add(since)))
+        let anchor = (*self.anchor.lock().expect("not poisoned"))?;
+        Some(SourceInstant(
+            anchor
+                .at
+                .saturating_add(1_000_000_000)
+                .saturating_add(nanos_since(anchor.sent)),
+        ))
     }
+
+    fn earliest(&self) -> Option<SourceInstant> {
+        let anchor = (*self.anchor.lock().expect("not poisoned"))?;
+        Some(SourceInstant(
+            anchor.at.saturating_add(nanos_since(anchor.received)),
+        ))
+    }
+}
+
+fn nanos_since(instant: Instant) -> i64 {
+    i64::try_from(instant.elapsed().as_nanos()).unwrap_or(i64::MAX)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -175,4 +201,23 @@ pub async fn router(mirror: &Mirror) -> Result<MirrorRouter, Error> {
         Allowlist::shipped(),
     )
     .map_err(|e| Error::Config(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_response_widens_the_clock_bounds_by_its_round_trip() {
+        let clock = Clock::default();
+        let date = http::HeaderValue::from_static("Thu, 31 Dec 2026 23:59:15 GMT");
+        let sent = Instant::now()
+            .checked_sub(Duration::from_secs(360))
+            .expect("the host has been up for six minutes");
+        clock.observe(Some(&date), sent);
+        let at = 1_798_761_555_000_000_000;
+        let (earliest, latest) = (clock.earliest().unwrap().0, clock.now().unwrap().0);
+        assert!((at..at + 60_000_000_000).contains(&earliest), "{earliest}");
+        assert!(latest >= at + 361_000_000_000, "{latest}");
+    }
 }
