@@ -64,6 +64,8 @@ impl fmt::Display for Construct {
 /// DuckDB can give as Snowflake does; the router answers such a statement from Snowflake.
 pub const UNANSWERABLE: &str = "superheavy: no DuckDB answer";
 
+const FETCH_MAX: i64 = 1 << 62;
+
 /// Why a statement cannot be answered from the mirror.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Refusal {
@@ -296,6 +298,7 @@ struct CteDef {
 struct Ctx {
     frames: Vec<Frame>,
     ctes: Vec<Vec<CteDef>>,
+    defining: Vec<Ident>,
     database: Option<Ident>,
     search_path: Vec<[Ident; 2]>,
 }
@@ -486,6 +489,20 @@ fn unify(a: Ty, b: Ty) -> Option<Ty> {
         })),
         _ => None,
     }
+}
+
+/// The DATE_TRUNC part a Snowflake date or time part name stands for, from
+/// https://docs.snowflake.com/en/sql-reference/functions-date-time#supported-date-and-time-parts
+fn date_trunc_part(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "year" | "y" | "yy" | "yyy" | "yyyy" | "yr" | "years" | "yrs" => "year",
+        "quarter" | "q" | "qtr" | "qtrs" | "quarters" => "quarter",
+        "month" | "mm" | "mon" | "mons" | "months" => "month",
+        "week" | "w" | "wk" | "weeks" => "week",
+        "day" | "d" | "dd" | "days" | "dayofmonth" => "day",
+        "hour" | "h" | "hh" | "hr" | "hours" | "hrs" => "hour",
+        _ => return None,
+    })
 }
 
 fn integer_literal(expr: &Expr) -> Option<i64> {
@@ -731,9 +748,6 @@ impl Binder<'_> {
     }
 
     fn query_body(&mut self, query: &ast::Query, naming: Naming) -> Bound {
-        if query.fetch.is_some() {
-            self.refuse("FETCH");
-        }
         if !query.locks.is_empty()
             || query.for_clause.is_some()
             || query.settings.is_some()
@@ -753,11 +767,16 @@ impl Binder<'_> {
                 if cte.from.is_some() || cte.materialized.is_some() {
                     self.refuse("CTE modifier");
                 }
+                let name = self.fold(&cte.alias.name);
+                if self.ctx.ctes.iter().flatten().any(|c| c.name == name) {
+                    self.refuse("CTE name defined twice");
+                }
+                self.ctx.defining.push(name.clone());
                 let body = self.query(&cte.query, Naming::Positional);
+                self.ctx.defining.pop();
                 let cols = self.rename(body.cols, &cte.alias.columns);
                 let sql = self.fresh("c");
                 with.push(format!("{sql} AS ({})", body.sql));
-                let name = self.fold(&cte.alias.name);
                 self.ctx
                     .ctes
                     .last_mut()
@@ -801,7 +820,18 @@ impl Binder<'_> {
                 (sql, bound.cols)
             }
         };
+        let over_select = matches!(query.body.as_ref(), SetExpr::Select(_));
+        let fetch = query
+            .fetch
+            .as_ref()
+            .map(|f| self.fetch(f, &limit, over_select));
         sql.push_str(&limit);
+        if let Some(Some(n)) = fetch {
+            sql = format!(
+                "{sql} LIMIT (SELECT CASE WHEN count(*) > {n} THEN error('{UNANSWERABLE}: FETCH {n} ROWS cuts rows the ORDER BY may not fix') ELSE {n} END FROM ({sql} LIMIT {}))",
+                n + 1
+            );
+        }
         self.ctx.ctes.pop();
         if !with.is_empty() {
             sql = format!("WITH {} {sql}", with.join(", "));
@@ -845,6 +875,32 @@ impl Binder<'_> {
             self.refuse("OFFSET");
         }
         sql
+    }
+
+    /// The row count of a FETCH this query can answer. Snowflake picks rows among ties at the
+    /// cut, so the DuckDB statement raises [UNANSWERABLE] whenever FETCH drops a row.
+    fn fetch(&mut self, fetch: &ast::Fetch, limit: &str, over_select: bool) -> Option<i64> {
+        let n = fetch.quantity.as_ref().and_then(integer_literal);
+        if n.is_none() {
+            self.complete = false;
+        }
+        match n {
+            Some(n)
+                if (0..FETCH_MAX).contains(&n)
+                    && !fetch.with_ties
+                    && !fetch.percent
+                    && limit.is_empty()
+                    && over_select
+                    && self.query_depth == 1 =>
+            {
+                self.construct("clause:FETCH");
+                Some(n)
+            }
+            _ => {
+                self.refuse("FETCH form");
+                None
+            }
+        }
     }
 
     fn rename(&mut self, mut cols: Vec<OutCol>, names: &[ast::TableAliasColumnDef]) -> Vec<OutCol> {
@@ -1641,6 +1697,9 @@ impl Binder<'_> {
 
     fn object(&mut self, parts: &[Ident], alias: &Option<ast::TableAlias>) -> String {
         if let [name] = parts {
+            if self.ctx.defining.contains(name) {
+                self.refuse("CTE body that names its own CTE");
+            }
             let found = self
                 .ctx
                 .ctes
@@ -2757,11 +2816,17 @@ impl Binder<'_> {
         );
         let part = if part_arg && !args.is_empty() {
             let first = args.remove(0);
-            match first {
-                Expr::Identifier(ident) if ident.quote_style.is_none() => {
+            let raw = match first {
+                Expr::Identifier(ident)
+                    if ident.quote_style.is_none() || name.as_deref() == Some("DATE_TRUNC") =>
+                {
                     Some(ident.value.to_ascii_lowercase())
                 }
                 other => string_value(other).map(|s| s.to_ascii_lowercase()),
+            };
+            match name.as_deref() {
+                Some("DATE_TRUNC") => raw.map(|p| date_trunc_part(&p).map_or(p, str::to_owned)),
+                _ => raw,
             }
         } else {
             None
@@ -2933,6 +2998,7 @@ impl Binder<'_> {
             return None;
         }
         let e = |sql: String, ty: Ty| Some(E { sql, ty });
+        let monday_weeks = matches!(self.session.week_start, 0 | 1);
         match (name, args.len()) {
             ("COUNT", 0) if star && !distinct => e(
                 format!("count(*){over_sql}"),
@@ -3017,7 +3083,13 @@ impl Binder<'_> {
                 for arg in args {
                     ty = unify(ty, arg.ty)?;
                 }
-                let list: Vec<&str> = args.iter().map(|a| a.sql.as_str()).collect();
+                let list: Vec<String> = match ty {
+                    Ty::Of(Number { scale, .. }) => args
+                        .iter()
+                        .map(|a| format!("CAST({} AS DECIMAL(38,{scale}))", a.sql))
+                        .collect(),
+                    _ => args.iter().map(|a| a.sql.clone()).collect(),
+                };
                 e(format!("coalesce({})", list.join(", ")), ty)
             }
             ("IFF", 3) if matches!(ty(0)?, Ty::Of(Boolean) | Ty::Null) => {
@@ -3068,6 +3140,7 @@ impl Binder<'_> {
                 let part = part?;
                 let date = ty(0)? == Ty::Of(Date);
                 let allowed = ["year", "quarter", "month", "day"].contains(&part)
+                    || (part == "week" && monday_weeks)
                     || (!date && ["hour", "minute", "second"].contains(&part));
                 if !allowed {
                     return None;

@@ -82,6 +82,9 @@ pub struct Session {
     pub null_ordering: NullOrdering,
     pub quoted_identifiers_ignore_case: bool,
     pub timestamp_mapping: TimestampMapping,
+    /// WEEK_START: 0 (Snowflake's default) and 1 start weeks on Monday, 2 to 7 on Tuesday to
+    /// Sunday.
+    pub week_start: u8,
 }
 
 impl Session {
@@ -104,6 +107,7 @@ impl Session {
             null_ordering: NullOrdering::Last,
             quoted_identifiers_ignore_case: false,
             timestamp_mapping: TimestampMapping::Ntz,
+            week_start: 0,
         }
     }
 }

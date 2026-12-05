@@ -18,7 +18,7 @@ use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 use superheavy_translate::{Allowlist, Candidate, MemoryCatalog, UNANSWERABLE, translate};
 
-use generator::{Query, SEEDS, TABLES, VARIANTS};
+use generator::{BI_START, Query, SEEDS, TABLES, VARIANTS};
 use oracle::{ErrorClass, Expected, canonical, encodable, error_class, run_engine};
 
 const PER_SEED: u64 = 3_400;
@@ -89,12 +89,18 @@ const KNOWN_REFUSALS: [(&str, &str, usize); 5] = [
     ),
 ];
 
-/// Allowlisted constructs whose only compositions under a session variant are refused as
-/// not allowlisted: ROUND(score, 2) > 10.00 compares FLOAT with NUMBER(2,0), not NUMBER(4,2).
-const KNOWN_COVERAGE_GAPS: [(&str, &str); 1] = [(
-    "fn:ROUND(NUMBER(*,1),NUMBER(*,0),VARCHAR)",
-    "tz-los-angeles",
-)];
+/// Allowlisted constructs the corpus never composes under a session variant. ROUND(score, 2) >
+/// 10.00 compares FLOAT with NUMBER(2,0), not NUMBER(4,2), so it is refused as not
+/// allowlisted. Under WEEK_START=7 Snowflake starts weeks on Sunday, which DuckDB's
+/// date_trunc('week') cannot express, so the BI corpus does not truncate to weeks there.
+const KNOWN_COVERAGE_GAPS: [(&str, &str); 3] = [
+    (
+        "fn:ROUND(NUMBER(*,1),NUMBER(*,0),VARCHAR)",
+        "tz-los-angeles",
+    ),
+    ("fn:DATE_TRUNC[week](DATE)", "week-start-7"),
+    ("fn:DATE_TRUNC[week](TIMESTAMP_NTZ(6))", "week-start-7"),
+];
 
 /// The `KNOWN_REFUSALS` entry a refusal reason falls under.
 fn known_refusal(reason: &str) -> Option<&'static str> {
@@ -270,7 +276,8 @@ fn run_seed(seed: u64, count: u64) -> SeedRun {
         failures: Vec::new(),
         compositions: 0,
     };
-    for query in generator::corpus(seed, 0, count) {
+    let bi = generator::corpus(seed, BI_START, count / 4);
+    for query in generator::corpus(seed, 0, count).into_iter().chain(bi) {
         let candidate = match admit(&query, &catalog, &allowlist) {
             Ok(Admission::Served(c)) => c,
             Ok(Admission::Refused(reason)) => {

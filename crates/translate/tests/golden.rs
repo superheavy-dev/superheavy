@@ -201,7 +201,8 @@ fn session(case: &Case) -> Session {
             ("TIMESTAMP_TYPE_MAPPING", "TIMESTAMP_TZ") => {
                 session.timestamp_mapping = TimestampMapping::Tz
             }
-            ("TIMEZONE" | "WEEK_START" | "WEEK_OF_YEAR_POLICY", _) => {}
+            ("WEEK_START", v) => session.week_start = v.parse().expect("WEEK_START is a number"),
+            ("TIMEZONE" | "WEEK_OF_YEAR_POLICY", _) => {}
             _ => panic!("{}: unknown session parameter {key}={value}", case.name),
         }
     }

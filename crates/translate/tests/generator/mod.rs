@@ -461,7 +461,10 @@ impl Variant {
                 ("TIMESTAMP_TYPE_MAPPING", "TIMESTAMP_TZ") => {
                     session.timestamp_mapping = TimestampMapping::Tz
                 }
-                ("TIMEZONE" | "WEEK_START" | "WEEK_OF_YEAR_POLICY", _) => {}
+                ("WEEK_START", v) => {
+                    session.week_start = v.parse().expect("WEEK_START is a number")
+                }
+                ("TIMEZONE" | "WEEK_OF_YEAR_POLICY", _) => {}
                 _ => panic!("{}: no session field for {key}={value}", self.name),
             }
         }
@@ -478,14 +481,24 @@ pub struct Query {
     pub ordered: bool,
 }
 
+/// The first index of the BI-tool corpus: statements shaped like Sigma, Looker, Metabase and
+/// Hex output (CTE chains, derived tables, FETCH, DATE_TRUNC buckets, LEFT JOIN dimensions, IN
+/// list filters, COUNT(DISTINCT)). Indices below it keep the general corpus unchanged.
+pub const BI_START: u64 = 1 << 32;
+
 pub fn query(seed: u64, index: u64) -> Query {
     let mut rng = Rng::new(seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let variant = &VARIANTS[(index % VARIANTS.len() as u64) as usize];
-    let (sql, ordered) = Gen {
+    let mut generator = Gen {
         rng: &mut rng,
         join: false,
-    }
-    .statement();
+    };
+    let (sql, ordered) = if index >= BI_START {
+        let monday_weeks = variant.session().week_start <= 1;
+        generator.bi_statement(monday_weeks)
+    } else {
+        generator.statement()
+    };
     Query {
         id: format!("{seed:x}-{index}"),
         index,
@@ -1164,6 +1177,232 @@ impl Gen<'_> {
             sql.push_str(" ORDER BY place");
         }
         (sql, ordered)
+    }
+
+    fn bi_date_bucket(&mut self, monday_weeks: bool) -> String {
+        let column = *self.rng.pick(&["s.sold_on", "s.shipped_on"]);
+        let mut units = vec![
+            "'day'",
+            "day",
+            "'dd'",
+            "\"day\"",
+            "'quarter'",
+            "\"quarter\"",
+            "'q'",
+            "'year'",
+            "year",
+            "'yyyy'",
+            "'month'",
+            "\"month\"",
+        ];
+        if monday_weeks {
+            units.extend(["'week'", "week", "\"week\"", "'wk'", "'weeks'"]);
+        }
+        format!("date_trunc({}, {column})", self.rng.pick(&units))
+    }
+
+    fn bi_time_bucket(&mut self, monday_weeks: bool) -> String {
+        let column = *self.rng.pick(&["s.sold_at", "s.shipped_at"]);
+        let mut units = vec![
+            "'hour'",
+            "\"hour\"",
+            "'hh'",
+            "'day'",
+            "\"day\"",
+            "'quarter'",
+            "'qtr'",
+            "quarter",
+            "'year'",
+            "'y'",
+        ];
+        if monday_weeks {
+            units.extend(["'week'", "\"WEEK\"", "'w'"]);
+        }
+        format!("DATE_TRUNC({}, {column})", self.rng.pick(&units))
+    }
+
+    fn bi_dimension(&mut self, monday_weeks: bool, joined: bool) -> String {
+        match self.rng.below(if joined { 9 } else { 8 }) {
+            0 | 1 => self.bi_date_bucket(monday_weeks),
+            2 => (*self.rng.pick(&["s.sold_on", "s.shipped_on"])).into(),
+            3 => (*self.rng.pick(&["s.city", "s.note"])).into(),
+            4 => (*self.rng.pick(&["s.store_id", "s.qty"])).into(),
+            5 => format!(
+                "CASE s.city WHEN 'Boston' THEN 'East' WHEN {} THEN 'West' ELSE 'Other' END",
+                self.rng.pick(&["'Austin'", "'São Paulo'", "''"])
+            ),
+            6 => format!(
+                "CASE WHEN s.price > {} THEN 'Yes' ELSE 'No' END",
+                self.rng.pick(&["10", "0", "100"])
+            ),
+            7 => "CASE WHEN s.qty > 2 THEN 'many' WHEN s.qty IS NULL THEN 'unknown' END".into(),
+            _ => (*self.rng.pick(&["t.region", "t.name", "t.opened_on"])).into(),
+        }
+    }
+
+    fn bi_measure(&mut self) -> String {
+        match self.rng.below(7) {
+            0 => "COUNT(*)".into(),
+            1 => "SUM(s.price)".into(),
+            2 => format!(
+                "COUNT(DISTINCT {})",
+                self.rng.pick(&["s.store_id", "s.qty", "s.id"])
+            ),
+            3 => format!("COUNT(DISTINCT {})", self.rng.pick(&["s.city", "s.note"])),
+            4 => "COALESCE(SUM(s.price), 0)".into(),
+            5 => "MAX(s.price)".into(),
+            _ => "MIN(s.price)".into(),
+        }
+    }
+
+    fn bi_filter(&mut self, joined: bool) -> Option<String> {
+        let mut options = vec![
+            "s.city IN ('Boston', 'Austin', 'x')",
+            "s.city NOT IN ('New York', '')",
+            "s.note IN ('gift wrap', '  padded  ') OR s.note IS NULL",
+            "s.city IN ('São Paulo') OR s.price > 10",
+            "s.sold_on IS NULL OR s.city IN ('Boston', 'New York')",
+        ];
+        if joined {
+            options.extend([
+                "t.region IN ('US-East', 'EMEA')",
+                "t.region NOT IN ('LATAM') OR t.region IS NULL",
+                "t.id IS NULL OR t.name IN ('Boston', 'Zürich')",
+            ]);
+        }
+        (!self.rng.one_in(3)).then(|| self.rng.pick(&options).to_string())
+    }
+
+    fn bi_from(&mut self) -> (&'static str, bool) {
+        match self.rng.below(3) {
+            0 => (
+                " FROM sales s LEFT JOIN stores t ON s.store_id = t.id",
+                true,
+            ),
+            1 => (
+                " FROM sales s LEFT OUTER JOIN stores t ON t.id = s.store_id",
+                true,
+            ),
+            _ => (" FROM sales s", false),
+        }
+    }
+
+    fn bi_end(&mut self, sql: &mut String) {
+        match self.rng.below(4) {
+            0 => sql.push_str(" LIMIT 25001"),
+            1 => sql.push_str(&format!(
+                " FETCH {} {} {} ONLY",
+                self.rng.pick(&["NEXT", "FIRST"]),
+                self.rng.pick(&["500", "100", "12"]),
+                self.rng.pick(&["ROWS", "ROW"])
+            )),
+            _ => {}
+        }
+    }
+
+    fn bi_grouped(&mut self, monday_weeks: bool) -> (String, bool) {
+        let (from, joined) = self.bi_from();
+        let dimension = self.bi_dimension(monday_weeks, joined);
+        let measures: Vec<String> = (0..1 + self.rng.below(3))
+            .map(|_| self.bi_measure())
+            .collect();
+        let mut inner = format!("SELECT {dimension} AS d");
+        for (i, m) in measures.iter().enumerate() {
+            inner.push_str(&format!(", {m} AS m{i}"));
+        }
+        inner.push_str(from);
+        if let Some(f) = self.bi_filter(joined) {
+            inner.push_str(&format!(" WHERE {f}"));
+        }
+        inner.push_str(
+            self.rng
+                .pick(&[" GROUP BY 1", " GROUP BY d", " GROUP BY ALL"]),
+        );
+        let (order, ordered) = match self.rng.below(4) {
+            0 => (" ORDER BY d", true),
+            1 => (" ORDER BY 1 DESC", true),
+            2 => (" ORDER BY m0 DESC, d", true),
+            _ => ("", false),
+        };
+        let mut sql = match self.rng.below(4) {
+            0 => format!("WITH Q1 AS ({inner}) SELECT * FROM Q1{order}"),
+            1 => format!(
+                "SELECT \"source\".d AS d, \"source\".m0 AS m0 FROM ({inner}) AS \"source\"{order}"
+            ),
+            _ => format!("{inner}{order}"),
+        };
+        if ordered {
+            self.bi_end(&mut sql);
+        }
+        (sql, ordered)
+    }
+
+    fn bi_chained(&mut self, monday_weeks: bool) -> (String, bool) {
+        let (from, joined) = self.bi_from();
+        let dimension = self.bi_dimension(monday_weeks, joined);
+        let mut base = format!("SELECT {dimension} AS d, s.price AS p, s.store_id AS k{from}");
+        if let Some(f) = self.bi_filter(joined) {
+            base.push_str(&format!(" WHERE {f}"));
+        }
+        let measure = *self.rng.pick(&[
+            "SUM(p)",
+            "COUNT(*)",
+            "COUNT(DISTINCT k)",
+            "COALESCE(SUM(p), 0)",
+        ]);
+        let shape = self.rng.below(2);
+        let mut sql = if shape == 0 {
+            format!(
+                "WITH base AS ({base}), q2 AS (SELECT d, {measure} AS m FROM base GROUP BY d) SELECT d, m FROM q2"
+            )
+        } else {
+            format!("SELECT x.d, {measure} AS m FROM (SELECT * FROM ({base}) y) x GROUP BY x.d")
+        };
+        let ordered = !self.rng.one_in(3);
+        if ordered {
+            sql.push_str(if shape == 0 {
+                " ORDER BY d"
+            } else {
+                " ORDER BY x.d"
+            });
+            self.bi_end(&mut sql);
+        }
+        (sql, ordered)
+    }
+
+    fn bi_rows(&mut self, monday_weeks: bool) -> (String, bool) {
+        let (from, joined) = self.bi_from();
+        let mut items = vec!["s.id".to_string()];
+        for _ in 0..1 + self.rng.below(3) {
+            items.push(match self.rng.below(3) {
+                0 => self.bi_time_bucket(monday_weeks),
+                1 => self.bi_date_bucket(monday_weeks),
+                _ => self.bi_dimension(monday_weeks, joined),
+            });
+        }
+        let items: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(i, e)| format!("{e} AS c{i}"))
+            .collect();
+        let mut sql = format!("SELECT {}{from}", items.join(", "));
+        if let Some(f) = self.bi_filter(joined) {
+            sql.push_str(&format!(" WHERE {f}"));
+        }
+        let ordered = !self.rng.one_in(4);
+        if ordered {
+            sql.push_str(" ORDER BY s.id");
+            self.bi_end(&mut sql);
+        }
+        (sql, ordered)
+    }
+
+    fn bi_statement(&mut self, monday_weeks: bool) -> (String, bool) {
+        match self.rng.below(4) {
+            0 | 1 => self.bi_grouped(monday_weeks),
+            2 => self.bi_chained(monday_weeks),
+            _ => self.bi_rows(monday_weeks),
+        }
     }
 
     fn statement(&mut self) -> (String, bool) {
