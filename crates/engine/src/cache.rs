@@ -154,16 +154,23 @@ impl FileCache {
                 .acquire_many_owned(permits)
                 .await
                 .expect("never closed");
+            if *published.borrow() {
+                return Ok(None);
+            }
             let object = store.get(path).await?;
             Ok::<_, Error>(Some((object, permit, turn)))
         };
         let mut waiting = published.clone();
-        let (object, permit, turn) = tokio::select! {
-            downloaded = download => match downloaded? {
-                Some(downloaded) => downloaded,
-                None => return Ok(lease),
-            },
+        let downloaded = tokio::select! {
+            biased;
+            downloaded = download => downloaded,
             Ok(_) = waiting.wait_for(|published| *published) => return Ok(lease),
+        };
+        let (object, permit, turn) = match downloaded {
+            Ok(Some(downloaded)) => downloaded,
+            Ok(None) => return Ok(lease),
+            Err(_) if *published.borrow() => return Ok(lease),
+            Err(e) => return Err(e),
         };
         let found = u64::try_from(object.bytes.len()).expect("fits in u64");
         if found != bytes {
