@@ -13,6 +13,7 @@ pub mod store;
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -118,6 +119,7 @@ struct Shared {
     slots: Budget,
     small: Budget,
     router: Option<Arc<MirrorRouter>>,
+    bypass: Option<PathBuf>,
 }
 
 impl FrontDoor {
@@ -172,6 +174,7 @@ impl FrontDoor {
                 slots: Budget::new(SLOTS, 1),
                 small: Budget::new(SMALL_BODY_BYTES, CLIENT_SMALL_BODY_BYTES),
                 router,
+                bypass: config.mirror.as_ref().map(config::Mirror::bypass_file),
             }),
         })
     }
@@ -278,6 +281,10 @@ enum Answer {
 }
 
 impl Shared {
+    fn bypassed(&self) -> bool {
+        self.bypass.as_deref().is_some_and(Path::exists)
+    }
+
     async fn read_body(
         mut body: Incoming,
         limit: usize,
@@ -753,6 +760,10 @@ impl Shared {
                         (request.async_exec || request.qualified()).then_some("request_options")
                     });
                     let served = match (block, &effect) {
+                        _ if self.bypassed() => {
+                            live = Some("bypass".to_owned());
+                            None
+                        }
                         (Some(block), _) => {
                             live = Some(format!("session:{block}"));
                             None

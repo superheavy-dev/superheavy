@@ -51,6 +51,7 @@
         "group": "Run",
         "pages": [
           "front-door",
+          "rollback",
           "policies",
           "telemetry"
         ]

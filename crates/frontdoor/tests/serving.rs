@@ -1988,3 +1988,67 @@ mod database_role_adversarial {
         assert_eq!(rowset(&answer), json!([["2", "EAST"]]));
     }
 }
+
+fn statement_reasons(door: &Door) -> Vec<Option<String>> {
+    audit(door)
+        .iter()
+        .filter(|e| e["event"] == "statement")
+        .map(|e| e["reason"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bypass_file_sends_the_next_query_live_and_removing_it_resumes_the_mirror() {
+    let (dir, mirror, snowflake, door) = setup("json").await;
+    let bypass = dir.path().join("worker").join("bypass");
+    let client = Client::login(&door).await;
+    client.warm().await;
+    assert!(mirrored(&client.query(BY_REGION).await));
+    assert_eq!(snowflake.ran(BY_REGION), 0);
+
+    let switched = std::time::Instant::now();
+    std::fs::write(&bypass, b"").unwrap();
+    live_because(&client.query(BY_REGION).await, "bypass");
+    let switchover = switched.elapsed();
+    assert_eq!(snowflake.ran(BY_REGION), 1);
+    assert_eq!(
+        statement_reasons(&door).last().unwrap().as_deref(),
+        Some("bypass")
+    );
+    live_because(&client.query(BY_REGION).await, "bypass");
+    assert_eq!(snowflake.ran(BY_REGION), 2);
+
+    let resumed = std::time::Instant::now();
+    std::fs::remove_file(&bypass).unwrap();
+    let answer = client.query(BY_REGION).await;
+    let recovery = resumed.elapsed();
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(
+        answer.json["data"]["rowset"],
+        json!([["EAST", "20.25"], ["NORTH", "7.75"], ["WEST", "15.50"]])
+    );
+    assert_eq!(snowflake.ran(BY_REGION), 2);
+    eprintln!("bypass switchover {switchover:?}, recovery {recovery:?}");
+    assert!(
+        switchover < std::time::Duration::from_secs(2),
+        "{switchover:?}"
+    );
+    assert!(recovery < std::time::Duration::from_secs(2), "{recovery:?}");
+
+    std::fs::write(&bypass, b"").unwrap();
+    let insert = client
+        .query("insert into orders values (5, 'SOUTH', 1.00)")
+        .await;
+    assert_eq!(insert.json["data"]["rowset"], json!([["snowflake"]]));
+    live_because(&client.query(BY_REGION).await, "bypass");
+    std::fs::remove_file(&bypass).unwrap();
+    live_because(
+        &client.query(BY_REGION).await,
+        "write_fence:SALES.PUBLIC.ORDERS",
+    );
+    let (o, r) = (table_ref("ORDERS"), table_ref("REGIONS"));
+    mirror
+        .poll(&[(&o, at(30), b"o1"), (&r, at(30), b"r1")])
+        .await;
+    assert!(mirrored(&client.query(BY_REGION).await));
+}
