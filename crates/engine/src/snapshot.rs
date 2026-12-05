@@ -8,7 +8,6 @@ use crate::{Error, literal};
 
 const DELETED: i32 = 2;
 
-/// The data files and columns of one table at one snapshot.
 pub(crate) struct Resolved {
     pub(crate) files: Vec<FileRef>,
     columns: Vec<(String, String)>,
@@ -20,8 +19,6 @@ pub(crate) struct FileRef {
 }
 
 impl Resolved {
-    /// A statement that creates a temporary view named `name` over `local`, the local copies
-    /// of [`Resolved::files`] in order.
     pub(crate) fn view(
         &self,
         name: &str,
@@ -46,9 +43,6 @@ impl Resolved {
     }
 }
 
-/// Finds the data files of `pin`'s snapshot from the table metadata at `metadata`, the table's
-/// current metadata as its catalog names it. Earlier snapshots stay listed there, so a pin
-/// taken before a newer commit still resolves to its own files.
 pub(crate) async fn resolve<S: ObjectStore>(
     store: &S,
     objects: &ObjectCache,

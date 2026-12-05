@@ -73,9 +73,9 @@ const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 const SOURCE_HEADER: &str = "x-superheavy-source";
 
-/// Snowflake: the error code a statement gets when it reads query history the front door
-/// cannot reproduce. Codes from 390000 make drivers renew their token and retry, so it is not
-/// one of those.
+// Snowflake: the error code a statement gets when it reads query history the front door
+// cannot reproduce. Codes from 390000 make drivers renew their token and retry, so it is not
+// one of those.
 const HISTORY_CODE: &str = "000709";
 
 const HOP_BY_HOP: [&str; 9] = [
@@ -294,7 +294,6 @@ enum Sent {
     },
     SqlApi {
         request_id: Option<String>,
-        /// The statement may change data, grants or policies.
         writes: bool,
     },
     Poll {
@@ -1206,7 +1205,6 @@ impl Shared {
     }
 }
 
-/// Snowflake, reached on the token of the client request whose headers these are.
 struct OnSession<'a> {
     shared: &'a Shared,
     headers: &'a HeaderMap,
@@ -1223,7 +1221,6 @@ impl Upstream for OnSession<'_> {
 }
 
 impl Shared {
-    /// Sends `sql` to Snowflake on the session of the client request with `headers`.
     async fn ask(&self, headers: &HeaderMap, sql: &str, describe_only: bool) -> Option<Json> {
         let submitted = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1274,8 +1271,6 @@ impl Shared {
         protocol::json_body(head.headers.get(CONTENT_ENCODING), &bytes)
     }
 
-    /// Records that the session's query history in Snowflake no longer matches what its
-    /// client saw, and audits what did that when `what` names it.
     async fn mark_local(
         &self,
         session: &SessionId,
@@ -1331,7 +1326,6 @@ fn context<'a>(session: &'a Session, secondary_roles: &'a str) -> Context<'a> {
     }
 }
 
-/// A query response the front door answers itself, from `source`.
 fn answered(body: Bytes, source: &'static str) -> Response<Body> {
     let mut response = Response::new(full(body));
     response
@@ -1343,7 +1337,6 @@ fn answered(body: Bytes, source: &'static str) -> Response<Body> {
     response
 }
 
-/// A failed statement in Snowflake's shape, which drivers raise as a SQL error.
 fn answer_error(code: &str, message: &str) -> Response<Body> {
     let mut response = refuse(StatusCode::OK, code, message);
     response

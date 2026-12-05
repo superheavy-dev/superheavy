@@ -117,8 +117,6 @@ pub struct Candidate {
     pub(crate) output: Vec<OutputColumn>,
 }
 
-/// The statement with its outermost row limit raised by one, so a result longer than the
-/// limit shows that the limit cut rows.
 #[derive(Clone, Debug)]
 pub(crate) struct Probe {
     pub(crate) sql: String,
@@ -244,8 +242,6 @@ impl E {
 struct OutCol {
     name: Option<Ident>,
     ty: Ty,
-    /// The column is one of the GROUP BY keys of its relation, and every key is a column, so
-    /// the key columns together hold a different value in every row.
     key: bool,
 }
 
@@ -387,11 +383,9 @@ fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-/// Whether the parser reads every single-quoted literal of `sql` as Snowflake does. Snowflake
-/// decodes `\ooo`, `\xhh` and `\uhhhh` and drops the backslash of any other unknown escape
-/// (https://docs.snowflake.com/en/sql-reference/data-types-text#escape-sequences-in-single-quoted-string-constants);
-/// the parser follows other dialects for some of these, so a statement using them is not
-/// translated.
+// Snowflake: decodes `\ooo`, `\xhh` and `\uhhhh` and drops the backslash of any other unknown escape
+// (https://docs.snowflake.com/en/sql-reference/data-types-text#escape-sequences-in-single-quoted-string-constants);
+// the parser follows other dialects for some of these.
 fn escapes_agree(sql: &str) -> bool {
     let dialect = SnowflakeDialect {};
     let tokens = |unescape: bool| {
@@ -441,9 +435,6 @@ fn snowflake_unescape(raw: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether a value converted to `ty` keeps the digits Snowflake keeps. The mirror holds
-/// microseconds, so a TIMESTAMP_NTZ below precision 6 would need truncation, and above it only
-/// a literal without sub-microsecond digits is known to fit. `text` is the source literal, if any.
 fn ntz_value_fits(ty: SqlType, text: Option<&str>) -> bool {
     let SqlType::TimestampNtz { precision } = ty else {
         return true;
@@ -463,16 +454,14 @@ fn ntz_value_fits(ty: SqlType, text: Option<&str>) -> bool {
     }
 }
 
-/// A Snowflake string position, where 0 means the first character as 1 does
-/// (https://docs.snowflake.com/en/sql-reference/functions/substr,
-/// https://docs.snowflake.com/en/sql-reference/functions/split_part).
+// Snowflake: a string position of 0 means the first character, as 1 does
+// (https://docs.snowflake.com/en/sql-reference/functions/substr,
+// https://docs.snowflake.com/en/sql-reference/functions/split_part).
 fn one_based(position: &str) -> String {
     let position = format!("CAST({position} AS BIGINT)");
     format!("(CASE WHEN {position} = 0 THEN 1 ELSE {position} END)")
 }
 
-/// `YYYY-MM-DD` naming a real date, and for TIMESTAMP_NTZ optionally ` HH:MI:SS` with up to
-/// six fractional digits.
 fn iso_temporal(text: &str, target: SqlType) -> bool {
     let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
     let (date, time) = match text.split_once(' ') {
@@ -582,8 +571,8 @@ fn unify(a: Ty, b: Ty) -> Option<Ty> {
     }
 }
 
-/// The DATE_TRUNC part a Snowflake date or time part name stands for, from
-/// https://docs.snowflake.com/en/sql-reference/functions-date-time#supported-date-and-time-parts
+// Snowflake: date and time part names, from
+// https://docs.snowflake.com/en/sql-reference/functions-date-time#supported-date-and-time-parts
 fn date_trunc_part(name: &str) -> Option<&'static str> {
     Some(match name {
         "year" | "y" | "yy" | "yyy" | "yyyy" | "yr" | "years" | "yrs" => "year",
@@ -596,8 +585,6 @@ fn date_trunc_part(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Whether `expr` is CURRENT_TIMESTAMP moved only by whole days, months or years and cast to
-/// TIMESTAMP_NTZ, so a day-or-coarser DATE_TRUNC of it depends only on the session's date.
 fn now_chain(expr: &Expr) -> bool {
     let named = |f: &ast::Function, names: &[&str]| {
         matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(ident)]
@@ -680,10 +667,8 @@ fn integer_literal(expr: &Expr) -> Option<i64> {
     }
 }
 
-/// The position an ORDER BY key of signs and parentheses around a numeric literal folds to.
-/// Snowflake reads such a key as a position: ORDER BY -(-1) sorts by the first column and
-/// ORDER BY -(1) is a compilation error. A literal that is not a whole number folds to no valid
-/// position.
+// Snowflake: reads an ORDER BY key of signs and parentheses around a numeric literal as a position:
+// ORDER BY -(-1) sorts by the first column and ORDER BY -(1) is a compilation error.
 fn signed_position(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Value(v) => match &v.value {
@@ -773,8 +758,8 @@ impl Visitor for ItemKind {
     }
 }
 
-/// A text, boolean or NULL literal sort key, which orders nothing in Snowflake and which DuckDB rejects
-/// as an ORDER BY non-integer literal.
+// Snowflake: a text, boolean or NULL literal sort key orders nothing; DuckDB rejects it as an ORDER BY
+// non-integer literal.
 fn constant_sort_key(expr: &Expr) -> bool {
     match expr {
         Expr::Nested(inner) => constant_sort_key(inner),
@@ -786,10 +771,8 @@ fn constant_sort_key(expr: &Expr) -> bool {
     }
 }
 
-/// `sql` for a window PARTITION BY or ORDER BY key. DuckDB rejects a volatile function such as
-/// error() there, so each runtime error guard outside a quoted name or literal instead raises a
-/// conversion error that names the Snowflake error, which DuckDB treats as constant and evaluates
-/// only on the rows that reach it.
+// DuckDB: rejects a volatile function such as error() in a window PARTITION BY or ORDER BY key, and
+// treats a conversion error as constant, evaluating it only on the rows that reach it.
 fn window_key(sql: String) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut quote = None;
@@ -818,9 +801,8 @@ fn window_key(sql: String) -> String {
     out
 }
 
-/// The select-list positions GROUP BY ALL stands for, every item without an aggregate.
-/// DuckDB leaves constant items out of GROUP BY ALL, so a grouping by constants alone returns
-/// one row over empty input where Snowflake returns none.
+// DuckDB: leaves constant items out of GROUP BY ALL, so a grouping by constants alone returns one
+// row over empty input where Snowflake returns none.
 fn group_by_all_keys(projection: &[SelectItem]) -> Option<Vec<String>> {
     let mut keys = Vec::new();
     for (i, item) in projection.iter().enumerate() {
@@ -840,10 +822,8 @@ fn group_by_all_keys(projection: &[SelectItem]) -> Option<Vec<String>> {
     (!keys.is_empty()).then_some(keys)
 }
 
-/// A FLOAT grouping key that holds both -0.0 and 0.0 is one group in Snowflake, returned with
-/// the sign of a row Snowflake picks by its scan order, which DuckDB cannot reproduce. A FLOAT
-/// select item grouped by its position is grouped by its expression instead, and the item
-/// raises [UNANSWERABLE] for such a group.
+// Snowflake: a FLOAT grouping key holding both -0.0 and 0.0 is one group, returned with the sign of a
+// row picked by scan order, which DuckDB cannot reproduce.
 fn unsigned_group_keys(items: &mut [(E, Option<Ident>)], keys: &mut [String]) {
     for key in keys {
         if let Ok(n) = key.parse::<usize>()
@@ -856,8 +836,6 @@ fn unsigned_group_keys(items: &mut [(E, Option<Ident>)], keys: &mut [String]) {
     }
 }
 
-/// The SQL of each GROUP BY key, with a select-list position replaced by its item. A ROWS
-/// frame ordered by every key sees one row per key value, so it picks no row among ties.
 fn resolved_keys(keys: &[String], items: &[(E, Option<Ident>)]) -> Vec<String> {
     keys.iter()
         .map(|k| match k.parse::<usize>() {
@@ -1058,7 +1036,6 @@ impl Binder<'_> {
         rows
     }
 
-    /// The row count of a FETCH this query can answer, served as a LIMIT.
     fn fetch(&mut self, fetch: &ast::Fetch, limit: Option<i64>, over_select: bool) -> Option<i64> {
         let n = fetch.quantity.as_ref().and_then(integer_literal);
         if n.is_none() {
@@ -1215,8 +1192,7 @@ impl Binder<'_> {
         format!("{position}{}", self.direction(item, ty))
     }
 
-    /// `key` sorted as `item` asks. Snowflake orders FLOAT -0.0 before 0.0 where DuckDB ties
-    /// them, so a FLOAT key adds the sign of `value`, the expression `key` stands for.
+    // Snowflake: orders FLOAT -0.0 before 0.0 where DuckDB ties them.
     fn sort_key(&mut self, key: &str, value: &str, item: &ast::OrderByExpr, ty: Ty) -> String {
         let direction = self.direction(item, ty);
         if ty != Ty::Of(SqlType::Float) {
@@ -1574,10 +1550,8 @@ impl Binder<'_> {
         }
     }
 
-    /// A QUALIFY that keeps the rows a ROW_NUMBER comparison with an integer selects. Snowflake
-    /// numbers tied rows in an arbitrary order, so the kept rows are the ones Snowflake returns
-    /// only when no group of rows tied in the window order holds positions on both sides of
-    /// the cut; the translation raises [UNANSWERABLE] when one does.
+    // Snowflake: ROW_NUMBER numbers tied rows in an arbitrary order, so a cut returns the rows Snowflake
+    // returns only when no group of rows tied in the window order holds positions on both sides of it.
     fn row_number_cut(&mut self, qualify: &Expr) -> Option<E> {
         let Expr::BinaryOp { left, op, right } = qualify else {
             return None;
@@ -2002,9 +1976,8 @@ impl Binder<'_> {
         }
     }
 
-    /// A PIVOT of one aggregate of a column over a list of string literals, as the query
-    /// Snowflake defines it to be: grouped by every other column of the input, with one
-    /// aggregate per listed value, named as the value's literal is written.
+    // Snowflake: a PIVOT groups by every other column of the input, with one aggregate per listed value,
+    // named as the value's literal is written.
     fn pivot_query(
         &mut self,
         table: &TableFactor,
@@ -2979,8 +2952,8 @@ impl Binder<'_> {
         }
     }
 
-    /// Snowflake compares a DATE or TIMESTAMP_NTZ with a text value by casting the text to the
-    /// other side's type. A literal in ISO form casts the same way in DuckDB.
+    // Snowflake: compares a DATE or TIMESTAMP_NTZ with a text value by casting the text to the other
+    // side's type. A literal in ISO form casts the same way in DuckDB.
     fn temporal_literal(&mut self, e: E, expr: &Expr, other: Ty) -> E {
         let target = match other {
             Ty::Of(t @ (SqlType::Date | SqlType::TimestampNtz { .. })) => t,
@@ -3420,9 +3393,8 @@ impl Binder<'_> {
         }
     }
 
-    /// The OVER clause. Snowflake ranks FLOAT -0.0 below 0.0, so a `ranking` function sorts by
-    /// the sign of a FLOAT key. A window frame keeps them peers and returns -0.0 from a FLOAT
-    /// column as 0.0, which DuckDB does not, so a frame ordered by a FLOAT key is refused.
+    // Snowflake: ranks FLOAT -0.0 below 0.0, and a window frame keeps them peers and returns -0.0 from a
+    // FLOAT column as 0.0, which DuckDB does not.
     fn window(&mut self, spec: &ast::WindowSpec, ranking: bool) -> (String, Option<Vec<String>>) {
         if spec.window_name.is_some() {
             self.refuse("named window");
@@ -3508,10 +3480,8 @@ impl Binder<'_> {
         (parts.join(" "), ordered_rows.then_some(order_keys))
     }
 
-    /// CURRENT_DATE, and CURRENT_TIMESTAMP inside a day-or-coarser DATE_TRUNC, as literals of
-    /// the session's wall clock. Snowflake's CURRENT_TIMESTAMP is a TIMESTAMP_LTZ; it is read
-    /// here as its wall clock in the session's time zone, which a projection would show with
-    /// a different type, so it is translated only outside the select list.
+    // Snowflake: CURRENT_TIMESTAMP is a TIMESTAMP_LTZ, so it is read as its wall clock in the session's
+    // time zone, which a projection would show with a different type.
     fn current_time(&mut self, name: Option<&str>, function: &ast::Function) -> Option<E> {
         let name = name.filter(|n| matches!(*n, "CURRENT_DATE" | "CURRENT_TIMESTAMP"))?;
         let bare = match &function.args {
@@ -3863,10 +3833,8 @@ impl Binder<'_> {
     }
 }
 
-/// The strftime pattern for a TO_CHAR format built from YYYY, MM, DD, HH24, MI and SS
-/// (https://docs.snowflake.com/en/sql-reference/functions-conversion#label-date-time-format-conversion)
-/// and separators, each of which Snowflake prints zero-padded to a fixed width for years 1000 to
-/// 9999. A DATE takes only the date elements.
+// Snowflake: prints YYYY, MM, DD, HH24, MI and SS zero-padded to a fixed width for years 1000 to 9999
+// (https://docs.snowflake.com/en/sql-reference/functions-conversion#label-date-time-format-conversion).
 fn strftime_pattern(format: &str, date: bool) -> Option<String> {
     let mut rest = format;
     let mut pattern = String::new();
@@ -3897,10 +3865,9 @@ fn strftime_pattern(format: &str, date: bool) -> Option<String> {
     (!pattern.is_empty()).then_some(pattern)
 }
 
-/// Snowflake upper- and lower-cases with Unicode's full mappings (UPPER('ß') is 'SS') and
-/// lower-cases a word-final sigma to 'ς', where DuckDB maps one code point to one. Measured
-/// over every code point, the two agree below U+0530 except on the characters listed, so a
-/// value holding any other character raises [UNANSWERABLE].
+// Snowflake: upper- and lower-cases with Unicode's full mappings (UPPER('ß') is 'SS') and lower-cases
+// a word-final sigma to 'ς', where DuckDB maps one code point to one. Measured over every code
+// point, the two agree below U+0530 except on the characters listed.
 fn case_mapped(name: &str, value: &str) -> String {
     let differing = if name == "UPPER" {
         "ßŉǰʂΐΰ"
@@ -3940,8 +3907,8 @@ fn round(args: &[E], raw: &[&Expr]) -> Option<E> {
     })
 }
 
-/// Snowflake's ROUND, FLOOR and CEIL on FLOAT never return negative zero, where DuckDB keeps
-/// the operand's sign (ROUND(-0.4) is -0.0); adding positive zero clears it.
+// Snowflake: ROUND, FLOOR and CEIL on FLOAT never return negative zero, where DuckDB keeps the
+// operand's sign (ROUND(-0.4) is -0.0).
 fn unsigned_zero(sql: String, ty: Ty) -> String {
     if ty == Ty::Of(SqlType::Float) {
         format!("({sql} + CAST(0 AS DOUBLE))")
@@ -3996,10 +3963,8 @@ fn single_row_aggregate(query: &ast::Query) -> bool {
         && select.distinct.is_none()
 }
 
-/// Snowflake NUMBER division: the exact quotient rounded half away from zero to the result
-/// scale, or truncated toward zero when `round` is false. DuckDB divides DECIMAL through DOUBLE, so the quotient is computed on the unscaled
-/// 128-bit integers instead; a value that does not fit makes DuckDB raise an error rather than
-/// return a wrong answer.
+// DuckDB: divides DECIMAL through DOUBLE, so Snowflake's exact NUMBER quotient is computed on the
+// unscaled 128-bit integers instead.
 fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8, round: bool) -> String {
     let unscaled = |sql: &str, s: u8| {
         if s == 0 {

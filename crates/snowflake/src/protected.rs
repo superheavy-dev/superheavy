@@ -11,10 +11,8 @@ use superheavy_core::{ObjectStore, SourceInstant, SourceVersion, TableRef};
 use crate::metadata::TableFacts;
 use crate::source::{Observation, SnowflakeSource, SourceError};
 
-/// A table's policies as one read of the policy poller's state found them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Policies {
-    /// Equal for two reads only when both found the same policies, or neither found any.
     tag: String,
     read: Result<ReadPolicies, String>,
 }
@@ -36,9 +34,6 @@ impl Policies {
         Self { tag, read }
     }
 
-    /// The table as a copy may unload it: without the columns a masking or projection policy
-    /// reaches. Fails while the policies are unknown, were read for other columns than the
-    /// table has now, keep the table live, or include a row access policy.
     pub(crate) fn copied_facts(&self, facts: &TableFacts) -> Result<TableFacts, String> {
         let read = self.read.as_ref().map_err(Clone::clone)?;
         if let Some(row_access) = &read.row_access {
@@ -50,10 +45,6 @@ impl Policies {
         servable(read, facts)
     }
 
-    /// The table as a class copy may unload it, and the role tests of its row access policy.
-    /// Fails as [`Policies::copied_facts`] does, and when the table has no row access policy or
-    /// one whose body may depend on more than role context, and when it tests database roles
-    /// from a policy or a mapping table outside `table`'s database.
     pub(crate) fn class_facts(
         &self,
         table: &TableRef,
@@ -92,7 +83,6 @@ impl Policies {
     }
 }
 
-/// What a row access policy that depends only on role context tests about a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RoleTests {
     /// Roles(P).
@@ -162,8 +152,6 @@ fn servable(read: &ReadPolicies, facts: &TableFacts) -> Result<TableFacts, Strin
     })
 }
 
-/// VERSION, made to differ whenever the policies differ, so a policy change reads as a change
-/// to the table.
 pub(crate) fn with_policies(version: SourceVersion, policies: Option<&Policies>) -> SourceVersion {
     let Some(policies) = policies else {
         return version;
@@ -181,8 +169,6 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl<S: ObjectStore + Sync> SnowflakeSource<S> {
-    /// Observes `tables` and, when the source reads policy states, each one's policies at the
-    /// instant its version was read.
     pub(crate) async fn observe_policies(
         &self,
         tables: &[TableRef],

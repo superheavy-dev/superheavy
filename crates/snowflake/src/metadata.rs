@@ -187,7 +187,6 @@ pub(crate) fn parse_show_tables_history(result: &Rows) -> Parse<Vec<ListedTable>
         .collect()
 }
 
-/// One row of SHOW DATABASES HISTORY or SHOW SCHEMAS HISTORY.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListedContainer {
     /// The database of a schema; `None` for a database.
@@ -199,7 +198,6 @@ pub(crate) struct ListedContainer {
     pub dropped_on: Option<i64>,
 }
 
-/// Every database or schema SHOW DATABASES HISTORY or SHOW SCHEMAS HISTORY lists.
 pub(crate) fn parse_show_containers_history(result: &Rows) -> Parse<Vec<ListedContainer>> {
     let database = column_index(result, "database_name").ok();
     let name = column_index(result, "name")?;

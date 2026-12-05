@@ -98,7 +98,6 @@ fn escape(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// Answers GET /metrics and GET /healthz on LISTENER until the process ends.
 pub(crate) async fn serve(listener: TcpListener, metrics: Arc<Metrics>, bypass: Option<PathBuf>) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {

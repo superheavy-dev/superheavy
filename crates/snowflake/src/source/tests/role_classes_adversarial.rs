@@ -3,14 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::{ClassKey, CurrentRole, class_version};
 
-/// The rows of table A by region, and the live REGION_ROLES mapping after a change the policy
-/// poller has not read yet: NORTH -> role NORTH was added. The policy is the region body
-/// `IS_ROLE_IN_SESSION('ADMIN') OR EXISTS (SELECT 1 FROM REGION_ROLES m WHERE m.region = r AND
-/// IS_ROLE_IN_SESSION(m.role_name))`. Written by hand, independent of the code under test.
 const ROW_REGIONS: [&str; 3] = ["EAST", "WEST", "NORTH"];
 const LIVE_MAPPING: [(&str, &str); 3] = [("EAST", "EAST"), ("WEST", "WEST"), ("NORTH", "NORTH")];
 
-/// Roles each serve-as role holds with secondary roles off (its own hierarchy).
 fn held(current: &str) -> &'static [&'static str] {
     match current {
         "BI_NORTH" => &["NORTH"],
@@ -24,7 +19,6 @@ fn live_hierarchy(current: &str, tested: &str, _: bool) -> bool {
     held(current).contains(&tested)
 }
 
-/// What a session of `role` alone reads under the live mapping.
 fn oracle_rows(role: &str) -> BTreeSet<&'static str> {
     let held = held(role);
     ROW_REGIONS

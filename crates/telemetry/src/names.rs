@@ -295,7 +295,6 @@ pub(crate) const TYPES: &[&str] = &[
     "VECTOR",
 ];
 
-/// The constructs the allowlist check names, other than functions.
 pub(crate) const KINDS: &[&str] = &[
     "Anti join",
     "ArrayJoin join",
@@ -364,7 +363,7 @@ pub(crate) const KINDS: &[&str] = &[
     "window function",
 ];
 
-/// Snowflake regions, as CURRENT_REGION() names them in lower case.
+// Snowflake: regions as CURRENT_REGION() names them, in lower case.
 pub(crate) const REGIONS: &[&str] = &[
     "aws_af_south_1",
     "aws_ap_northeast_1",
@@ -421,7 +420,6 @@ pub(crate) const REGIONS: &[&str] = &[
     "gcp_us_east4",
 ];
 
-/// std::io::ErrorKind names in snake case.
 pub(crate) const IO_KINDS: &[&str] = &[
     "not_found",
     "permission_denied",
@@ -547,8 +545,6 @@ pub fn region(current_region: &str) -> (String, String) {
     }
 }
 
-/// Why a front door sent a statement to Snowflake, for the reasons that carry no detail or whose
-/// detail is never sent.
 const FALLBACK_CLASSES: &[&str] = &[
     "bypass",
     "class_database",
@@ -583,7 +579,6 @@ const FALLBACK_CLASSES: &[&str] = &[
     "write_fence",
 ];
 
-/// What in a driver's request, rather than in its SQL, keeps a statement off the mirror.
 pub(crate) const REQUEST_OPTIONS: &[&str] = &[
     "async_exec",
     "bind_var",
@@ -603,7 +598,6 @@ const SESSION_BLOCKS: &[&str] = &[
     "unconfirmed",
 ];
 
-/// The translator's refusals that name no part of the statement.
 const UNSUPPORTED: &[&str] = &[
     "* over a USING join",
     "* without FROM",
@@ -703,7 +697,6 @@ const UNSUPPORTED: &[&str] = &[
     "window that picks among ties",
 ];
 
-/// The translator's construct families, the part of a construct before its first `:` or `(`.
 const CONSTRUCT_FAMILIES: &[&str] = &[
     "cast",
     "collation",
@@ -722,7 +715,6 @@ const CONSTRUCT_FAMILIES: &[&str] = &[
     "window frame",
 ];
 
-/// The translator's `clause:` constructs.
 pub(crate) const CLAUSES: &[&str] = &[
     "*",
     "* EXCLUDE",
@@ -737,7 +729,6 @@ pub(crate) const CLAUSES: &[&str] = &[
     "WHERE",
 ];
 
-/// Every fallback key that may be sent; nothing else ever is.
 pub(crate) fn fallback_keys() -> &'static BTreeSet<String> {
     static KEYS: OnceLock<BTreeSet<String>> = OnceLock::new();
     KEYS.get_or_init(|| {
@@ -765,8 +756,6 @@ pub(crate) fn fallback_keys() -> &'static BTreeSet<String> {
     })
 }
 
-/// The key FALLBACK is counted under: one of [fallback_keys], so never a string that came from
-/// the statement.
 fn known(key: &str) -> &'static str {
     let keys = fallback_keys();
     keys.get(key)
@@ -775,7 +764,6 @@ fn known(key: &str) -> &'static str {
         .expect("other is a key")
 }
 
-/// The position of REASON's key in [fallback_keys].
 pub(crate) fn fallback_index(reason: &str) -> usize {
     static SORTED: OnceLock<Vec<&'static str>> = OnceLock::new();
     let sorted = SORTED.get_or_init(|| fallback_keys().iter().map(String::as_str).collect());
@@ -784,7 +772,6 @@ pub(crate) fn fallback_index(reason: &str) -> usize {
         .expect("fallback gives a key")
 }
 
-/// The built-in function a `fn:` or `function:` detail names, or `udf` for any other name.
 fn function_key(class: &str, detail: &str) -> &'static str {
     let name: String = detail
         .chars()
@@ -802,8 +789,6 @@ fn function_key(class: &str, detail: &str) -> &'static str {
     }
 }
 
-/// The key of a translator construct such as `fn:FLOOR(NUMBER)` or `clause:QUALIFY`, refused as
-/// CLASS.
 fn construct_key(class: &str, construct: &str) -> Option<&'static str> {
     if let Some(name) = construct
         .strip_prefix("fn:")

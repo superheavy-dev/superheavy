@@ -331,7 +331,6 @@ struct Poller {
     deposed: bool,
     last_sent: Option<SourceInstant>,
     hold: Option<Hold>,
-    /// Polls were given up on since the last poll that bounded their reads was sent.
     unbounded: bool,
 }
 
@@ -469,7 +468,6 @@ where
         }
     }
 
-    /// The approved and derived tables, in order, each with the layout its copies take.
     fn tables(&self) -> Vec<(TableRef, Layout)> {
         let derived = self.derived.lock().expect("lock poisoned");
         let mut tables: BTreeMap<TableRef, Layout> = self.approved.clone();
@@ -834,8 +832,6 @@ where
         }
     }
 
-    /// Stores what `poll` saw of its table, after bounding the reads of polls given up on at
-    /// `ended_by` (see [`TableState::end_unanswered`]).
     async fn apply(
         &self,
         poll: &Poll,
@@ -889,9 +885,6 @@ where
         Ok(())
     }
 
-    /// Gives up on `table` from `sent` as [`TableState::lose`] does, or, for `unanswered` polls,
-    /// as [`TableState::lose_bounded`] does when the adapter limits its poll statements, and
-    /// stores that.
     async fn lose_table(
         &self,
         table: &TableRef,
@@ -920,8 +913,6 @@ where
         }
     }
 
-    /// The poll check of the table's committed copy, if the poll saw its version, and whether
-    /// it fired. A fired check withdraws the copy from `state`.
     fn poll_guard(&self, state: &mut TableState, poll: &Poll) -> Option<(GuardEvent, bool)> {
         let Observed::Present {
             version,
@@ -955,7 +946,6 @@ where
         }
     }
 
-    /// Begins a copy of `table` and stages it, or returns `None` when the table needs none.
     async fn stage<'a>(
         &'a self,
         table: &'a TableRef,
@@ -1039,8 +1029,6 @@ where
         }))
     }
 
-    /// Writes and commits what `begun` staged, if anything, then ends the attempt: deletes its
-    /// staged files, reports it and stores its record.
     async fn finish(&self, begun: Begun<'_, A>) -> Result<(), ControllerError> {
         let Begun {
             table,
@@ -1080,8 +1068,6 @@ where
         Ok(())
     }
 
-    /// Stages the copy and records its opening read, or returns `None` when there is nothing
-    /// to write.
     async fn open(
         &self,
         table: &TableRef,
@@ -1192,7 +1178,6 @@ where
         }))
     }
 
-    /// Writes the snapshot of a staged copy and commits it as the table's mirror.
     async fn write(
         &self,
         table: &TableRef,
@@ -1523,8 +1508,6 @@ where
     }
 }
 
-/// Reports the end of a copy attempt to the adapter when dropped, so an attempt abandoned
-/// midway reports itself uncommitted.
 struct CopyEnded<'a, A: SourceAdapter> {
     adapter: &'a A,
     table: &'a TableRef,
@@ -1543,7 +1526,6 @@ struct Attempt {
     token: CommitToken,
 }
 
-/// A copy attempt between its stage and its write.
 struct Begun<'a, A: SourceAdapter> {
     table: &'a TableRef,
     layout: &'a Layout,
@@ -1554,7 +1536,6 @@ struct Begun<'a, A: SourceAdapter> {
     opened: Result<Option<Opened>, ControllerError>,
 }
 
-/// A staged copy whose opening read the table's state holds.
 struct Opened {
     staged: StagedCopy,
     state: TableState,

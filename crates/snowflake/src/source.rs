@@ -16,8 +16,7 @@ pub(crate) const TOKENS_PER_SELECT: usize = 100;
 const SHOW_LIMIT: usize = 10_000;
 pub(crate) const DOES_NOT_EXIST: [&str; 2] = ["002003", "002043"];
 const SERVER_NOW: &str = "DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
-/// How long Snowflake runs any statement that reads table versions before cancelling it, in whole
-/// seconds.
+// Snowflake: takes a statement timeout in whole seconds.
 const POLL_STATEMENT_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
@@ -113,8 +112,6 @@ pub enum SourceError {
 /// [`SnowflakeSource::with_census_client`]. A narrower role leaves this window open.
 pub struct SnowflakeSource<S> {
     pub(crate) client: Client,
-    /// `client` with every statement limited to `poll_statement_limit`, for the statements that
-    /// read table versions.
     pub(crate) poll_client: Client,
     poll_statement_limit: Duration,
     census_client: Option<Client>,
@@ -129,23 +126,10 @@ pub struct SnowflakeSource<S> {
     pub(crate) landings: Mutex<Vec<(Landing, bool)>>,
 }
 
-/// Row counts polls read after their token reads, each waiting for the next poll of its table.
-/// A count read between two token reads that give the same version, of the same table by its
-/// created_on and shape, is the table's count at that version: a write in between moves the
-/// token, and a swap with a table of another created_on changes the created_on the later read
-/// sees. A swap away and back between the two polls with a table sharing the created_on, a clone
-/// sibling, can pair that table's count; the row-count guard then fires against a correct copy
-/// and the table is copied again. Only a poll that started after the earlier one finished can
-/// close the pair, as its token read must follow the count. A table may hold other data from the
-/// moment a check raises its loss, so a poll that runs while the census holds a loss for the
-/// table, raised, claimed by a copy or settled since the poll started, reads no count, and a
-/// count pairs only under the loss generation it was stored at.
 #[derive(Default)]
 struct Counts {
-    /// Polls finished so far.
     finished: u64,
     pending: HashMap<[Ident; 3], Pending>,
-    /// Per table, how many times a check raised its loss or a copy settled it.
     losses: HashMap<[Ident; 3], u64>,
 }
 
@@ -162,9 +146,7 @@ impl Counts {
 struct Pending {
     version: SourceVersion,
     rows: u64,
-    /// The value of `finished` once the poll that read the count finished.
     after: u64,
-    /// The table's loss generation when the count was stored.
     losses: u64,
 }
 
@@ -673,10 +655,10 @@ impl<S> SnowflakeSource<S> {
     }
 }
 
-/// Snowflake's QUOTED_IDENTIFIERS_IGNORE_CASE stores and resolves the letters of double-quoted
-/// identifiers as uppercase, so it cannot change what a name without lowercase letters resolves
-/// to (https://docs.snowflake.com/en/sql-reference/identifiers-syntax).
-/// Only ASCII names are judged, since how it uppercases other letters is not documented.
+// Snowflake: QUOTED_IDENTIFIERS_IGNORE_CASE stores and resolves the letters of double-quoted
+// identifiers as uppercase, so it cannot change what a name without lowercase letters resolves
+// to (https://docs.snowflake.com/en/sql-reference/identifiers-syntax).
+// Only ASCII names are judged, since how it uppercases other letters is not documented.
 pub(crate) fn case_stable<'a>(names: impl IntoIterator<Item = &'a Ident>) -> bool {
     names.into_iter().all(|name| {
         name.0
@@ -861,10 +843,6 @@ async fn tables_by_schema(client: &Client) -> Result<Vec<ListedTable>, SourceErr
     Ok(tables)
 }
 
-/// Every database and schema the role sees in the account, live or dropped inside retention.
-/// The schemas of a dropped database are not listed. SHOW SCHEMAS HISTORY IN ACCOUNT cannot
-/// page across databases, so when one page cannot hold the account it is read again database by
-/// database.
 pub(crate) async fn account_containers(
     client: &Client,
     check_case: impl AsyncFn() -> Result<(), SourceError>,
@@ -919,9 +897,6 @@ pub(crate) async fn account_containers(
         .collect())
 }
 
-/// Every row of SHOW `kind` HISTORY`scope`, paged by name. A page can end between generations of
-/// one name, so every full page is cut before its last name and that name is listed on its own
-/// with LIKE, which ignores case.
 async fn history_by_name(
     client: &Client,
     kind: &str,
@@ -1157,8 +1132,6 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         Some(self.poll_statement_limit)
     }
 
-    /// A committed copy settles the loss it carried in [`StagedCopy::lost_since`]; after any
-    /// other end polls report the loss again.
     fn copy_ended(&self, table: &TableRef, committed: bool) {
         let Ok(path) = self.path(table) else {
             return;
@@ -1177,9 +1150,6 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
         }
     }
 
-    /// Downloads into the store the files that copies staged on an internal stage since the
-    /// last round, and removes from the stage what every attempt unloaded there. Before this, a
-    /// staged copy's files on an internal stage are not in the store.
     async fn round_staged(&self) {
         let landings = std::mem::take(&mut *self.landings.lock().expect("landings lock"));
         for (landing, keep) in landings {
@@ -1272,36 +1242,25 @@ mod tests {
     struct Account {
         schema_tables: Result<Rows, String>,
         account_tables: Rows,
-        /// The account listing once the flag is set.
         later_account_tables: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, Rows)>,
         ignore_case: Vec<&'static str>,
         token_clock: fn(i64) -> i64,
         token: fn(&str) -> &'static str,
         recreated_after_first_read: bool,
         column_added_after_first_read: bool,
-        /// Columns of table A after X, each of X's type.
         more_columns_of_a: &'static [&'static str],
-        /// IS_ROLE_IN_SESSION(tested) in a session whose current role is `current`, before and
-        /// after the first COPY INTO.
         in_session: fn(current: &str, tested: &str, after_copy: bool) -> bool,
-        /// IS_DATABASE_ROLE_IN_SESSION(tested) in a session whose current role is `current`
-        /// and whose current database is `database`.
         in_database_session: fn(current: &str, database: &str, tested: &str) -> bool,
         resolve_role: fn(&str) -> String,
-        /// The row count SHOW TABLES reports from its second read on.
         rows_after_first_read: Option<&'static str>,
-        /// The change token every token read reports from the second on.
         token_after_first_read: Option<&'static str>,
         containers: Containers,
     }
 
-    /// What SHOW DATABASES HISTORY and SHOW SCHEMAS HISTORY IN ACCOUNT answer, as (databases,
-    /// schemas), changed by a test between checks.
     type Containers = std::sync::Arc<std::sync::Mutex<Listing>>;
 
     type Listing = (Result<Rows, String>, Result<Rows, String>);
 
-    /// SHOW DATABASES HISTORY rows of (name, created_on, dropped_on).
     fn databases(listed: &[(&str, &str, Option<&str>)]) -> Rows {
         Rows {
             columns: ["created_on", "name", "dropped_on", "retention_time"]
@@ -1321,7 +1280,6 @@ mod tests {
         }
     }
 
-    /// SHOW SCHEMAS HISTORY rows of (database, name, created_on, dropped_on).
     fn schemas(listed: &[(&str, &str, &str, Option<&str>)]) -> Rows {
         Rows {
             columns: [
@@ -1923,7 +1881,6 @@ mod tests {
         assert!(unloaded);
     }
 
-    /// The watermark a reader of the catalog sees for `state` under `latest`.
     async fn watermark(state: &TableState, latest: &PollRecord) -> Watermark {
         let catalog = FileCatalog::new(superheavy_store::MemoryStore::default());
         catalog.publish_poll(latest, None).await.unwrap();
@@ -1954,9 +1911,6 @@ mod tests {
         )
     }
 
-    /// A copy of A is confirmed by polls in the cycle of a check that lists no sibling of A. A
-    /// table with A's created_on and another change token then appears, as through UNDROP
-    /// SCHEMA, so polls in that same cycle still confirm. The next check lists it.
     #[tokio::test]
     async fn a_sibling_that_appears_between_checks_withdraws_every_confirmation_since_the_earlier_check()
      {
@@ -2270,9 +2224,6 @@ mod tests {
         }
     }
 
-    /// A commit lands between a poll's first SHOW TABLES and its token read: the token is the
-    /// commit's, and only the read after it has the commit's row count. The next poll's token
-    /// read closes the pair.
     #[tokio::test]
     async fn a_row_count_is_reported_once_the_next_poll_reads_the_same_version() {
         let account = Account {
@@ -2287,8 +2238,6 @@ mod tests {
         assert_eq!(present_rows(&second[0]), Some(4), "{second:?}");
     }
 
-    /// The token moves between two polls, so the count the first read after its token belongs
-    /// to neither version; the poll after the second closes a pair at the new version.
     #[tokio::test]
     async fn a_count_is_never_paired_across_a_change_of_token() {
         let account = Account {
@@ -2304,7 +2253,6 @@ mod tests {
         assert_eq!(seen, [None, None, Some(0)]);
     }
 
-    /// Two polls run at once, so neither's token read is known to follow the other's count.
     #[tokio::test]
     async fn polls_that_overlap_never_pair_their_counts() {
         let (source, _) = source(one_table_account("A", false)).await;
@@ -2534,8 +2482,6 @@ mod tests {
         token: u64,
     }
 
-    /// A fake account of tables A and B in schema D.S. `before_show` and `before_tokens` change
-    /// the tables before the n-th SHOW TABLES or token statement answers, counting from 1.
     async fn world(
         tables: Vec<Tab>,
         before_show: fn(usize, &mut Vec<Tab>),
@@ -2673,9 +2619,6 @@ mod tests {
         }
     }
 
-    /// Empty A and B have the same token, as the token counts writes. A row lands in A after
-    /// the first poll's token read, and A is swapped with B after its second facts read, so the
-    /// next token read of A gives the first one's token again, now B's.
     #[tokio::test]
     async fn a_swap_with_a_table_of_the_same_token_never_supplies_a_count() {
         let (source, _) = world(
@@ -2703,8 +2646,6 @@ mod tests {
         assert_eq!(present_rows(&polls[0]), Some(0), "{polls:?}");
     }
 
-    /// A is dropped after the facts read and before the token read, which fails the token
-    /// statement that names A.
     #[tokio::test]
     async fn a_table_dropped_before_its_token_read_is_missing_and_the_others_still_poll() {
         let (source, requests) = world(
@@ -3561,7 +3502,6 @@ mod tests {
         );
     }
 
-    /// A state holding the copy `staged` of `table`.
     fn committed(table: &TableRef, staged: &superheavy_core::StagedCopy) -> TableState {
         let mut state = TableState::new(table.clone(), staged.read_at);
         state.begin_copy(staged.before_at);
@@ -3586,7 +3526,6 @@ mod tests {
         state
     }
 
-    /// A with a twin B, listed from the first switch on, of A's created_on and with `token`.
     fn twin_appears(
         token: fn(&str) -> &'static str,
     ) -> (Account, std::sync::Arc<std::sync::atomic::AtomicBool>) {
@@ -3602,9 +3541,6 @@ mod tests {
         (account, switched)
     }
 
-    /// The fake clock starts at 1000 and the first check reads it first, so a loss found by the
-    /// second check dates from 1000. The poll that first carries it is never applied, as when
-    /// the controller fails to store the state; the next poll must still carry it.
     #[tokio::test]
     async fn a_loss_whose_poll_is_never_applied_is_reported_again_until_a_copy_commits() {
         let (account, switched) =
@@ -3668,8 +3604,6 @@ mod tests {
         assert_eq!(after_copy.lost_since, None, "{after_copy:?}");
     }
 
-    /// The loss found by the second check dates from the first, at 1000. A copy stages with it,
-    /// and the store that would record the copy fails, so the copy ends uncommitted.
     #[tokio::test]
     async fn a_staged_copy_whose_store_fails_leaves_the_loss_to_the_polls() {
         let (account, switched) =
@@ -3732,8 +3666,6 @@ mod tests {
         assert_eq!(after.lost_since, Some(SourceInstant(1_000)), "{after:?}");
     }
 
-    /// Databases SUPERHEAVY_TEST (live) and OLD_DB (dropped); schemas M2_ADAPTER and SPARE
-    /// (live) and OTHER (dropped), every one created before the first check at 1000.
     fn baseline() -> Listing {
         (
             Ok(databases(&[
@@ -3757,8 +3689,6 @@ mod tests {
         (baseline().0, Ok(schemas(schemas_after)))
     }
 
-    /// The lost_since of a poll of A after a second check that lists `after` where the first
-    /// listed the baseline. The first check is at 1000.
     async fn lost_after(after: Listing) -> Option<SourceInstant> {
         lost_between(baseline(), after).await
     }
@@ -3797,7 +3727,6 @@ mod tests {
         assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
     }
 
-    /// Sets the retention_time SHOW lists for the rows named `name`.
     fn retained(mut rows: Rows, name: &str, days: &str) -> Rows {
         let names = rows.columns.iter().position(|c| c == "name").unwrap();
         let retention = rows
@@ -3813,9 +3742,6 @@ mod tests {
         rows
     }
 
-    /// OTHER was dropped at 90 and is listed with no retention, but the listing cannot prove the
-    /// retention it was dropped with, so its disappearance a few hundred nanoseconds later is an
-    /// undrop.
     #[tokio::test]
     async fn a_dropped_schema_listed_past_its_retention_is_an_undrop_when_gone() {
         let (databases_before, schemas_before) = baseline();
@@ -3833,8 +3759,6 @@ mod tests {
         );
     }
 
-    /// OTHER, listed with no retention, is undropped and dropped again: the listing shows it
-    /// with a later drop time and without the earlier one.
     #[tokio::test]
     async fn a_dropped_schema_listed_again_with_a_later_drop_is_an_undrop() {
         let (databases_before, schemas_before) = baseline();
@@ -3862,8 +3786,6 @@ mod tests {
         );
     }
 
-    /// DB2 holds X, dropped and listed with no retention. DB2 is dropped and a database created
-    /// under its name, so X's database is no longer listed live when X is gone.
     #[tokio::test]
     async fn a_dropped_schema_gone_when_its_database_is_replaced_is_an_undrop() {
         let listing = |db2: &[(&'static str, &'static str, Option<&'static str>)], x: bool| {
@@ -3894,8 +3816,6 @@ mod tests {
         );
     }
 
-    /// DB2 holds a dropped schema X. X can be undropped, swapped from and hidden again by
-    /// dropping DB2, which hides X from SHOW SCHEMAS HISTORY.
     #[tokio::test]
     async fn a_dropped_schema_gone_with_its_database_is_an_undrop() {
         let with_db2 = |db2_dropped: Option<&str>, x: bool| {
@@ -3932,7 +3852,6 @@ mod tests {
         );
     }
 
-    /// B shares A's created_on with another change token and is written between the checks.
     #[tokio::test]
     async fn a_write_to_a_clone_sibling_with_another_token_is_no_loss() {
         static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3954,9 +3873,6 @@ mod tests {
         assert!(poll.confirms, "{poll:?}");
     }
 
-    /// The undrop of a schema raises a loss since the first check, at 1000. The copy after it
-    /// stages, so the loss leaves the polls and travels with the staged copy to whoever stores
-    /// it, which keeps it whether or not the copy commits.
     #[tokio::test]
     async fn a_staged_copy_carries_the_loss_it_takes_from_the_polls() {
         let account = one_table_account("A", false);
@@ -4028,8 +3944,6 @@ mod tests {
         assert_eq!(lost_after(after).await, Some(SourceInstant(1_000)));
     }
 
-    /// The baseline with schema CI of SUPERHEAVY_TEST, created at 500, dropped at `dropped`, or
-    /// without CI when `listed` is false.
     fn with_ci(listed: bool, dropped: Option<&str>) -> Listing {
         let mut rows = vec![
             ("SUPERHEAVY_TEST", "M2_ADAPTER", "0.000000001", None),
@@ -4047,9 +3961,6 @@ mod tests {
         baseline_with(&rows)
     }
 
-    /// Checks A three times, listing `listings` as databases and schemas. At the first check the
-    /// account also lists B, a clone sibling of A, in schema CI when `twin`. Returns A's
-    /// lost_since after the third check and the instant of the second.
     async fn lost_across(
         twin: bool,
         listings: [Listing; 3],
@@ -4088,8 +3999,6 @@ mod tests {
         (lost, second.unwrap())
     }
 
-    /// CI, an empty schema built after the first check, is dropped and then purged, as a CI run
-    /// does with a schema of its own.
     #[tokio::test]
     async fn an_empty_schema_dropped_after_the_first_check_and_purged_is_no_undrop() {
         let dropped = Some("0.000001001");
@@ -4115,8 +4024,6 @@ mod tests {
         }
     }
 
-    /// CI holds B, a clone sibling of A, at the first check, and is dropped and then gone: B may
-    /// have been undropped, swapped into A's place and purged with CI.
     #[tokio::test]
     async fn a_schema_that_held_a_sibling_is_an_undrop_when_gone() {
         let dropped = Some("0.000001001");
@@ -4132,8 +4039,6 @@ mod tests {
         assert_eq!(lost, Some(second));
     }
 
-    /// CI holds B at the first check and is dropped; then it is undropped, B swapped into A's
-    /// place and CI dropped again, so the listing shows CI with a later drop time.
     #[tokio::test]
     async fn a_schema_that_held_a_sibling_undropped_and_dropped_again_is_an_undrop() {
         let (lost, second) = lost_across(
@@ -4148,7 +4053,6 @@ mod tests {
         assert_eq!(lost, Some(second));
     }
 
-    /// OTHER is already dropped at the first check, so what it holds was never listed.
     #[tokio::test]
     async fn a_schema_dropped_before_the_first_check_is_an_undrop_when_gone_later() {
         let gone = baseline_with(&[
@@ -4187,10 +4091,6 @@ mod tests {
         requests.lock().unwrap().len()
     }
 
-    /// Container history fails at three checks in a row, for databases and then for schemas, and
-    /// lists again at the fourth. Polls give up on A from the last check that listed them
-    /// throughout, no copy sends a statement until history lists again, and then one copy
-    /// settles the loss.
     #[tokio::test]
     async fn container_history_that_keeps_failing_holds_copies_without_a_statement_until_it_lists()
     {
@@ -4390,7 +4290,6 @@ mod tests {
         assert_eq!(unloads[0].1, 600);
     }
 
-    /// A census connection's failure can name its role, so only the code is kept.
     #[tokio::test]
     async fn a_failed_container_listing_on_the_census_connection_keeps_only_the_code() {
         let account = one_table_account("A", false);
@@ -4419,8 +4318,6 @@ mod tests {
         assert!(!failure.contains("SECRET_ROLE"), "{failure}");
     }
 
-    /// Every statement a poll sends, the class mapping reads included, asks Snowflake to cancel
-    /// it at the limit the source reports; a copy's unload keeps the longer default.
     #[tokio::test]
     async fn poll_statements_carry_the_limit_the_source_reports() {
         let (source, _) = source(one_table_account("A", false)).await;

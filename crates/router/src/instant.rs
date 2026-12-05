@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use superheavy_core::{SourceInstant, Watermark};
 
-/// One table a statement reads, as the freshness rule sees it.
 pub(crate) struct Pinned<'a> {
     pub name: String,
     pub watermark: &'a Watermark,
@@ -14,12 +13,6 @@ pub(crate) struct Pinned<'a> {
     pub tolerance: Duration,
 }
 
-/// The instant every table in `tables` is known to equal the source at, and the answer's
-/// staleness at `now`, or the reason the statement goes to Snowflake.
-///
-/// The instant is the latest one in the intersection of the tables' confirmed instants that
-/// is later than every write that passed through this front door to one of them; the
-/// staleness `now` minus that instant must be within every table's tolerance.
 pub(crate) fn common_instant(
     tables: &[Pinned<'_>],
     now: SourceInstant,

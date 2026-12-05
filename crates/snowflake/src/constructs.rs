@@ -10,9 +10,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 
-/// Functions a read may call and still count as servable before the engine's own allowlist
-/// exists. AVG, division and casts are left out because Snowflake's NUMBER scale rules differ
-/// from DuckDB's.
+// Snowflake: NUMBER scale rules differ from DuckDB's, so AVG, division and casts are left out.
 pub const FUNCTIONS: [&str; 8] = [
     "COUNT", "SUM", "MIN", "MAX", "COALESCE", "UPPER", "LOWER", "ABS",
 ];
@@ -328,7 +326,6 @@ impl Visitor for Check {
     }
 }
 
-/// The variant name of an AST node, which names its kind without any of its contents.
 fn kind(node: &impl std::fmt::Debug) -> String {
     format!("{node:?}")
         .split(|c: char| !c.is_ascii_alphanumeric())

@@ -1,7 +1,3 @@
-//! Browser sign-in through Snowflake's built-in `SNOWFLAKE$LOCAL_APPLICATION` OAuth integration:
-//! the authorization code flow with PKCE and a loopback redirect. Every request goes to the
-//! account's own host; the browser does the sign-in, including any single sign-on the account uses.
-
 use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -110,9 +106,6 @@ pub(crate) async fn sign_in(
     }
 }
 
-/// The authorization code from the redirect request, an error the authorization server
-/// reported, or None for any other request, such as a favicon or one without this sign-in's
-/// state, which must not be able to cancel it.
 fn callback(request: &str, state: &str) -> Option<Result<String, Error>> {
     let target = request.lines().next()?.split(' ').nth(1)?;
     let (path, query) = target.split_once('?')?;

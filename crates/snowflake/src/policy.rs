@@ -37,7 +37,6 @@ pub struct PolicyPoller {
     source: SourceId,
 }
 
-/// A policy as POLICY_REFERENCES names it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Policy {
     kind: String,
@@ -69,7 +68,6 @@ impl Policy {
     }
 }
 
-/// One table's attachments, before the row access policy is classified.
 #[derive(Default)]
 struct Attached {
     excluded: BTreeSet<Ident>,
@@ -78,7 +76,6 @@ struct Attached {
     policies: Vec<Policy>,
 }
 
-/// What the poller read of the tables a row access policy body reads.
 struct Mappings {
     columns: BTreeMap<TableRef, TableColumns>,
     values: BTreeMap<MappingColumn, BTreeSet<String>>,
@@ -122,9 +119,6 @@ impl PolicyPoller {
             .collect())
     }
 
-    /// Each table's policies, or why none can be trusted this cycle. The privileges are
-    /// checked before and after the reads, because a role that loses them reads every table as
-    /// having no policy, without an error.
     async fn read(&self, tables: &[TableRef]) -> Result<Vec<TablePolicies>, String> {
         self.privileges().await?;
         let read = self.read_attached(tables).await?;
@@ -220,7 +214,6 @@ impl PolicyPoller {
             .collect())
     }
 
-    /// Each table's created_on, as SHOW TABLES lists it in its schema.
     async fn created(&self, paths: &[&[Ident; 3]]) -> HashMap<[Ident; 3], Result<i64, String>> {
         let mut schemas: BTreeMap<[&Ident; 2], BTreeSet<&Ident>> = BTreeMap::new();
         for [database, schema, name] in paths.iter().copied() {
@@ -256,7 +249,6 @@ impl PolicyPoller {
         found
     }
 
-    /// Each table's columns and source types, as SHOW COLUMNS lists them.
     async fn columns(
         &self,
         paths: &[&[Ident; 3]],
@@ -329,12 +321,8 @@ impl PolicyPoller {
             .map_err(|e| format!("unexpected SHOW COLUMNS result: {e}"))
     }
 
-    /// Every policy attached to each table, directly, to its columns or through a tag, read
-    /// with one POLICY_REFERENCES call per table: called by policy name, a policy attached
-    /// through a tag lists the tag instead of the columns it reaches (Snowflake behaviour).
-    /// Calls are batched; a batch that fails with a statement error is read again table by
-    /// table, so one table the role cannot see does not hide the others. Any other failure,
-    /// such as a response the poller cannot parse, fails the whole cycle.
+    // Snowflake: POLICY_REFERENCES called by policy name lists a policy attached through a tag under the
+    // tag instead of the columns it reaches.
     async fn attachments(
         &self,
         paths: &[&[Ident; 3]],
@@ -365,8 +353,6 @@ impl PolicyPoller {
         Ok(attached)
     }
 
-    /// POLICY_REFERENCES rows of each table: policy database, schema, name, kind, column and
-    /// status.
     async fn references(
         &self,
         paths: &[&[Ident; 3]],
@@ -413,7 +399,6 @@ impl PolicyPoller {
         Ok(per_table)
     }
 
-    /// The policy's DESCRIBE row, or `None` for a kind the poller does not DESCRIBE.
     async fn describe(&self, policy: &Policy) -> Result<Option<Vec<Option<String>>>, String> {
         let Some(kind) = policy.describe_kind() else {
             return Ok(None);
@@ -486,9 +471,6 @@ impl PolicyPoller {
         })
     }
 
-    /// The columns, role-column values and versions of every table the body reads. Each must
-    /// be a plain table without a policy of its own, and its change token must be the same
-    /// before and after its role names are read, so the names belong to that version.
     async fn mapping_tables(&self, body: &crate::RoleOnlyBody) -> Result<Mappings, String> {
         let mut columns = BTreeMap::new();
         let mut values = BTreeMap::new();
@@ -596,9 +578,6 @@ impl PolicyPoller {
     }
 }
 
-/// One table's attachments from its POLICY_REFERENCES rows: policy database, schema, name,
-/// kind, column and status. An unexpected row fails the whole cycle, because it means the
-/// result is not the shape the poller understands.
 fn attach(rows: &[Vec<Option<String>>]) -> Result<Attached, String> {
     let mut attached = Attached::default();
     for row in rows {
@@ -640,7 +619,6 @@ fn attach(rows: &[Vec<Option<String>>]) -> Result<Attached, String> {
     Ok(attached)
 }
 
-/// Column names and data types from DESCRIBE TABLE.
 fn describe_table(rows: &Rows) -> Result<TableColumns, String> {
     let index = |name: &str| {
         rows.columns
@@ -661,8 +639,7 @@ fn describe_table(rows: &Rows) -> Result<TableColumns, String> {
 #[cfg(test)]
 mod tests;
 
-/// A failure, without Snowflake's message for a failed statement: the message can name the
-/// policy role.
+// Snowflake: the message of a failed statement can name the policy role, so it is left out.
 fn why(e: &crate::Error) -> String {
     match e {
         crate::Error::Statement { code, .. } => format!("Snowflake error {code}"),

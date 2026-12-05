@@ -335,10 +335,6 @@ static AWS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("the AWS credentials runtime starts")
 });
 
-/// Runs `work` on a runtime of its own, and stops it when the returned future is dropped: the
-/// AWS SDK reads profile, SSO and sign-in files with blocking I/O inside its async providers,
-/// which would stall a current-thread runtime, and its timers must outlive the caller's runtime
-/// while it shuts down.
 async fn off_runtime<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
@@ -352,9 +348,6 @@ async fn off_runtime<T: Send + 'static>(
     (&mut task.0).await
 }
 
-/// Runs the chain on [`AWS_RUNTIME`]. The credential processes the chain starts belong to the
-/// fetch: dropping it kills their process groups and reaps them before the drop returns, because
-/// the aborted task is dropped later on the other runtime, or never when the program exits first.
 #[derive(Debug)]
 struct OffRuntime(SharedCredentialsProvider);
 
@@ -372,15 +365,8 @@ impl ProvideCredentials for OffRuntime {
     }
 }
 
-/// Where the AWS default chain gets its first credentials from a `credential_process`.
 enum Process {
-    /// The selected profile runs it, with no role, SSO, sign-in or web identity settings
-    /// taking precedence.
     Direct(String),
-    /// A profile the selected profile assumes roles from runs it. `files` are the profile files
-    /// with that profile replaced by [`MANAGED_SOURCE`], so the AWS SDK keeps resolving every
-    /// role in the chain and runs the command only through the provider registered under that
-    /// name.
     Source {
         profile: String,
         files: EnvConfigFiles,
@@ -404,8 +390,6 @@ fn assumed(
         .build()
 }
 
-/// The `credential_process` the AWS profile chain of `aws-config` would run for the selected
-/// profile, following `role_arn` and `source_profile` the way it does.
 async fn credential_process(
     files: aws_runtime::env_config::file::Builder,
     env: aws_types::os_shim_internal::Env,
@@ -488,10 +472,6 @@ tokio::task_local! {
     static HELPERS: Arc<Helpers>;
 }
 
-/// The credential processes one fetch started. Each group leader stays unreaped until the fetch
-/// ends, so neither its PID nor its process group ID can be reused while a kill may still be sent
-/// to it. The leader is also killed by PID, so one that moved itself into another process group
-/// cannot hold up the reap.
 #[derive(Debug, Default)]
 struct Helpers(std::sync::Mutex<Started>);
 
@@ -508,9 +488,6 @@ impl Helpers {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Runs `work` with a fresh set of helpers, and ends them when `work` finishes or is dropped:
-    /// a helper still running then, and when dropped every process in each helper's group, is
-    /// killed, and each leader is reaped.
     async fn owning<T, F: Future<Output = T>>(work: impl FnOnce(Arc<Helpers>) -> F) -> T {
         struct Owner(Arc<Helpers>);
         impl Drop for Owner {
@@ -567,10 +544,6 @@ impl Helpers {
     }
 }
 
-/// Installs a SIGCHLD handler before a credential process starts. While SIGCHLD is ignored, which
-/// a parent can pass down through exec, or its action carries SA_NOCLDWAIT, POSIX lets the kernel
-/// reap a child as soon as it exits, so a leader's PID could be reused before it is killed. An
-/// installed handler without SA_NOCLDWAIT keeps exited children waitable until they are reaped.
 fn keep_exited_children_waitable() -> std::io::Result<()> {
     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).map(drop)
 }
@@ -587,10 +560,6 @@ fn exited(id: u32) -> std::io::Result<Option<rustix::process::WaitIdStatus>> {
     )?)
 }
 
-/// A profile's `credential_process`, run with `sh -c` and parsed as the AWS CLI does. The
-/// process and everything it started in its process group are killed when its fetch is
-/// dropped, such as on a timeout; the AWS SDK's own provider leaves them running, and `sh`
-/// does not always exec the command, so killing `sh` alone would leave the command running.
 #[derive(Debug)]
 struct CredentialProcess(String);
 

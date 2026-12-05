@@ -103,9 +103,6 @@ fn under_class(outcome: CopyOutcome, key: &ClassKey) -> CopyOutcome {
     }
 }
 
-/// A session of one serve-as role with no secondary roles, probed for its K before and after
-/// its statements. When the body tests database roles, the protected table's database is the
-/// session's current database.
 pub(crate) struct ClassSession<'a> {
     pub role: &'a Ident,
     pub tests: &'a RoleTests,
@@ -203,8 +200,6 @@ impl ClassSession<'_> {
         })
     }
 
-    /// Runs `statements` in this session and returns their results and the session's K, which
-    /// must be the same before and after them.
     pub(crate) async fn run(
         &self,
         client: &crate::Client,
@@ -356,9 +351,6 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         Ok(classes)
     }
 
-    /// Fails unless every table the body reads is still the object, at the change token, the
-    /// policy cycle read Roles(P) from: a mapping row added since can admit a role the class keys
-    /// do not test.
     pub(crate) async fn require_mapping_read(
         &self,
         table: &TableRef,

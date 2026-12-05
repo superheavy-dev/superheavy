@@ -170,7 +170,6 @@ fn disable_and_enable_change_the_settings_file() {
     );
 }
 
-/// Stderr that runs `telemetry disable` the moment the notice is written to it.
 struct DisablesWhenWritten<'a>(&'a Fixture);
 
 impl Write for DisablesWhenWritten<'_> {
@@ -1221,9 +1220,6 @@ fn has_its_own_key(reason: &str) -> bool {
     key != "other" && !key.ends_with(":other")
 }
 
-/// The reasons in the router sources FILES that have no key of their own: every string literal
-/// shaped like a reason (snake case with an underscore, or `class:detail`), however it is
-/// wrapped, and every literal returned as an error.
 fn unmapped_router_reasons(files: &[(String, String)]) -> (Vec<String>, usize) {
     let returned = regex_lite::Regex::new(
         r#"(?:Err|ok_or|ok_or_else|map_err)\((?:\|[^|]*\|\s*)?(?:format!\(\s*)?"([a-z_]+(?::[^"]*)?)""#,

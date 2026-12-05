@@ -256,7 +256,6 @@ struct Placed {
     end: usize,
 }
 
-/// The placeholders in the statement text in order, with their byte ranges.
 fn placeholders(sql: &str) -> Result<Vec<Placed>, Unbound> {
     let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
         .tokenize_with_location()
@@ -310,7 +309,6 @@ fn placeholders(sql: &str) -> Result<Vec<Placed>, Unbound> {
     Ok(placed)
 }
 
-/// Maps a tokenizer location, a 1-based line and character column, to a byte offset.
 fn offsets(sql: &str) -> impl Fn(Location) -> Result<usize, Unbound> + '_ {
     move |at: Location| {
         let (mut line, mut column) = (1, 1);
@@ -333,7 +331,6 @@ fn offsets(sql: &str) -> impl Fn(Location) -> Result<usize, Unbound> + '_ {
     }
 }
 
-/// Whether a placeholder appears anywhere but in a WHERE or HAVING condition.
 fn outside_predicates(statement: &Statement) -> bool {
     struct Local {
         depth: usize,

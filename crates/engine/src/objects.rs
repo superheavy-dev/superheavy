@@ -11,9 +11,6 @@ const MAX_ENTRIES: usize = 4096;
 
 type Cell = Arc<OnceCell<Arc<[u8]>>>;
 
-/// Table metadata, manifest lists and manifests, kept in memory by object path. The mirror
-/// writes each of them once under a new name and never rewrites it, so a copy read once stays
-/// correct. Concurrent readers of an object that is not kept share one read.
 #[derive(Default)]
 pub(crate) struct ObjectCache {
     state: Mutex<Objects>,

@@ -28,8 +28,6 @@ pub(crate) struct Unloaded {
     pub rows: u64,
 }
 
-/// Files an internal stage holds for a staged copy, which the copy round downloads into the
-/// store once its last statement ran.
 pub(crate) struct Landing {
     prefix: String,
     downloads: Vec<Download>,
@@ -112,10 +110,6 @@ impl Stage {
         })
     }
 
-    /// The store paths of the unloaded `files` under `staging`, and for an internal stage the
-    /// downloads that put them there. Files an external stage unloaded straight into the store
-    /// are checked by name only, so no staged data is read while the copy round still has
-    /// statements to run; the writer checks every file's bytes and rows before any commit.
     pub(crate) async fn locate<S: ObjectStore + Sync>(
         &self,
         client: &Client,
@@ -196,9 +190,6 @@ impl Stage {
         ))
     }
 
-    /// Downloads the files of `landing` into the store when `keep`, stopping at the first that
-    /// fails, then removes them from the stage. A copy whose files did not all land fails in
-    /// the writer, which reads every one.
     pub(crate) async fn land<S: ObjectStore + Sync>(
         &self,
         client: &Client,

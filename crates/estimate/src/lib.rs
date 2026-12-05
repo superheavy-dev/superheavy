@@ -364,7 +364,6 @@ pub fn plan(inputs: &Inputs) -> Plan {
     }
 }
 
-/// The tables the plan would mirror: every table of a picked family that fits in the priced tier.
 fn mirrored_tables(selection: &Selection, kept: &BTreeSet<&str>) -> BTreeSet<TableRef> {
     selection
         .families
@@ -374,8 +373,6 @@ fn mirrored_tables(selection: &Selection, kept: &BTreeSet<&str>) -> BTreeSet<Tab
         .collect()
 }
 
-/// Credits a day to keep TABLES current: each copy billed the least of its unload time or its
-/// share of one resume across those tables.
 fn sync_credits_per_day(tables: &BTreeSet<TableRef>, inputs: &Inputs) -> f64 {
     let model = cost_model(inputs.price, tables.len());
     tables
@@ -392,8 +389,6 @@ fn sync_credits_per_day(tables: &BTreeSet<TableRef>, inputs: &Inputs) -> f64 {
         .sum()
 }
 
-/// What the families a selection keeps save over the tables it keeps, in credits a day, and what
-/// keeping those tables costs.
 fn saved_and_paid(selection: &Selection, inputs: &Inputs) -> (f64, f64) {
     let (kept, _) = fit(selection, &inputs.table_bytes);
     let tables = mirrored_tables(selection, &kept);
@@ -406,17 +401,11 @@ fn saved_and_paid(selection: &Selection, inputs: &Inputs) -> (f64, f64) {
     (saved, sync_credits_per_day(&tables, inputs))
 }
 
-/// The dollars a day a selection saves net of keeping its mirror current, used to choose among
-/// candidates when no mirror size prices its own picks.
 fn net_savings(selection: &Selection, inputs: &Inputs) -> f64 {
     let (saved, paid) = saved_and_paid(selection, inputs);
     (saved - paid) * inputs.price.usd
 }
 
-/// Whether every family a selection keeps still saves at least twice what its own tables cost,
-/// priced at the size of the mirror it keeps. `select` judged each family at the size it was
-/// pricing for, so a mirror chosen at another size has to clear the same gate again, family by
-/// family: a family that pays off only because another one pays better is not worth serving.
 fn keeps_gate(selection: &Selection, inputs: &Inputs) -> bool {
     let (kept, _) = fit(selection, &inputs.table_bytes);
     let model = cost_model(inputs.price, mirrored_tables(selection, &kept).len());
@@ -470,8 +459,6 @@ pub fn daemon_cloud_services_per_day(tables: usize, schemas: usize, copies: f64)
         + copies * COPY_METADATA_CREDITS
 }
 
-/// The picked families that fit in [MAX_HOT_SET_BYTES], taken in the order they were picked,
-/// and the picked families that do not.
 fn fit<'a>(
     selection: &'a Selection,
     bytes: &BTreeMap<TableRef, u64>,
@@ -588,9 +575,6 @@ pub fn partial_day(lookback: &Lookback) -> Option<&str> {
     (time != "00:00:00").then_some(day)
 }
 
-/// One row for every UTC day LOOKBACK touches, holding the METERED credits of that day and zero
-/// where Snowflake metered nothing: the sync daemon polls on those days too. METERED as given
-/// when the lookback's bounds do not parse.
 fn lookback_days(lookback: &Lookback, metered: &[DayCredits]) -> Vec<DayCredits> {
     let (Ok(from), Ok(to)) = (
         lookback.from.parse::<Timestamp>(),
