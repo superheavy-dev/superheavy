@@ -111,7 +111,7 @@ fn sort_sql(s: &Sort) -> String {
         "{k}{}{}",
         if s.desc {
             " desc"
-        } else if s.key as u8 % 2 == 0 {
+        } else if (s.key as u8).is_multiple_of(2) {
             " asc"
         } else {
             ""
@@ -205,25 +205,29 @@ fn ordered_cuts_match_an_independent_sort_and_tie_oracle() {
         let n = 1 + rng.below(len as u64 + 3) as usize;
         let shape = rng.below(4);
         let order = sorts.iter().map(sort_sql).collect::<Vec<_>>().join(", ");
-        let (sql, filter): (String, Box<dyn Fn(&Row) -> bool>) = match shape {
+        let (sql, drops_z) = match shape {
             0 => (
                 format!("select id, b, id from t order by {order} limit {n}"),
-                Box::new(|_| true),
+                false,
             ),
             1 => (
                 format!("select * from t where s <> 'Z' order by {order} limit {n}"),
-                Box::new(|r: &Row| r.s.as_deref().is_some_and(|s| s != "Z")),
+                true,
             ),
             2 => (
                 format!("select top {n} s, id from t order by {order}"),
-                Box::new(|_| true),
+                false,
             ),
             _ => (
                 format!("select id from t order by {order} fetch first {n} rows only"),
-                Box::new(|_| true),
+                false,
             ),
         };
-        let input: Vec<Row> = rows.iter().filter(|r| filter(r)).cloned().collect();
+        let input: Vec<Row> = rows
+            .iter()
+            .filter(|r| !drops_z || r.s.as_deref().is_some_and(|s| s != "Z"))
+            .cloned()
+            .collect();
         let expect = oracle(&input, &sorts, n);
         let tr = translate(&sql, &session(), &catalog);
         let s = Allowlist::shipped()
