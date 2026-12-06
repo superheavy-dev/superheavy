@@ -499,7 +499,7 @@ fn one_based(position: &str) -> String {
     format!("(CASE WHEN {position} = 0 THEN 1 ELSE {position} END)")
 }
 
-fn iso_temporal(text: &str, target: SqlType) -> bool {
+fn iso_temporal(text: &str, target: SqlType, fraction: usize) -> bool {
     let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
     let (date, time) = match text.split_once(' ') {
         Some((d, t)) => (d, Some(t)),
@@ -543,7 +543,7 @@ fn iso_temporal(text: &str, target: SqlType) -> bool {
                 && h.parse::<u32>().is_ok_and(|h| h < 24)
                 && mi.parse::<u32>().is_ok_and(|m| m < 60)
                 && sec.parse::<u32>().is_ok_and(|s| s < 60)
-                && frac.len() <= 6
+                && frac.len() <= fraction
                 && frac.bytes().all(|b| b.is_ascii_digit())
                 && !time.ends_with('.')
         }
@@ -2585,7 +2585,7 @@ impl Binder<'_> {
                     SqlType::parse(&typed.data_type.to_string(), self.session.timestamp_mapping);
                 match (text, ty) {
                     (Some(text), Some(ty @ (SqlType::Date | SqlType::TimestampNtz { .. })))
-                        if ntz_value_fits(ty, Some(&text)) =>
+                        if iso_temporal(&text, ty, 9) && ntz_value_fits(ty, Some(&text)) =>
                     {
                         self.construct(format!("literal:{}", ty.class()));
                         E {
@@ -3072,7 +3072,7 @@ impl Binder<'_> {
             _ => return e,
         };
         match string_value(expr) {
-            Some(text) if e.ty == Ty::Of(SqlType::Varchar) && iso_temporal(text, target) => {
+            Some(text) if e.ty == Ty::Of(SqlType::Varchar) && iso_temporal(text, target, 6) => {
                 self.cast(e, &target.to_string(), false, Some(text))
             }
             _ => e,
@@ -3299,6 +3299,9 @@ impl Binder<'_> {
         );
         let fits = match from {
             Date => true,
+            Varchar if matches!(to, Date | TimestampNtz { .. }) => {
+                literal.is_none_or(|text| iso_temporal(text, to, 9)) && ntz_value_fits(to, literal)
+            }
             Varchar => ntz_value_fits(to, literal),
             _ => ntz_value_fits(to, Some("")),
         };
