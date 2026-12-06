@@ -18,6 +18,7 @@ mod siblings;
 mod source;
 mod sql_api;
 mod stage;
+mod statements;
 
 pub use access_log::{
     ListedTable, Policies, UsageLog, Window, connected_account, list_tables, live_policies,
@@ -38,3 +39,4 @@ pub use row_access::{MappingColumn, Rejection, RoleOnly, RoleOnlyBody, TableColu
 pub use source::{CreatedOnSibling, SnowflakeSource, SourceError, created_on_siblings};
 pub use sql_api::{Client, Connection, Credential, Error, KeyPair, Rows};
 pub use stage::{Stage, StageKind};
+pub use statements::{Cancellation, Cancelled, Statements};

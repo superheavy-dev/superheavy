@@ -20,7 +20,7 @@ use superheavy_mirror::{
     Base, Destination, Resources, Snapshot, append_snapshot, build_local_copy, local_copy,
     lock_local_copies, write_snapshot,
 };
-use superheavy_snowflake::{SnowflakeSource, SourceError};
+use superheavy_snowflake::{Cancellation, Cancelled, SnowflakeSource, SourceError, Statements};
 use superheavy_store::{DirectoryStore, S3Store};
 
 use crate::changes::{Pending, record_lineage};
@@ -69,6 +69,7 @@ impl Dirs {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
@@ -81,6 +82,50 @@ pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
+/// Resolves on the first SIGTERM or SIGINT; a second one ends the process at once.
+pub(crate) fn shutdown_or_exit() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            eprintln!("superheavy sync: a second signal arrived; exiting without waiting");
+            std::process::exit(1);
+        });
+    })
+}
+
+/// How the daemon stops: on `signal`, it sends no new statement through the clients
+/// `statements` tracks, abandons its work, and cancels the statements Snowflake is still running,
+/// returning within `within` of the signal.
+pub(crate) struct Stop<F> {
+    pub signal: F,
+    pub statements: Statements,
+    pub within: Duration,
+}
+
+impl<F: Future<Output = ()>> Stop<F> {
+    #[cfg(test)]
+    fn on(signal: F) -> Self {
+        Self {
+            signal,
+            statements: Statements::default(),
+            within: Duration::from_secs(20),
+        }
+    }
+}
+
+/// The part of the stop deadline left for the process to exit once the cancellations are done.
+pub(crate) const EXIT_MARGIN: Duration = Duration::from_secs(1);
+
 pub(crate) async fn run<S: MirrorStore>(
     root: &Path,
     approved: BTreeMap<TableRef, Layout>,
@@ -88,7 +133,7 @@ pub(crate) async fn run<S: MirrorStore>(
     source: impl FnOnce(S) -> SnowflakeSource<S>,
     serving: Serving,
     timing: Timing,
-    stop: impl Future<Output = ()>,
+    stop: Stop<impl Future<Output = ()>>,
 ) -> Result<(), Box<dyn Error>> {
     let source_id = approved
         .keys()
@@ -355,26 +400,37 @@ pub(crate) async fn run<S: MirrorStore>(
     };
     let census = async { tokio::join!(census, policies).0 };
 
-    let work = async { tokio::join!(polling, copying).0 };
-    tokio::pin!(work);
-    tokio::pin!(census);
-    let stop = async {
+    let mut work = Box::pin(async { tokio::join!(polling, copying).0 });
+    let mut census = Box::pin(census);
+    let Stop {
+        signal,
+        statements,
+        within,
+    } = stop;
+    let signal = async {
         tokio::select! {
-            () = stop => {}
+            () = signal => {}
             () = log.broken.notified() => {}
         }
     };
-    let outcome = tokio::select! {
-        outcome = &mut work => outcome,
-        () = stop => {
-            log.write(json!({ "event": "stopping" }));
-            stopping.send_replace(true);
-            tokio::select! {
-                outcome = &mut work => outcome,
-                _ = &mut census => unreachable!("the census never ends"),
-            }
-        }
+    let ended = tokio::select! {
+        outcome = &mut work => Some(outcome),
+        () = signal => None,
         _ = &mut census => unreachable!("the census never ends"),
+    };
+    let outcome = match ended {
+        Some(outcome) => outcome,
+        None => {
+            let deadline = Instant::now() + within.saturating_sub(EXIT_MARGIN).max(within / 2);
+            log.write(json!({ "event": "stopping", "within_seconds": within.as_secs_f64() }));
+            statements.stop();
+            drop(work);
+            drop(census);
+            for cancelled in statements.cancel(deadline).await {
+                log.write(cancelled_event(cancelled));
+            }
+            Ok(())
+        }
     };
     log.write(json!({
         "event": "stopped",
@@ -386,6 +442,21 @@ pub(crate) async fn run<S: MirrorStore>(
         );
     }
     Ok(outcome?)
+}
+
+fn cancelled_event(cancelled: Cancelled) -> Json {
+    let (outcome, error) = match cancelled.outcome {
+        Cancellation::Confirmed => ("confirmed", None),
+        Cancellation::Failed(error) => ("failed", Some(error)),
+        Cancellation::TimedOut => ("timed_out", None),
+    };
+    json!({
+        "event": "cancelled",
+        "statement": cancelled.statement,
+        "handle": cancelled.handle,
+        "outcome": outcome,
+        "error": error,
+    })
 }
 
 fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>) -> Option<Json> {
@@ -942,6 +1013,14 @@ mod tests {
         iceberg: Option<Iceberg>,
         feed: Option<Feed>,
         projected_column: Option<&'static str>,
+        hold: Option<Hold>,
+        arrivals: Option<PathBuf>,
+    }
+
+    #[derive(Clone)]
+    struct Hold {
+        matches: fn(&str) -> bool,
+        held: Arc<Notify>,
     }
 
     type Row = (i128, &'static str);
@@ -1190,6 +1269,8 @@ mod tests {
                 iceberg: None,
                 feed: None,
                 projected_column: None,
+                hold: None,
+                arrivals: None,
             }
         }
     }
@@ -1210,9 +1291,36 @@ mod tests {
         superheavy_snowflake::Client,
         superheavy_snowflake::fake::Requests,
     ) {
+        let account = fake_account(store, unexpected, knobs).await;
+        (account.client, account.requests)
+    }
+
+    async fn fake_account(
+        store: PathBuf,
+        unexpected: Arc<Mutex<Vec<String>>>,
+        knobs: Knobs,
+    ) -> superheavy_snowflake::fake::FakeAccount {
         let loaded = staged_file(&ROWS);
         let changed = staged_file(&CHANGED_ROWS);
-        superheavy_snowflake::fake::fake_account_handled(move |sql, handle| {
+        let (hold, arrivals) = (knobs.hold.clone(), knobs.arrivals.clone());
+        let before = move |sql: String| -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+            if let Some(path) = &arrivals {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .unwrap();
+                writeln!(file, "{}", json!([now(), sql])).unwrap();
+            }
+            match &hold {
+                Some(hold) if (hold.matches)(&sql) => {
+                    hold.held.notify_one();
+                    Box::pin(std::future::pending())
+                }
+                _ => Box::pin(std::future::ready(())),
+            }
+        };
+        let answer = move |sql: &str, handle: &str| -> Result<Rows, String> {
             if let Some(trace) = &knobs.trace {
                 trace.lock().unwrap().push(format!("sql:{sql}"));
             }
@@ -1506,8 +1614,8 @@ mod tests {
                 unexpected.lock().unwrap().push(sql.to_string());
                 return Err("000904".into());
             })
-        })
-        .await
+        };
+        superheavy_snowflake::fake::fake_account_before(answer, before).await
     }
 
     fn table() -> TableRef {
@@ -1619,7 +1727,7 @@ mod tests {
             },
             Serving::default(),
             timing,
-            stop,
+            Stop::on(stop),
         );
         let (ran, ()) = tokio::time::timeout(Duration::from_secs(120), async {
             tokio::join!(daemon, signal)
@@ -1716,7 +1824,7 @@ mod tests {
                     poll_every: Duration::from_millis(200),
                     poll_timeout: Duration::from_secs(2),
                 },
-                stop,
+                Stop::on(stop),
             ),
         )
         .await
@@ -2001,7 +2109,7 @@ mod tests {
         client: superheavy_snowflake::Client,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Box<dyn Error>> {
-        run(
+        let ran = run(
             root,
             approved_table(),
             directory_store(root).unwrap(),
@@ -2015,9 +2123,43 @@ mod tests {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
             },
-            stop,
+            Stop::on(stop),
         )
-        .await
+        .await;
+        settled(root).await;
+        ran
+    }
+
+    async fn settled(root: &Path) {
+        fn files(dir: &Path, found: &mut Vec<(PathBuf, u64, SystemTime)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    files(&entry.path(), found);
+                } else {
+                    found.push((entry.path(), metadata.len(), metadata.modified().unwrap()));
+                }
+            }
+        }
+        let mut last = Vec::new();
+        let mut quiet = 0;
+        while quiet < 5 {
+            let mut now = Vec::new();
+            files(root, &mut now);
+            now.sort();
+            if now == last {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                last = now;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn wait_for(root: &Path, condition: impl Fn(&[Json]) -> bool) {
@@ -2190,7 +2332,7 @@ mod tests {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(60),
             },
-            stop,
+            Stop::on(stop),
         );
         tokio::time::timeout(Duration::from_secs(30), daemon)
             .await
@@ -2280,7 +2422,7 @@ mod tests {
                 poll_every: Duration::from_millis(40),
                 poll_timeout: Duration::from_secs(2),
             },
-            stop,
+            Stop::on(stop),
         );
         let reader = async {
             let mut checked = 0;
@@ -2424,6 +2566,7 @@ mod tests {
             },
             Duration::from_secs(60),
             Duration::from_secs(60),
+            Duration::from_secs(20),
             || Ok(stop),
             |_| {},
         );
@@ -2787,11 +2930,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         first(root).await;
-        let earlier = kind(&events(root), "poll").last().unwrap()["requested_at"]
-            .as_i64()
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        let earlier = store
+            .list(&ObjectPath("_superheavy/publishes/".into()))
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|claim| {
+                claim
+                    .0
+                    .rsplit('/')
+                    .next()?
+                    .strip_suffix(".json")?
+                    .parse::<i64>()
+                    .ok()
+            })
+            .max()
             .unwrap();
         let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
-        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let catalog = FileCatalog::new(store);
         let stop = async {
             wait_for(root, |log| {
                 kind(log, "poll").iter().any(|p| p["held_since"] == earlier)
@@ -3051,7 +3208,7 @@ mod tests {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
             },
-            stop,
+            Stop::on(stop),
         )
         .await
     }
@@ -3497,9 +3654,9 @@ mod tests {
                 poll_every: Duration::from_secs(5),
                 poll_timeout: Duration::from_secs(120),
             },
-            async {
+            Stop::on(async {
                 let _ = stopped.await;
-            },
+            }),
         );
         let check = async {
             let (read_at, path) = local_copy_for(&root, 1).await;
@@ -3619,7 +3776,7 @@ mod tests {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
             },
-            stop,
+            Stop::on(stop),
         )
         .await
     }
@@ -3677,7 +3834,7 @@ mod tests {
                     poll_every: Duration::from_millis(200),
                     poll_timeout: Duration::from_secs(2),
                 },
-                stop,
+                Stop::on(stop),
             ),
         )
         .await
@@ -4375,6 +4532,11 @@ mod tests {
                     kind(log, "class_withdrawn").len() == 2
                         && confirmed(log, &new_west)
                         && confirmed(log, &new_east)
+                        && [&new_west, &new_east].iter().all(|class| {
+                            kind(log, "local_copy")
+                                .iter()
+                                .any(|e| e["table"] == names_of(class) && e["error"].is_null())
+                        })
                 })
                 .await;
             }
@@ -4842,7 +5004,7 @@ mod tests {
                     poll_every: Duration::from_millis(200),
                     poll_timeout: Duration::from_secs(2),
                 },
-                stop,
+                Stop::on(stop),
             ),
         )
         .await
@@ -4915,7 +5077,7 @@ mod tests {
                     poll_every: Duration::from_millis(200),
                     poll_timeout: Duration::from_secs(2),
                 },
-                stop,
+                Stop::on(stop),
             ),
         )
         .await
@@ -5042,7 +5204,7 @@ mod tests {
                     poll_every: Duration::from_millis(200),
                     poll_timeout: Duration::from_secs(2),
                 },
-                stop,
+                Stop::on(stop),
             ),
         )
         .await
@@ -6102,5 +6264,571 @@ mod tests {
             full[0]["because"].as_str().unwrap().contains("grew past"),
             "{all:#?}"
         );
+    }
+
+    struct Stopped {
+        events: Vec<Json>,
+        cancels: Vec<String>,
+        policy_cancels: Vec<String>,
+        arrived: Vec<String>,
+        late: Vec<String>,
+        took: Duration,
+    }
+
+    impl Stopped {
+        fn cancelled(&self, statement: fn(&str) -> bool) -> Vec<&Json> {
+            let held: Vec<String> = self
+                .arrived
+                .iter()
+                .filter(|sql| statement(sql))
+                .map(|sql| sql.chars().take(200).collect())
+                .collect();
+            kind(&self.events, "cancelled")
+                .into_iter()
+                .filter(|e| held.iter().any(|h| e["statement"] == h.as_str()))
+                .collect()
+        }
+
+        fn assert_prompt(&self) {
+            assert!(self.took < Duration::from_secs(3), "{:?}", self.took);
+            assert!(self.late.is_empty(), "sent after stopping: {:?}", self.late);
+            assert_eq!(kind(&self.events, "stopping").len(), 1);
+            let stopped = kind(&self.events, "stopped");
+            assert_eq!(stopped.len(), 1);
+            assert!(stopped[0]["error"].is_null(), "{stopped:?}");
+        }
+
+        fn assert_cancelled(&self, statement: fn(&str) -> bool) {
+            let cancelled = self.cancelled(statement);
+            assert!(!cancelled.is_empty(), "{:#?}", self.events);
+            for event in cancelled {
+                assert_eq!(event["outcome"], "confirmed", "{event}");
+                let handle = event["handle"].as_str().unwrap();
+                assert!(self.cancels.iter().any(|c| c == handle), "{handle}");
+            }
+        }
+    }
+
+    fn holding(knobs: &mut Knobs, matches: fn(&str) -> bool) -> Arc<Notify> {
+        let held = Arc::new(Notify::new());
+        knobs.hold = Some(Hold {
+            matches,
+            held: held.clone(),
+        });
+        held
+    }
+
+    async fn stop_when_held<S: MirrorStore>(
+        root: &Path,
+        store: S,
+        knobs: Knobs,
+        policy: Option<superheavy_snowflake::fake::FakeAccount>,
+        held: Arc<Notify>,
+        steps: impl Future<Output = ()>,
+        within: Duration,
+    ) -> Stopped {
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let main = fake_account(root.join("store"), unexpected.clone(), knobs).await;
+        let statements = Statements::default();
+        let client = main.client.clone().tracked_by(&statements);
+        let serving = Serving {
+            policies: policy.as_ref().map(|policy| {
+                superheavy_snowflake::PolicyPoller::new(
+                    policy.client.clone().tracked_by(&statements),
+                    SourceId("acct".into()),
+                    Duration::from_millis(300),
+                )
+            }),
+            ..Serving::default()
+        };
+        let signalled = Mutex::new(None);
+        let signal = async {
+            steps.await;
+            held.notified().await;
+            *signalled.lock().unwrap() = Some(std::time::Instant::now());
+        };
+        let daemon = run(
+            root,
+            approved_table(),
+            store,
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            serving,
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(2),
+            },
+            Stop {
+                signal,
+                statements,
+                within,
+            },
+        );
+        let ran = tokio::time::timeout(Duration::from_secs(60), daemon)
+            .await
+            .expect("the daemon stops in time");
+        let took = signalled
+            .lock()
+            .unwrap()
+            .expect("stopped on the signal")
+            .elapsed();
+        ran.unwrap();
+        settled(root).await;
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        let events = events(root);
+        let stopping =
+            humantime::parse_rfc3339(kind(&events, "stopping")[0]["logged_at"].as_str().unwrap())
+                .unwrap();
+        let accounts = || std::iter::once(&main).chain(&policy);
+        let late = accounts()
+            .flat_map(|account| account.arrivals.lock().unwrap().clone())
+            .filter(|(at, _)| *at > stopping + Duration::from_millis(100))
+            .map(|(_, statement)| statement)
+            .collect();
+        let cancels = accounts()
+            .flat_map(|account| account.cancels.lock().unwrap().clone())
+            .collect();
+        let arrived = accounts()
+            .flat_map(|account| account.arrivals.lock().unwrap().clone())
+            .map(|(_, statement)| statement)
+            .collect();
+        let policy_cancels = policy
+            .iter()
+            .flat_map(|account| account.cancels.lock().unwrap().clone())
+            .collect();
+        Stopped {
+            events,
+            cancels,
+            policy_cancels,
+            arrived,
+            late,
+            took,
+        }
+    }
+
+    async fn resume(root: &Path, knobs: Knobs, copies: usize) {
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            drive(root, client, committed_locally(root, copies)),
+        )
+        .await
+        .expect("the resumed daemon copies in time")
+        .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+    }
+
+    async fn committed_copy(root: &Path) -> Option<superheavy_core::SnapshotId> {
+        FileCatalog::new(directory_store(root).unwrap())
+            .load(&table())
+            .await
+            .unwrap()
+            .and_then(|(state, _)| state.copy)
+            .map(|copy| copy.mirror.snapshot)
+    }
+
+    fn full_copy(sql: &str) -> bool {
+        sql.split(";\n")
+            .any(|sql| sql.starts_with("COPY INTO") && !sql.contains(" CHANGES("))
+    }
+
+    fn delta(sql: &str) -> bool {
+        sql.split(";\n")
+            .any(|sql| sql.starts_with("COPY INTO") && sql.contains(" CHANGES("))
+    }
+
+    fn census(sql: &str) -> bool {
+        sql.split(";\n")
+            .any(|sql| sql.starts_with("SHOW TABLES HISTORY IN ACCOUNT"))
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_full_copy_cancels_the_unload_and_the_next_run_copies_from_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut knobs = Knobs::new();
+        let held = holding(&mut knobs, full_copy);
+        let store = directory_store(root).unwrap();
+        let stopped = stop_when_held(
+            root,
+            store,
+            knobs,
+            None,
+            held,
+            async {},
+            Duration::from_secs(5),
+        )
+        .await;
+        stopped.assert_prompt();
+        stopped.assert_cancelled(full_copy);
+        assert!(kind(&stopped.events, "commit").is_empty());
+        assert_eq!(committed_copy(root).await, None);
+        resume(root, Knobs::new(), 1).await;
+        assert_eq!(served_rows(root, false), expected(&ROWS));
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_delta_cancels_it_keeps_serving_the_committed_copy_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let held = holding(&mut knobs, delta);
+        let store = directory_store(root).unwrap();
+        let steps = async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &APPENDED);
+        };
+        let stopped = stop_when_held(
+            root,
+            store,
+            knobs.clone(),
+            None,
+            held,
+            steps,
+            Duration::from_secs(5),
+        )
+        .await;
+        stopped.assert_prompt();
+        stopped.assert_cancelled(delta);
+        assert_eq!(kind(&stopped.events, "commit").len(), 1);
+        let committed = kind(&stopped.events, "commit")[0]["snapshot"].as_i64();
+        assert_eq!(committed_copy(root).await.map(|s| s.0), committed);
+        assert_eq!(served_rows(root, false), expected(&ROWS));
+        knobs.hold = None;
+        resume(root, knobs, 2).await;
+        assert_eq!(served_rows(root, false), expected(&APPENDED));
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_census_cancels_the_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut knobs = Knobs::new();
+        let held = holding(&mut knobs, census);
+        let store = directory_store(root).unwrap();
+        let stopped = stop_when_held(
+            root,
+            store,
+            knobs,
+            None,
+            held,
+            async {},
+            Duration::from_secs(5),
+        )
+        .await;
+        stopped.assert_prompt();
+        stopped.assert_cancelled(census);
+        resume(root, Knobs::new(), 1).await;
+        assert_eq!(served_rows(root, false), expected(&ROWS));
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_policy_read_cancels_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = Arc::new(Notify::new());
+        let policy =
+            superheavy_snowflake::fake::fake_account_before(|_, _| Err("000904".into()), {
+                let held = held.clone();
+                move |sql| -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+                    if sql.starts_with("cancel ") {
+                        return Box::pin(std::future::ready(()));
+                    }
+                    held.notify_one();
+                    Box::pin(std::future::pending())
+                }
+            })
+            .await;
+        let store = directory_store(root).unwrap();
+        let stopped = stop_when_held(
+            root,
+            store,
+            Knobs::new(),
+            Some(policy),
+            held,
+            async {},
+            Duration::from_secs(5),
+        )
+        .await;
+        stopped.assert_prompt();
+        stopped.assert_cancelled(|_| true);
+        assert!(!stopped.policy_cancels.is_empty(), "{:#?}", stopped.events);
+    }
+
+    #[derive(Clone)]
+    struct HeldPublish {
+        store: DirectoryStore,
+        pending: Arc<AtomicBool>,
+        held: Arc<Notify>,
+    }
+
+    impl ObjectStore for HeldPublish {
+        async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+            self.store.get(path).await
+        }
+
+        async fn put(
+            &self,
+            path: &ObjectPath,
+            bytes: Vec<u8>,
+            mode: PutMode,
+        ) -> Result<superheavy_core::ETag, StoreError> {
+            if path.0.starts_with("_superheavy/pending-copies/") {
+                self.pending.store(true, Ordering::SeqCst);
+            } else if path.0.starts_with("_superheavy/tables/")
+                && self.pending.load(Ordering::SeqCst)
+            {
+                self.held.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.store.put(path, bytes, mode).await
+        }
+
+        async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+            self.store.list(prefix).await
+        }
+
+        async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+            self.store.delete(path).await
+        }
+    }
+
+    impl MirrorStore for HeldPublish {
+        fn url(&self) -> String {
+            self.store.url()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_publish_commits_nothing_and_the_next_run_publishes_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = Arc::new(Notify::new());
+        let store = HeldPublish {
+            store: directory_store(root).unwrap(),
+            pending: Arc::default(),
+            held: held.clone(),
+        };
+        let stopped = stop_when_held(
+            root,
+            store,
+            Knobs::new(),
+            None,
+            held,
+            async {},
+            Duration::from_secs(5),
+        )
+        .await;
+        stopped.assert_prompt();
+        assert!(kind(&stopped.events, "commit").is_empty());
+        assert_eq!(committed_copy(root).await, None);
+        resume(root, Knobs::new(), 1).await;
+        assert_eq!(served_rows(root, false), expected(&ROWS));
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_snowflake_never_answers_ends_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut knobs = Knobs::new();
+        let held = holding(&mut knobs, |sql| {
+            full_copy(sql) || sql.starts_with("cancel ")
+        });
+        let store = directory_store(root).unwrap();
+        let stopped = stop_when_held(
+            root,
+            store,
+            knobs,
+            None,
+            held,
+            async {},
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(stopped.late.is_empty(), "{:?}", stopped.late);
+        assert!(
+            stopped.took >= Duration::from_secs(1) && stopped.took < Duration::from_secs(2),
+            "{:?}",
+            stopped.took
+        );
+        let cancelled = stopped.cancelled(full_copy);
+        assert_eq!(cancelled.len(), 1, "{:#?}", stopped.events);
+        assert_eq!(cancelled[0]["outcome"], "timed_out");
+        assert_eq!(committed_copy(root).await, None);
+    }
+
+    #[test]
+    #[ignore = "runs only as the child process of another test"]
+    fn child_stopping_daemon() {
+        let Ok(root) = std::env::var("SUPERHEAVY_TEST_STOPPING_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let within = std::env::var("SUPERHEAVY_TEST_STOP_WITHIN")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hanging_cancels = std::env::var_os("SUPERHEAVY_TEST_CANCEL_HANGS").is_some();
+        let runtime = crate::runtime();
+        let ran = runtime.block_on(async {
+            let mut knobs = Knobs {
+                arrivals: Some(root.join("arrivals.jsonl")),
+                ..Knobs::new()
+            };
+            holding(
+                &mut knobs,
+                if hanging_cancels {
+                    |sql| full_copy(sql) || sql.starts_with("cancel ")
+                } else {
+                    full_copy
+                },
+            );
+            let fake = fake_account(root.join("store"), Arc::default(), knobs).await;
+            let statements = Statements::default();
+            let client = fake.client.tracked_by(&statements);
+            run(
+                &root,
+                approved_table(),
+                directory_store(&root).unwrap(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop {
+                    signal: shutdown_or_exit().unwrap(),
+                    statements,
+                    within: Duration::from_secs(within),
+                },
+            )
+            .await
+        });
+        runtime.shutdown_timeout(EXIT_MARGIN / 2);
+        ran.unwrap();
+    }
+
+    fn spawn_stopping_daemon(
+        root: &Path,
+        within: u64,
+        hanging_cancels: bool,
+    ) -> std::process::Child {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["run::tests::child_stopping_daemon", "--exact", "--ignored"])
+            .env("SUPERHEAVY_TEST_STOPPING_ROOT", root)
+            .env("SUPERHEAVY_TEST_STOP_WITHIN", within.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if hanging_cancels {
+            command.env("SUPERHEAVY_TEST_CANCEL_HANGS", "1");
+        }
+        command.spawn().unwrap()
+    }
+
+    fn arrived(root: &Path) -> Vec<(i64, String)> {
+        std::fs::read_to_string(root.join("arrivals.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "no {what} in 60 s"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn exit_within(
+        child: &mut std::process::Child,
+        limit: Duration,
+    ) -> (std::process::ExitStatus, Duration) {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return (status, start.elapsed());
+            }
+            if start.elapsed() > limit {
+                signal(child, "-KILL");
+                child.wait().unwrap();
+                panic!("the daemon still ran {limit:?} after the signal");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_daemon_sent_sigterm_mid_copy_cancels_the_copy_starts_nothing_more_and_exits_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut child = spawn_stopping_daemon(root, 20, false);
+        wait_until("held copy", || {
+            arrived(root).iter().any(|(_, sql)| full_copy(sql))
+        });
+        signal(&child, "-TERM");
+        let (status, took) = exit_within(&mut child, Duration::from_secs(20));
+        assert!(status.success(), "{status}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let events = events(root);
+        let stopping = &kind(&events, "stopping")[0];
+        let at = humantime::parse_rfc3339(stopping["logged_at"].as_str().unwrap()).unwrap();
+        let at = i64::try_from(
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let late: Vec<_> = arrived(root)
+            .into_iter()
+            .filter(|(arrived, sql)| *arrived > at + 100_000_000 && !sql.starts_with("cancel "))
+            .collect();
+        assert!(late.is_empty(), "sent after stopping: {late:?}");
+        let cancelled: Vec<_> = kind(&events, "cancelled")
+            .into_iter()
+            .filter(|e| full_copy(e["statement"].as_str().unwrap()))
+            .collect();
+        assert_eq!(cancelled.len(), 1, "{events:#?}");
+        assert_eq!(cancelled[0]["outcome"], "confirmed");
+        assert_eq!(kind(&events, "stopped").len(), 1);
+    }
+
+    #[test]
+    fn a_second_sigterm_ends_a_stopping_daemon_at_once() {
+        for second in ["-TERM", "-INT"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut child = spawn_stopping_daemon(root, 600, true);
+            wait_until("held copy", || {
+                arrived(root).iter().any(|(_, sql)| full_copy(sql))
+            });
+            signal(&child, "-TERM");
+            wait_until("cancel request", || {
+                arrived(root)
+                    .iter()
+                    .any(|(_, sql)| sql.starts_with("cancel "))
+            });
+            signal(&child, second);
+            let (status, took) = exit_within(&mut child, Duration::from_secs(10));
+            assert!(!status.success(), "{status}");
+            assert!(took < Duration::from_secs(2), "{second} {took:?}");
+            assert!(kind(&events(root), "stopped").is_empty());
+        }
     }
 }

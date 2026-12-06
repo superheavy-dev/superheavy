@@ -6,6 +6,13 @@ Superheavy runs as two long-lived processes: `superheavy sync run`, one per mirr
 one or more `superheavy front-door` processes that read the mirror. `superheavy pgwire` reads the
 same mirror when Postgres clients need it. Each stops cleanly on SIGTERM or SIGINT.
 
+On a stop, `superheavy sync run` sends no new statement to Snowflake, cancels the statements still
+running there so they stop using warehouse time, logs each one as a `cancelled` event in
+`<root>/events.jsonl`, and exits within 20 s. Set `SUPERHEAVY_STOP_WITHIN_SECONDS` (2 to 600) to
+change that limit; keep it under your supervisor's grace period. A second signal exits at once.
+The copy in flight is abandoned before it is published, so the mirror keeps serving its last
+committed copy, and the next run copies again from there.
+
 The repository's [`deploy/`](https://github.com/superheavy-dev/superheavy/tree/main/deploy)
 directory has a container image, a Helm chart, a Terraform module and Prometheus and Grafana files.
 

@@ -11,8 +11,9 @@ use superheavy_core::selection::{
 use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
     Client, Connection, KeyPair, PolicyPoller, SnowflakeSource, SourceError, Stage, StageKind,
-    connected_account, created_on_siblings, list_tables, live_policies, missing_policy_privileges,
-    parse_table_name, read_policies, read_usage, table_name, warehouse_credits_per_hour,
+    Statements, connected_account, created_on_siblings, list_tables, live_policies,
+    missing_policy_privileges, parse_table_name, read_policies, read_usage, table_name,
+    warehouse_credits_per_hour,
 };
 use superheavy_store::S3Store;
 
@@ -38,8 +39,10 @@ recreated and are still selected. plan and approve re-read the policies of each 
 select or approve, so a policy set since the access logs were last refreshed blocks it. approve
 records the owner's approval of selected tables; nothing is mirrored until it is approved.
 run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
-copy, row-count check and commit to <dir>/events.jsonl. On a stop the poll and copy in flight
-finish first; a run started on the same <dir> resumes from its state. It polls every 60 s, or
+copy, row-count check and commit to <dir>/events.jsonl. On a stop it sends no new statement,
+abandons the poll and copy in flight, cancels the statements Snowflake is still running and logs
+each one, and exits within 20 s, or SUPERHEAVY_STOP_WITHIN_SECONDS (2 to 600); a second signal
+exits at once. A run started on the same <dir> resumes from its state. It polls every 60 s, or
 every third of the tightest tolerance_seconds of an approved table in the plan file when that
 is shorter (300 by default, at least 60), and lists the account for cloned siblings every
 600 s; SUPERHEAVY_POLL_EVERY_SECONDS and SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers
@@ -130,6 +133,7 @@ const SYNC_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"sync"}"#;
 const STAGE: &str = "SYNC_STAGE";
 const POLL_EVERY_SECONDS: u64 = 60;
 const CENSUS_EVERY_SECONDS: u64 = 600;
+const STOP_WITHIN_SECONDS: u64 = 20;
 const POLICY_EVERY: Duration = Duration::from_secs(300);
 const LONGEST_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 const POLL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -216,7 +220,12 @@ pub fn run(
             plan,
             revision,
         } => runtime().block_on(approve_tables(&tables, &plan, &revision, finished)),
-        Command::Run { plan, root } => runtime().block_on(run_daemon(&plan, &root, telemetry)),
+        Command::Run { plan, root } => {
+            let runtime = runtime();
+            let ran = runtime.block_on(run_daemon(&plan, &root, telemetry));
+            runtime.shutdown_timeout(run::EXIT_MARGIN / 2);
+            ran
+        }
     }
 }
 
@@ -626,6 +635,7 @@ async fn approve(
 
 async fn run_daemon(path: &Path, root: &Path, telemetry: &Telemetry) -> Result<(), Box<dyn Error>> {
     let every = intervals(&|name: &str| std::env::var(name))?;
+    let stop_within = stop_within(&|name: &str| std::env::var(name))?;
     daemon(
         path,
         root,
@@ -637,7 +647,8 @@ async fn run_daemon(path: &Path, root: &Path, telemetry: &Telemetry) -> Result<(
         },
         every.census,
         every.policy,
-        run::shutdown,
+        stop_within,
+        run::shutdown_or_exit,
         |beat| telemetry.send(&[Event::SyncHeartbeat(beat)]),
     )
     .await
@@ -655,6 +666,7 @@ async fn daemon<S: Future<Output = ()>>(
     timing: run::Timing,
     census_every: Duration,
     policy_every: Duration,
+    stop_within: Duration,
     stop: impl FnOnce() -> std::io::Result<S>,
     heartbeat: impl Fn(SyncHeartbeat),
 ) -> Result<(), Box<dyn Error>> {
@@ -665,6 +677,11 @@ async fn daemon<S: Future<Output = ()>>(
         ..timing
     };
     let (client, policy_client) = connect()?;
+    let statements = Statements::default();
+    let (client, policy_client) = (
+        client.tracked_by(&statements),
+        policy_client.tracked_by(&statements),
+    );
     let account = connected_account(&client).await?;
     if plan.source != account.0 {
         return Err(format!(
@@ -695,7 +712,11 @@ async fn daemon<S: Future<Output = ()>>(
         warehouse: var("SNOWFLAKE_WAREHOUSE")
             .map(|name| classes::Warehouse::new(client.clone(), name)),
     };
-    let stop = stop()?;
+    let stop = run::Stop {
+        signal: stop()?,
+        statements,
+        within: stop_within,
+    };
     let tables = approved.len() as u64;
     let mirror = async move {
         match s3 {
@@ -782,26 +803,46 @@ struct Intervals {
     policy: Duration,
 }
 
+fn whole_seconds(
+    var: &impl Fn(&str) -> Result<String, std::env::VarError>,
+    name: &str,
+    default: u64,
+    range: std::ops::RangeInclusive<u64>,
+) -> Result<Duration, String> {
+    let refused = |value: &dyn std::fmt::Debug| {
+        format!(
+            "{name} must be a whole number of seconds from {} to {}, not {value:?}",
+            range.start(),
+            range.end()
+        )
+    };
+    let value = match var(name) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(Duration::from_secs(default)),
+        Err(std::env::VarError::NotUnicode(value)) => return Err(refused(&value)),
+    };
+    match value.parse::<u64>() {
+        Ok(seconds) if range.contains(&seconds) => Ok(Duration::from_secs(seconds)),
+        _ => Err(refused(&value)),
+    }
+}
+
+fn stop_within(
+    var: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Duration, String> {
+    whole_seconds(
+        var,
+        "SUPERHEAVY_STOP_WITHIN_SECONDS",
+        STOP_WITHIN_SECONDS,
+        2..=600,
+    )
+}
+
 fn intervals(
     var: &impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Intervals, String> {
     let within = |name: &str, default: u64, range: std::ops::RangeInclusive<u64>| {
-        let refused = |value: &dyn std::fmt::Debug| {
-            format!(
-                "{name} must be a whole number of seconds from {} to {}, not {value:?}",
-                range.start(),
-                range.end()
-            )
-        };
-        let value = match var(name) {
-            Ok(value) => value,
-            Err(std::env::VarError::NotPresent) => return Ok(Duration::from_secs(default)),
-            Err(std::env::VarError::NotUnicode(value)) => return Err(refused(&value)),
-        };
-        match value.parse::<u64>() {
-            Ok(seconds) if range.contains(&seconds) => Ok(Duration::from_secs(seconds)),
-            _ => Err(refused(&value)),
-        }
+        whole_seconds(var, name, default, range)
     };
     let seconds = |name: &str, default: u64| within(name, default, 1..=LONGEST_INTERVAL_SECONDS);
     Ok(Intervals {
@@ -1053,6 +1094,7 @@ mod tests {
             },
             Duration::from_secs(600),
             Duration::from_secs(300),
+            Duration::from_secs(20),
             || -> std::io::Result<std::future::Pending<()>> { panic!("started") },
             |_| panic!("heartbeat"),
         )

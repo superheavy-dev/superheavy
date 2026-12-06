@@ -948,6 +948,7 @@ pub fn error_kind(error: &(dyn std::error::Error + 'static)) -> String {
                 format!("response:{status}")
             }
             Error::Response { .. } => "response:other".into(),
+            Error::Stopping => "other".into(),
         };
     }
     if let Some(e) = error.downcast_ref::<std::io::Error>() {
