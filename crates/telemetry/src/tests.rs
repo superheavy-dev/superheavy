@@ -1232,6 +1232,7 @@ fn unmapped_router_reasons(files: &[(String, String)]) -> (Vec<String>, usize) {
         "timestamp_ntz",
         "timestamp_tz",
         "clause:LIMIT",
+        "clause:LIMIT cut by ORDER BY",
     ];
     let mut unmapped = Vec::new();
     let mut checked = 0;
