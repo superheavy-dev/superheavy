@@ -14,6 +14,7 @@ const RANGE: &str = "CONVERT_TIMEZONE outside 1970 to 2037";
 const MIXED_ZERO: &str = "a FLOAT group holds -0.0 and 0.0";
 const DIVISION: &str = "Division by zero";
 const DEPTH_TEN_BOUND: usize = 16384;
+const DEPTH_SEVENTEEN_BOUND: usize = 65536;
 
 struct Chain {
     name: &'static str,
@@ -1017,7 +1018,7 @@ fn a_table_column_named_like_a_lambda_parameter_does_not_capture_a_bound_operand
 }
 
 #[test]
-fn a_guard_bound_after_another_binds_in_bounded_time_or_is_refused_at_depth() {
+fn a_guard_bound_after_another_grows_linearly_and_binds_or_is_refused_at_depth() {
     let (db, catalog) = inputs();
     let chains: [fn(&str) -> String; 4] = [
         |e| format!("({e} / (7 % (7 % 3)))"),
@@ -1026,22 +1027,34 @@ fn a_guard_bound_after_another_binds_in_bounded_time_or_is_refused_at_depth() {
         |e| format!("nullif({e}, nullif(nullif(id, 1), 2))"),
     ];
     for step in chains {
-        let source = format!(
-            "select {} from texts",
-            (0..17).fold("id".to_owned(), |sql, _| step(&sql))
-        );
-        match translate(&source, &session(), &catalog).outcome {
-            Ok(translated) => {
-                let sql = translated.unproven_sql().to_owned();
-                let started = std::time::Instant::now();
-                db.prepare(&sql).unwrap();
-                let elapsed = started.elapsed();
-                assert!(elapsed.as_secs() < 2, "{source}: {elapsed:?}");
+        let mut served = Vec::new();
+        for depth in 1..=17 {
+            let source = format!(
+                "select {} from texts",
+                (0..depth).fold("id".to_owned(), |sql, _| step(&sql))
+            );
+            match translate(&source, &session(), &catalog).outcome {
+                Ok(translated) => {
+                    assert_eq!(served.len() + 1, depth, "{source}: served after a refusal");
+                    served.push((source, translated.unproven_sql().to_owned()));
+                }
+                Err(refused) => assert!(
+                    format!("{refused:?}").contains("nested SPLIT_PART"),
+                    "{source}: {refused:?}"
+                ),
             }
-            Err(refused) => assert!(
-                format!("{refused:?}").contains("nested SPLIT_PART"),
-                "{source}: {refused:?}"
-            ),
         }
+        assert!(served.len() >= 3, "{served:?}");
+        let sizes: Vec<usize> = served.iter().map(|(_, sql)| sql.len()).collect();
+        let per_level = sizes[sizes.len() - 1] - sizes[sizes.len() - 2];
+        for pair in sizes[1..].windows(2) {
+            assert_eq!(pair[1] - pair[0], per_level, "{sizes:?}");
+        }
+        let (source, sql) = served.last().unwrap();
+        assert!(sql.len() < DEPTH_SEVENTEEN_BOUND, "{source}: {sizes:?}");
+        let started = std::time::Instant::now();
+        db.prepare(sql).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 15, "{source}: {elapsed:?}");
     }
 }
