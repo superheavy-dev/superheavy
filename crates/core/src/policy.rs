@@ -82,6 +82,54 @@ pub enum Classification {
     Unclassifiable { reason: String },
 }
 
+impl ReadPolicies {
+    /// Whether the mirror can copy `table` under these policies: no policy keeps it live, a
+    /// masking or projection policy leaves at least one column, and a row access policy depends
+    /// only on role context, resolves its database roles in `table`'s database and has
+    /// `serve_as` roles to copy its classes under. Otherwise why every query on it stays live.
+    pub fn mirrorable(&self, table: &TableRef, serve_as: &[Ident]) -> Result<(), String> {
+        if !self.live.is_empty() {
+            return Err(format!(
+                "{} keeps every query on the table live",
+                self.live.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if self
+            .columns
+            .iter()
+            .all(|(name, _)| self.excluded.contains(name))
+        {
+            return Err("a masking or projection policy reaches every column".into());
+        }
+        let Some(row_access) = &self.row_access else {
+            return Ok(());
+        };
+        let policy = row_access
+            .policy
+            .path
+            .iter()
+            .map(|p| p.0.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        if let Classification::Unclassifiable { reason } = &row_access.classification {
+            return Err(format!(
+                "row access policy {policy} may depend on more than role context: {reason}"
+            ));
+        }
+        if !row_access.database_roles_resolve_in(table) {
+            return Err(format!(
+                "row access policy {policy} tests database roles but it or a table its body reads is outside the table's database"
+            ));
+        }
+        if serve_as.is_empty() {
+            return Err(format!(
+                "row access policy {policy} filters the rows each role reads and no serve-as role is set"
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl RowAccess {
     /// Whether every database role the policy tests is known to resolve in `table`'s
     /// database: true when it tests none, or when the policy and every table its body reads
@@ -215,6 +263,92 @@ mod tests {
                 row_access: None,
             })),
         }
+    }
+
+    fn ident(name: &str) -> Ident {
+        Ident(name.into())
+    }
+
+    fn masked_and_filtered(classification: Classification, policy_db: &str) -> ReadPolicies {
+        ReadPolicies {
+            created_on: 0,
+            columns: vec![
+                (ident("ID"), "NUMBER(38,0)".into()),
+                (ident("SSN"), "VARCHAR(11)".into()),
+            ],
+            excluded: [ident("SSN")].into(),
+            live: BTreeSet::new(),
+            row_access: Some(RowAccess {
+                policy: TableRef {
+                    source: SourceId("ACME-PROD".into()),
+                    path: [policy_db, "GOV", "BY_REGION"].map(ident).to_vec(),
+                },
+                body_hash: "00".into(),
+                classification,
+            }),
+        }
+    }
+
+    fn role_only(database_roles: &[&str]) -> Classification {
+        Classification::RoleOnly {
+            roles: ["ANALYST".to_string()].into(),
+            database_roles: database_roles.iter().map(|r| r.to_string()).collect(),
+            tests_current_role: true,
+            mapping_tables: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn excluded_columns_and_role_only_row_access_with_serve_as_roles_are_mirrorable() {
+        let serve_as = [ident("BI_READER")];
+        let mut masked = masked_and_filtered(role_only(&[]), "SALES");
+        masked.row_access = None;
+        assert_eq!(masked.mirrorable(&table(), &[]), Ok(()));
+        let filtered = masked_and_filtered(role_only(&["SALES_READER"]), "SALES");
+        assert_eq!(filtered.mirrorable(&table(), &serve_as), Ok(()));
+    }
+
+    #[test]
+    fn every_other_protected_table_stays_live_with_the_reason() {
+        let serve_as = [ident("BI_READER")];
+        let refused = |read: ReadPolicies, serve_as: &[Ident]| {
+            read.mirrorable(&table(), serve_as).unwrap_err()
+        };
+        assert_eq!(
+            refused(masked_and_filtered(role_only(&[]), "SALES"), &[]),
+            "row access policy SALES.GOV.BY_REGION filters the rows each role reads and no serve-as role is set"
+        );
+        assert!(
+            refused(
+                masked_and_filtered(
+                    Classification::Unclassifiable {
+                        reason: "it calls CURRENT_USER()".into()
+                    },
+                    "SALES"
+                ),
+                &serve_as
+            )
+            .contains("may depend on more than role context: it calls CURRENT_USER()")
+        );
+        assert!(
+            refused(
+                masked_and_filtered(role_only(&["SALES_READER"]), "GOVERNANCE"),
+                &serve_as
+            )
+            .contains("tests database roles")
+        );
+        let mut live = masked_and_filtered(role_only(&[]), "SALES");
+        live.live.insert("aggregation policy SALES.GOV.AGG".into());
+        assert_eq!(
+            refused(live, &serve_as),
+            "aggregation policy SALES.GOV.AGG keeps every query on the table live"
+        );
+        let mut all_masked = masked_and_filtered(role_only(&[]), "SALES");
+        all_masked.excluded.insert(ident("ID"));
+        assert_eq!(
+            refused(all_masked, &serve_as),
+            "a masking or projection policy reaches every column"
+        );
     }
 
     #[test]
