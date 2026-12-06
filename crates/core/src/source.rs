@@ -41,6 +41,9 @@ pub enum Observed {
 pub struct StagedCopy {
     /// The fixed source instant the copy reads.
     pub read_at: SourceInstant,
+    /// Whether the source proved it held the staged rows at `read_at`. Otherwise `read_at` only
+    /// orders the copy against later reads, which alone can confirm it.
+    pub equal_at_read: bool,
     /// The table's version read before the copy started.
     pub before: SourceVersion,
     /// The source instant taken inside the statement that read `before`.

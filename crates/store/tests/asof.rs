@@ -224,6 +224,7 @@ async fn run(seed: u64) -> usize {
                     continue;
                 }
                 let staged = StagedCopy {
+                    equal_at_read: true,
                     lost_since: None,
                     read_at: SourceInstant(c.read_at),
                     before: version(c.before),

@@ -102,6 +102,7 @@ impl SourceAdapter for SkewedSource {
             .at(name_of(table), after_requested_at)
             .ok_or_else(missing)?;
         Ok(CopyOutcome::Staged(StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: SourceInstant(read_at),
             before: version(&before),

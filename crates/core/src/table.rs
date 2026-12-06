@@ -129,8 +129,8 @@ pub enum Watermark {
     Copied {
         /// The version the source reported before and after the copy's read, if they agreed.
         source_version: Option<SourceVersion>,
-        /// The source instants at which the mirror equals the source: the copy's read, and the
-        /// instant of each confirming read that saw `source_version` with no read between the
+        /// The source instants at which the mirror equals the source: the copy's read when the
+        /// source proved it held the copied rows then, and the instant of each confirming read that saw `source_version` with no read between the
         /// copy's opening read and it, whichever order the reads arrived in, seeing another
         /// version. Nothing is claimed between these instants.
         /// A claim can still be wrong after a round trip to another version and back that no

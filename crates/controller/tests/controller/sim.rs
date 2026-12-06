@@ -317,6 +317,7 @@ impl SourceAdapter for SimAdapter {
                         .collect();
                     Plan::Stage {
                         staged: StagedCopy {
+                            equal_at_read: true,
                             lost_since: None,
                             read_at: SourceInstant(read_at),
                             before: version(&before),

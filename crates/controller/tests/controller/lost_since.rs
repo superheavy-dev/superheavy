@@ -65,6 +65,7 @@ impl SourceAdapter for LostFromThirdPoll {
             )
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: SourceInstant(11),
             before: SourceVersion::new(vec![1]),
@@ -208,6 +209,7 @@ impl SourceAdapter for LossInCopy {
         let version = SourceVersion::new(vec![u8::from(second) + 1]);
         let at = if second { 31 } else { 11 };
         Ok(CopyOutcome::Staged(StagedCopy {
+            equal_at_read: true,
             lost_since: second.then_some(SourceInstant(15)),
             read_at: SourceInstant(at),
             before: version.clone(),

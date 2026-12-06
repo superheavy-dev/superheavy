@@ -140,6 +140,7 @@ fn staged_copy(
     files: Vec<ObjectPath>,
 ) -> StagedCopy {
     StagedCopy {
+        equal_at_read: true,
         lost_since: None,
         read_at: SourceInstant(1),
         before: SourceVersion::new(vec![1]),

@@ -119,6 +119,7 @@ fn copied(first: &PollRecord) -> TableState {
     s.observe(&poll(95, 1), Some(first));
     s.commit(
         &StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: SourceInstant(110),
             before: v(1),

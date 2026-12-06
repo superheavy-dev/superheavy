@@ -46,6 +46,7 @@ fn commit(s: &mut TableState, h: History, before: i64, read: i64, after: i64) {
     };
     s.commit(
         &StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: SourceInstant(read),
             before: version(actual(h, before)),

@@ -126,7 +126,6 @@ async fn a_copy_of_an_uppercase_table_checks_the_case_setting_before_naming_a_lo
                     rows(&["NOW", "TOKEN"], &[&[Some("1000"), Some("7")]])
                 }
                 _ if sql.starts_with("REMOVE @") => Rows::default(),
-                _ if sql.ends_with(") AS SAME") => rows(&["SAME"], &[&[Some("true")]]),
                 _ if sql.starts_with("COPY INTO") => {
                     assert!(
                         sql.contains("SELECT \"amount\"::NUMBER(38,0) AS \"amount\" FROM"),

@@ -31,6 +31,7 @@ fn v(n: u8) -> SourceVersion {
 
 fn staged(read_at: i64, before: u8, after: u8, after_at: i64) -> StagedCopy {
     StagedCopy {
+        equal_at_read: true,
         lost_since: None,
         read_at: SourceInstant(read_at),
         before: v(before),

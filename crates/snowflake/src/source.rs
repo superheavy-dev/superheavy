@@ -1288,7 +1288,6 @@ mod tests {
         iceberg_information: Result<&'static str, &'static str>,
         changes: Result<[&'static str; 4], &'static str>,
         moved: &'static str,
-        same: &'static str,
         fail_moved: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
@@ -1385,7 +1384,6 @@ mod tests {
                 ),
                 changes: Ok(["0", "0", "0", "0"]),
                 moved: "0",
-                same: "true",
                 fail_moved: None,
             }
         }
@@ -1551,10 +1549,6 @@ mod tests {
                         return Err("091003".into());
                     }
                     rows(&["MOVED"], &[&[account.moved]])
-                } else if sql.starts_with("SELECT (SELECT HASH_AGG(*) FROM")
-                    && sql.ends_with("AS SAME")
-                {
-                    rows(&["SAME"], &[&[account.same]])
                 } else if sql.starts_with("SELECT C.REMOVED, C.INSERTED, T.N, R.N FROM") {
                     rows(&["REMOVED", "INSERTED", "N", "N"], &[&account.changes?])
                 } else if sql.starts_with("COPY INTO") {
@@ -2062,11 +2056,8 @@ mod tests {
         let third = record(&after, Some(&second));
         match watermark(&state, &third).await {
             Watermark::Copied { equal_at, .. } => {
-                assert_eq!(
-                    equal_at,
-                    BTreeSet::from([staged.read_at]),
-                    "{first_check:?}"
-                )
+                assert!(!staged.equal_at_read);
+                assert_eq!(equal_at, BTreeSet::new(), "{first_check:?}")
             }
             other => panic!("{other:?}"),
         }
@@ -3908,7 +3899,8 @@ mod tests {
         let third = record(&retried, Some(&second));
         match watermark(&state, &third).await {
             Watermark::Copied { equal_at, .. } => {
-                assert_eq!(equal_at, BTreeSet::from([staged.read_at]))
+                assert!(!staged.equal_at_read);
+                assert_eq!(equal_at, BTreeSet::new())
             }
             other => panic!("{other:?}"),
         }
@@ -3964,7 +3956,8 @@ mod tests {
         state.observe(&next, Some(&second));
         match watermark(&state, &record(&next, Some(&second))).await {
             Watermark::Copied { equal_at, .. } => {
-                assert_eq!(equal_at, BTreeSet::from([staged.read_at]))
+                assert!(!staged.equal_at_read);
+                assert_eq!(equal_at, BTreeSet::new())
             }
             other => panic!("{other:?}"),
         }
@@ -5080,7 +5073,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_time_travel_copy_reads_at_its_statement_and_proves_its_instant() {
+    async fn every_time_travel_copy_reads_at_its_statement_and_only_a_tracked_one_proves_its_instant()
+     {
         let t = table("M2_ADAPTER", "A");
         let name = r#""SUPERHEAVY_TEST"."M2_ADAPTER"."A""#;
         let (untracked, requests) = source(one_table_account("A", false)).await;
@@ -5092,6 +5086,7 @@ mod tests {
             panic!("{synced:?}")
         };
         assert_eq!(synced.anchor, None);
+        assert!(!staged.equal_at_read);
         let at = format!("FROM {name} AT(STATEMENT => '");
         assert!(
             requests
@@ -5101,25 +5096,12 @@ mod tests {
                 .any(|sql| sql.starts_with("COPY INTO") && sql.contains(&at)),
             "{requests:?}"
         );
-        let same = format!(
-            "SELECT (SELECT HASH_AGG(*) FROM {name} AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))) IS \
-             NOT DISTINCT FROM (SELECT HASH_AGG(*) FROM {name} AT(STATEMENT => '",
-            staged.read_at.0
-        );
-        assert!(
-            requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|sql| sql.starts_with(&same) && sql.ends_with("')) AS SAME")),
-            "{requests:?}"
-        );
         assert!(
             !requests
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|sql| sql.starts_with("COPY INTO") && sql.contains("AT(TIMESTAMP")),
+                .any(|sql| sql.contains("AT(TIMESTAMP")),
             "{requests:?}"
         );
         assert!(
@@ -5143,6 +5125,16 @@ mod tests {
         );
         assert!(requests.lock().unwrap().contains(&moved), "{requests:?}");
 
+        let (aligned, _) = source(tracked(one_table_account("A", false))).await;
+        let synced = aligned
+            .sync_copy(&t, &ObjectPath("staging".into()), false, None)
+            .await
+            .unwrap();
+        let crate::Copied::Outcome(CopyOutcome::Staged(staged)) = &synced.copied else {
+            panic!("{synced:?}")
+        };
+        assert!(staged.equal_at_read);
+
         let (lagging, requests) = source(Account {
             moved: "1",
             ..tracked(one_table_account("A", false))
@@ -5156,33 +5148,6 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(asked(&requests, "COPY INTO"), 0);
-
-        for account in [
-            one_table_account("A", false),
-            Account {
-                fail_moved: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                    true,
-                ))),
-                ..tracked(one_table_account("A", false))
-            },
-        ] {
-            let (lagging, requests) = source(Account {
-                same: "false",
-                ..account
-            })
-            .await;
-            let refused = lagging
-                .sync_copy(&t, &ObjectPath("staging".into()), false, None)
-                .await;
-            assert!(
-                matches!(refused, Err(SourceError::ClockBehind { .. })),
-                "{refused:?}"
-            );
-            assert_eq!(asked(&requests, "COPY INTO"), 0);
-        }
-        let (tracking, requests) = source(tracked(one_table_account("A", false))).await;
-        base_of(&tracking).await;
-        assert_eq!(asked(&requests, "SELECT (SELECT HASH_AGG(*)"), 0);
     }
 
     #[tokio::test]
@@ -5224,13 +5189,15 @@ mod tests {
                     ..
                 })
             ) || full_copies != 1
-                || !at_statement
-                || result.as_ref().is_ok_and(|synced| {
-                    synced.anchor.is_some()
-                        || synced.full_because
-                            != with_base.then(|| crate::Fallback::Changes("091003".into()))
-                })
-            {
+                || !at_statement || result.as_ref().is_ok_and(|synced| {
+                synced.anchor.is_some()
+                    || matches!(
+                        &synced.copied,
+                        crate::Copied::Outcome(CopyOutcome::Staged(staged)) if staged.equal_at_read
+                    )
+                    || synced.full_because
+                        != with_base.then(|| crate::Fallback::Changes("091003".into()))
+            }) {
                 failures.push((with_base, result, full_copies, at_statement));
             }
         }

@@ -32,6 +32,7 @@ fn copied(table: TableRef, rows: u64, read_at_s: i64) -> TableState {
     let mut state = TableState::new(table.clone(), SourceInstant(0));
     state.revision = 1;
     state.copy = Some(CommittedCopy {
+        equal_at_read: true,
         mirror: MirrorTable {
             table,
             iceberg: IcebergLocation("s3://acme-private-bucket/mirror/orders".into()),

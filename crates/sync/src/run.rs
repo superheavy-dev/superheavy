@@ -942,6 +942,7 @@ mod tests {
         corrupt_delta: Arc<AtomicBool>,
         lagged_end: Arc<Mutex<Option<LaggedEnd>>>,
         monotone_lag: Arc<AtomicBool>,
+        zero_retention: Arc<AtomicBool>,
         read_by: Arc<Mutex<HashMap<String, Vec<Row>>>>,
     }
 
@@ -1251,16 +1252,11 @@ mod tests {
                     let tracking = feed.tracking.load(Ordering::SeqCst);
                     listed.rows[0][12] = Some(if tracking { "ON" } else { "OFF" }.into());
                     listed.rows[0][7] = Some(feed.current.lock().unwrap().len().to_string());
+                    if feed.zero_retention.load(Ordering::SeqCst) {
+                        listed.rows[0][10] = Some("0".into());
+                    }
                 }
                 listed
-            } else if let (Some(feed), true) = (&knobs.feed, sql.ends_with(") AS SAME")) {
-                let mut read = feed.at(sql, "AT").expect("the check reads a statement")?;
-                let mut at_instant = feed.rows_at_end();
-                read.sort_unstable();
-                at_instant.sort_unstable();
-                rows(&["SAME"], &[&[Some(&(read == at_instant).to_string())]])
-            } else if sql.ends_with(") AS SAME") {
-                rows(&["SAME"], &[&[Some("true")]])
             } else if let (Some(feed), true) = (&knobs.feed, sql.ends_with(") AS MOVED")) {
                 if feed.fail_held_at.load(Ordering::SeqCst) {
                     return Err("091003".into());
@@ -2689,7 +2685,7 @@ mod tests {
         let commit = kind(&all, "commit")[0];
         let read_at = commit["read_at"].as_i64().unwrap();
         let claimed = equal_at(root, &table(), commit["snapshot"].as_i64().unwrap()).await;
-        assert!(claimed.contains(&read_at), "{claimed:?}");
+        assert!(!claimed.contains(&read_at), "{claimed:?}");
         let confirmed_before = kind(&all, "poll").into_iter().filter_map(|p| {
             let polled = &p["tables"][0];
             (polled["confirmed_now"] == true && polled["observed_at"].as_i64().unwrap() <= flipped)
@@ -2710,10 +2706,16 @@ mod tests {
             assert_eq!(polled["confirmed_now"], false, "{poll}");
             let confirmed_at = polled["confirmed_at"].as_i64();
             assert!(
-                confirmed_at >= Some(read_at) && confirmed_at <= Some(newest),
+                confirmed_at.is_none_or(|at| at > read_at && at <= newest),
                 "{poll}"
             );
         }
+        assert!(
+            after.last().unwrap()["tables"][0]["confirmed_at"]
+                .as_i64()
+                .is_some(),
+            "{all:#?}"
+        );
     }
 
     #[derive(Clone)]
@@ -4403,6 +4405,7 @@ mod tests {
         };
         let version = superheavy_core::SourceVersion::new(vec![1]);
         let mut copy = StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: superheavy_core::SourceInstant(1),
             before: version.clone(),
@@ -4959,15 +4962,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_changes_error_fallback_must_not_confirm_rows_from_before_the_current_version() {
-        a_full_copy_must_not_confirm_rows_from_before_the_current_version(true).await;
+        a_full_copy_must_not_confirm_rows_from_before_the_current_version(Unproven::ChangesFailed)
+            .await;
     }
 
     #[tokio::test]
     async fn an_untracked_copy_must_not_confirm_rows_from_before_the_current_version() {
-        a_full_copy_must_not_confirm_rows_from_before_the_current_version(false).await;
+        a_full_copy_must_not_confirm_rows_from_before_the_current_version(Unproven::Untracked)
+            .await;
     }
 
-    async fn a_full_copy_must_not_confirm_rows_from_before_the_current_version(tracked: bool) {
+    #[tokio::test]
+    async fn a_copy_without_time_travel_must_not_confirm_rows_from_before_the_current_version() {
+        a_full_copy_must_not_confirm_rows_from_before_the_current_version(Unproven::NoTimeTravel)
+            .await;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Unproven {
+        ChangesFailed,
+        Untracked,
+        NoTimeTravel,
+    }
+
+    async fn a_full_copy_must_not_confirm_rows_from_before_the_current_version(unproven: Unproven) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let knobs = Knobs {
@@ -4975,7 +4993,10 @@ mod tests {
             ..Knobs::new()
         };
         let feed = knobs.feed.as_ref().unwrap();
-        feed.tracking.store(tracked, Ordering::SeqCst);
+        feed.tracking
+            .store(unproven == Unproven::ChangesFailed, Ordering::SeqCst);
+        feed.zero_retention
+            .store(unproven == Unproven::NoTimeTravel, Ordering::SeqCst);
         let mut latest = APPENDED.to_vec();
         latest[0].1 = "Denver";
         tracked_daemon(root, &knobs, async {
@@ -5005,11 +5026,11 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e}: {:?}", events(root)));
             *feed.lagged_end.lock().unwrap() = None;
-            refused_behind_the_clock(&events(root));
             committed_locally(root, 2).await;
             let end = kind(&events(root), "commit")[1]["read_at"]
                 .as_i64()
                 .unwrap();
+            assert!(base < end && end < replacement_committed_at);
             assert_eq!(served_rows(root, false), expected(&latest));
             equal_only_after(root, replacement_committed_at).await;
             wait_for(root, |log| {

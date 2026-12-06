@@ -16,6 +16,10 @@ fn table(name: &str) -> TableRef {
 }
 
 fn committed(name: &str) -> TableState {
+    committed_reading(name, true)
+}
+
+fn committed_reading(name: &str, equal_at_read: bool) -> TableState {
     let mut state = TableState::new(table(name), SourceInstant(1));
     state.begin_copy(SourceInstant(9));
     state
@@ -28,6 +32,7 @@ fn committed(name: &str) -> TableState {
     state
         .commit(
             &StagedCopy {
+                equal_at_read,
                 lost_since: None,
                 read_at: SourceInstant(10),
                 before: SourceVersion::new(vec![0, 255, 7]),
@@ -93,6 +98,37 @@ fn committed(name: &str) -> TableState {
         None,
     );
     state
+}
+
+fn stored_states(dir: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(stored_states(&path));
+        } else if let Ok(text) = std::fs::read_to_string(&path)
+            && text.contains("\"read_at\"")
+        {
+            found.push(text);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn a_copy_whose_read_is_unproven_keeps_that_across_a_reload() {
+    for equal_at_read in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = FileCatalog::new(DirectoryStore::open(dir.path()).unwrap());
+        let state = committed_reading("T", equal_at_read);
+        catalog.commit(&state, None).await.unwrap();
+        let (loaded, _) = catalog.load(&table("T")).await.unwrap().unwrap();
+        assert_eq!(loaded, state);
+        assert_eq!(loaded.copy.unwrap().equal_at_read, equal_at_read);
+        let stored = stored_states(dir.path());
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].contains("read_unproven"), !equal_at_read);
+    }
 }
 
 #[tokio::test]

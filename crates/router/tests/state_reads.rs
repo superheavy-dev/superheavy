@@ -224,6 +224,7 @@ async fn mirror(ttl: Duration) -> (Store, Router<Store, Engine, Clock>) {
         })
         .collect();
     let staged = StagedCopy {
+        equal_at_read: true,
         read_at: at(-20),
         before: version.clone(),
         before_at: at(-20),
