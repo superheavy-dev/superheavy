@@ -967,3 +967,81 @@ fn a_long_case_of_guards_under_an_average_a_quotient_a_remainder_or_a_float_grou
         check(answer(&db, &sql), Ok(Some(want)), &source);
     }
 }
+
+#[test]
+fn a_table_column_named_like_a_lambda_parameter_does_not_capture_a_bound_operand() {
+    let (db, mut catalog) = inputs();
+    add_table(
+        &mut catalog,
+        ["SALES", "PUBLIC", "CAPTURES"],
+        vec![
+            col("ID", "NUMBER(38,0)"),
+            col("K", "NUMBER(38,0)"),
+            col("S", "VARCHAR(100)"),
+            col("F", "FLOAT"),
+            col("G", "FLOAT"),
+            col("P", "NUMBER(38,0)"),
+            col("X", "NUMBER(38,0)"),
+            col("V", "NUMBER(38,0)"),
+        ],
+    );
+    db.execute_batch(
+        "CREATE TABLE sales_public_captures(ID DECIMAL(38,0), K DECIMAL(38,0), S VARCHAR, F DOUBLE, G DOUBLE, P DECIMAL(38,0), X DECIMAL(38,0), V DECIMAL(38,0));
+         INSERT INTO sales_public_captures VALUES (7, 8, 'a,b,c', 1.5, 2.0, 1, 2, 3);",
+    )
+    .unwrap();
+    for (expr, want) in [
+        ("id / (k % (k % 5))", "3.500000"),
+        ("(k % (k % 5)) % (id % (id % 5))", "0"),
+        ("id % (k % (k % 5))", "1"),
+        ("f / (f / (f / g))", "0.75"),
+        (
+            "split_part(split_part(split_part(s, ',', 1), ',', 1), ',', (select max(k) from captures))",
+            "",
+        ),
+        (
+            "split_part(s, ',', length(split_part(s, ',', length(split_part(s, ',', k)))))",
+            "a",
+        ),
+        (
+            "nullif(nullif(nullif(k, 1), 2), nullif(nullif(id, 1), 2))",
+            "8",
+        ),
+        ("nullif(nullif(nullif(k, 1), 2), 3)", "8"),
+    ] {
+        let source = format!("select {expr} from captures");
+        let sql = duckdb_sql(&catalog, &source);
+        assert!(sql.contains("lambda"), "{source}: {sql}");
+        check(answer(&db, &sql), Ok(Some(want)), &source);
+    }
+}
+
+#[test]
+fn a_guard_bound_after_another_binds_in_bounded_time_or_is_refused_at_depth() {
+    let (db, catalog) = inputs();
+    let chains: [fn(&str) -> String; 4] = [
+        |e| format!("({e} / (7 % (7 % 3)))"),
+        |e| format!("({e} / (7 % (7 % (7 % 4))))"),
+        |e| format!("length(split_part(split_part(split_part(v, ',', 1), ',', 1), ',', {e}))"),
+        |e| format!("nullif({e}, nullif(nullif(id, 1), 2))"),
+    ];
+    for step in chains {
+        let source = format!(
+            "select {} from texts",
+            (0..17).fold("id".to_owned(), |sql, _| step(&sql))
+        );
+        match translate(&source, &session(), &catalog).outcome {
+            Ok(translated) => {
+                let sql = translated.unproven_sql().to_owned();
+                let started = std::time::Instant::now();
+                db.prepare(&sql).unwrap();
+                let elapsed = started.elapsed();
+                assert!(elapsed.as_secs() < 2, "{source}: {elapsed:?}");
+            }
+            Err(refused) => assert!(
+                format!("{refused:?}").contains("nested SPLIT_PART"),
+                "{source}: {refused:?}"
+            ),
+        }
+    }
+}

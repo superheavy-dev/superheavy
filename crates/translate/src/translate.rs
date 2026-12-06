@@ -1049,7 +1049,7 @@ impl Binder<'_> {
             format!("list_transform([{}], lambda v: {body})[1]", r.sql)
         } else {
             let quotient = format!(
-                "list_transform([{{'d': list_transform([{}], lambda v: {})[1], 'n': {}}}], lambda p: p.n {op} p.d)[1]",
+                "list_transform([{{'d': list_transform([{}], lambda v: {})[1], 'n': {}}}], lambda p: p['n'] {op} p['d'])[1]",
                 r.sql,
                 check("v", "v"),
                 l.sql
@@ -1069,8 +1069,9 @@ impl Binder<'_> {
     // them for NULL in that order before evaluating the next, and folds a constant NULL argument
     // to NULL without evaluating the others. A lambda body cannot hold a subquery and is bound
     // twice per enclosing lambda, so an argument that repeats or holds a subquery is bound in a
-    // list behind a NULL test of the arguments before it, and the others stay inline.
-    fn split_part_once(&mut self, args: &[E]) -> String {
+    // list behind a NULL test of the arguments before it, and the others stay inline. An argument
+    // bound after another sits in that lambda's body, so it is refused at the third stacked level.
+    fn split_part_once(&mut self, args: &[E]) -> Option<String> {
         let names = ["s", "d", "p"];
         let values = [
             args[0].sql.clone(),
@@ -1087,13 +1088,18 @@ impl Binder<'_> {
             .zip(&bound[first + 1..])
             .any(|(a, b)| *b && a.nesting.subquery)
         {
-            return format!(
-                "list_transform([{{'s': {}, 'd': {}, 'p': {}}}], lambda x: split_part(x.s, x.d, {}))[1]",
+            return Some(format!(
+                "list_transform([{{'s': {}, 'd': {}, 'p': {}}}], lambda x: split_part(x['s'], x['d'], {}))[1]",
                 values[0],
                 values[1],
                 values[2],
-                one_based("x.p")
-            );
+                one_based("x['p']")
+            ));
+        }
+        for i in first + 1..args.len() {
+            if bound[i] && self.unshared(&args[i]).is_none() {
+                return None;
+            }
         }
         let arg = |i: usize| {
             if bound[i] {
@@ -1127,14 +1133,14 @@ impl Binder<'_> {
             .filter(|(a, _)| constant(a))
             .map(|(_, v)| format!("{v} IS NULL"))
             .collect();
-        if constants.is_empty() {
+        Some(if constants.is_empty() {
             format!("({sql})")
         } else {
             format!(
                 "(CASE WHEN {} THEN NULL ELSE {sql} END)",
                 constants.join(" OR ")
             )
-        }
+        })
     }
 
     fn unshared(&mut self, input: &E) -> Option<Nesting> {
@@ -4251,7 +4257,7 @@ impl Binder<'_> {
                     format!("list_transform([{}], lambda v: {body})[1]", sql(0))
                 } else {
                     let pair = format!(
-                        "list_transform([{{'v': {}, 'o': {}}}], lambda x: nullif(x.v, x.o))[1]",
+                        "list_transform([{{'v': {}, 'o': {}}}], lambda x: nullif(x['v'], x['o']))[1]",
                         sql(0),
                         sql(1)
                     );
@@ -4302,7 +4308,11 @@ impl Binder<'_> {
                         Ty::Of(Varchar),
                     )
                 } else {
-                    e(self.split_part_once(args), Ty::Of(Varchar))
+                    let Some(sql) = self.split_part_once(args) else {
+                        self.refuse("nested SPLIT_PART");
+                        return Some(E::refused());
+                    };
+                    e(sql, Ty::Of(Varchar))
                 }
             }
             ("YEAR" | "MONTH" | "DAY" | "QUARTER", 1) if temporal(ty(0)) => e(
@@ -4557,7 +4567,8 @@ fn single_row_aggregate(query: &ast::Query) -> bool {
 // the dividend's lambda body and a constant one is tested first. A lambda body cannot hold a
 // subquery and is bound twice per enclosing lambda, so a divisor that repeats or holds a
 // subquery is bound next to the dividend instead, which also evaluates it where the dividend is
-// NULL, as Snowflake does; a constant divisor is bound first and tested for NULL.
+// NULL, as Snowflake does; a constant operand is tested for NULL first. DuckDB binds `p.a` in a
+// lambda body to a table column named P, so struct fields are read as `p['a']`.
 fn exact_divide_once(l: &E, l_scale: u8, r: &E, r_scale: u8, scale: u8, captured: bool) -> String {
     let quotient = |a: &str, b: &str| exact_divide(a, l_scale, b, r_scale, scale, true);
     let null_first = |tests: &[&E], sql: String| {
@@ -4572,7 +4583,7 @@ fn exact_divide_once(l: &E, l_scale: u8, r: &E, r_scale: u8, scale: u8, captured
             "list_transform([{{'a': {}, 'b': {}}}], lambda p: {})[1]",
             l.sql,
             r.sql,
-            quotient("p.a", "p.b")
+            quotient("p['a']", "p['b']")
         )
     };
     if captured {
@@ -4586,13 +4597,6 @@ fn exact_divide_once(l: &E, l_scale: u8, r: &E, r_scale: u8, scale: u8, captured
         } else {
             sql
         }
-    } else if constant(r) && !l.nesting.subquery {
-        format!(
-            "list_transform([{}], lambda b: CASE WHEN b IS NULL THEN NULL ELSE list_transform([{}], lambda a: {})[1] END)[1]",
-            r.sql,
-            l.sql,
-            quotient("a", "b")
-        )
     } else if constant(r) {
         null_first(&[r], pair())
     } else if constant(l) {

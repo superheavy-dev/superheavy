@@ -665,6 +665,7 @@ const UNSUPPORTED: &[&str] = &[
     "name is both a column and an alias",
     "named window",
     "nested FLOAT group",
+    "nested SPLIT_PART",
     "nested division",
     "numeric literal over 38 digits",
     "object not mirrored",
