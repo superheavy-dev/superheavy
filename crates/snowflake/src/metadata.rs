@@ -464,7 +464,21 @@ fn mirror_type(column: &ShowColumn) -> Result<MirrorType, Ineligible> {
     })
 }
 
-pub(crate) fn source_type(ty: &ColumnType) -> String {
+pub(crate) fn policy_type(ty: &ColumnType) -> String {
+    match ty {
+        ColumnType::Text {
+            collation: Some(collation),
+            ..
+        } => format!(
+            "{} COLLATE '{}'",
+            source_type(ty),
+            collation.replace('\'', "''")
+        ),
+        _ => source_type(ty),
+    }
+}
+
+fn source_type(ty: &ColumnType) -> String {
     match ty {
         ColumnType::Fixed { precision, scale } => format!("NUMBER({precision},{scale})"),
         ColumnType::Real => "FLOAT".into(),

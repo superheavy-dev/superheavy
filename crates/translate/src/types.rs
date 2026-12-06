@@ -44,6 +44,7 @@ impl SqlType {
             None => (text.clone(), Vec::new()),
         };
         let small = |n: u32| u8::try_from(n).ok();
+        let length_ok = matches!(args.as_slice(), [] | [1..=u32::MAX]);
         let precision = |default: u8| match args.as_slice() {
             [] => Some(default),
             [p] if *p <= 9 => small(*p),
@@ -71,8 +72,12 @@ impl SqlType {
                 SqlType::Float
             }
             "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "NCHAR" | "NVARCHAR"
-            | "NVARCHAR2" | "CHAR VARYING" | "NCHAR VARYING" => SqlType::Varchar,
-            "BINARY" | "VARBINARY" => SqlType::Binary,
+            | "NVARCHAR2" | "CHAR VARYING" | "NCHAR VARYING"
+                if length_ok =>
+            {
+                SqlType::Varchar
+            }
+            "BINARY" | "VARBINARY" if length_ok => SqlType::Binary,
             "BOOLEAN" | "BOOL" if args.is_empty() => SqlType::Boolean,
             "DATE" if args.is_empty() => SqlType::Date,
             "TIME" => SqlType::Time {
@@ -249,6 +254,20 @@ mod tests {
                 Some(ty),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn character_and_binary_lengths_must_be_one_positive_number() {
+        for text in [
+            "VARCHAR(0)",
+            "BINARY(0)",
+            "VARCHAR(16777216,1)",
+            "BINARY(8388608,1)",
+            "STRING(0)",
+            "VARBINARY(1,1)",
+        ] {
+            assert_eq!(SqlType::parse(text, TimestampMapping::Ntz), None, "{text}");
         }
     }
 

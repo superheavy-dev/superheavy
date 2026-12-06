@@ -262,10 +262,14 @@ impl Upstream for Snowflake {
 }
 
 async fn mirror(store: &Store) {
+    mirror_with(store, copied_columns()).await;
+}
+
+async fn mirror_with(store: &Store, specs: Vec<(String, String, MirrorType)>) {
     let table = type_matrix();
     let version = SourceVersion::new(b"t1".to_vec());
     let mut columns = Vec::new();
-    for (name, source_type, mirror_type) in copied_columns() {
+    for (name, source_type, mirror_type) in specs {
         columns.push(MirrorColumn {
             name: Ident(name.clone()),
             mirror_type,
@@ -398,4 +402,106 @@ async fn policies_read_from_recorded_show_columns_keep_every_type_servable() {
     PolicyStates::new(&store).write(state).await.unwrap();
 
     served(&route(&store).await);
+}
+
+fn changed_s_type(statement: &str, replacement: &str) -> Result<Rows, String> {
+    let mut result = answer(statement)?;
+    if statement.starts_with("SHOW COLUMNS IN ") {
+        let name = result
+            .columns
+            .iter()
+            .position(|c| c == "column_name")
+            .unwrap();
+        let data_type = result
+            .columns
+            .iter()
+            .position(|c| c == "data_type")
+            .unwrap();
+        let is_s = |row: &Vec<Option<String>>| row[name].as_deref() == Some("S");
+        let row = result.rows.iter_mut().find(|row| is_s(row)).unwrap();
+        row[data_type] = Some(replacement.into());
+        result.rows.sort_by_key(is_s);
+    }
+    Ok(result)
+}
+
+fn s_last() -> Vec<(String, String, MirrorType)> {
+    let mut columns = copied_columns();
+    columns.sort_by_key(|(name, _, _)| name == "S");
+    columns
+}
+
+async fn publish_changed_s(store: &Store, replacement: &'static str) -> TablePolicies {
+    let (client, _) = fake_account(move |statement| changed_s_type(statement, replacement)).await;
+    let poller = PolicyPoller::new(client, type_matrix().source);
+    let states = poller.cycle(&[type_matrix()]).await.unwrap();
+    let [state] = states.as_slice() else {
+        panic!("{states:?}")
+    };
+    PolicyStates::new(store).write(state).await.unwrap();
+    state.policies.clone()
+}
+
+#[tokio::test]
+async fn malformed_show_columns_makes_the_policies_unknown_and_goes_live() {
+    for replacement in ["{", r#"{"type":"FIXED","nullable":true}"#] {
+        let store = Store::default();
+        mirror_with(&store, s_last()).await;
+        let policies = publish_changed_s(&store, replacement).await;
+        assert!(
+            matches!(policies, TablePolicies::Unknown { reason } if reason.contains("unexpected SHOW COLUMNS"))
+        );
+        let result = route(&store).await;
+        assert!(matches!(result, Route::Live(reason) if reason.contains("policy_unknown")));
+    }
+}
+
+#[tokio::test]
+async fn an_unsupported_type_in_show_columns_goes_live() {
+    const GEOGRAPHY: &str = r#"{"type":"GEOGRAPHY","nullable":true}"#;
+    let store = Store::default();
+    mirror_with(&store, s_last()).await;
+    let policies = publish_changed_s(&store, GEOGRAPHY).await;
+    let TablePolicies::Read(read) = policies else {
+        panic!("{policies:?}")
+    };
+    assert_eq!(read.columns.last().unwrap().1, "GEOGRAPHY");
+    match route(&store).await {
+        Route::Live(reason) => assert_eq!(reason, "unsupported:type:GEOGRAPHY"),
+        Route::Mirror(_) => panic!("GEOGRAPHY was served from the mirror"),
+    }
+
+    let store = Store::default();
+    let mut columns = s_last();
+    columns.last_mut().unwrap().1 = "GEOGRAPHY".into();
+    mirror_with(&store, columns).await;
+    publish_changed_s(&store, GEOGRAPHY).await;
+    match route(&store).await {
+        Route::Live(reason) => assert_eq!(reason, "unsupported:type:GEOGRAPHY"),
+        Route::Mirror(_) => panic!("GEOGRAPHY was served from the mirror"),
+    }
+}
+
+#[tokio::test]
+async fn a_collated_replacement_column_cannot_use_the_uncollated_copy() {
+    let store = Store::default();
+    mirror_with(&store, s_last()).await;
+    publish_changed_s(
+        &store,
+        r#"{"type":"TEXT","length":16777216,"byteLength":67108864,"nullable":true,"fixed":false}"#,
+    )
+    .await;
+    served(&route(&store).await);
+    publish_changed_s(
+        &store,
+        r#"{"type":"TEXT","length":16777216,"byteLength":67108864,"nullable":true,"fixed":false,"collation":"en-ci"}"#,
+    ).await;
+    match route(&store).await {
+        Route::Live(reason) => {
+            assert_eq!(reason, "unsupported:type:VARCHAR(16777216) COLLATE 'en-ci'")
+        }
+        Route::Mirror(_) => {
+            panic!("served from the uncollated copy after the policy poll saw a collated column")
+        }
+    }
 }

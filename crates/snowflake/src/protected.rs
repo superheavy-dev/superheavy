@@ -123,7 +123,7 @@ fn servable(read: &ReadPolicies, facts: &TableFacts) -> Result<TableFacts, Strin
     if !facts
         .columns
         .iter()
-        .map(|c| (&c.name, metadata::source_type(&c.ty)))
+        .map(|c| (&c.name, metadata::policy_type(&c.ty)))
         .eq(read.columns.iter().map(|(name, ty)| (name, ty.clone())))
     {
         return Err(
