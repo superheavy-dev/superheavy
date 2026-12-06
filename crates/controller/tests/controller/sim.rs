@@ -726,6 +726,23 @@ impl Env {
                 assert_eq!(held, rows, "{name}: claimed equal at {}", t.0);
                 claims += 1;
             }
+            if let Some((retired, equal_at)) = reading.retired() {
+                let rows = read_mirror(&self.store.healthy(), &retired.metadata)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: retired points at a missing {e}"));
+                for t in equal_at {
+                    let mut held = self
+                        .sim
+                        .log
+                        .at(name, t.0)
+                        .unwrap_or_else(|| panic!("{name}: retired claimed at {} but missing", t.0))
+                        .rows
+                        .clone();
+                    held.sort();
+                    assert_eq!(held, rows, "{name}: retired claimed equal at {}", t.0);
+                    claims += 1;
+                }
+            }
         }
         claims
     }
