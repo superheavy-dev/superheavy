@@ -28,6 +28,7 @@ jobs:
       rust: ${{ steps.paths.outputs.rust }}
       conformance: ${{ steps.paths.outputs.conformance }}
       collector: ${{ steps.paths.outputs.collector }}
+      bench: ${{ steps.paths.outputs.bench }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,7 +41,7 @@ jobs:
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           everything() {
-            printf '%s=true\n' rust conformance collector >> "$GITHUB_OUTPUT"
+            printf '%s=true\n' rust conformance collector bench >> "$GITHUB_OUTPUT"
           }
           case "$EVENT" in
             pull_request) base=HEAD^1 ;;
@@ -68,15 +69,18 @@ jobs:
             if grep -Eq "$1" <<<"$changed"; then echo true; else echo false; fi
           }
           status=0
-          grep -Evq '^(docs/.*|[^/]*\.md|LICENSE)$' <<<"$changed" || status=$?
+          grep -Evq '^(docs/.*|bench/.*|[^/]*\.md|LICENSE)$' <<<"$changed" || status=$?
           if [ "$status" -eq 1 ]; then
-            echo "Only documentation changed, so the Rust jobs skip."
+            echo "Only documentation or the benchmark harness changed, so the Rust jobs skip."
             echo "rust=false" >> "$GITHUB_OUTPUT"
           else
             echo "rust=true" >> "$GITHUB_OUTPUT"
           fi
-          echo "conformance=$(touches '^(conformance/|crates/translate/sweep/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
-          echo "collector=$(touches '^(collector/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          {
+            echo "conformance=$(touches '^(conformance/|crates/translate/sweep/|\.github/workflows/ci\.yml$)')"
+            echo "collector=$(touches '^(collector/|\.github/workflows/ci\.yml$)')"
+            echo "bench=$(touches '^(bench/|\.github/workflows/ci\.yml$)')"
+          } >> "$GITHUB_OUTPUT"
 
   lint:
     needs: [changes]
@@ -125,6 +129,8 @@ jobs:
           "$RUNNER_TEMP/sweep/bin/python" crates/translate/sweep/test_sweep.py
 
   bench-harness:
+    needs: [changes]
+    if: needs.changes.outputs.bench == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
