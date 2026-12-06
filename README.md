@@ -21,7 +21,34 @@ allowlist tested against Snowflake, every table it reads has a copy equal to Sno
 table's freshness tolerance, and its policies and session state are known. Otherwise, it goes to
 Snowflake. [How Superheavy works](docs/how-it-works.mdx) has the full rules.
 
-<!-- Benchmark and verification report figures go here once published. -->
+## Benchmarks
+
+[`bench/embedded-bi`](bench/embedded-bi/) loads a customer-facing dashboard of eight tiles over 20
+million orders and 500 tenants. Each viewer sees one tenant's rows and reloads the dashboard with no
+pause, from 10 to 200 concurrent viewers. Answers from `superheavy pgwire` matched Snowflake's value
+by value on all 48 checked tile queries.
+
+![Throughput, p95 latency and queries per dollar from 10 to 200 concurrent viewers for Superheavy pgwire, Snowflake XS and Snowflake Interactive XS](docs/assets/embedded-bi-benchmark.png)
+
+At 200 concurrent viewers:
+
+| Target | Queries per second | p95 latency | Queries per dollar |
+| --- | ---: | ---: | ---: |
+| Superheavy pgwire | 662 | 507 ms | 582,645 |
+| Snowflake XS, cold | 132 | 1,815 ms | 18,672 |
+| Snowflake XS, warm (result cache) | 2,204 | 255 ms | 49,974 |
+| Snowflake Interactive XS | 170 | 1,249 ms | 61,172 |
+
+At 10 viewers, pgwire's p95 is 28 ms, against 96 ms on Interactive XS and 244 ms on XS cold.
+Queries per dollar use $3.00 a credit (Enterprise, US). Snowflake pays warehouse credits plus the
+cloud-services credits measured per statement, 4.5 to 15 per million queries. pgwire pays a
+c8g.4xlarge at $0.638 an hour plus the sync daemon's warehouse at 1.15 credits an hour.
+
+The server and the load generator shared one Mac mini (Apple M5 Pro, 18 cores, 64 GB), where pgwire
+was CPU-bound at 16 cores; the c8g.4xlarge price assumes the same throughput on its 16 vCPUs, which
+was not measured. Figures are medians of 3 runs for Snowflake and 4 for pgwire, 20 s each. pgwire
+refused 2.4% of statements with `0A000:no_common_instant` while the sync daemon re-copied a table;
+the 200-viewer row had no refusals.
 
 ## Install
 
@@ -52,6 +79,15 @@ Estimate the savings with a read-only role ([setup SQL](docs/estimate.mdx)):
 ```sh
 superheavy estimate --credit-price 2.60 --html superheavy-estimate.html
 ```
+
+`--html` writes the report below, shown for a sample account: net savings a month and a year, the
+reads the mirror answers, why the rest stay on Snowflake, and what each warehouse saves once the
+served reads move.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/estimate-report-dark.png">
+  <img alt="Superheavy savings estimate HTML report for a sample account: net savings of $2,277 to $3,379 a month, 58% of read spend answered from the mirror" src="docs/assets/estimate-report.png" width="760">
+</picture>
 
 Plan and approve the tables to mirror, and keep them fresh, with the role from the
 [quickstart's setup SQL](docs/quickstart.mdx#3-plan-and-approve-the-mirror) and `SNOWFLAKE_ACCOUNT`,
