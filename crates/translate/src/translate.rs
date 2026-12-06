@@ -290,6 +290,7 @@ struct E {
 struct Nesting {
     repeats: u8,
     unshared: u8,
+    null_tests: u8,
     subquery: bool,
     columns: bool,
 }
@@ -299,6 +300,7 @@ impl Nesting {
         Nesting {
             repeats: self.repeats.max(other.repeats),
             unshared: self.unshared.max(other.unshared),
+            null_tests: self.null_tests.max(other.null_tests),
             subquery: self.subquery || other.subquery,
             columns: self.columns || other.columns,
         }
@@ -465,6 +467,7 @@ const RUNTIME_ERRORS: [&str; 2] = ["Division by zero", "Boolean value is not rec
 const MAX_DIVISION_OPERAND: usize = 4096;
 const MAX_INLINE_REPEATS: u8 = 2;
 const MAX_UNSHARED: u8 = 2;
+const MAX_NULL_TESTS: u8 = 2;
 const TIES_PICKING: [&str; 8] = [
     "ROW_NUMBER",
     "FIRST_VALUE",
@@ -1105,6 +1108,9 @@ impl Binder<'_> {
                 l.sql
             );
             if constant(r) {
+                if !self.null_tested(r) {
+                    self.refuse("nested division");
+                }
                 format!(
                     "(CASE WHEN {} IS NULL THEN NULL ELSE {quotient} END)",
                     r.sql
@@ -1181,7 +1187,12 @@ impl Binder<'_> {
             .iter()
             .zip(&values)
             .filter(|(a, _)| constant(a))
-            .map(|(_, v)| format!("{v} IS NULL"))
+            .map(|(a, v)| {
+                if !self.null_tested(a) {
+                    self.refuse("nested SPLIT_PART");
+                }
+                format!("{v} IS NULL")
+            })
             .collect();
         Some(if constants.is_empty() {
             format!("({sql})")
@@ -1200,6 +1211,16 @@ impl Binder<'_> {
         };
         self.nesting = self.nesting.max(nesting);
         (nesting.unshared <= MAX_UNSHARED).then_some(nesting)
+    }
+
+    // DuckDB: an expression cannot bind a value to a name, and a lambda body stops the constant
+    // folding that drops a guard's errors behind a constant NULL operand, so a guard tests a
+    // repeating constant operand for NULL by repeating it in full. A constant that holds such a
+    // test doubles again, so the tests nest at most two deep.
+    fn null_tested(&mut self, constant: &E) -> bool {
+        let null_tests = constant.nesting.null_tests.saturating_add(1);
+        self.nesting.null_tests = self.nesting.null_tests.max(null_tests);
+        null_tests <= MAX_NULL_TESTS
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -3674,6 +3695,14 @@ impl Binder<'_> {
                         if captured {
                             self.repeated(&r);
                         }
+                        let tested = if constant(&r) {
+                            Some(&r)
+                        } else {
+                            (!captured && constant(&l)).then_some(&l)
+                        };
+                        if tested.is_some_and(|e| !self.null_tested(e)) {
+                            self.refuse("nested division");
+                        }
                         exact_divide_once(&l, a.1, &r, b.1, scale, captured)
                     }
                 };
@@ -4423,6 +4452,9 @@ impl Binder<'_> {
                         sql(1)
                     );
                     if constant(value) {
+                        if !self.null_tested(value) {
+                            self.refuse("nested NULLIF");
+                        }
                         format!("(CASE WHEN {} IS NULL THEN NULL ELSE {pair} END)", sql(0))
                     } else {
                         pair
