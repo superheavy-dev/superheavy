@@ -529,6 +529,42 @@ fn golden_cases_hold_at_this_head() {
 }
 
 #[test]
+fn a_limit_is_served_only_when_it_cuts_between_distinct_sort_keys() {
+    let (outcomes, errors) = evaluate_all();
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let verdict = |name: &str| {
+        let id = format!("top-n-and-time-range/{name}");
+        &outcomes
+            .iter()
+            .find(|o| o.id == id)
+            .unwrap_or_else(|| panic!("{id} exists"))
+            .verdict
+    };
+    for tied in ["top-n-ties-at-the-cut", "sort-key-not-selected-ties"] {
+        assert_eq!(*verdict(tied), Verdict::Unanswerable, "{tied}");
+    }
+    for clean in [
+        "top-n-by-measure-clean-cut",
+        "top-n-ties-inside-the-cut",
+        "explicit-nulls-first-ascending",
+        "float-negative-zero-at-the-cut",
+        "text-key-beyond-ascii",
+        "unique-group-key-tiebreak",
+        "top-ascending",
+        "fetch-by-timestamp",
+        "sort-key-not-selected",
+        "drilldown-top-n-in-time-range",
+        "category-top-n-in-time-range",
+    ] {
+        assert_eq!(*verdict(clean), Verdict::Equal, "{clean}");
+    }
+    assert!(
+        matches!(verdict("ntz9-nanosecond-literal"), Verdict::Refused(_)),
+        "a literal finer than the mirror's microseconds stays with Snowflake"
+    );
+}
+
+#[test]
 fn the_allowlist_rule_rejects_entries_without_recorded_evidence() {
     let (mut outcomes, _) = evaluate_all();
     let pending = outcomes

@@ -4,7 +4,7 @@ use common::{add_table, col, retail, run, session};
 use duckdb::Connection;
 use superheavy_core::Ident;
 use superheavy_translate::{
-    Allowlist, ColumnDef, Lookup, MemoryCatalog, Refusal, Session, translate,
+    Allowlist, ColumnDef, LIMIT_THROUGH_TIES, Lookup, MemoryCatalog, Refusal, Session, translate,
 };
 
 fn unsupported(sql: &str) -> Vec<String> {
@@ -156,24 +156,14 @@ fn a_served_row_limit_reads_one_row_more_in_a_single_statement() {
     let served = |q: &str| Allowlist::shipped().admit(&run(q)).unwrap();
     for (sql, one_more, n) in [
         (
-            "select id from orders order by id limit 2",
-            "select id from orders order by id limit 3",
-            2,
-        ),
-        (
-            "select id from orders order by id fetch next 2 rows only",
-            "select id from orders order by id limit 3",
+            "select id from orders limit 2",
+            "select id from orders limit 3",
             2,
         ),
         (
             "select sum(amount) as total from orders fetch next 1 rows only",
             "select sum(amount) as total from orders limit 2",
             1,
-        ),
-        (
-            "select top 2 id from orders order by id",
-            "select id from orders order by id limit 3",
-            2,
         ),
     ] {
         let servable = served(sql);
@@ -184,6 +174,29 @@ fn a_served_row_limit_reads_one_row_more_in_a_single_statement() {
     let plain = "select id from orders where amount > 10 order by id";
     assert_eq!(served(plain).run_sql(), unproven(plain));
     assert_eq!(served(plain).row_limit(), None);
+}
+
+#[test]
+fn an_ordered_row_limit_runs_as_written_and_fails_on_tied_rows_at_the_cut() {
+    let served = |q: &str| Allowlist::shipped().admit(&run(q)).unwrap();
+    for (sql, n) in [
+        ("select id from orders order by id limit 2", 2),
+        (
+            "select id from orders order by id fetch next 2 rows only",
+            2,
+        ),
+        ("select top 2 id from orders order by id", 2),
+        (
+            "select id, amount from orders order by amount desc limit 3",
+            3,
+        ),
+    ] {
+        let servable = served(sql);
+        assert_eq!(servable.run_sql(), servable.sql(), "{sql}");
+        assert_eq!(servable.row_limit(), Some(n), "{sql}");
+        assert!(servable.sql().contains(LIMIT_THROUGH_TIES), "{sql}");
+        assert!(servable.sql().ends_with(&format!(" LIMIT {n}")), "{sql}");
+    }
 }
 
 #[test]

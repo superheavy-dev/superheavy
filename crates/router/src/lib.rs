@@ -49,7 +49,9 @@ use superheavy_core::{
 use superheavy_snowflake::{
     ClassKey, CurrentRole, RowType, arrow_rowset, class_table, json_rowset,
 };
-use superheavy_translate::{Allowlist, ColumnSet, OutputColumn, Servable, SqlType, translate};
+use superheavy_translate::{
+    Allowlist, ColumnSet, LIMIT_THROUGH_TIES, OutputColumn, Servable, SqlType, translate,
+};
 
 use crate::cache::{Bounded, Key};
 use crate::instant::{Pinned, common_instant};
@@ -559,10 +561,13 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             .as_ref()
             .map(|c| c.constructs().iter().cloned().collect())
             .unwrap_or_default();
-        if let Some(limit) = constructs
-            .iter()
-            .find(|c| c.0.contains("LIMIT") && c.0 != "clause:LIMIT")
-        {
+        if let Some(limit) = constructs.iter().find(|c| {
+            c.0.contains("LIMIT")
+                && !matches!(
+                    c.0.as_str(),
+                    "clause:LIMIT" | "clause:LIMIT cut by ORDER BY"
+                )
+        }) {
             return Err(format!("unsupported:{}", limit.0));
         }
         let missing: Vec<&str> = params::needed(constructs.iter())
@@ -708,7 +713,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             .worker
             .run(time_zone, servable.run_sql(), &pins)
             .await
-            .map_err(|_| "engine_error".to_string())?;
+            .map_err(engine_refusal)?;
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         if servable
             .row_limit()
@@ -1046,6 +1051,14 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let body = serde_json::to_vec(answer).expect("JSON values always serialize");
         let bytes = body.len();
         self.metadata.insert(key.0, body, bytes, BTreeSet::new());
+    }
+}
+
+fn engine_refusal(error: String) -> String {
+    if error.contains(LIMIT_THROUGH_TIES) {
+        "limit_reached".into()
+    } else {
+        "engine_error".into()
     }
 }
 

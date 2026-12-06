@@ -947,6 +947,50 @@ async fn a_limit_that_may_have_cut_rows_goes_live() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_limit_is_served_when_it_cuts_between_distinct_sort_keys() {
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
+    let id = json!([column("ID", "fixed", Some((38, 0)))]);
+    let region = json!([column("REGION", "text", None)]);
+    let served = [
+        (
+            "select id from orders order by region limit 2",
+            id.clone(),
+            json!([["2"], ["4"]]),
+        ),
+        (
+            "select region from orders order by region desc limit 2",
+            region.clone(),
+            json!([["WEST"], ["WEST"]]),
+        ),
+        (
+            "select id from orders order by amount desc fetch first 3 rows only",
+            id.clone(),
+            json!([["2"], ["1"], ["4"]]),
+        ),
+    ];
+    let tied = "select id from orders order by region desc limit 1";
+    for (sql, rowtype, _) in &served {
+        snowflake.describes(sql, rowtype.clone());
+    }
+    snowflake.describes(tied, id.clone());
+    let client = Client::login(&door).await;
+    client.warm().await;
+    for (sql, _, rows) in &served {
+        let answer = client.query(sql).await;
+        assert!(
+            mirrored(&answer),
+            "{sql}: {:?} {}",
+            answer.source,
+            answer.json
+        );
+        assert_eq!(answer.json["data"]["rowset"], *rows, "{sql}");
+        assert_eq!(snowflake.ran(sql), 0, "{sql}");
+    }
+    live_because(&client.query(tied).await, "limit_reached");
+    assert_eq!(snowflake.ran(tied), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn limit_and_fetch_are_served_only_when_they_cut_no_rows() {
     let (_dir, _mirror, snowflake, door) = setup("json").await;
     let region = json!([column("REGION", "text", None)]);
