@@ -39,6 +39,7 @@ pub(crate) struct DaemonSource<S> {
     store: S,
     serve_as: Vec<Ident>,
     warehouse: Option<Warehouse>,
+    copying: AtomicBool,
     known: Mutex<BTreeMap<TableRef, Class>>,
     losses: Mutex<Losses>,
     report: Box<dyn Fn(Json) + Send + Sync>,
@@ -78,11 +79,36 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             store,
             serve_as,
             warehouse,
+            copying: AtomicBool::new(false),
             known: Mutex::default(),
             losses: Mutex::default(),
             report: Box::new(report),
             in_place: None,
             changes: None,
+        }
+    }
+
+    pub(crate) fn copying(&self, copying: bool) {
+        self.copying.store(copying, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn policies_read(&self) {
+        let Some(warehouse) = &self.warehouse else {
+            return;
+        };
+        let event = if self.copying.load(Ordering::SeqCst) {
+            Some(json!({
+                "event": "warehouse_suspend",
+                "after": "policies",
+                "warehouse": warehouse.name,
+                "suspended": false,
+                "copying": true,
+            }))
+        } else {
+            warehouse.suspend("policies").await
+        };
+        if let Some(event) = event {
+            (self.report)(event);
         }
     }
 
@@ -339,7 +365,7 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
 
     async fn round_staged(&self) {
         if let Some(warehouse) = &self.warehouse
-            && let Some(event) = warehouse.suspend().await
+            && let Some(event) = warehouse.suspend("copy_round").await
         {
             (self.report)(event);
         }
@@ -524,12 +550,16 @@ impl Warehouse {
         }
     }
 
-    async fn suspend(&self) -> Option<Json> {
+    async fn suspend(&self, after: &str) -> Option<Json> {
         if self.refused.load(Ordering::SeqCst) {
             return None;
         }
         let report = |fields: Json| {
-            let mut event = json!({ "event": "warehouse_suspend", "warehouse": self.name });
+            let mut event = json!({
+                "event": "warehouse_suspend",
+                "after": after,
+                "warehouse": self.name,
+            });
             if let (Some(event), Json::Object(fields)) = (event.as_object_mut(), fields) {
                 event.extend(fields);
             }
@@ -596,6 +626,11 @@ impl Warehouse {
         let suspend = format!("ALTER WAREHOUSE \"{}\" SUSPEND", exact.replace('"', "\"\""));
         match self.client.query(&suspend, &[]).await {
             Ok(_) => report(json!({ "suspended": true })),
+            Err(superheavy_snowflake::Error::Statement { code, .. })
+                if code == ALREADY_SUSPENDED =>
+            {
+                report(json!({ "suspended": false, "state": "SUSPENDED" }))
+            }
             Err(e) => {
                 let refused = matches!(
                     &e,
@@ -617,3 +652,7 @@ impl Warehouse {
 // Snowflake: 003001 is the error code for a statement the role lacks a privilege for, such as
 // ALTER WAREHOUSE ... SUSPEND without OPERATE.
 const INSUFFICIENT_PRIVILEGES: &str = "003001";
+
+// Snowflake: 090064 is the error code for suspending a warehouse that is already suspended,
+// such as one AUTO_SUSPEND stopped after SHOW WAREHOUSES listed it as started.
+const ALREADY_SUSPENDED: &str = "090064";

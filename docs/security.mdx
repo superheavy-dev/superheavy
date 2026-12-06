@@ -56,7 +56,7 @@ when its record cannot be written.
 
 | Condition | Result |
 | --- | --- |
-| A table's policies cannot be read, or the policy state is older than 150 seconds | The table goes to Snowflake. |
+| A table's policies cannot be read, or the policy state is older than two policy intervals plus 30 seconds (630 seconds by default) | The table goes to Snowflake. |
 | A copy is older than the table's tolerance, or the tables a statement reads have no common instant | The statement goes to Snowflake. |
 | Snowflake's current time cannot be bounded from its responses, for example after the host was suspended | Statements go to Snowflake until a response bounds it again. |
 | A write through the front door touches a mirrored table | The table goes to Snowflake until sync commits a newer copy. |

@@ -131,7 +131,7 @@ pub struct SnowflakeSource<S> {
     pub(crate) sibling_check_every: Duration,
     pub(crate) census: Mutex<Option<Census>>,
     counts: Mutex<Counts>,
-    pub(crate) policy_states: Option<Duration>,
+    pub(crate) policy_states: bool,
     pub(crate) landings: Mutex<Vec<(Landing, bool)>>,
 }
 
@@ -200,17 +200,18 @@ impl<S> SnowflakeSource<S> {
             census: Mutex::new(None),
             counts: Mutex::default(),
             landings: Mutex::default(),
-            policy_states: None,
+            policy_states: false,
         }
     }
 
     /// Reads the policy poller's state for each table from `store` and copies only the columns
-    /// it leaves servable. A table whose state is missing, unknown, older than `max_age`, read
-    /// for other columns than the table has now, or that a policy keeps live is not copied.
+    /// it leaves servable. A table whose state is missing, unknown, older than the age the poller
+    /// stamped on it, read for other columns than the table has now, or that a policy keeps live
+    /// is not copied.
     /// The state is part of every version this source reports, so a policy change is a change
     /// to the table and its next copy follows the new state.
-    pub fn with_policy_states(mut self, max_age: Duration) -> Self {
-        self.policy_states = Some(max_age);
+    pub fn with_policy_states(mut self) -> Self {
+        self.policy_states = true;
         self
     }
 
@@ -3030,7 +3031,7 @@ mod tests {
             ..iceberg(created_at(one_table_account("A", false), "0.000000100"))
         })
         .await;
-        let source = source.with_policy_states(Duration::from_secs(60));
+        let source = source.with_policy_states();
         superheavy_core::policy::PolicyStates::new(&source.store)
             .write(&policy_state(&t, 200, &["X", "SSN"], &["SSN"]))
             .await
@@ -3102,6 +3103,7 @@ mod tests {
             table: t.clone(),
             read_from: SourceInstant(read_from),
             read_until: SourceInstant(read_from + 1),
+            max_age_seconds: 60,
             policies: TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 100,
                 columns: columns
@@ -3139,7 +3141,7 @@ mod tests {
             ..created_at(one_table_account("A", false), "0.000000100")
         })
         .await;
-        let source = source.with_policy_states(Duration::from_secs(60));
+        let source = source.with_policy_states();
         if let Some(state) = state {
             superheavy_core::policy::PolicyStates::new(&source.store)
                 .write(&state)
@@ -3168,7 +3170,7 @@ mod tests {
             ..created_at(one_table_account("A", false), "0.000000900")
         };
         let (source, requests) = source(account).await;
-        let source = source.with_policy_states(Duration::from_secs(60));
+        let source = source.with_policy_states();
 
         PolicyStates::new(&source.store)
             .write(&policy_state(&t, 800, &["X", "Y"], &[]))
@@ -3207,7 +3209,7 @@ mod tests {
             |_, _| {},
         )
         .await;
-        let source = source.with_policy_states(Duration::from_secs(60));
+        let source = source.with_policy_states();
         let t = in_d("A");
         let mut prior = policy_state(&t, 800, &["X"], &[]);
         let TablePolicies::Read(read) = &mut prior.policies else {
@@ -3433,7 +3435,7 @@ mod tests {
             ..account
         })
         .await;
-        let source = source.with_policy_states(Duration::from_secs(60));
+        let source = source.with_policy_states();
         superheavy_core::policy::PolicyStates::new(&source.store)
             .write(&state)
             .await
@@ -3647,7 +3649,7 @@ mod tests {
             ..created_at(one_table_account("A", false), "0.000000100")
         })
         .await;
-        let source = source.with_policy_states(Duration::from_secs(60));
+        let source = source.with_policy_states();
         superheavy_core::policy::PolicyStates::new(&source.store)
             .write(&class_state(&t, false, "7", "h1"))
             .await

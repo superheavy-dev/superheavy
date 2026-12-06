@@ -461,7 +461,11 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
     })
     .await;
     (
-        PolicyPoller::new(client, SourceId("ACME-PROD".into())),
+        PolicyPoller::new(
+            client,
+            SourceId("ACME-PROD".into()),
+            std::time::Duration::from_secs(60),
+        ),
         requests,
     )
 }

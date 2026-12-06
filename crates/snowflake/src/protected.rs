@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -22,10 +20,10 @@ impl Policies {
         &self.tag
     }
 
-    fn read(state: Option<&PolicyState>, at: SourceInstant, max_age: Duration) -> Self {
+    fn read(state: Option<&PolicyState>, at: SourceInstant) -> Self {
         let read = match state {
             None => Err("the policy poller has not read the table's policies".to_string()),
-            Some(state) => state.current(at, max_age).cloned(),
+            Some(state) => state.current(at).cloned(),
         };
         let tag = match &read {
             Ok(read) => {
@@ -187,16 +185,16 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         tables: &[TableRef],
     ) -> Result<(SourceInstant, Vec<Option<Observation>>), SourceError> {
         let (at, mut observed) = self.observe(tables).await?;
-        let Some(max_age) = self.policy_states else {
+        if !self.policy_states {
             return Ok((at, observed));
-        };
+        }
         let states = PolicyStates::new(&self.store);
         for (table, observation) in tables.iter().zip(&mut observed) {
             let Some(observation) = observation else {
                 continue;
             };
             let policies = match states.read(table).await {
-                Ok(state) => Policies::read(state.as_ref(), observation.at, max_age),
+                Ok(state) => Policies::read(state.as_ref(), observation.at),
                 Err(e) => Policies {
                     tag: "unknown".to_string(),
                     read: Err(e.to_string()),

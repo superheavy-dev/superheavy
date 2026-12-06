@@ -183,6 +183,7 @@ async fn policies(store: &Store, policies: TablePolicies) {
             table: orders(),
             read_from: at(-10),
             read_until: at(-9),
+            max_age_seconds: 150,
             policies,
         })
         .await
@@ -365,6 +366,40 @@ async fn a_zero_ttl_reads_every_table_state_for_every_statement() {
     live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
 }
 
+async fn policies_read(store: &Store, seconds_ago: i64, max_age_seconds: u64) {
+    PolicyStates::new(store)
+        .write(&PolicyState {
+            table: orders(),
+            read_from: at(-seconds_ago),
+            read_until: at(1 - seconds_ago),
+            max_age_seconds,
+            policies: servable(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_state_serves_only_within_the_age_its_poller_stamped() {
+    let (store, router) = mirror(Duration::ZERO).await;
+    for (seconds_ago, max_age_seconds, serves) in [
+        (150, 150, true),
+        (151, 150, false),
+        (600, 630, true),
+        (630, 630, true),
+        (631, 630, false),
+        (3600, 630, false),
+    ] {
+        policies_read(&store, seconds_ago, max_age_seconds).await;
+        let route = query(&router).await;
+        if serves {
+            served(&route);
+        } else {
+            live_because(&route, "policy_unknown:SALES.PUBLIC.ORDERS");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_policy_change_is_withdrawn_once_the_ttl_passes() {
     let (store, router) = mirror(STATE_TTL).await;
@@ -432,6 +467,7 @@ async fn poll_again(store: &Store, router: &Router<Store, Engine, Clock>, offset
             table: orders(),
             read_from: at(offset - 1),
             read_until: at(offset),
+            max_age_seconds: 150,
             policies: servable(),
         })
         .await

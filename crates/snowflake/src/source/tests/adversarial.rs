@@ -177,7 +177,7 @@ async fn switching_source(
         store,
         plain.stage.clone(),
     )
-    .with_policy_states(Duration::from_secs(60));
+    .with_policy_states();
     (source, requests)
 }
 

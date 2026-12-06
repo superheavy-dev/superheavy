@@ -53,6 +53,9 @@ grant create stage on schema sales.superheavy to role superheavy_sync;
 grant role superheavy_sync to user superheavy_sync;
 ```
 
+OPERATE lets sync suspend the warehouse as soon as a copy round or a policy read ends, so the
+warehouse does not bill idle time until its `AUTO_SUSPEND`.
+
 The `APPLY` privileges can also change policies. To keep them off the role that reads data, grant
 them to a second role and name it in `SNOWFLAKE_POLICY_ROLE`; `superheavy sync --help` lists what
 that role needs. Then set the connection:

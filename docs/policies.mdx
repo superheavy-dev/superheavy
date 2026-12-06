@@ -10,9 +10,10 @@ stays live.
 
 ## Reading policies
 
-`superheavy sync run` reads the policies of every approved table every 60 seconds, as
+`superheavy sync run` reads the policies of every approved table every 5 minutes, as
 `SNOWFLAKE_USER` in `SNOWFLAKE_POLICY_ROLE` (or in `SNOWFLAKE_ROLE` when that is not set), and
 stores one policy state per table beside the mirror. The front door reads only that state.
+`SUPERHEAVY_POLICY_EVERY_SECONDS` sets another interval, in whole seconds from 1 to 86400.
 
 The policy role needs:
 
@@ -26,6 +27,29 @@ The policy role needs:
 
 The APPLY privileges also let a role attach and detach policies, so grant them to a role used
 only for reading policies.
+
+### What the policy reads cost
+
+Two reads in each cycle need a running warehouse: `INFORMATION_SCHEMA.POLICY_REFERENCES` and the
+`SELECT DISTINCT` on the mapping tables of row access policies. Every other statement, including
+the privilege check, is cloud-services only. Snowflake bills at least 60 seconds each time a
+warehouse resumes, so right after the reads `SNOWFLAKE_ROLE` suspends `SNOWFLAKE_WAREHOUSE`,
+unless a copy round is running or Snowflake lists any statement running or queued on it. That
+needs OPERATE on the warehouse; without it sync records that once in the
+[event log](/monitoring#sync-event-log) and leaves the warehouse to its `AUTO_SUSPEND`.
+
+When no table changes, the policy reads are then the only warehouse time sync uses: one 60-second
+minimum per cycle while the reads finish within it.
+
+| Policy interval | Resumes per day | X-Small credits per day | At $3.00 per credit |
+| --- | --- | --- | --- |
+| 1 minute | 1,440 | 24 | $72.00 |
+| 5 minutes (default) | 288 | 4.8 | $14.40 |
+| 15 minutes | 96 | 1.6 | $4.80 |
+| 1 hour | 24 | 0.4 | $1.20 |
+
+Each warehouse size up doubles the credits. A longer interval also lengthens the time a policy
+change takes to reach the front door; see [detection windows](#detection-windows).
 
 ## Planning and approving protected tables
 
@@ -129,8 +153,8 @@ there after a policy or grant changes.
 
 | Change | Window |
 | --- | --- |
-| Masking or projection policy attached, directly or by tag | Policy poll interval (60 s) with a directory store; policy poll interval + 5 s with an S3 store |
-| Row access policy attached, its body changed, a mapping table its body reads changed, or an aggregation or join policy attached | Policy poll interval (60 s) with a directory store; policy poll interval + 5 s with an S3 store |
+| Masking or projection policy attached, directly or by tag | Policy interval (5 min by default) plus the cycle's read time with a directory store; 5 s more with an S3 store |
+| Row access policy attached, its body changed, a mapping table its body reads changed, or an aggregation or join policy attached | Policy interval (5 min by default) plus the cycle's read time with a directory store; 5 s more with an S3 store |
 | `GRANT`, `REVOKE`, `USE ROLE` or `USE SECONDARY ROLES` through the front door | Immediate: every cached decision, class key and stored state is dropped, and a statement whose routing overlapped the change goes to Snowflake |
 | Privilege or role change made outside the front door, a disabled user or an expired token | Up to 5 s, the lifetime of a describe-only decision and a class key |
 | Write through the front door to a mirrored table | Immediate: the table goes to Snowflake until a copy read after the write exists |
@@ -160,8 +184,9 @@ Superheavy sends a query to Snowflake, which answers it under its own policies, 
 - A table whose policy state is missing or unknown: a cycle could not prove the policy role sees
   every policy, or a read failed.
 - A table whose copy does not hold exactly the columns its policy state leaves servable.
-- A table whose policy state is older than 150 seconds, which happens when two policy cycles in a
-  row do not complete.
+- A table whose policy state is older than two policy intervals plus 30 seconds (630 seconds at
+  the default 5 minutes), which happens when two policy cycles in a row do not complete. Each
+  state records this age from the interval of the sync run that wrote it.
 - A table fenced by a write that the copy does not include yet.
 
 Superheavy fails closed: when it cannot prove a table's policies, privileges or copy, the query

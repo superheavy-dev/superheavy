@@ -76,8 +76,6 @@ const AUTHORIZATION_TTL: Duration = Duration::from_secs(5);
 /// withdrawn within the same bound as a privilege revoked outside the front door.
 pub const STATE_TTL: Duration = AUTHORIZATION_TTL;
 
-const POLICY_MAX_AGE: Duration = Duration::from_secs(150);
-
 const METADATA_TTL: Duration = Duration::from_secs(60);
 
 const SESSION_PARAMETERS_TTL: Duration = Duration::from_secs(60);
@@ -802,7 +800,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 .map_err(|_| format!("policy_unknown:{name}"))?
                 .ok_or_else(|| format!("policy_unknown:{name}"))?;
             let policies = state
-                .current(now, POLICY_MAX_AGE)
+                .current(now)
                 .map_err(|_| format!("policy_unknown:{name}"))?
                 .clone();
             if !policies.live.is_empty() {

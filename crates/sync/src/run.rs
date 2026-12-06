@@ -231,6 +231,7 @@ pub(crate) async fn run<S: MirrorStore>(
         let mut stopped = stopped.clone();
         loop {
             let next = Instant::now() + timing.poll_every;
+            source.copying(true);
             let refreshed = Box::pin(source.refresh(&tables)).await;
             let classes: Vec<TableRef> = refreshed.derived.keys().cloned().collect();
             controller.derive(refreshed.derived);
@@ -251,6 +252,7 @@ pub(crate) async fn run<S: MirrorStore>(
             if let Err(e) = Box::pin(controller.copy()).await {
                 log.write(json!({ "event": "error", "during": "copy", "error": e.to_string() }));
             }
+            source.copying(false);
             adopted.lock().expect("lock poisoned").clear();
             let built: Vec<(Snapshot, superheavy_mirror::Layout)> = {
                 let ids = std::mem::take(&mut *committed.lock().expect("lock poisoned"));
@@ -345,8 +347,9 @@ pub(crate) async fn run<S: MirrorStore>(
             return std::future::pending().await;
         };
         loop {
-            let next = Instant::now() + crate::policies::POLICY_EVERY;
+            let next = Instant::now() + poller.every();
             log.write(crate::policies::poll(poller, &policy_states, &tables).await);
+            source.policies_read().await;
             tokio::time::sleep_until(next).await;
         }
     };
@@ -1697,7 +1700,7 @@ mod tests {
                         store,
                         external_stage(),
                     )
-                    .with_policy_states(crate::policies::POLICY_MAX_AGE)
+                    .with_policy_states()
                 },
                 Serving::default(),
                 Timing {
@@ -1753,7 +1756,7 @@ mod tests {
             store.clone(),
             external_stage(),
         )
-        .with_policy_states(crate::policies::POLICY_MAX_AGE);
+        .with_policy_states();
         let outcome = source
             .full_copy(&state.table, &ObjectPath("staging/review".into()))
             .await
@@ -2410,6 +2413,7 @@ mod tests {
                 poll_every: Duration::from_millis(200),
                 poll_timeout: Duration::from_secs(2),
             },
+            Duration::from_secs(60),
             Duration::from_secs(60),
             || Ok(stop),
             |_| {},
@@ -3597,7 +3601,7 @@ mod tests {
             store,
             |store| {
                 SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
-                    .with_policy_states(crate::policies::POLICY_MAX_AGE)
+                    .with_policy_states()
                     .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
                     .unwrap()
             },
@@ -3816,6 +3820,181 @@ mod tests {
         assert_eq!(events[2]["until_restart"], true);
     }
 
+    #[tokio::test]
+    async fn a_policy_read_suspends_the_warehouse_only_between_copy_rounds() {
+        let alters = Arc::new(AtomicU64::new(0));
+        let (client, sent) = superheavy_snowflake::fake::fake_account({
+            let alters = alters.clone();
+            move |sql| match sql {
+                "SHOW WAREHOUSES LIKE 'SYNC_WH'" => Ok(rows(
+                    &["name", "state", "running", "queued"],
+                    &[&[Some("SYNC_WH"), Some("STARTED"), Some("0"), Some("0")]],
+                )),
+                "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND" => {
+                    alters.fetch_add(1, Ordering::SeqCst);
+                    Ok(rows(
+                        &["status"],
+                        &[&[Some("Statement executed successfully.")]],
+                    ))
+                }
+                other => panic!("unexpected statement: {other}"),
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = directory_store(dir.path()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let source = DaemonSource::new(
+            SnowflakeSource::new(
+                client.clone(),
+                SourceId("acct".into()),
+                store.clone(),
+                external_stage(),
+            ),
+            store,
+            Vec::new(),
+            Some(crate::classes::Warehouse::new(client, "SYNC_WH".into())),
+            {
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event)
+            },
+        );
+        source.copying(true);
+        source.policies_read().await;
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+        source.copying(false);
+        source.policies_read().await;
+        assert_eq!(alters.load(Ordering::SeqCst), 1);
+        let events = events.lock().unwrap();
+        assert_eq!(
+            *events,
+            [
+                json!({ "event": "warehouse_suspend", "after": "policies", "warehouse": "SYNC_WH",
+                        "suspended": false, "copying": true }),
+                json!({ "event": "warehouse_suspend", "after": "policies", "warehouse": "SYNC_WH",
+                        "suspended": true }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_already_suspended_warehouse_is_not_suspended_again_after_a_policy_read() {
+        for listed in ["SUSPENDED", "STARTED"] {
+            already_suspended_after_a_policy_read(listed).await;
+        }
+    }
+
+    async fn already_suspended_after_a_policy_read(listed: &'static str) {
+        let (client, sent) = superheavy_snowflake::fake::fake_account(move |sql| match sql {
+            "SHOW WAREHOUSES LIKE 'SYNC_WH'" => Ok(rows(
+                &["name", "state", "running", "queued"],
+                &[&[Some("SYNC_WH"), Some(listed), Some("0"), Some("0")]],
+            )),
+            "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND" if listed == "STARTED" => {
+                Err("090064 Invalid state. Warehouse 'SYNC_WH' cannot be suspended.".into())
+            }
+            other => panic!("unexpected statement: {other}"),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = directory_store(dir.path()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let source = DaemonSource::new(
+            SnowflakeSource::new(
+                client.clone(),
+                SourceId("acct".into()),
+                store.clone(),
+                external_stage(),
+            ),
+            store,
+            Vec::new(),
+            Some(crate::classes::Warehouse::new(client, "SYNC_WH".into())),
+            {
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event)
+            },
+        );
+        source.policies_read().await;
+        assert_eq!(sent.lock().unwrap()[0], "SHOW WAREHOUSES LIKE 'SYNC_WH'");
+        let events = events.lock().unwrap();
+        assert_eq!(events[0]["suspended"], false);
+        assert_eq!(events[0]["state"], "SUSPENDED");
+        assert!(events[0].get("error").is_none(), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn the_daemon_suspends_the_warehouse_after_each_policy_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut knobs = Knobs::new();
+        knobs.suspend = Some(Ok(()));
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let serving = Serving {
+            policies: Some(superheavy_snowflake::PolicyPoller::new(
+                client.clone(),
+                SourceId("acct".into()),
+                Duration::from_millis(300),
+            )),
+            serve_as: Vec::new(),
+            warehouse: Some(crate::classes::Warehouse::new(
+                client.clone(),
+                "SYNC_WH".into(),
+            )),
+        };
+        let stop = wait_for(root, |log| {
+            log.iter().any(|e| {
+                e["event"] == "warehouse_suspend"
+                    && e["after"] == "policies"
+                    && e["suspended"] == true
+            })
+        });
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            serve(
+                root,
+                approved_tables(&["T"]),
+                directory_store(root).unwrap(),
+                client,
+                serving,
+                stop,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = events(root);
+        let after_policies: Vec<&Json> = log
+            .iter()
+            .filter(|e| e["event"] == "warehouse_suspend" && e["after"] == "policies")
+            .collect();
+        assert!(
+            after_policies
+                .iter()
+                .any(|e| e["suspended"] == true && e["warehouse"] == "SYNC_WH"),
+            "{after_policies:#?}"
+        );
+        for suspend in &after_policies {
+            let at = log.iter().position(|e| std::ptr::eq(e, *suspend)).unwrap();
+            assert!(
+                log[..at].iter().rev().any(|e| e["event"] == "policies"),
+                "a policy suspend before any policy cycle: {log:#?}"
+            );
+        }
+        assert!(
+            unexpected
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|sql| policy_poller(sql)),
+            "{unexpected:?}"
+        );
+    }
+
     const REGION_ROLES: [&str; 2] = ["EAST", "WEST"];
 
     fn regions(current: &str, tested: &str) -> bool {
@@ -3858,6 +4037,7 @@ mod tests {
             table: table(),
             read_from: superheavy_core::SourceInstant(now()),
             read_until: superheavy_core::SourceInstant(now() + 1),
+            max_age_seconds: 150,
             policies: TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 1_796_344_995_933_000_000,
                 columns,
@@ -3958,7 +4138,7 @@ mod tests {
                 store.clone(),
                 external_stage(),
             )
-            .with_policy_states(crate::policies::POLICY_MAX_AGE),
+            .with_policy_states(),
             store,
             vec![Ident("BI_WEST".into())],
             None,

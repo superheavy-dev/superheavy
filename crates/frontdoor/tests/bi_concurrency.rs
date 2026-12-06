@@ -242,6 +242,7 @@ impl Mirror {
                 table: orders,
                 read_from: at(-10),
                 read_until: at(-9),
+                max_age_seconds: 150,
                 policies: TablePolicies::Read(Box::new(ReadPolicies {
                     created_on: 0,
                     columns: shape
