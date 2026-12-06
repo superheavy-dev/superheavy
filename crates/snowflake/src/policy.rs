@@ -286,7 +286,7 @@ impl PolicyPoller {
                                 let key = [database.clone(), schema.clone(), column.table.clone()];
                                 let entry = found.entry(key).or_insert_with(|| Ok(Vec::new()));
                                 if let Ok(list) = entry {
-                                    list.push((column.name, column.data_type));
+                                    list.push((column.name, metadata::source_type(&column.ty)));
                                 }
                             }
                         }

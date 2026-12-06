@@ -2849,7 +2849,7 @@ mod tests {
         );
     }
 
-    const X_TYPE: &str = r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#;
+    const X_TYPE: &str = "NUMBER(38,0)";
 
     fn iceberg(mut account: Account) -> Account {
         for rows in [

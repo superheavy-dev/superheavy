@@ -464,7 +464,7 @@ fn mirror_type(column: &ShowColumn) -> Result<MirrorType, Ineligible> {
     })
 }
 
-fn source_type(ty: &ColumnType) -> String {
+pub(crate) fn source_type(ty: &ColumnType) -> String {
     match ty {
         ColumnType::Fixed { precision, scale } => format!("NUMBER({precision},{scale})"),
         ColumnType::Real => "FLOAT".into(),

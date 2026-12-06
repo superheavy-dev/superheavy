@@ -3610,11 +3610,9 @@ mod tests {
     }
 
     fn policies_now(access: Option<superheavy_core::policy::RowAccess>) -> PolicyState {
-        let columns = show_columns()
-            .rows
-            .iter()
-            .map(|row| (Ident(row[2].clone().unwrap()), row[3].clone().unwrap()))
-            .collect();
+        let columns = [("ID", "NUMBER(38,0)"), ("NAME", "VARCHAR(16777216)")]
+            .map(|(name, ty)| (Ident(name.into()), ty.into()))
+            .to_vec();
         PolicyState {
             table: table(),
             read_from: superheavy_core::SourceInstant(now()),
