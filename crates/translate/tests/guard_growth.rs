@@ -583,39 +583,303 @@ fn a_quotient_or_remainder_checks_its_divisor_before_evaluating_a_guarded_divide
     }
 }
 
+fn exact_quotient(l: &str, r: &str) -> String {
+    let n = format!("(CAST({l} AS HUGEINT) * CAST('1000000' AS HUGEINT))");
+    let d = format!("CAST({r} AS HUGEINT)");
+    format!(
+        "(CASE WHEN {l} IS NULL OR {r} IS NULL THEN NULL WHEN {d} = 0 THEN error('{DIVISION}') ELSE CAST(CAST(sign({n}) * sign({d}) * ((abs({n}) // abs({d})) + CASE WHEN (abs({n}) % abs({d})) >= abs({d}) - (abs({n}) % abs({d})) THEN 1 ELSE 0 END) AS DECIMAL(38,0)) * CAST('0.000001' AS DECIMAL(38,6)) AS DECIMAL(38,6)) END)"
+    )
+}
+
+fn position(p: &str) -> String {
+    format!("(CASE WHEN CAST({p} AS BIGINT) = 0 THEN 1 ELSE CAST({p} AS BIGINT) END)")
+}
+
+fn substr_length(n: &str) -> String {
+    format!("(CASE WHEN CAST({n} AS BIGINT) < 0 THEN 0 ELSE CAST({n} AS BIGINT) END)")
+}
+
+struct Repeating {
+    name: &'static str,
+    start: &'static str,
+    step: &'static str,
+    id: i64,
+    v: &'static str,
+    f: f64,
+    one: &'static str,
+    ten: &'static str,
+}
+
+const REPEATING: [Repeating; 10] = [
+    Repeating {
+        name: "quotient dividend",
+        start: "(id + 1)",
+        step: "(@ / 3)",
+        id: 8,
+        v: "",
+        f: 0.0,
+        one: "3.000000",
+        ten: "0.000152415790",
+    },
+    Repeating {
+        name: "quotient divisor",
+        start: "(id + 1)",
+        step: "(7 / @)",
+        id: 1,
+        v: "",
+        f: 0.0,
+        one: "3.500000",
+        ten: "2.000000",
+    },
+    Repeating {
+        name: "remainder divisor",
+        start: "id",
+        step: "(100 % (@ + 7))",
+        id: 1,
+        v: "",
+        f: 0.0,
+        one: "4",
+        ten: "1",
+    },
+    Repeating {
+        name: "float quotient divisor",
+        start: "f",
+        step: "(1e0 / @)",
+        id: 1,
+        v: "",
+        f: 4.0,
+        one: "0.25",
+        ten: "4.0",
+    },
+    Repeating {
+        name: "substr start",
+        start: "v",
+        step: "substr(v, length(@))",
+        id: 1,
+        v: "hello world",
+        f: 0.0,
+        one: "d",
+        ten: "hello world",
+    },
+    Repeating {
+        name: "substr zero or negative start",
+        start: "v",
+        step: "substr(v, length(@) - 11, 3)",
+        id: 1,
+        v: "hello world",
+        f: 0.0,
+        one: "hel",
+        ten: "lo ",
+    },
+    Repeating {
+        name: "substr length",
+        start: "v",
+        step: "substr(v, 2, length(@) - 5)",
+        id: 1,
+        v: "hello world",
+        f: 0.0,
+        one: "ello w",
+        ten: "",
+    },
+    Repeating {
+        name: "split_part position",
+        start: "v",
+        step: "split_part(v, ',', length(@) - 1)",
+        id: 1,
+        v: "a,bc,def",
+        f: 0.0,
+        one: "",
+        ten: "a",
+    },
+    Repeating {
+        name: "nullif value",
+        start: "(id / 3)",
+        step: "nullif(@, 99)",
+        id: 8,
+        v: "",
+        f: 0.0,
+        one: "2.666667",
+        ten: "2.666667",
+    },
+    Repeating {
+        name: "upper over a remainder",
+        start: "id",
+        step: "7 % length(upper((@)::varchar))",
+        id: 12345,
+        v: "",
+        f: 0.0,
+        one: "2",
+        ten: "0",
+    },
+];
+
+fn repeating(chain: &Repeating, depth: usize) -> String {
+    let value = (0..depth).fold(chain.start.to_owned(), |sql, _| {
+        chain.step.replace('@', &sql)
+    });
+    format!("select {value} from texts")
+}
+
 #[test]
-fn nested_remainders_and_float_quotients_are_the_inline_case_at_every_depth() {
-    let (_, catalog) = inputs();
-    let one = "CAST('1e0' AS DOUBLE)";
-    let five = "CAST('5' AS DECIMAL(1,0))";
-    let f_plus = r#"((CAST(r1."F" AS DOUBLE) + CAST(CAST('1000' AS DECIMAL(4,0)) AS DOUBLE)))"#;
-    let id_plus = r#"((r1."ID" + CAST('6' AS DECIMAL(1,0))))"#;
-    for (step, start, translated, float) in [
-        ("1e0 / (@)", "f + 1000", f_plus, true),
-        ("5 % (@)", "id + 6", id_plus, false),
-    ] {
-        let guard = |x: &str| {
-            if float {
-                double_quotient(one, x)
-            } else {
-                remainder(five, x)
-            }
-        };
-        for depth in 1..=6 {
-            let source =
-                (1..depth).fold(step.replace('@', start), |sql, _| step.replace('@', &sql));
-            let expected = (1..depth).fold(guard(translated), |sql, _| guard(&format!("({sql})")));
-            assert_eq!(
-                duckdb_sql(&catalog, &format!("select {source} from texts")),
-                format!(r#"SELECT {expected} FROM "sales_public_texts" AS r1"#),
-                "{source}"
-            );
+fn quotients_remainders_and_string_positions_grow_linearly_and_answer_at_depth() {
+    let (db, catalog) = inputs();
+    for chain in &REPEATING {
+        let sizes: Vec<usize> = (1..=10)
+            .map(|depth| duckdb_sql(&catalog, &repeating(chain, depth)).len())
+            .collect();
+        let per_level = sizes[9] - sizes[8];
+        for pair in sizes[3..].windows(2) {
+            assert_eq!(pair[1] - pair[0], per_level, "{}: {sizes:?}", chain.name);
+        }
+        assert!(sizes[9] < 2 * DEPTH_TEN_BOUND, "{}: {sizes:?}", chain.name);
+        db.execute("DELETE FROM sales_public_texts", []).unwrap();
+        db.execute(
+            "INSERT INTO sales_public_texts (ID, V, F) VALUES (?, ?, ?)",
+            duckdb::params![chain.id, chain.v, chain.f],
+        )
+        .unwrap();
+        for (depth, want) in [(1, chain.one), (10, chain.ten)] {
+            let sql = duckdb_sql(&catalog, &repeating(chain, depth));
+            let context = format!("{} depth {depth}", chain.name);
+            check(answer(&db, &sql), Ok(Some(want)), &context);
         }
     }
 }
 
 #[test]
-fn averages_and_float_groups_nested_through_subqueries_stay_inline_and_answer() {
+fn quotients_remainders_and_string_positions_over_flat_inputs_are_the_inline_case() {
+    let (_, catalog) = inputs();
+    let one = "CAST('1e0' AS DOUBLE)";
+    let id = r#"r1."ID""#;
+    let v = r#"r1."V""#;
+    let inputs = [
+        ("id", id.to_owned()),
+        ("7", "CAST('7' AS DECIMAL(1,0))".to_owned()),
+        ("length(v || 'x')", format!("length(({v} || 'x'))")),
+        (
+            "(case when v = 'a' then 1 else 2 end)",
+            format!(
+                "(CASE WHEN ({v} = 'a') THEN CAST('1' AS DECIMAL(1,0)) ELSE CAST('2' AS DECIMAL(1,0)) END)"
+            ),
+        ),
+    ];
+    for (source, x) in &inputs {
+        for (query, expected) in [
+            (format!("id / {source}"), exact_quotient(id, x)),
+            (
+                format!("100 % {source}"),
+                remainder("CAST('100' AS DECIMAL(3,0))", x),
+            ),
+            (format!("1e0 / {source}"), double_quotient(one, x)),
+            (
+                format!("substr(v, {source}, {source})"),
+                format!("substring({v}, {}, {})", position(x), substr_length(x)),
+            ),
+            (
+                format!("split_part(v, ',', {source})"),
+                format!("split_part({v}, ',', {})", position(x)),
+            ),
+        ] {
+            assert_eq!(
+                duckdb_sql(&catalog, &format!("select {query} from texts")),
+                format!(r#"SELECT {expected} FROM "sales_public_texts" AS r1"#),
+                "{query}"
+            );
+        }
+    }
+    let inner = format!(
+        "length(substring({v}, {}))",
+        position(&format!("length({v})"))
+    );
+    assert_eq!(
+        duckdb_sql(
+            &catalog,
+            "select substr(v, length(substr(v, length(v)))) from texts"
+        ),
+        format!(
+            r#"SELECT substring({v}, {}) FROM "sales_public_texts" AS r1"#,
+            position(&inner)
+        )
+    );
+}
+
+#[test]
+fn a_bound_divisor_keeps_the_inline_case_null_and_error_order() {
+    let (db, catalog) = inputs();
+    let deep_zero = "(100 % (100 % (100 % (id + 9))))";
+    let deep_bad = "(7 % (7 % (7 % year(upper(v)::date))))";
+    let quotients = "(((id / 3) / 3) / 3)";
+    let deep_ok = "(1000003 % (1000003 % (1000003 % (id + 1) + 1) + 1))";
+    db.execute(
+        "INSERT INTO sales_public_texts (ID, V, F) VALUES (1, 'not a date', 0)",
+        [],
+    )
+    .unwrap();
+    for (source, want) in [
+        (format!("year(upper(v)::date) % {deep_zero}"), Err(DIVISION)),
+        (
+            "year(upper(v)::date) / (1e0 / (1e0 / (1e0 / f)))".to_owned(),
+            Err(DIVISION),
+        ),
+        (
+            format!("{deep_bad} / CAST(NULL AS NUMBER(38, 0))"),
+            Ok(None),
+        ),
+        (
+            format!("{deep_bad} % CAST(NULL AS NUMBER(38, 0))"),
+            Ok(None),
+        ),
+        (format!("{deep_bad} / (id - 1)"), Err(TEMPORAL)),
+        (format!("{deep_bad} / nullif(id, id)"), Err(TEMPORAL)),
+        (
+            "((CAST(NULL AS NUMBER) / id) / id) / year(upper(v)::date)".to_owned(),
+            Ok(None),
+        ),
+        (format!("{quotients} / (id - 1)"), Err(DIVISION)),
+        (format!("{quotients} / nullif(id, id)"), Ok(None)),
+        (format!("{quotients} / {deep_zero}"), Err(DIVISION)),
+        (format!("nullif(id, id) / {deep_zero}"), Err(DIVISION)),
+        (format!("{deep_bad} % {deep_zero}"), Err(DIVISION)),
+        (format!("{deep_ok} % {deep_ok}"), Ok(Some("0"))),
+        (format!("1e0 / ({deep_ok} / {deep_ok})"), Ok(Some("1.0"))),
+        (format!("CAST(NULL AS NUMBER) / {deep_bad}"), Ok(None)),
+        (format!("{quotients} / 2"), Ok(Some("0.018518500000"))),
+        (
+            "year(upper(v)::date) / (1e0 / (1e0 / null::float))".to_owned(),
+            Ok(None),
+        ),
+        (
+            format!("split_part(null::varchar, ',', {deep_zero})"),
+            Ok(None),
+        ),
+        (
+            format!("split_part(v, null::varchar, {deep_zero})"),
+            Ok(None),
+        ),
+        (
+            "split_part(nullif(v, v), split_part(split_part(v, ',', 1), ',', 1), year(upper(v)::date))"
+                .to_owned(),
+            Ok(None),
+        ),
+        (
+            format!("split_part({deep_bad}::varchar, ',', null::number)"),
+            Ok(None),
+        ),
+        (
+            format!("nullif(nullif(nullif(CAST(NULL AS NUMBER), 1), 1), {deep_zero})"),
+            Ok(None),
+        ),
+        (format!("2 / {quotients}"), Ok(Some("54.000054"))),
+    ] {
+        let source = format!("select {source} from texts");
+        let sql = duckdb_sql(&catalog, &source);
+        assert!(sql.contains("list_transform(["), "{source}: {sql}");
+        check(answer(&db, &sql), want, &source);
+    }
+}
+
+#[test]
+fn averages_and_float_groups_answer_two_levels_deep_and_are_refused_at_three() {
     let (db, catalog) = inputs();
     db.execute(
         "INSERT INTO sales_public_texts (ID, F) VALUES (1, 0), (3, 0)",
@@ -627,21 +891,46 @@ fn averages_and_float_groups_nested_through_subqueries_stay_inline_and_answer() 
             format!("(select avg({sql}) from texts)")
         })
     };
+    let window = |depth: usize| {
+        (0..depth).fold("id".to_owned(), |sql, _| {
+            format!(
+                "(select max(z) from (select avg(id) over (partition by {sql}) as z from texts) t)"
+            )
+        })
+    };
     let group = |depth: usize| {
         (0..depth).fold("f".to_owned(), |sql, _| {
             format!("(select max(k) from (select {sql} as k from texts group by 1) q)")
         })
     };
     for depth in 1..=4 {
-        for (inner, want) in [
-            (format!("({})::float", average(depth)), "2.0"),
-            (group(depth), "0.0"),
+        for (inner, want, refusal) in [
+            (
+                format!("({})::float", average(depth)),
+                "2.0",
+                "nested division",
+            ),
+            (group(depth), "0.0", "nested FLOAT group"),
         ] {
             let source = format!("select {inner} from texts limit 1");
-            let sql = duckdb_sql(&catalog, &source);
-            assert!(!sql.contains("lambda v:"), "{source}: {sql}");
-            check(answer(&db, &sql), Ok(Some(want)), &source);
+            let outcome = translate(&source, &session(), &catalog).outcome;
+            if depth <= 2 {
+                let sql = duckdb_sql(&catalog, &source);
+                assert!(!sql.contains("lambda v:"), "{source}: {sql}");
+                check(answer(&db, &sql), Ok(Some(want)), &source);
+            } else {
+                let refused = format!("{:?}", outcome.err());
+                assert!(refused.contains(refusal), "{source}: {refused}");
+            }
         }
+    }
+    for depth in [3, 4] {
+        let source = format!("select ({})::float from texts limit 1", window(depth));
+        let refused = format!(
+            "{:?}",
+            translate(&source, &session(), &catalog).outcome.err()
+        );
+        assert!(refused.contains("nested division"), "{source}: {refused}");
     }
 }
 
@@ -676,5 +965,83 @@ fn a_long_case_of_guards_under_an_average_a_quotient_a_remainder_or_a_float_grou
         let sql = duckdb_sql(&catalog, &source);
         assert!(sql.len() > 4096, "{source}: {sql}");
         check(answer(&db, &sql), Ok(Some(want)), &source);
+    }
+}
+
+#[test]
+fn a_table_column_named_like_a_lambda_parameter_does_not_capture_a_bound_operand() {
+    let (db, mut catalog) = inputs();
+    add_table(
+        &mut catalog,
+        ["SALES", "PUBLIC", "CAPTURES"],
+        vec![
+            col("ID", "NUMBER(38,0)"),
+            col("K", "NUMBER(38,0)"),
+            col("S", "VARCHAR(100)"),
+            col("F", "FLOAT"),
+            col("G", "FLOAT"),
+            col("P", "NUMBER(38,0)"),
+            col("X", "NUMBER(38,0)"),
+            col("V", "NUMBER(38,0)"),
+        ],
+    );
+    db.execute_batch(
+        "CREATE TABLE sales_public_captures(ID DECIMAL(38,0), K DECIMAL(38,0), S VARCHAR, F DOUBLE, G DOUBLE, P DECIMAL(38,0), X DECIMAL(38,0), V DECIMAL(38,0));
+         INSERT INTO sales_public_captures VALUES (7, 8, 'a,b,c', 1.5, 2.0, 1, 2, 3);",
+    )
+    .unwrap();
+    for (expr, want) in [
+        ("id / (k % (k % 5))", "3.500000"),
+        ("(k % (k % 5)) % (id % (id % 5))", "0"),
+        ("id % (k % (k % 5))", "1"),
+        ("f / (f / (f / g))", "0.75"),
+        (
+            "split_part(split_part(split_part(s, ',', 1), ',', 1), ',', (select max(k) from captures))",
+            "",
+        ),
+        (
+            "split_part(s, ',', length(split_part(s, ',', length(split_part(s, ',', k)))))",
+            "a",
+        ),
+        (
+            "nullif(nullif(nullif(k, 1), 2), nullif(nullif(id, 1), 2))",
+            "8",
+        ),
+        ("nullif(nullif(nullif(k, 1), 2), 3)", "8"),
+    ] {
+        let source = format!("select {expr} from captures");
+        let sql = duckdb_sql(&catalog, &source);
+        assert!(sql.contains("lambda"), "{source}: {sql}");
+        check(answer(&db, &sql), Ok(Some(want)), &source);
+    }
+}
+
+#[test]
+fn a_guard_bound_after_another_binds_in_bounded_time_or_is_refused_at_depth() {
+    let (db, catalog) = inputs();
+    let chains: [fn(&str) -> String; 4] = [
+        |e| format!("({e} / (7 % (7 % 3)))"),
+        |e| format!("({e} / (7 % (7 % (7 % 4))))"),
+        |e| format!("length(split_part(split_part(split_part(v, ',', 1), ',', 1), ',', {e}))"),
+        |e| format!("nullif({e}, nullif(nullif(id, 1), 2))"),
+    ];
+    for step in chains {
+        let source = format!(
+            "select {} from texts",
+            (0..17).fold("id".to_owned(), |sql, _| step(&sql))
+        );
+        match translate(&source, &session(), &catalog).outcome {
+            Ok(translated) => {
+                let sql = translated.unproven_sql().to_owned();
+                let started = std::time::Instant::now();
+                db.prepare(&sql).unwrap();
+                let elapsed = started.elapsed();
+                assert!(elapsed.as_secs() < 2, "{source}: {elapsed:?}");
+            }
+            Err(refused) => assert!(
+                format!("{refused:?}").contains("nested SPLIT_PART"),
+                "{source}: {refused:?}"
+            ),
+        }
     }
 }
