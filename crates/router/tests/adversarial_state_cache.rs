@@ -289,6 +289,7 @@ async fn install(store: &Store, table: &TableRef, snapshot: i64) {
         rows: 4,
         bytes: 1,
         files: vec![],
+        withheld: Default::default(),
         lost_since: None,
     };
     let mut state = TableState::new(table.clone(), SourceInstant(0));

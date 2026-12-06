@@ -141,6 +141,7 @@ fn staged_copy(
 ) -> StagedCopy {
     StagedCopy {
         equal_at_read: true,
+        withheld: Default::default(),
         lost_since: None,
         read_at: SourceInstant(1),
         before: SourceVersion::new(vec![1]),

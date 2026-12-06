@@ -33,6 +33,7 @@ fn committed_reading(name: &str, equal_at_read: bool) -> TableState {
         .commit(
             &StagedCopy {
                 equal_at_read,
+                withheld: Default::default(),
                 lost_since: None,
                 read_at: SourceInstant(10),
                 before: SourceVersion::new(vec![0, 255, 7]),

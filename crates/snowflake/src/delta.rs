@@ -267,6 +267,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         }
         Ok(Ok(DeltaCopy {
             staged: StagedCopy {
+                withheld: crate::protected::withheld(&before.facts, &copied),
                 lost_since: None,
                 read_at,
                 equal_at_read: true,

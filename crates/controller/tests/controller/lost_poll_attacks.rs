@@ -155,6 +155,7 @@ impl SourceAdapter for Lossy {
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since,
             read_at: SourceInstant(at + 1),
             before: SourceVersion::new(vec![version]),

@@ -3242,6 +3242,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(staged.after, version(&polled[0]));
+        assert_eq!(staged.withheld, [Ident("SSN".into())].into());
         let copy = unload(&requests).unwrap();
         assert!(
             copy.contains(r#"SELECT "X"::NUMBER(38,0) AS "X" FROM"#),
@@ -3258,10 +3259,10 @@ mod tests {
         })
         .await;
         let t = table("M2_ADAPTER", "A");
-        assert!(matches!(
-            source.full_copy(&t, &ObjectPath("staging".into())).await,
-            Ok(CopyOutcome::Staged(_))
-        ));
+        match source.full_copy(&t, &ObjectPath("staging".into())).await {
+            Ok(CopyOutcome::Staged(staged)) => assert!(staged.withheld.is_empty()),
+            other => panic!("{other:?}"),
+        }
         assert!(unload(&requests).unwrap().contains(r#""SSN""#));
     }
 

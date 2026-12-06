@@ -234,6 +234,7 @@ async fn mirror(ttl: Duration) -> (Store, Router<Store, Engine, Clock>) {
         rows: 4,
         bytes: 1,
         files: vec![],
+        withheld: Default::default(),
         lost_since: None,
     };
     let mut state = TableState::new(table.clone(), SourceInstant(0));

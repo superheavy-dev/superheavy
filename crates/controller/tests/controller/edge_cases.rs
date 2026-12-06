@@ -47,6 +47,7 @@ impl SourceAdapter for Changing {
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since: None,
             read_at: SourceInstant(13),
             before: SourceVersion::new(vec![2]),

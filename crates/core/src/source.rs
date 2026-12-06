@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 
 use crate::{Ident, MirrorColumn, ObjectPath, SourceInstant, SourceVersion, TableRef};
@@ -64,6 +65,9 @@ pub struct StagedCopy {
     /// committed copy before it may not; whoever stores the opened copy gives up on that one
     /// from here with [`crate::TableState::lose_committed`].
     pub lost_since: Option<SourceInstant>,
+    /// The table's columns a policy keeps out of this copy, as the source read the policies
+    /// that shaped it.
+    pub withheld: BTreeSet<Ident>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -570,6 +570,17 @@ fn complete_lines(file: &mut File, len: u64) -> std::io::Result<u64> {
     Ok(0)
 }
 
+fn copy_layout(
+    layout: &Layout,
+    withheld: &BTreeSet<superheavy_core::Ident>,
+) -> superheavy_mirror::Layout {
+    let kept = |ident: &&superheavy_core::Ident| !withheld.contains(*ident);
+    superheavy_mirror::Layout {
+        sort_by: layout.sort.iter().filter(kept).cloned().collect(),
+        index_on: layout.index.iter().filter(kept).cloned().collect(),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum WriteError {
     #[error(transparent)]
@@ -637,10 +648,7 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
             location: location(&self.url, &root),
             root,
         };
-        let layout = superheavy_mirror::Layout {
-            sort_by: layout.sort.clone(),
-            index_on: layout.index.clone(),
-        };
+        let layout = copy_layout(layout, &staged.withheld);
         let delta = staged_as.as_ref().and_then(|s| s.delta.as_ref());
         let snapshot = match delta {
             Some(delta) => {
@@ -806,7 +814,7 @@ mod tests {
         listed
     }
 
-    fn show_columns() -> Rows {
+    fn show_columns(projected: Option<&str>) -> Rows {
         let column = |name, ty| {
             [
                 Some("T"),
@@ -824,7 +832,7 @@ mod tests {
                 None,
             ]
         };
-        rows(
+        let mut listed = rows(
             &[
                 "table_name",
                 "schema_name",
@@ -850,7 +858,13 @@ mod tests {
                     r#"{"type":"TEXT","length":16777216,"byteLength":16777216,"nullable":true,"fixed":false}"#,
                 ),
             ],
-        )
+        );
+        if let Some(name) = projected {
+            let mut extra = listed.rows[1].clone();
+            extra[2] = Some(name.into());
+            listed.rows.push(extra);
+        }
+        listed
     }
 
     fn staged_file(data: &[(i128, &str)]) -> Vec<u8> {
@@ -924,6 +938,7 @@ mod tests {
         history_fails: Option<Arc<AtomicBool>>,
         iceberg: Option<Iceberg>,
         feed: Option<Feed>,
+        projected_column: Option<&'static str>,
     }
 
     type Row = (i128, &'static str);
@@ -1171,6 +1186,7 @@ mod tests {
                 history_fails: None,
                 iceberg: None,
                 feed: None,
+                projected_column: None,
             }
         }
     }
@@ -1362,7 +1378,7 @@ mod tests {
                     ]],
                 )
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
-                let mut listed = show_columns();
+                let mut listed = show_columns(knobs.projected_column);
                 if knobs
                     .feed
                     .as_ref()
@@ -1377,7 +1393,7 @@ mod tests {
                 }
                 listed
             } else if sql.starts_with("SHOW COLUMNS IN SCHEMA") {
-                let mut listed = show_columns();
+                let mut listed = show_columns(knobs.projected_column);
                 let sample = listed.rows.clone();
                 for name in knobs.others {
                     listed.rows.extend(sample.iter().cloned().map(|mut row| {
@@ -1540,6 +1556,19 @@ mod tests {
         unexpected: &Arc<Mutex<Vec<String>>>,
         done: fn(&[Json]) -> bool,
     ) {
+        let layout = Layout {
+            sort: vec![Ident("ID".into())],
+            index: vec![Ident("ID".into())],
+        };
+        run_with_layout_until(root, unexpected, layout, done).await;
+    }
+
+    async fn run_with_layout_until(
+        root: &Path,
+        unexpected: &Arc<Mutex<Vec<String>>>,
+        layout: Layout,
+        done: fn(&[Json]) -> bool,
+    ) {
         let client = account(root.join("store"), unexpected.clone()).await;
         let stage = Stage {
             database: Ident("D".into()),
@@ -1550,13 +1579,7 @@ mod tests {
                 integration: Ident("I".into()),
             },
         };
-        let approved = BTreeMap::from([(
-            table(),
-            Layout {
-                sort: vec![Ident("ID".into())],
-                index: vec![Ident("ID".into())],
-            },
-        )]);
+        let approved = BTreeMap::from([(table(), layout)]);
         let timing = Timing {
             poll_every: Duration::from_millis(200),
             poll_timeout: Duration::from_secs(2),
@@ -1602,6 +1625,224 @@ mod tests {
             .iter()
             .position(|e| e["event"] == "poll" && e["tables"][0]["confirmed_now"] == true)
             .map(|at| takeover + at)
+    }
+
+    #[test]
+    fn only_layout_columns_a_policy_keeps_out_of_the_copy_are_left_out() {
+        let ids = |names: &[&str]| names.iter().map(|n| Ident((*n).into())).collect::<Vec<_>>();
+        let layout = Layout {
+            sort: ids(&["ID", "EMAIL", "GONE"]),
+            index: ids(&["EMAIL", "ID"]),
+        };
+        let withheld: BTreeSet<Ident> = ids(&["EMAIL", "PHONE"]).into_iter().collect();
+        let written = copy_layout(&layout, &withheld);
+        assert_eq!(written.sort_by, ids(&["ID", "GONE"]));
+        assert_eq!(written.index_on, ids(&["ID"]));
+        let unprotected = copy_layout(&layout, &BTreeSet::new());
+        assert_eq!(unprotected.sort_by, layout.sort);
+        assert_eq!(unprotected.index_on, layout.index);
+    }
+
+    #[tokio::test]
+    async fn a_layout_column_a_policy_withholds_is_left_out_and_the_copy_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = directory_store(root).unwrap();
+        let mut state = policies_now(None);
+        let TablePolicies::Read(read) = &mut state.policies else {
+            unreachable!()
+        };
+        read.columns
+            .push((Ident("SSN".into()), "VARCHAR(16777216)".into()));
+        read.excluded.insert(Ident("SSN".into()));
+        PolicyStates::new(&store).write(&state).await.unwrap();
+
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(
+            root.join("store"),
+            unexpected.clone(),
+            Knobs {
+                projected_column: Some("SSN"),
+                ..Knobs::new()
+            },
+        )
+        .await;
+        let layout = Layout {
+            sort: vec![Ident("ID".into()), Ident("SSN".into())],
+            index: vec![Ident("SSN".into()), Ident("ID".into())],
+        };
+        let stop = async {
+            loop {
+                let all = events(root);
+                if confirmed_after_commit(&all, 1)
+                    || kind(&all, "copy")
+                        .iter()
+                        .any(|e| e["result"] != "committed")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run(
+                root,
+                BTreeMap::from([(state.table.clone(), layout)]),
+                store,
+                |store| {
+                    SnowflakeSource::new(
+                        client,
+                        state.table.source.clone(),
+                        store,
+                        external_stage(),
+                    )
+                    .with_policy_states(crate::policies::POLICY_MAX_AGE)
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                stop,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{:#?}", events(root)))
+        .unwrap();
+        let all = events(root);
+        assert!(confirmed_after_commit(&all, 1), "{all:#?}");
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+    }
+
+    #[test]
+    fn a_withheld_layout_column_is_left_out_even_when_a_generated_column_reuses_its_name() {
+        let alias = Ident("TS$offset".into());
+        let layout = Layout {
+            sort: vec![alias.clone()],
+            index: vec![alias.clone()],
+        };
+        let effective = copy_layout(&layout, &[alias].into());
+        assert!(
+            effective.sort_by.is_empty(),
+            "retained {:?}",
+            effective.sort_by
+        );
+        assert!(
+            effective.index_on.is_empty(),
+            "retained {:?}",
+            effective.index_on
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_state_written_after_staging_does_not_excuse_a_missing_layout_column() {
+        use superheavy_core::{CopyOutcome, SourceAdapter};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = directory_store(root).unwrap();
+        let states = PolicyStates::new(&store);
+        let mut state = policies_now(None);
+        states.write(&state).await.unwrap();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account(root.join("store"), unexpected.clone()).await;
+        let source = SnowflakeSource::new(
+            client,
+            state.table.source.clone(),
+            store.clone(),
+            external_stage(),
+        )
+        .with_policy_states(crate::policies::POLICY_MAX_AGE);
+        let outcome = source
+            .full_copy(&state.table, &ObjectPath("staging/review".into()))
+            .await
+            .unwrap();
+        let CopyOutcome::Staged(staged) = outcome else {
+            panic!("{outcome:?}")
+        };
+        source.round_staged().await;
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        assert_eq!(
+            staged
+                .columns
+                .iter()
+                .map(|c| c.name.0.as_str())
+                .collect::<Vec<_>>(),
+            ["ID", "NAME"]
+        );
+
+        let writer = MirrorWriter {
+            url: store.url(),
+            store: store.clone(),
+            catalog: FileCatalog::new(store.clone()),
+            work: root.to_path_buf(),
+            written: Arc::default(),
+            adopted: Adoptions::default(),
+            pending: Pending::default(),
+        };
+        let layout = Layout {
+            sort: vec![Ident("SSN".into())],
+            index: vec![],
+        };
+        let first = writer.write(&staged, &layout, &state.table).await;
+        assert!(
+            matches!(
+                first,
+                Err(WriteError::Mirror(superheavy_mirror::Error::UnknownColumn(
+                    _
+                )))
+            ),
+            "{first:?}"
+        );
+
+        let TablePolicies::Read(read) = &mut state.policies else {
+            unreachable!()
+        };
+        read.created_on = now();
+        read.columns
+            .push((Ident("SSN".into()), "VARCHAR(16777216)".into()));
+        read.excluded.insert(Ident("SSN".into()));
+        state.read_from.0 = read.created_on + 1;
+        state.read_until.0 = read.created_on + 2;
+        assert!(state.read_from.0 > staged.after_at.0);
+        states.write(&state).await.unwrap();
+
+        let after = writer.write(&staged, &layout, &state.table).await;
+        assert!(
+            matches!(
+                after,
+                Err(WriteError::Mirror(superheavy_mirror::Error::UnknownColumn(
+                    _
+                )))
+            ),
+            "{after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_layout_column_the_copy_lacks_without_a_policy_still_fails_the_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let layout = Layout {
+            sort: vec![Ident("ID".into()), Ident("SSN".into())],
+            index: vec![Ident("ID".into())],
+        };
+        run_with_layout_until(root.path(), &unexpected, layout, |events| {
+            kind(events, "copy")
+                .iter()
+                .any(|e| e["result"] == "writer_failed")
+        })
+        .await;
+        let all = events(root.path());
+        assert!(kind(&all, "commit").is_empty(), "{all:#?}");
+        let failed = kind(&all, "copy");
+        assert!(
+            failed.iter().any(|e| e["error"].as_str().is_some_and(
+                |m| m.contains("layout column Ident(\"SSN\") is not a column of the copy")
+            )),
+            "{failed:#?}"
+        );
     }
 
     #[tokio::test]
@@ -4410,6 +4651,7 @@ mod tests {
         let version = superheavy_core::SourceVersion::new(vec![1]);
         let mut copy = StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since: None,
             read_at: superheavy_core::SourceInstant(1),
             before: version.clone(),
