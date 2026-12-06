@@ -106,17 +106,21 @@ charge applies to every statement sent, failed ones included:
   charge from your own run instead of assuming it:
 
 ```sql
-select warehouse_name, split_part(query_tag, ':', 5) as cache_mode, count(*) as queries,
-       sum(credits_used_cloud_services) / count(*) as cloud_services_credits_per_query
+select warehouse_name, split_part(query_tag, ':', 2) as run_id,
+       split_part(query_tag, ':', 5) as cache_mode, count(*) as statements,
+       sum(credits_used_cloud_services) / count(*) as cloud_services_credits_per_statement
 from snowflake.account_usage.query_history
-where query_tag like 'embedded-bi:%' and start_time >= '<UTC start>'
-group by 1, 2;
+where query_tag like 'embedded-bi:%'
+group by 1, 2, 3;
 ```
 
-This is gross usage. What Snowflake bills is the day's cloud services minus the waiver, reported
-per day in `METERING_DAILY_HISTORY.CREDITS_BILLED`; check that the estimate matches it for the
-day of the run. `ACCOUNT_USAGE` views lag by up to three hours. Read the warehouses' own credits
-from `warehouse_metering_history` the same way, and pass both to `report` as
+Every statement a cell sends carries the tag 
+`embedded-bi:<run id>:snowflake:<warehouse>:<cache mode>:<viewers>:<repetition>`, so grouping by the run id keeps other runs out; warm-up statements are included, which is right
+for a per-statement price. This is gross usage before Snowflake's daily waiver (cloud services up
+to 10% of the day's warehouse credits are free), so it is an upper bound on the per-statement
+charge. `ACCOUNT_USAGE` views lag by up to three hours. For the warehouse term, use the
+warehouse's credits per hour from Snowflake's pricing, or `CREDITS_USED_COMPUTE` from
+`warehouse_metering_history` over the hours the warehouse ran. Pass both to `report` as
 `--rate snowflake:<warehouse>:<mode>=<dollars per hour>+<dollars per query>`.
 
 An Interactive warehouse bills at least an hour each time it resumes, and its statements time out
