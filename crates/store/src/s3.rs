@@ -727,7 +727,19 @@ impl ObjectStore for S3Store {
             });
         }
         let options = GetOptions::new().with_range(Some(GetRange::Suffix(n)));
-        let result = self.bucket.get_opts(&key, options).await.map_err(missing)?;
+        let result = match self.bucket.get_opts(&key, options).await {
+            Ok(result) => result,
+            Err(e @ object_store::Error::NotFound { .. }) => return Err(missing(e)),
+            Err(e) => {
+                return match self.bucket.head(&key).await {
+                    Ok(meta) if meta.size == 0 => Ok(Suffix {
+                        bytes: Vec::new(),
+                        length: 0,
+                    }),
+                    _ => Err(convert(e)),
+                };
+            }
+        };
         let length = result.meta.size;
         let expected = length.saturating_sub(n)..length;
         if result.range != expected {
