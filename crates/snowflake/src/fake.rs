@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::{Client, Connection, KeyPair, Rows};
 
-type Answer = dyn Fn(&str) -> Result<Rows, String> + Send + Sync;
+type Answer = dyn Fn(&str, &str) -> Result<Rows, String> + Send + Sync;
 type Before = dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
 /// Every statement a fake account received, in order, with its bindings inlined.
@@ -40,15 +40,29 @@ pub async fn fake_account(
     (client, requests)
 }
 
+/// Like [`fake_account`], and also passes `answer` the handle the fake returns for the
+/// statement, so it can answer later statements that read tables at that statement.
+pub async fn fake_account_handled(
+    answer: impl Fn(&str, &str) -> Result<Rows, String> + Send + Sync + 'static,
+) -> (Client, Requests) {
+    let (client, requests, _) =
+        fake_account_before(answer, |_| Box::pin(std::future::ready(()))).await;
+    (client, requests)
+}
+
 /// Like [`fake_account`], and also returns the timeout of every request.
 pub async fn fake_account_timed(
     answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
 ) -> (Client, Requests, Timeouts) {
-    fake_account_before(answer, |_| Box::pin(std::future::ready(()))).await
+    fake_account_before(
+        move |statement, _| answer(statement),
+        |_| Box::pin(std::future::ready(())),
+    )
+    .await
 }
 
 pub(crate) async fn fake_account_before(
-    answer: impl Fn(&str) -> Result<Rows, String> + Send + Sync + 'static,
+    answer: impl Fn(&str, &str) -> Result<Rows, String> + Send + Sync + 'static,
     before: impl Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static,
 ) -> (Client, Requests, Timeouts) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -141,11 +155,15 @@ fn respond(state: &State, request_line: &str, body: &[u8]) -> (&'static str, Jso
         let value = bindings[&i.to_string()]["value"].as_str().unwrap();
         statement = statement.replacen('?', &format!("'{value}'"), 1);
     }
-    let answer = |statement: &str| {
+    let answer = |statement: &str, handle: &str| {
         state.requests.lock().unwrap().push(statement.to_string());
-        (state.answer)(statement).map(|rows| {
+        (state.answer)(statement, handle).map(|rows| {
             let row_type: Vec<Json> = rows.columns.iter().map(|c| json!({ "name": c })).collect();
-            json!({ "resultSetMetaData": { "rowType": row_type }, "data": rows.rows })
+            json!({
+                "resultSetMetaData": { "rowType": row_type },
+                "data": rows.rows,
+                "statementHandle": handle,
+            })
         })
     };
     let failed = |error: String| {
@@ -156,16 +174,16 @@ fn respond(state: &State, request_line: &str, body: &[u8]) -> (&'static str, Jso
         )
     };
     if body["parameters"].get("MULTI_STATEMENT_COUNT").is_none() {
-        return match answer(&statement) {
+        return match answer(&statement, &uuid::Uuid::new_v4().to_string()) {
             Ok(result) => ("200 OK", result),
             Err(code) => failed(code),
         };
     }
     let mut handles = Vec::new();
     for statement in statement.split(";\n") {
-        match answer(statement) {
+        let handle = uuid::Uuid::new_v4().to_string();
+        match answer(statement, &handle) {
             Ok(result) => {
-                let handle = uuid::Uuid::new_v4().to_string();
                 state.results.lock().unwrap().insert(handle.clone(), result);
                 handles.push(handle);
             }

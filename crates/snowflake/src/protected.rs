@@ -18,6 +18,10 @@ pub(crate) struct Policies {
 }
 
 impl Policies {
+    pub(crate) fn tag(&self) -> &str {
+        &self.tag
+    }
+
     fn read(state: Option<&PolicyState>, at: SourceInstant, max_age: Duration) -> Self {
         let read = match state {
             None => Err("the policy poller has not read the table's policies".to_string()),

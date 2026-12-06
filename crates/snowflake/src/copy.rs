@@ -6,10 +6,14 @@ use superheavy_core::{
 };
 
 use crate::classes::{ClassKey, ClassSession};
+use crate::delta::{Anchor, Base, Fallback, Synced};
 use crate::iceberg::{self, Copied, ICEBERG_KIND, IcebergCopy};
 use crate::metadata::TableFacts;
 use crate::siblings::{self, Census, Standing};
-use crate::source::{Observation, SnowflakeSource, SourceError, case_stable, quote, server_now};
+use crate::source::{
+    Observation, SnowflakeSource, SourceError, case_stable, literal, quote, server_now,
+    server_now_statement,
+};
 use crate::stage::{Landing, Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
@@ -32,10 +36,10 @@ impl Drop for HeldLoss<'_> {
     }
 }
 
-struct HeldLanding<'a> {
-    landings: &'a Mutex<Vec<(Landing, bool)>>,
-    landing: Option<Landing>,
-    keep: bool,
+pub(crate) struct HeldLanding<'a> {
+    pub landings: &'a Mutex<Vec<(Landing, bool)>>,
+    pub landing: Option<Landing>,
+    pub keep: bool,
 }
 
 impl Drop for HeldLanding<'_> {
@@ -55,10 +59,10 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         table: &TableRef,
         staging: &ObjectPath,
     ) -> Result<CopyOutcome, SourceError> {
-        match self.copy_held(table, staging, false).await? {
+        match self.copy_held(table, staging, false, None).await?.copied {
             Copied::Outcome(outcome) => Ok(outcome),
-            Copied::Iceberg(_) => Err(SourceError::Unexpected(
-                "a copy read an Iceberg table in place".into(),
+            Copied::Iceberg(_) | Copied::Delta(_) => Err(SourceError::Unexpected(
+                "a copy read an Iceberg table in place or a delta".into(),
             )),
         }
     }
@@ -75,7 +79,27 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         table: &TableRef,
         staging: &ObjectPath,
     ) -> Result<Copied, SourceError> {
-        self.copy_held(table, staging, true).await
+        self.copy_held(table, staging, true, None)
+            .await
+            .map(|synced| synced.copied)
+    }
+
+    /// Copies `table` as [`SnowflakeSource::copy_in_place`] does when `in_place`, or as a full
+    /// copy otherwise, unless the rows added since `base` can extend it. Then it returns
+    /// [`Copied::Delta`] with only those rows, read with Snowflake's CHANGES clause between the
+    /// base's instant and a new one, which needs change tracking on the table and no object in
+    /// the account. A delta is returned only when the table kept the base's lineage, the base is
+    /// inside the table's retention time, no row was updated or deleted in between, and the
+    /// table's row counts at both instants, the base's rows and the inserted rows agree;
+    /// otherwise the table is copied in full and [`Synced::full_because`] says why.
+    pub async fn sync_copy(
+        &self,
+        table: &TableRef,
+        staging: &ObjectPath,
+        in_place: bool,
+        base: Option<&Base>,
+    ) -> Result<Synced, SourceError> {
+        self.copy_held(table, staging, in_place, base).await
     }
 
     async fn copy_held(
@@ -83,7 +107,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         table: &TableRef,
         staging: &ObjectPath,
         in_place: bool,
-    ) -> Result<Copied, SourceError> {
+        base: Option<&Base>,
+    ) -> Result<Synced, SourceError> {
         let path = self.path(table)?.map(Clone::clone);
         let claimed = self
             .census
@@ -97,19 +122,40 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             claimed: claimed.is_some(),
             staged: false,
         };
-        let mut outcome = self
-            .copy_once(table, None, staging, in_place)
-            .await
-            .map(|(o, _)| o);
-        if let Ok(
+        let full_because = match base {
+            None => None,
+            Some(_) if claimed.is_some() => Some(Fallback::Lost),
+            Some(base) => match self.delta_once(table, staging, base).await? {
+                Ok(delta) => {
+                    held.staged = true;
+                    return Ok(Synced {
+                        anchor: Some(Anchor {
+                            lineage: base.anchor.lineage.clone(),
+                            statement: delta.statement.clone(),
+                        }),
+                        copied: Copied::Delta(delta),
+                        full_because: None,
+                    });
+                }
+                Err(fallback) => Some(fallback),
+            },
+        };
+        let mut outcome = self.copy_once(table, None, staging, in_place).await;
+        if let Ok((
             Copied::Outcome(CopyOutcome::Staged(staged))
             | Copied::Iceberg(IcebergCopy { staged, .. }),
-        ) = &mut outcome
+            _,
+            _,
+        )) = &mut outcome
         {
             staged.lost_since = claimed.map(|lost| lost.since);
             held.staged = true;
         }
-        outcome
+        outcome.map(|(copied, _, anchor)| Synced {
+            copied,
+            anchor,
+            full_because,
+        })
     }
 
     pub(crate) async fn class_copy(
@@ -120,10 +166,11 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
     ) -> Result<(CopyOutcome, Option<ClassKey>), SourceError> {
         match self
             .copy_once(table, Some(serve_as), staging, false)
-            .await?
+            .await
+            .map(|(copied, key, _)| (copied, key))?
         {
             (Copied::Outcome(outcome), key) => Ok((outcome, key)),
-            (Copied::Iceberg(_), _) => Err(SourceError::Unexpected(
+            (Copied::Iceberg(_) | Copied::Delta(_), _) => Err(SourceError::Unexpected(
                 "a class copy read an Iceberg table in place".into(),
             )),
         }
@@ -135,7 +182,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         serve_as: Option<&Ident>,
         staging: &ObjectPath,
         in_place: bool,
-    ) -> Result<(Copied, Option<ClassKey>), SourceError> {
+    ) -> Result<(Copied, Option<ClassKey>, Option<Anchor>), SourceError> {
         self.require_containers_listed()?;
         let path = self.path(table)?;
         let owned = path.map(Clone::clone);
@@ -193,7 +240,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         {
             return Box::pin(self.read_in_place(table, path, &before, &copied))
                 .await
-                .map(|copied| (copied, None));
+                .map(|copied| (copied, None, None));
         }
         let session = serve_as
             .zip(tests.as_ref())
@@ -208,7 +255,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 return self
                     .verdict(table, &before, reasons)
                     .await
-                    .map(|o| (Copied::Outcome(o), None));
+                    .map(|o| (Copied::Outcome(o), None, None));
             }
         };
         let time_travel = before.facts.table.retention_days > 0;
@@ -217,9 +264,20 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if check_case {
             self.require_case_sensitive_identifiers().await?;
         }
-        let read_at = server_now(&self.client).await?;
+        let (read_at, statement) = server_now_statement(&self.client).await?;
         let mut from = path.map(quote).join(".");
-        if time_travel {
+        let tracked = time_travel
+            && before.facts.table.change_tracking
+            && match self
+                .require_held_at(table, &from, read_at, &statement)
+                .await
+            {
+                Err(SourceError::Snowflake(crate::Error::Statement { .. })) => false,
+                held => held.map(|()| true)?,
+            };
+        if tracked {
+            from.push_str(&format!(" AT(STATEMENT => {})", literal(&statement.0)));
+        } else if time_travel {
             from.push_str(&format!(
                 " AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))",
                 read_at.0
@@ -235,7 +293,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return self
                 .verdict(table, &before, precision)
                 .await
-                .map(|o| (Copied::Outcome(o), judged_as));
+                .map(|o| (Copied::Outcome(o), judged_as, None));
         }
 
         let prefix = uuid::Uuid::new_v4().to_string();
@@ -321,6 +379,10 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 files,
             })),
             unloaded_as,
+            tracked.then(|| Anchor {
+                lineage: before.lineage(),
+                statement,
+            }),
         ))
     }
 
@@ -415,7 +477,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         }))
     }
 
-    async fn sub_microsecond(
+    pub(crate) async fn sub_microsecond(
         &self,
         columns: &[MirrorColumn],
         from: &str,
@@ -456,7 +518,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         Ok((reasons, key))
     }
 
-    async fn unload(
+    pub(crate) async fn unload(
         &self,
         columns: &[MirrorColumn],
         from: &str,
@@ -520,7 +582,7 @@ fn precision_reasons(
     Ok(reasons)
 }
 
-fn named(columns: &[MirrorColumn]) -> impl Iterator<Item = &Ident> {
+pub(crate) fn named(columns: &[MirrorColumn]) -> impl Iterator<Item = &Ident> {
     columns.iter().flat_map(|c| {
         let of = match &c.mirror_type {
             MirrorType::OffsetMinutes { of } => Some(of),

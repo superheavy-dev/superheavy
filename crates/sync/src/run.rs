@@ -17,12 +17,13 @@ use superheavy_core::{
     StagedCopy, TableRef,
 };
 use superheavy_mirror::{
-    Destination, Resources, Snapshot, build_local_copy, local_copy, lock_local_copies,
-    write_snapshot,
+    Base, Destination, Resources, Snapshot, append_snapshot, build_local_copy, local_copy,
+    lock_local_copies, write_snapshot,
 };
 use superheavy_snowflake::{SnowflakeSource, SourceError};
 use superheavy_store::{DirectoryStore, S3Store};
 
+use crate::changes::{Pending, record_lineage};
 use crate::classes::{Adoptions, DaemonSource, Serving};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -127,11 +128,13 @@ pub(crate) async fn run<S: MirrorStore>(
         warehouse,
     } = serving;
     let adopted = Adoptions::default();
+    let pending = Pending::default();
     let source = DaemonSource::new(source(store.clone()), store.clone(), serve_as, warehouse, {
         let log = log.clone();
         move |line| log.write(line)
     })
-    .serving_in_place(url.clone(), adopted.clone());
+    .serving_in_place(url.clone(), adopted.clone())
+    .syncing_changes(pending.clone());
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let resumed_from = catalog
         .latest_poll(&source_id)
@@ -154,6 +157,7 @@ pub(crate) async fn run<S: MirrorStore>(
         work: dirs.work.clone(),
         written: written.clone(),
         adopted: adopted.clone(),
+        pending: pending.clone(),
     };
     let mut config = Config::new(ELIGIBILITY_RULES.into());
     config.poll_timeout = timing.poll_timeout;
@@ -427,7 +431,7 @@ fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>)
     }
 }
 
-fn history(metadata: &ObjectPath) -> ObjectPath {
+pub(crate) fn history(metadata: &ObjectPath) -> ObjectPath {
     ObjectPath(
         metadata
             .0
@@ -572,6 +576,10 @@ enum WriteError {
     Catalog(#[from] CatalogError),
     #[error(transparent)]
     Mirror(#[from] superheavy_mirror::Error),
+    #[error(transparent)]
+    Store(#[from] superheavy_core::StoreError),
+    #[error("the copy a delta extends is no longer the table's committed copy")]
+    BaseMoved,
 }
 
 struct MirrorWriter<S> {
@@ -581,6 +589,7 @@ struct MirrorWriter<S> {
     work: PathBuf,
     written: Arc<Mutex<BTreeMap<i64, (Snapshot, superheavy_mirror::Layout)>>>,
     adopted: Adoptions,
+    pending: Pending,
 }
 
 impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
@@ -604,13 +613,20 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
                 rows: adopted.rows,
             });
         }
+        let staged_as = self
+            .pending
+            .lock()
+            .expect("lock poisoned")
+            .remove(&(table.clone(), staged.read_at));
         let owned = format!("mirror/{}/", table.key());
-        let previous = self
+        let committed = self
             .catalog
             .load(table)
             .await?
-            .and_then(|(state, _)| state.copy)
-            .map(|copy| copy.metadata)
+            .and_then(|(state, _)| state.copy);
+        let previous = committed
+            .as_ref()
+            .map(|copy| copy.metadata.clone())
             .filter(|metadata| metadata.0.starts_with(&owned));
         let root = previous.as_ref().map_or_else(
             || ObjectPath(format!("{owned}{}", uuid::Uuid::new_v4())),
@@ -625,16 +641,52 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
             sort_by: layout.sort.clone(),
             index_on: layout.index.clone(),
         };
-        let snapshot = write_snapshot(
-            &self.store,
-            staged,
-            &layout,
-            &destination,
-            &self.work,
-            previous.as_ref(),
-            Resources::default(),
-        )
-        .await?;
+        let delta = staged_as.as_ref().and_then(|s| s.delta.as_ref());
+        let snapshot = match delta {
+            Some(delta) => {
+                if committed.as_ref().is_none_or(|copy| {
+                    copy.metadata != delta.metadata
+                        || copy.mirror.snapshot != delta.snapshot
+                        || copy.rows != delta.base_rows
+                }) {
+                    return Err(WriteError::BaseMoved);
+                }
+                append_snapshot(
+                    &self.store,
+                    &delta.staged,
+                    &layout,
+                    &destination,
+                    &self.work,
+                    Base {
+                        metadata: &delta.metadata,
+                        rows: delta.base_rows,
+                    },
+                    Resources::default(),
+                )
+                .await?
+            }
+            None => {
+                write_snapshot(
+                    &self.store,
+                    staged,
+                    &layout,
+                    &destination,
+                    &self.work,
+                    previous.as_ref(),
+                    Resources::default(),
+                )
+                .await?
+            }
+        };
+        if let Some(staged_as) = &staged_as {
+            record_lineage(
+                &self.store,
+                &snapshot.metadata,
+                snapshot.mirror.snapshot,
+                &staged_as.anchor,
+            )
+            .await?;
+        }
         let written = Written {
             mirror: snapshot.mirror.clone(),
             metadata: snapshot.metadata.clone(),
@@ -650,6 +702,7 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use arrow_array::{ArrayRef, Decimal128Array, RecordBatch, StringArray};
@@ -870,6 +923,213 @@ mod tests {
         fail_copy_from: Option<&'static str>,
         history_fails: Option<Arc<AtomicBool>>,
         iceberg: Option<Iceberg>,
+        feed: Option<Feed>,
+    }
+
+    type Row = (i128, &'static str);
+    type LaggedEnd = (i64, Vec<Row>);
+
+    #[derive(Clone, Default)]
+    struct Feed {
+        current: Arc<Mutex<Vec<Row>>>,
+        copied: Arc<Mutex<Vec<Row>>>,
+        tracking: Arc<AtomicBool>,
+        fail_changes: Arc<AtomicBool>,
+        fail_delta_unload: Arc<AtomicBool>,
+        skew: Arc<AtomicU64>,
+        narrow: Arc<AtomicBool>,
+        corrupt_delta: Arc<AtomicBool>,
+        lagged_end: Arc<Mutex<Option<LaggedEnd>>>,
+        monotone_lag: Arc<AtomicBool>,
+        read_by: Arc<Mutex<HashMap<String, Vec<Row>>>>,
+    }
+
+    fn minus(a: &[Row], b: &[Row]) -> Vec<Row> {
+        let mut left = b.to_vec();
+        a.iter()
+            .filter(|row| match left.iter().position(|r| r == *row) {
+                Some(at) => {
+                    left.remove(at);
+                    false
+                }
+                None => true,
+            })
+            .copied()
+            .collect()
+    }
+
+    impl Feed {
+        fn tracked(rows: &[Row]) -> Self {
+            let feed = Self::default();
+            *feed.current.lock().unwrap() = rows.to_vec();
+            feed.tracking.store(true, Ordering::SeqCst);
+            feed
+        }
+
+        fn read(&self, handle: &str) {
+            let current = self.current.lock().unwrap().clone();
+            self.read_by
+                .lock()
+                .unwrap()
+                .insert(handle.to_owned(), current);
+        }
+
+        fn at(&self, sql: &str, clause: &str) -> Option<Result<Vec<Row>, String>> {
+            let rest = sql.split(&format!("{clause}(STATEMENT => '")).nth(1)?;
+            let id = rest.split('\'').next().unwrap();
+            Some(
+                self.read_by
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| format!("000709 Statement {id} not found")),
+            )
+        }
+
+        fn counts(&self, sql: &str) -> Result<[u64; 4], String> {
+            let current = self
+                .at(sql, "END")
+                .unwrap_or_else(|| Ok(self.rows_at_end()))?;
+            let copied = self
+                .at(sql, "AT")
+                .unwrap_or_else(|| Ok(self.copied.lock().unwrap().clone()))?;
+            let len = |rows: &[Row]| u64::try_from(rows.len()).unwrap();
+            Ok([
+                len(&minus(&copied, &current)),
+                len(&minus(&current, &copied)),
+                len(&copied) + self.skew.load(Ordering::SeqCst),
+                len(&current),
+            ])
+        }
+
+        fn unload(&self, sql: &str, delta: bool) -> Result<(Vec<u8>, usize), String> {
+            let current = match (delta, self.at(sql, if delta { "END" } else { "AT" })) {
+                (_, Some(read)) => read?,
+                (true, None) => self.rows_at_end(),
+                (false, None) => self.current.lock().unwrap().clone(),
+            };
+            let base = match self.at(sql, "AT").filter(|_| delta) {
+                Some(read) => read?,
+                None => self.copied.lock().unwrap().clone(),
+            };
+            let rows = if delta {
+                minus(&current, &base)
+            } else {
+                current.clone()
+            };
+            *self.copied.lock().unwrap() = current;
+            let file = if delta && self.corrupt_delta.swap(false, Ordering::SeqCst) {
+                b"not a parquet file".to_vec()
+            } else if self.narrow.load(Ordering::SeqCst) {
+                ids_file(&rows)
+            } else {
+                staged_file(&rows)
+            };
+            Ok((file, rows.len()))
+        }
+
+        fn rows_at_end(&self) -> Vec<Row> {
+            self.lagged_end
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or_else(|| self.current.lock().unwrap().clone(), |(_, r)| r.clone())
+        }
+
+        fn clock_sample(&self, reads_token: bool) -> Option<i64> {
+            let mut lagged = self.lagged_end.lock().unwrap();
+            let (at, _) = lagged.as_mut()?;
+            if self.monotone_lag.load(Ordering::SeqCst) {
+                *at += 1_000_000;
+            } else if reads_token {
+                return None;
+            }
+            Some(*at)
+        }
+    }
+
+    fn ids_file(data: &[Row]) -> Vec<u8> {
+        let ids: ArrayRef = std::sync::Arc::new(
+            data.iter()
+                .map(|(id, _)| Some(*id))
+                .collect::<Decimal128Array>()
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let schema = Schema::new(vec![Field::new("ID", DataType::Decimal128(38, 0), true)]);
+        let batch = RecordBatch::try_new(std::sync::Arc::new(schema), vec![ids]).unwrap();
+        let mut out = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        out
+    }
+
+    fn rewrite(knobs: &Knobs, rows: &[Row]) {
+        *knobs.feed.as_ref().unwrap().current.lock().unwrap() = rows.to_vec();
+        knobs.token.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn served_rows(root: &Path, narrow: bool) -> Vec<(i64, Option<String>)> {
+        let copies = local_copies(&root.join("local").join(table().key()));
+        let newest = copies.iter().max_by_key(|c| c.sequence_number).unwrap();
+        let db = duckdb::Connection::open(&newest.path).unwrap();
+        let sql = if narrow {
+            "SELECT CAST(ID AS BIGINT), NULL FROM T ORDER BY ID"
+        } else {
+            "SELECT CAST(ID AS BIGINT), NAME FROM T ORDER BY ID"
+        };
+        let mut statement = db.prepare(sql).unwrap();
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn expected(rows: &[Row]) -> Vec<(i64, Option<String>)> {
+        let mut rows: Vec<(i64, Option<String>)> = rows
+            .iter()
+            .map(|(id, name)| (i64::try_from(*id).unwrap(), Some((*name).to_owned())))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn copies_from(requests: &superheavy_snowflake::fake::Requests) -> (usize, usize) {
+        let all = requests.lock().unwrap();
+        let unloads: Vec<&String> = all.iter().filter(|s| s.starts_with("COPY INTO")).collect();
+        let deltas = unloads.iter().filter(|s| s.contains(" CHANGES(")).count();
+        (unloads.len() - deltas, deltas)
+    }
+
+    async fn tracked_daemon(
+        root: &Path,
+        knobs: &Knobs,
+        steps: impl Future<Output = ()>,
+    ) -> superheavy_snowflake::fake::Requests {
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let (client, requests) =
+            account_recording(root.join("store"), unexpected.clone(), knobs.clone()).await;
+        tokio::time::timeout(Duration::from_secs(60), drive(root, client, steps))
+            .await
+            .expect("the daemon stops in time")
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        requests
+    }
+
+    async fn committed_locally(root: &Path, copies: usize) {
+        wait_for(root, |log| {
+            kind(log, "local_copy")
+                .iter()
+                .filter(|c| c["error"].is_null())
+                .count()
+                >= copies
+        })
+        .await;
     }
 
     #[derive(Clone)]
@@ -907,6 +1167,7 @@ mod tests {
                 fail_copy_from: None,
                 history_fails: None,
                 iceberg: None,
+                feed: None,
             }
         }
     }
@@ -929,22 +1190,46 @@ mod tests {
     ) {
         let loaded = staged_file(&ROWS);
         let changed = staged_file(&CHANGED_ROWS);
-        superheavy_snowflake::fake::fake_account(move |sql| {
+        superheavy_snowflake::fake::fake_account_handled(move |sql, handle| {
             if let Some(trace) = &knobs.trace {
                 trace.lock().unwrap().push(format!("sql:{sql}"));
             }
             let unloading = sql.starts_with("COPY INTO");
+            let delta = sql.contains(" CHANGES(");
+            if unloading
+                && delta
+                && knobs
+                    .feed
+                    .as_ref()
+                    .is_some_and(|f| f.fail_delta_unload.swap(false, Ordering::SeqCst))
+            {
+                return Err("000604".into());
+            }
+            let feed_file = knobs
+                .feed
+                .as_ref()
+                .filter(|_| unloading)
+                .map(|feed| feed.unload(sql, delta))
+                .transpose()?;
             let class_file = knobs.roles.as_ref().filter(|_| unloading).map(|roles| {
                 let rows = (roles.rows)(&roles.current.lock().unwrap());
                 (staged_file(&rows), rows.len())
             });
-            let (file, copied_rows) = match &class_file {
-                Some((file, rows)) => (file, *rows),
-                None if knobs.renamed.load(Ordering::SeqCst) => (&changed, 3),
-                None => (&loaded, 3),
+            let (file, copied_rows) = match (&feed_file, &class_file) {
+                (Some((file, rows)), _) | (None, Some((file, rows))) => (file, *rows),
+                (None, None) if knobs.renamed.load(Ordering::SeqCst) => (&changed, 3),
+                (None, None) => (&loaded, 3),
             };
             Ok(if sql == CLOCK {
-                rows(&["NOW"], &[&[Some(&now().to_string())]])
+                if let Some(feed) = &knobs.feed {
+                    feed.read(handle);
+                }
+                let time = knobs
+                    .feed
+                    .as_ref()
+                    .and_then(|f| f.clock_sample(false))
+                    .unwrap_or_else(now);
+                rows(&["NOW"], &[&[Some(&time.to_string())]])
             } else if sql == CASE {
                 rows(
                     &["key", "value"],
@@ -960,7 +1245,31 @@ mod tests {
                 {
                     listed.rows[0][21] = Some("Y".into());
                 }
+                if let Some(feed) = &knobs.feed {
+                    let tracking = feed.tracking.load(Ordering::SeqCst);
+                    listed.rows[0][12] = Some(if tracking { "ON" } else { "OFF" }.into());
+                    listed.rows[0][7] = Some(feed.current.lock().unwrap().len().to_string());
+                }
                 listed
+            } else if let (Some(feed), true) = (&knobs.feed, sql.ends_with(") AS MOVED")) {
+                let read = feed.at(sql, "END").expect("the check reads a statement")?;
+                let at_instant = feed.rows_at_end();
+                let moved = minus(&read, &at_instant).len() + minus(&at_instant, &read).len();
+                rows(&["MOVED"], &[&[Some(&moved.to_string())]])
+            } else if let (Some(feed), true) =
+                (&knobs.feed, sql.starts_with("SELECT C.REMOVED, C.INSERTED"))
+            {
+                if feed.fail_changes.load(Ordering::SeqCst) {
+                    return Err("091003".into());
+                }
+                let counts = feed.counts(sql)?;
+                let encoded = counts.map(|n| n.to_string());
+                let mut row: Vec<Option<&str>> = encoded.iter().map(|n| Some(n.as_str())).collect();
+                if counts[..2] == [0, 0] {
+                    row[0] = None;
+                    row[1] = None;
+                }
+                rows(&["REMOVED", "INSERTED", "N", "N"], &[&row])
             } else if let (Some(_), true) = (
                 &knobs.iceberg,
                 sql == "SHOW ICEBERG TABLES LIKE 'T' IN SCHEMA \"D\".\"S\"",
@@ -1045,6 +1354,13 @@ mod tests {
                 )
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
                 let mut listed = show_columns();
+                if knobs
+                    .feed
+                    .as_ref()
+                    .is_some_and(|f| f.narrow.load(Ordering::SeqCst))
+                {
+                    listed.rows.truncate(1);
+                }
                 if let Some(name) = sql.split('"').rev().nth(1) {
                     for row in &mut listed.rows {
                         row[0] = Some(name.into());
@@ -1062,7 +1378,12 @@ mod tests {
                 }
                 listed
             } else if let Some(calls) = sql.strip_prefix(&format!("{CLOCK}, ")) {
-                let mut row = vec![now().to_string()];
+                let time = knobs
+                    .feed
+                    .as_ref()
+                    .and_then(|f| f.clock_sample(true))
+                    .unwrap_or_else(now);
+                let mut row = vec![time.to_string()];
                 row.extend(calls.split(", ").map(|call| {
                     match (&knobs.mapping_token, call.contains("\"M\"")) {
                         (Some(mapping), true) => mapping.load(Ordering::SeqCst).to_string(),
@@ -4450,6 +4771,638 @@ mod tests {
         assert_eq!(
             served(root, &copy.mirror).await,
             ["1:Austin", "2:Boston", "3:Chicago"].map(|s| Some(s.to_owned()))
+        );
+    }
+
+    const APPENDED: [Row; 5] = [
+        (1, "Austin"),
+        (2, "Boston"),
+        (3, "Chicago"),
+        (4, "El Paso"),
+        (5, "Fresno"),
+    ];
+
+    #[tokio::test]
+    async fn appends_commit_as_deltas_that_serve_exactly_the_source_rows_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let mut six = APPENDED.to_vec();
+        six.push((6, "Gary"));
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &APPENDED);
+            committed_locally(root, 2).await;
+            rewrite(&knobs, &six);
+            committed_locally(root, 3).await;
+        })
+        .await;
+        assert_eq!(served_rows(root, false), expected(&six));
+        assert_eq!(copies_from(&requests), (1, 2));
+        let all = events(root);
+        assert!(kind(&all, "full_copy").is_empty(), "{all:#?}");
+        let deltas = kind(&all, "delta");
+        assert_eq!(
+            deltas
+                .iter()
+                .map(|d| d["rows"].as_u64())
+                .collect::<Vec<_>>(),
+            [Some(2), Some(1)]
+        );
+        let commits = kind(&all, "commit");
+        assert_eq!(deltas[0]["since"], commits[0]["read_at"]);
+        assert_eq!(deltas[1]["since"], commits[1]["read_at"]);
+
+        let mut seven = six.clone();
+        seven.push((7, "Hartford"));
+        rewrite(&knobs, &seven);
+        let requests = tracked_daemon(root, &knobs, committed_locally(root, 4)).await;
+        assert_eq!(served_rows(root, false), expected(&seven));
+        assert_eq!(copies_from(&requests), (0, 1));
+        let all = events(root);
+        assert_eq!(kind(&all, "delta").len(), 3, "{all:#?}");
+
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        let copy = FileCatalog::new(store.clone())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .copy
+            .unwrap();
+        assert_eq!(copy.rows, 7);
+        let metadata: Json =
+            serde_json::from_slice(&store.get(&copy.metadata).await.unwrap().bytes).unwrap();
+        let summary = metadata["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["snapshot-id"] == metadata["current-snapshot-id"])
+            .unwrap()["summary"]
+            .clone();
+        assert_eq!(summary["operation"], "append");
+        assert_eq!(summary["total-records"], "7");
+    }
+
+    fn refused_behind_the_clock(all: &[Json]) {
+        let copy = &kind(all, "copy")[1];
+        assert_eq!(copy["result"], "source_failed", "{all:#?}");
+        assert!(
+            copy["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("changed between the source clock's reading")),
+            "{all:#?}"
+        );
+    }
+
+    async fn equal_only_after(root: &Path, replaced_at: i64) {
+        let reading = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+            .reading(&table())
+            .await
+            .unwrap()
+            .unwrap();
+        let superheavy_core::Watermark::Copied { equal_at, .. } = reading.watermark() else {
+            panic!("the copy has no watermark");
+        };
+        assert!(
+            equal_at.iter().all(|t| t.0 >= replaced_at),
+            "the mirror holds the replacement made at {replaced_at}, but claims it equals the \
+             source earlier: {equal_at:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delta_must_not_confirm_rows_older_than_the_opening_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let feed = knobs.feed.as_ref().unwrap();
+        let mut latest = APPENDED.to_vec();
+        latest[0].1 = "Denver";
+        tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            let end = now();
+            *feed.lagged_end.lock().unwrap() = Some((end, APPENDED.to_vec()));
+            rewrite(&knobs, &latest);
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                wait_for(root, |log| kind(log, "copy").len() >= 2),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}: {:?}", events(root)));
+            *feed.lagged_end.lock().unwrap() = None;
+            refused_behind_the_clock(&events(root));
+            committed_locally(root, 2).await;
+            wait_for(root, |log| confirmed_after_commit(log, 2)).await;
+            assert_eq!(served_rows(root, false), expected(&latest));
+            equal_only_after(root, end).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_monotone_clock_does_not_anchor_the_delta_to_the_opening_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let feed = knobs.feed.as_ref().unwrap();
+        let mut latest = APPENDED.to_vec();
+        latest[0].1 = "Denver";
+        tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            let all = events(root);
+            let base = kind(&all, "commit")[0]["read_at"].as_i64().unwrap();
+            let replacement_committed_at = now();
+            let clock_start = (replacement_committed_at - 50_000_000).max(base);
+            feed.monotone_lag.store(true, Ordering::SeqCst);
+            *feed.lagged_end.lock().unwrap() =
+                Some(((clock_start / 1_000_000 + 1) * 1_000_000, APPENDED.to_vec()));
+            rewrite(&knobs, &latest);
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                wait_for(root, |log| kind(log, "copy").len() >= 2),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}: {:?}", events(root)));
+            *feed.lagged_end.lock().unwrap() = None;
+            refused_behind_the_clock(&events(root));
+            committed_locally(root, 2).await;
+            wait_for(root, |log| confirmed_after_commit(log, 2)).await;
+            assert_eq!(served_rows(root, false), expected(&latest));
+            equal_only_after(root, replacement_committed_at).await;
+        })
+        .await;
+    }
+
+    fn recorded_statements(dir: &Path, found: &mut Vec<(PathBuf, Json)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                recorded_statements(&path, found);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("lineage-") && n.ends_with(".json"))
+            {
+                let recorded = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                found.push((path, recorded));
+            }
+        }
+    }
+
+    fn statements_in(sql: &str, clause: &str) -> Vec<String> {
+        sql.split(&format!("{clause}(STATEMENT => '"))
+            .skip(1)
+            .map(|rest| rest.split('\'').next().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_delta_reads_changes_between_the_statements_recorded_with_its_base_and_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &APPENDED);
+            committed_locally(root, 2).await;
+            assert_eq!(served_rows(root, false), expected(&APPENDED));
+        })
+        .await;
+        assert_eq!(copies_from(&requests), (1, 1));
+        let requests = requests.lock().unwrap();
+        let full = requests
+            .iter()
+            .find(|sql| sql.starts_with("COPY INTO") && !sql.contains(" CHANGES("))
+            .unwrap();
+        let counts = requests
+            .iter()
+            .find(|sql| sql.starts_with("SELECT C.REMOVED, C.INSERTED"))
+            .unwrap();
+        let opened = statements_in(full, "AT");
+        assert_eq!(opened.len(), 1, "{full}");
+        assert_eq!(statements_in(counts, "AT")[0], opened[0], "{counts}");
+        let closed = statements_in(counts, "END");
+        assert_eq!(closed.len(), 1, "{counts}");
+        assert_ne!(closed, opened);
+        let mut found = Vec::new();
+        recorded_statements(&root.join("store"), &mut found);
+        let mut recorded: Vec<String> = found
+            .iter()
+            .map(|(_, r)| r["statement"].as_str().unwrap().to_owned())
+            .collect();
+        recorded.sort();
+        let mut read = vec![opened[0].clone(), closed[0].clone()];
+        read.sort();
+        assert_eq!(recorded, read);
+    }
+
+    #[tokio::test]
+    async fn a_base_that_records_no_statement_is_copied_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            let mut found = Vec::new();
+            recorded_statements(&root.join("store"), &mut found);
+            assert_eq!(found.len(), 1);
+            for (path, mut recorded) in found {
+                recorded
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("statement")
+                    .unwrap();
+                std::fs::write(path, serde_json::to_vec(&recorded).unwrap()).unwrap();
+            }
+            rewrite(&knobs, &APPENDED);
+            committed_locally(root, 2).await;
+            assert_eq!(served_rows(root, false), expected(&APPENDED));
+        })
+        .await;
+        assert_eq!(copies_from(&requests), (2, 0));
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with("SELECT C.REMOVED"))
+        );
+        let all = events(root);
+        assert_eq!(
+            kind(&all, "full_copy")[0]["because"],
+            "the committed copy records no statement that read it",
+            "{all:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_default_change_set_advances_the_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &ROWS);
+            wait_for(root, |log| kind(log, "copy").len() >= 2).await;
+        })
+        .await;
+        let all = events(root);
+        let copies = kind(&all, "copy");
+        assert_eq!(copies[1]["result"], "committed", "{copies:?}");
+        assert_eq!(copies_from(&requests), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn compaction_replaces_all_files_after_appends_exceed_half_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let mut seven = APPENDED.to_vec();
+        seven.extend([(6, "Gary"), (7, "Hartford")]);
+        let mut eight = seven.clone();
+        eight.push((8, "Irvine"));
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &seven);
+            committed_locally(root, 2).await;
+            assert_eq!(served_rows(root, false), expected(&seven));
+            rewrite(&knobs, &eight);
+            committed_locally(root, 3).await;
+        })
+        .await;
+        assert_eq!(copies_from(&requests), (2, 1));
+        assert_eq!(served_rows(root, false), expected(&eight));
+        let all = events(root);
+        let full = kind(&all, "full_copy");
+        assert_eq!(full.len(), 1);
+        assert_eq!(
+            full[0]["because"],
+            "appends since the last full copy grew past what one rewrite costs"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_change_a_delta_cannot_express_falls_back_to_one_full_copy() {
+        type Change = fn(&Knobs) -> Vec<Row>;
+        let cases: [(&str, Change, &str); 8] = [
+            (
+                "update",
+                |_| vec![(1, "Denver"), (2, "Boston"), (3, "Chicago")],
+                "1 rows were updated or deleted",
+            ),
+            (
+                "delete",
+                |_| vec![(1, "Austin"), (2, "Boston")],
+                "1 rows were updated or deleted",
+            ),
+            (
+                "equal cardinality delete plus insert",
+                |_| vec![(1, "Austin"), (3, "Chicago"), (7, "Irvine")],
+                "1 rows were updated or deleted",
+            ),
+            (
+                "truncate then insert",
+                |_| vec![(7, "Irvine")],
+                "3 rows were updated or deleted",
+            ),
+            (
+                "change tracking off",
+                |knobs| {
+                    let feed = knobs.feed.as_ref().unwrap();
+                    feed.tracking.store(false, Ordering::SeqCst);
+                    APPENDED.to_vec()
+                },
+                "change tracking is off",
+            ),
+            (
+                "CHANGES unavailable",
+                |knobs| {
+                    let feed = knobs.feed.as_ref().unwrap();
+                    feed.fail_changes.store(true, Ordering::SeqCst);
+                    APPENDED.to_vec()
+                },
+                "CHANGES failed with Snowflake error 091003",
+            ),
+            (
+                "row counts disagree",
+                |knobs| {
+                    let feed = knobs.feed.as_ref().unwrap();
+                    feed.skew.store(1, Ordering::SeqCst);
+                    APPENDED.to_vec()
+                },
+                "but the table held 4 rows",
+            ),
+            (
+                "column dropped",
+                |knobs| {
+                    let feed = knobs.feed.as_ref().unwrap();
+                    feed.narrow.store(true, Ordering::SeqCst);
+                    APPENDED.to_vec()
+                },
+                "its columns",
+            ),
+        ];
+        for (case, change, because) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let knobs = Knobs {
+                feed: Some(Feed::tracked(&ROWS)),
+                ..Knobs::new()
+            };
+            let mut now = Vec::new();
+            let requests = tracked_daemon(root, &knobs, async {
+                committed_locally(root, 1).await;
+                now = change(&knobs);
+                rewrite(&knobs, &now);
+                committed_locally(root, 2).await;
+            })
+            .await;
+            let narrow = knobs.feed.as_ref().unwrap().narrow.load(Ordering::SeqCst);
+            let mut want = expected(&now);
+            if narrow {
+                want.iter_mut().for_each(|row| row.1 = None);
+            }
+            assert_eq!(served_rows(root, narrow), want, "{case}");
+            assert_eq!(copies_from(&requests), (2, 0), "{case}");
+            let all = events(root);
+            assert!(kind(&all, "delta").is_empty(), "{case}: {all:#?}");
+            let full = kind(&all, "full_copy");
+            assert!(
+                full.iter()
+                    .any(|e| e["because"].as_str().unwrap().contains(because)),
+                "{case}: {all:#?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_delta_is_retried_from_its_base_and_one_that_fails_after_staging_by_a_full_copy()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let feed = knobs.feed.clone().unwrap();
+        let mut six = APPENDED.to_vec();
+        six.push((6, "Gary"));
+        let mut seven = six.clone();
+        seven.push((7, "Hartford"));
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            feed.fail_delta_unload.store(true, Ordering::SeqCst);
+            rewrite(&knobs, &APPENDED);
+            committed_locally(root, 2).await;
+            assert_eq!(served_rows(root, false), expected(&APPENDED));
+            feed.corrupt_delta.store(true, Ordering::SeqCst);
+            rewrite(&knobs, &six);
+            committed_locally(root, 3).await;
+            assert_eq!(served_rows(root, false), expected(&six));
+            rewrite(&knobs, &seven);
+            committed_locally(root, 4).await;
+        })
+        .await;
+        assert_eq!(served_rows(root, false), expected(&seven));
+        let all = events(root);
+        let results: Vec<&str> = kind(&all, "copy")
+            .iter()
+            .map(|c| c["result"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            results,
+            [
+                "committed",
+                "source_failed",
+                "committed",
+                "writer_failed",
+                "committed",
+                "committed"
+            ],
+            "{all:#?}"
+        );
+        let full: Vec<&Json> = kind(&all, "full_copy");
+        assert_eq!(full.len(), 1, "{all:#?}");
+        assert_eq!(
+            full[0]["because"],
+            "the last delta of the table did not commit"
+        );
+        assert_eq!(
+            kind(&all, "delta")
+                .iter()
+                .map(|d| d["rows"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [2, 1, 1]
+        );
+        assert_eq!(copies_from(&requests), (2, 4));
+    }
+
+    #[tokio::test]
+    async fn a_delete_and_insert_that_keep_the_row_count_fall_back_to_a_full_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let swapped: Vec<Row> = vec![(1, "Austin"), (2, "Boston"), (4, "Dallas")];
+        let mut grown = swapped.clone();
+        grown.push((5, "El Paso"));
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            rewrite(&knobs, &swapped);
+            committed_locally(root, 2).await;
+            assert_eq!(served_rows(root, false), expected(&swapped));
+            rewrite(&knobs, &grown);
+            committed_locally(root, 3).await;
+        })
+        .await;
+        assert_eq!(served_rows(root, false), expected(&grown));
+        assert_eq!(copies_from(&requests), (2, 1));
+        let all = events(root);
+        let full = kind(&all, "full_copy");
+        assert_eq!(full.len(), 1, "{all:#?}");
+        assert!(
+            full[0]["because"]
+                .as_str()
+                .unwrap()
+                .contains("1 rows were updated or deleted"),
+            "{all:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tracked_iceberg_table_served_in_place_never_reads_changes_or_writes_the_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table(root).await;
+        let lake_files = directory_store(root)
+            .unwrap()
+            .list(&ObjectPath("lake/".into()))
+            .await
+            .unwrap();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..iceberg_knobs(root, &lake.metadata)
+        };
+        let bump = knobs.clone();
+        let trace = run_in_place(root, knobs, async {
+            wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+            rewrite(&bump, &ROWS);
+            wait_for(root, |log| kind(log, "copy").len() >= 2).await;
+        })
+        .await;
+        let changes: Vec<&String> = trace.iter().filter(|s| s.contains("CHANGES(")).collect();
+        assert!(changes.is_empty(), "{changes:#?}");
+        assert_eq!(traced_unloads(&trace), 0, "{trace:#?}");
+        let store = directory_store(root).unwrap();
+        assert!(
+            store
+                .list(&ObjectPath("mirror/".into()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list(&ObjectPath("lake/".into())).await.unwrap(),
+            lake_files
+        );
+        let log = events(root);
+        assert!(kind(&log, "delta").is_empty(), "{log:#?}");
+        assert!(kind(&log, "full_copy").is_empty(), "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_plain_base_whose_table_turns_iceberg_takes_no_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lake = lake_table(root).await;
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..iceberg_knobs(root, &lake.metadata)
+        };
+        let iceberg = knobs.iceberg.clone().unwrap();
+        iceberg.on.store(false, Ordering::SeqCst);
+        let bump = knobs.clone();
+        let trace = run_in_place(root, knobs, async {
+            wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+            iceberg.on.store(true, Ordering::SeqCst);
+            rewrite(&bump, &ROWS);
+            wait_for(root, |log| kind(log, "commit").len() >= 2).await;
+        })
+        .await;
+        let changes: Vec<&String> = trace
+            .iter()
+            .filter(|s| s.contains("CHANGES(") && !s.contains(" AS MOVED"))
+            .collect();
+        assert!(changes.is_empty(), "{changes:#?}");
+        let log = events(root);
+        assert!(kind(&log, "delta").is_empty(), "{log:#?}");
+        let (state, _) = FileCatalog::new(directory_store(root).unwrap())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.copy.unwrap().metadata, lake.metadata, "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn appends_past_half_the_table_compact_with_one_full_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let extra: [Row; 6] = [
+            (10, "Albany"),
+            (11, "Buffalo"),
+            (12, "Camden"),
+            (13, "Dayton"),
+            (14, "Eugene"),
+            (15, "Fresno"),
+        ];
+        let mut now = ROWS.to_vec();
+        let requests = tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            for (i, row) in extra.iter().enumerate() {
+                now.push(*row);
+                rewrite(&knobs, &now);
+                committed_locally(root, i + 2).await;
+                assert_eq!(served_rows(root, false), expected(&now), "round {i}");
+            }
+        })
+        .await;
+        assert_eq!(copies_from(&requests), (2, 5));
+        let all = events(root);
+        let full = kind(&all, "full_copy");
+        assert_eq!(full.len(), 1, "{all:#?}");
+        assert!(
+            full[0]["because"].as_str().unwrap().contains("grew past"),
+            "{all:#?}"
         );
     }
 }

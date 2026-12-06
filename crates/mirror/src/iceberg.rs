@@ -64,13 +64,18 @@ const MANIFEST_FILE: &str = r#"{
   ]
 }"#;
 
+const APPENDED_FILES: &str = "superheavy.appended-files";
+const APPENDED_RECORDS: &str = "superheavy.appended-records";
+
 const SORTED: i64 = 1;
 const UNSORTED: i64 = 0;
 
+const EXISTING: i32 = 0;
 const ADDED: i32 = 1;
 const DELETED: i32 = 2;
 
 pub(crate) struct Written {
+    pub snapshot_id: i64,
     pub table_uuid: uuid::Uuid,
     pub sequence_number: i64,
     pub manifests: Vec<(ObjectPath, Vec<u8>)>,
@@ -78,15 +83,22 @@ pub(crate) struct Written {
     pub metadata: (ObjectPath, Vec<u8>),
 }
 
-pub(crate) struct Removed {
+pub(crate) struct LiveFile {
     data_file: Value,
+    snapshot_id: i64,
     sequence_number: i64,
     file_sequence_number: i64,
     rows: i64,
     bytes: i64,
 }
 
-pub(crate) fn manifests(list: &[u8], uri: &str) -> Result<Vec<(String, i64)>, Error> {
+pub(crate) struct Manifest {
+    pub path: String,
+    pub sequence_number: i64,
+    pub snapshot_id: i64,
+}
+
+pub(crate) fn manifests(list: &[u8], uri: &str) -> Result<Vec<Manifest>, Error> {
     let invalid = |why: &str| Error::PreviousMetadata(format!("{uri}: {why}"));
     let schema = Schema::parse_str(MANIFEST_FILE)?;
     let mut manifests = Vec::new();
@@ -95,33 +107,42 @@ pub(crate) fn manifests(list: &[u8], uri: &str) -> Result<Vec<(String, i64)>, Er
         if field(&value, "content") != Some(&Value::Int(0)) {
             return Err(invalid("the table has delete files"));
         }
-        let (Some(Value::String(path)), Some(Value::Long(sequence_number))) = (
+        let (
+            Some(Value::String(path)),
+            Some(Value::Long(sequence_number)),
+            Some(Value::Long(snapshot_id)),
+        ) = (
             field(&value, "manifest_path"),
             field(&value, "sequence_number"),
-        ) else {
-            return Err(invalid("a manifest has no path or sequence number"));
+            field(&value, "added_snapshot_id"),
+        )
+        else {
+            return Err(invalid(
+                "a manifest has no path, sequence number or adding snapshot",
+            ));
         };
-        manifests.push((path.clone(), *sequence_number));
+        manifests.push(Manifest {
+            path: path.clone(),
+            sequence_number: *sequence_number,
+            snapshot_id: *snapshot_id,
+        });
     }
     Ok(manifests)
 }
 
-pub(crate) fn live_files(
-    manifest: &[u8],
-    sequence_number: i64,
-    uri: &str,
-) -> Result<Vec<Removed>, Error> {
+pub(crate) fn live_files(bytes: &[u8], manifest: &Manifest) -> Result<Vec<LiveFile>, Error> {
+    let uri = &manifest.path;
     let invalid = |why: &str| Error::PreviousMetadata(format!("{uri}: {why}"));
     let schema = Schema::parse_str(MANIFEST_ENTRY)?;
     let mut live = Vec::new();
-    for value in Reader::builder(manifest).reader_schema(&schema).build()? {
+    for value in Reader::builder(bytes).reader_schema(&schema).build()? {
         let value = value?;
         if field(&value, "status") == Some(&Value::Int(DELETED)) {
             continue;
         }
-        let inherited = |name: &str| match field(&value, name) {
+        let inherited = |name: &str, default: i64| match field(&value, name) {
             Some(Value::Long(n)) => *n,
-            _ => sequence_number,
+            _ => default,
         };
         let Some(data_file) = field(&value, "data_file") else {
             return Err(invalid("an entry has no data file"));
@@ -132,15 +153,94 @@ pub(crate) fn live_files(
         ) else {
             return Err(invalid("a data file has no record count or size"));
         };
-        live.push(Removed {
-            sequence_number: inherited("sequence_number"),
-            file_sequence_number: inherited("file_sequence_number"),
+        live.push(LiveFile {
+            snapshot_id: inherited("snapshot_id", manifest.snapshot_id),
+            sequence_number: inherited("sequence_number", manifest.sequence_number),
+            file_sequence_number: inherited("file_sequence_number", manifest.sequence_number),
             rows: *rows,
             bytes: *bytes,
             data_file: data_file.clone(),
         });
     }
     Ok(live)
+}
+
+impl LiveFile {
+    pub fn rows(&self) -> u64 {
+        u64::try_from(self.rows).unwrap_or(0)
+    }
+
+    pub fn data_file(
+        &self,
+        field_ids: &[i32],
+        path: impl FnOnce(&str) -> Result<ObjectPath, Error>,
+    ) -> Result<DataFile, Error> {
+        let invalid = |why: String| Error::PreviousMetadata(why);
+        let Some(Value::String(uri)) = field(&self.data_file, "file_path") else {
+            return Err(invalid("a data file has no path".into()));
+        };
+        let map = |name: &str| -> Result<Vec<(i32, Value)>, Error> {
+            let Some(value) = field(&self.data_file, name) else {
+                return Ok(Vec::new());
+            };
+            let Value::Array(pairs) = value else {
+                return Err(invalid(format!("{uri}: {name} is not a map")));
+            };
+            pairs
+                .iter()
+                .map(|pair| match (field(pair, "key"), field(pair, "value")) {
+                    (Some(Value::Int(key)), Some(value)) => Ok((*key, value.clone())),
+                    _ => Err(invalid(format!("{uri}: {name} has an entry without a key"))),
+                })
+                .collect()
+        };
+        let long = |pairs: &[(i32, Value)], id: i32| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == id)
+                .and_then(|(_, v)| match v {
+                    Value::Long(n) => u64::try_from(*n).ok(),
+                    _ => None,
+                })
+        };
+        let bytes = |pairs: &[(i32, Value)], id: i32| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == id)
+                .and_then(|(_, v)| match v {
+                    Value::Bytes(b) => Some(b.clone()),
+                    _ => None,
+                })
+        };
+        let (sizes, values, nulls, lower, upper) = (
+            map("column_sizes")?,
+            map("value_counts")?,
+            map("null_value_counts")?,
+            map("lower_bounds")?,
+            map("upper_bounds")?,
+        );
+        let columns = field_ids
+            .iter()
+            .map(|&id| {
+                Ok(crate::ColumnStats {
+                    field_id: id,
+                    bytes: long(&sizes, id)
+                        .ok_or_else(|| invalid(format!("{uri}: no column size for field {id}")))?,
+                    values: long(&values, id)
+                        .ok_or_else(|| invalid(format!("{uri}: no value count for field {id}")))?,
+                    nulls: long(&nulls, id),
+                    lower: bytes(&lower, id),
+                    upper: bytes(&upper, id),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(DataFile {
+            path: path(uri)?,
+            rows: self.rows(),
+            bytes: u64::try_from(self.bytes).unwrap_or(0),
+            columns,
+        })
+    }
 }
 
 fn field<'a>(record: &'a Value, name: &str) -> Option<&'a Value> {
@@ -207,12 +307,34 @@ impl Previous {
         self.current_snapshot()?["manifest-list"].as_str()
     }
 
+    pub fn appended(&self) -> crate::Appended {
+        appended(&self.metadata)
+    }
+
     fn current_snapshot(&self) -> Option<&Json> {
         let id = &self.metadata["current-snapshot-id"];
         self.metadata["snapshots"]
             .as_array()?
             .iter()
             .find(|s| s["snapshot-id"] == *id)
+    }
+}
+
+pub(crate) fn appended(metadata: &Json) -> crate::Appended {
+    let id = &metadata["current-snapshot-id"];
+    let summary = metadata["snapshots"]
+        .as_array()
+        .and_then(|snapshots| snapshots.iter().find(|s| s["snapshot-id"] == *id))
+        .map(|s| &s["summary"]);
+    let count = |key: &str| {
+        summary
+            .and_then(|s| s[key].as_str())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    crate::Appended {
+        files: count(APPENDED_FILES),
+        rows: count(APPENDED_RECORDS),
     }
 }
 
@@ -258,7 +380,9 @@ pub(crate) struct Table<'a> {
     pub snapshot_id: i64,
     pub now_ms: i64,
     pub files: &'a [DataFile],
-    pub removed: &'a [Removed],
+    pub removed: &'a [LiveFile],
+    pub carried: &'a [LiveFile],
+    pub appended: Option<crate::Appended>,
 }
 
 impl Table<'_> {
@@ -298,6 +422,16 @@ impl Table<'_> {
             }
         };
         let schema = json!({"type": "struct", "schema-id": schema_id, "fields": fields});
+        let appending = |what: &str| match self.previous {
+            Some(p) if self.appended.is_some() => Err(Error::NotAppendable(format!(
+                "{}: the copy's {what} is not the table's current one",
+                p.uri
+            ))),
+            _ => Ok(()),
+        };
+        if self.previous.map(|p| &p.metadata["current-schema-id"]) != Some(&json!(schema_id)) {
+            appending("schema")?;
+        }
 
         let mut sort_orders = prev("sort-orders");
         if sort_orders.is_empty() {
@@ -312,6 +446,16 @@ impl Table<'_> {
                 id
             }
         };
+        if self.previous.map(|p| &p.metadata["default-sort-order-id"])
+            != Some(&json!(sort_order_id))
+        {
+            appending("sort order")?;
+        }
+        if self.appended.is_some() && !self.removed.is_empty() {
+            return Err(Error::NotAppendable(
+                "an append removes no data files".into(),
+            ));
+        }
 
         let manifest = |entries: Vec<Value>| -> Result<Vec<u8>, Error> {
             let avro = Schema::parse_str(MANIFEST_ENTRY)?;
@@ -332,26 +476,57 @@ impl Table<'_> {
             Ok(writer.into_inner()?)
         };
         let some = |v: Value| Value::Union(1, Box::new(v));
+        let tracked = |status: i32, snapshot_id: i64, file: &LiveFile| {
+            Value::Record(vec![
+                ("status".into(), Value::Int(status)),
+                ("snapshot_id".into(), some(Value::Long(snapshot_id))),
+                (
+                    "sequence_number".into(),
+                    some(Value::Long(file.sequence_number)),
+                ),
+                (
+                    "file_sequence_number".into(),
+                    some(Value::Long(file.file_sequence_number)),
+                ),
+                ("data_file".into(), file.data_file.clone()),
+            ])
+        };
         let removed_rows: i64 = self.removed.iter().map(|r| r.rows).sum();
         let removed_bytes: i64 = self.removed.iter().map(|r| r.bytes).sum();
+        let carried_rows: i64 = self.carried.iter().map(|r| r.rows).sum();
+        let carried_bytes: i64 = self.carried.iter().map(|r| r.bytes).sum();
         let mut manifests = Vec::new();
         let mut listed = Vec::new();
-        if !self.files.is_empty() {
+        if !self.files.is_empty() || !self.carried.is_empty() {
             let path = key(format!("{name}-m0.avro"));
             let bytes = manifest(
-                self.files
+                self.carried
                     .iter()
-                    .map(|file| self.entry(file, &uri(&file.path), sort_order_id))
+                    .map(|file| tracked(EXISTING, file.snapshot_id, file))
+                    .chain(
+                        self.files
+                            .iter()
+                            .map(|file| self.entry(file, &uri(&file.path), sort_order_id)),
+                    )
                     .collect(),
             )?;
-            listed.push(manifest_file(
+            let mut entry = manifest_file(
                 uri(&path),
                 &bytes,
                 sequence_number,
                 self.snapshot_id,
-                [count(self.files.len()), 0, 0],
-                [self.rows(), 0, 0],
-            ));
+                [count(self.files.len()), count(self.carried.len()), 0],
+                [self.rows(), carried_rows, 0],
+            );
+            if let Some(oldest) = self.carried.iter().map(|f| f.sequence_number).min()
+                && let Value::Record(fields) = &mut entry
+                && let Some((_, min)) = fields
+                    .iter_mut()
+                    .find(|(name, _)| name == "min_sequence_number")
+            {
+                *min = Value::Long(oldest.min(sequence_number));
+            }
+            listed.push(entry);
             manifests.push((path, bytes));
         }
         if !self.removed.is_empty() {
@@ -359,21 +534,7 @@ impl Table<'_> {
             let bytes = manifest(
                 self.removed
                     .iter()
-                    .map(|removed| {
-                        Value::Record(vec![
-                            ("status".into(), Value::Int(DELETED)),
-                            ("snapshot_id".into(), some(Value::Long(self.snapshot_id))),
-                            (
-                                "sequence_number".into(),
-                                some(Value::Long(removed.sequence_number)),
-                            ),
-                            (
-                                "file_sequence_number".into(),
-                                some(Value::Long(removed.file_sequence_number)),
-                            ),
-                            ("data_file".into(), removed.data_file.clone()),
-                        ])
-                    })
+                    .map(|removed| tracked(DELETED, self.snapshot_id, removed))
                     .collect(),
             )?;
             listed.push(manifest_file(
@@ -410,23 +571,26 @@ impl Table<'_> {
             writer.into_inner()?
         };
 
-        let bytes = self.files.iter().map(|f| f.bytes).sum::<u64>().to_string();
-        let files = self.files.len().to_string();
-        let rows = self.rows().to_string();
+        let added_bytes = self.files.iter().map(|f| f.bytes).sum::<u64>();
         let mut summary = json!({
             "operation": "append",
-            "added-data-files": files,
-            "added-records": rows,
-            "added-files-size": bytes,
-            "total-data-files": files,
-            "total-records": rows,
-            "total-files-size": bytes,
+            "added-data-files": self.files.len().to_string(),
+            "added-records": self.rows().to_string(),
+            "added-files-size": added_bytes.to_string(),
+            "total-data-files": (self.files.len() + self.carried.len()).to_string(),
+            "total-records": (self.rows() + carried_rows).to_string(),
+            "total-files-size": (len(added_bytes) + carried_bytes).to_string(),
             "total-delete-files": "0",
             "total-position-deletes": "0",
             "total-equality-deletes": "0",
         });
-        if self.previous.is_some() {
-            summary["operation"] = json!("overwrite");
+        match self.appended {
+            Some(appended) => {
+                summary[APPENDED_FILES] = json!(appended.files.to_string());
+                summary[APPENDED_RECORDS] = json!(appended.rows.to_string());
+            }
+            None if self.previous.is_some() => summary["operation"] = json!("overwrite"),
+            None => {}
         }
         if !self.removed.is_empty() {
             summary["deleted-data-files"] = json!(self.removed.len().to_string());
@@ -502,6 +666,7 @@ impl Table<'_> {
             "metadata-log": metadata_log,
         });
         Ok(Written {
+            snapshot_id: self.snapshot_id,
             table_uuid,
             sequence_number,
             manifests,

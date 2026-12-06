@@ -17,6 +17,7 @@ use superheavy_store::S3Store;
 
 #[cfg(test)]
 mod adversarial;
+mod changes;
 mod classes;
 mod plan;
 mod policies;
@@ -75,6 +76,17 @@ to; run creates the stage when it is missing. Each copy round runs its unloads b
 then suspends SNOWFLAKE_WAREHOUSE when no statement runs or waits on it, so the warehouse bills
 no idle time while the round writes the mirror; without OPERATE on the warehouse, run says so
 once in the event log and leaves it to its AUTO_SUSPEND.
+
+A table with change tracking on (ALTER TABLE ... SET CHANGE_TRACKING = TRUE, run by its owner)
+and a retention time of at least a day is copied in full once; after that, when rows were only
+inserted, each copy unloads just the inserted rows, read with the CHANGES clause between the
+instant of the committed copy and a new one, and commits them as an Iceberg append on top of it.
+A copy goes back to a full unload, and says why in a full_copy event, when the table was recreated
+or swapped, its columns, change tracking or policies changed, the committed copy is older than the
+retention time allows, any row was updated or deleted (including TRUNCATE), the table's row counts
+at the two instants disagree with the copy and the inserted rows, or the last append did not
+commit. Appends since the last full copy are rewritten by a full copy once they hold more than half
+of the table's rows or 64 data files.
 
 A Snowflake-managed Iceberg table whose files sit under the mirror's own S3 bucket and prefix is
 served in place instead of unloaded: each copy reads the metadata file Snowflake writes for the

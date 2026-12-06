@@ -255,12 +255,53 @@ impl Client {
         Ok(results)
     }
 
+    /// Like [`Client::query`], and also returns the statement's handle: its query ID, which
+    /// Snowflake's `AT(STATEMENT => ...)` and `END(STATEMENT => ...)` clauses accept to read
+    /// tables as this statement read them.
+    pub async fn query_handle(
+        &self,
+        sql: &str,
+        bindings: &[&str],
+    ) -> Result<(Vec<Vec<Option<String>>>, String), Error> {
+        let response = self.submit(sql, bindings, None).await?;
+        let handle = statement_handle(&response)?;
+        Ok((self.collect(response).await?.rows, handle))
+    }
+
     async fn run(
         &self,
         sql: &str,
         bindings: &[&str],
         statement_count: Option<usize>,
     ) -> Result<Vec<Rows>, Error> {
+        let response = self.submit(sql, bindings, statement_count).await?;
+        let Some(handles) = statement_count.and(response.statement_handles.clone()) else {
+            return Ok(vec![self.collect(response).await?]);
+        };
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let handle = statement_handle(&StatementResponse {
+                statement_handle: Some(handle),
+                ..StatementResponse::default()
+            })?;
+            let response = self
+                .send(
+                    self.http
+                        .get(format!("{}/api/v2/statements/{handle}", self.base_url)),
+                )
+                .await?;
+            let response = self.finish(response).await?;
+            results.push(self.collect(response).await?);
+        }
+        Ok(results)
+    }
+
+    async fn submit(
+        &self,
+        sql: &str,
+        bindings: &[&str],
+        statement_count: Option<usize>,
+    ) -> Result<StatementResponse, Error> {
         let mut parameters = json!({ "timezone": "UTC", "query_tag": self.query_tag });
         if let Some(count) = statement_count {
             parameters["MULTI_STATEMENT_COUNT"] = json!(count.to_string());
@@ -290,26 +331,7 @@ impl Client {
             uuid::Uuid::new_v4()
         );
         let response = self.send(self.http.post(url).json(&request)).await?;
-        let response = self.finish(response).await?;
-        let Some(handles) = statement_count.and(response.statement_handles.clone()) else {
-            return Ok(vec![self.collect(response).await?]);
-        };
-        let mut results = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let handle = statement_handle(&StatementResponse {
-                statement_handle: Some(handle),
-                ..StatementResponse::default()
-            })?;
-            let response = self
-                .send(
-                    self.http
-                        .get(format!("{}/api/v2/statements/{handle}", self.base_url)),
-                )
-                .await?;
-            let response = self.finish(response).await?;
-            results.push(self.collect(response).await?);
-        }
-        Ok(results)
+        self.finish(response).await
     }
 
     async fn finish(&self, mut response: StatementResponse) -> Result<StatementResponse, Error> {
