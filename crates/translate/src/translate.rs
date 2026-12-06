@@ -575,35 +575,23 @@ fn iso_text_cast(value: &str, to: SqlType) -> String {
     let ty = to.duckdb().expect("DATE and NTZ map");
     once(value, |v| {
         format!(
-            "CASE WHEN {v} IS NULL THEN NULL WHEN regexp_full_match({v}, '{pattern}') THEN coalesce(TRY_CAST({v} AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END"
+            "CASE WHEN {v}{GUARD}regexp_full_match({v}, '{pattern}') THEN coalesce(TRY_CAST({v} AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END"
         )
     })
 }
 
-// DuckDB: an expression cannot bind a value to a name, so a guard that names its input several
-// times would repeat the input's SQL and nested guards would grow exponentially; a lambda over a
-// one-element list takes the input once, but costs a list per row, so a column is named directly.
-fn once(value: &str, body: impl Fn(&str) -> String) -> String {
-    if is_column(value) {
-        format!("({})", body(value))
-    } else {
-        format!("list_transform([{value}], lambda v: {})[1]", body("v"))
-    }
-}
+const GUARD: &str = " IS NULL THEN NULL WHEN ";
 
-fn is_column(sql: &str) -> bool {
-    let Some((rel, col)) = sql.split_once('.') else {
-        return false;
-    };
-    let numbered = |s: &str, prefix: char| {
-        s.strip_prefix(prefix)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let quoted = col.len() >= 2
-        && col.starts_with('"')
-        && col.ends_with('"')
-        && !col[1..col.len() - 1].replace("\"\"", "").contains('"');
-    numbered(rel, 'r') && (quoted || numbered(col, 'k'))
+// DuckDB: an expression cannot bind a value to a name, so a guard that names its input several
+// times repeats the input's SQL, and nesting one guard inside another would grow exponentially. A
+// lambda over a one-element list takes the input once, but costs a list per row and stops constant
+// folding, so it is used only when the input already holds a guard.
+fn once(value: &str, body: impl Fn(&str) -> String) -> String {
+    if value.contains(GUARD) {
+        format!("list_transform([{value}], lambda v: {})[1]", body("v"))
+    } else {
+        format!("({})", body(value))
+    }
 }
 
 fn string_literal(text: &str) -> String {
@@ -3401,7 +3389,7 @@ impl Binder<'_> {
             };
             once(&e.sql, |v| {
                 format!(
-                    "CASE WHEN {v} IS NULL THEN NULL WHEN lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END"
+                    "CASE WHEN {v}{GUARD}lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END"
                 )
             })
         } else if from == Varchar && constant.is_none() && matches!(to, Date | TimestampNtz { .. })

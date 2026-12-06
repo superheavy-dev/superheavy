@@ -84,3 +84,36 @@ fn deeply_nested_guards_answer_as_one_guard_does() {
         }
     }
 }
+
+fn date_guard(v: &str) -> String {
+    format!(
+        "(CASE WHEN {v} IS NULL THEN NULL WHEN regexp_full_match({v}, '(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{{2}}|[1-9][0-9]{{3}})-[0-9]{{2}}-[0-9]{{2}}') THEN coalesce(TRY_CAST({v} AS DATE), error('superheavy: no DuckDB answer: [superheavy:temporal_text]')) ELSE error('superheavy: no DuckDB answer: [superheavy:temporal_text]') END)"
+    )
+}
+
+fn boolean_guard(v: &str) -> String {
+    format!(
+        "(CASE WHEN {v} IS NULL THEN NULL WHEN lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE error('Boolean value is not recognized') END)"
+    )
+}
+
+#[test]
+fn a_guard_over_an_unguarded_input_is_the_inline_case() {
+    let (_, catalog) = inputs();
+    let cases = [
+        ("v::date", date_guard(r#"r1."V""#)),
+        (
+            "('2025-01-' || '01')::date",
+            date_guard("(('2025-01-' || '01'))"),
+        ),
+        ("v::boolean", boolean_guard(r#"r1."V""#)),
+        ("'yes'::boolean", boolean_guard("'yes'")),
+        ("('ye' || 's')::boolean", boolean_guard("(('ye' || 's'))")),
+    ];
+    for (select, guard) in cases {
+        assert_eq!(
+            duckdb_sql(&catalog, &format!("select {select} from texts")),
+            format!(r#"SELECT {guard} FROM "sales_public_texts" AS r1"#),
+        );
+    }
+}
