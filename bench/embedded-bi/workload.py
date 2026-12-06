@@ -121,9 +121,10 @@ def statement(tile: Tile, schema: str, tenant: str, step: int, fresh: str = "") 
     )
 
 
-def requests(viewer: int, viewers: int, schema: str, cached: bool):
+def requests(viewer: int, viewers: int, schema: str, cached: bool, cell: str):
     """The endless request stream of one viewer: its dashboard's tiles in order, drill-down filters
-    varying per load. Unless `cached`, every statement text is unique."""
+    varying per load. Unless `cached`, every statement text is unique across viewers and across
+    cells, as long as every cell passes its own `cell`."""
     tenant = viewer_tenant(viewer, viewers)
     step = viewer
     sent = 0
@@ -132,5 +133,5 @@ def requests(viewer: int, viewers: int, schema: str, cached: bool):
         for i in range(len(TILES)):
             tile = TILES[(offset + i) % len(TILES)]
             sent += 1
-            yield tile, statement(tile, schema, tenant, step, "" if cached else f"~{viewer}.{sent}")
+            yield tile, statement(tile, schema, tenant, step, "" if cached else f"~{cell}.{viewer}.{sent}")
         step += 1

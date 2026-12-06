@@ -65,18 +65,22 @@ bench/embedded-bi/run report results.jsonl --out report \
 bench/embedded-bi/run teardown --schema EMBEDDED_BI
 ```
 
-- `check` runs every tile for six tenants of different sizes on each target and compares the
-  answers with the first target's, value by value. Run it before `matrix`: a fast wrong answer is
-  not a result.
+- `check` runs every tile for six tenants of different sizes on each target, both as the warm
+  statement and with the cold predicate, and compares every answer with the first target's warm
+  answer, value by value. Run it before `matrix`: a fast wrong answer is not a result.
 - `matrix` runs every target in both cache modes at 10, 50, 100 and 200 viewers, five times,
   rotating the order of the cells on every repetition so warm-up and drift favor no side. Each cell
-  connects its viewers first, runs 8 s of load that is not measured, then measures 20 s
-  (`--warmup`, `--duration`). It appends one JSON line per cell to `results.jsonl`: completed
-  requests, errors by SQLSTATE or Snowflake error code, p50/p95/p99, per-tile p50/p95, the server's
+  connects its viewers first, runs 10 s of load that is not measured, then measures 30 s
+  (`--warmup`, `--duration`), so three targets take at least 80 minutes plus connection time;
+  `--reps`, `--warmup` and `--duration` shorten it. Cold statements carry the cell's tag, so no
+  statement text repeats across cells or repetitions. It appends one JSON line per cell to
+  `results.jsonl`: completed requests, statement errors by SQLSTATE or Snowflake error code,
+  viewers that failed to connect or dropped out after a failed reconnect, p50/p95/p99, per-tile p50/p95, the server's
   CPU cores and RSS (sampled every second with `--server-pid`), the load generator's own CPU and
   the host's load average.
 - `report` writes the median and range across repetitions as Markdown and CSV, and a chart as SVG
-  and PNG. `--rate` sets each target's price for queries per dollar: an hourly price, plus an optional
+  and PNG. A cell that lost viewers ran with fewer than its nominal concurrency; the table shows
+  how many. `--rate` sets each target's price for queries per dollar: an hourly price, plus an optional
   per-query charge after `+` (Snowflake bills cloud services per statement; see below).
 
 Latency is measured by the client, from sending a statement to holding every row, so it includes
@@ -91,7 +95,8 @@ statements are recorded with their reason, for example `55000:policy_unknown` or
 
 ## Pricing
 
-Queries per dollar divide completed queries by what the run would cost per hour:
+Queries per dollar divide completed queries by what the run would cost per hour. A per-query
+charge applies to every statement sent, failed ones included:
 
 - Superheavy: the machine that runs `pgwire`, plus the warehouse the sync daemon uses to confirm
   and copy the mirror. The sync warehouse is a fixed cost that does not grow with viewers.
@@ -108,8 +113,10 @@ where query_tag like 'embedded-bi:%' and start_time >= '<UTC start>'
 group by 1, 2;
 ```
 
-`ACCOUNT_USAGE` views lag by up to three hours. Read the warehouses' own credits from
-`warehouse_metering_history` the same way, and pass both to `report` as
+This is gross usage. What Snowflake bills is the day's cloud services minus the waiver, reported
+per day in `METERING_DAILY_HISTORY.CREDITS_BILLED`; check that the estimate matches it for the
+day of the run. `ACCOUNT_USAGE` views lag by up to three hours. Read the warehouses' own credits
+from `warehouse_metering_history` the same way, and pass both to `report` as
 `--rate snowflake:<warehouse>:<mode>=<dollars per hour>+<dollars per query>`.
 
 An Interactive warehouse bills at least an hour each time it resumes, and its statements time out

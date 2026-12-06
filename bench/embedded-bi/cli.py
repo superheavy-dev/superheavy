@@ -26,6 +26,7 @@ import targets  # noqa: E402
 import workload  # noqa: E402
 
 CHECK_TENANTS = ("T0001", "T0002", "T0010", "T0100", "T0250", "T0500")
+CHECK_VARIANTS = ("", "~check")
 
 
 def utc_now() -> str:
@@ -68,8 +69,26 @@ def same(a, b) -> bool:
     return a == b
 
 
+def compare(answers, reference):
+    """Compares every answer, keyed (target, tenant, tile, variant), with `reference`'s warm answer."""
+    mismatches, compared, rows_compared = [], 0, 0
+    for (target, tenant, tile, variant), got in answers.items():
+        if (target, variant) == (reference, ""):
+            continue
+        want = answers[(reference, tenant, tile, "")]
+        compared += 1
+        rows_compared += len(want[1])
+        equal = want[0] == got[0] and len(want[1]) == len(got[1]) and all(
+            len(w) == len(g) and all(same(x, y) for x, y in zip(w, g)) for w, g in zip(want[1], got[1])
+        )
+        if not equal:
+            mismatches.append({"target": target, "tenant": tenant, "tile": tile, "variant": variant, "want": want, "got": got})
+    return mismatches, compared, rows_compared
+
+
 def check(args) -> int:
-    """Runs every tile for a spread of tenants on each target and compares the answers with the first target's."""
+    """Runs every tile for a spread of tenants on each target, as the warm text and with the cold
+    predicate, and compares every answer with the first target's warm answer."""
     account = accounts.from_env()
     parsed = [targets.parse(t) for t in args.targets]
     answers = {}
@@ -77,24 +96,13 @@ def check(args) -> int:
         for tenant in CHECK_TENANTS:
             session = targets.open_session(target, account, tenant, "embedded-bi-check", False)
             for step, tile in enumerate(workload.TILES):
-                sql = workload.statement(tile, args.schema, tenant, step)
-                columns, rows = session.run(sql)
-                answers[(target.label, tenant, tile.name)] = (columns, [[normalize(v) for v in row] for row in rows])
+                for variant in CHECK_VARIANTS:
+                    sql = workload.statement(tile, args.schema, tenant, step, variant)
+                    columns, rows = session.run(sql)
+                    answers[(target.label, tenant, tile.name, variant)] = (columns, [[normalize(v) for v in row] for row in rows])
             session.close()
     reference = parsed[0].label
-    mismatches, compared, rows_compared = [], 0, 0
-    for target in parsed[1:]:
-        for tenant in CHECK_TENANTS:
-            for tile in workload.TILES:
-                want = answers[(reference, tenant, tile.name)]
-                got = answers[(target.label, tenant, tile.name)]
-                compared += 1
-                rows_compared += len(want[1])
-                equal = want[0] == got[0] and len(want[1]) == len(got[1]) and all(
-                    len(w) == len(g) and all(same(x, y) for x, y in zip(w, g)) for w, g in zip(want[1], got[1])
-                )
-                if not equal:
-                    mismatches.append({"target": target.label, "tenant": tenant, "tile": tile.name, "want": want, "got": got})
+    mismatches, compared, rows_compared = compare(answers, reference)
     empty = [key for key, value in answers.items() if not value[1]]
     report = {"reference": reference, "compared": compared, "rows_compared": rows_compared, "mismatches": mismatches, "empty": [list(k) for k in empty]}
     pathlib.Path(args.out).write_text(json.dumps(report, indent=1, default=str))

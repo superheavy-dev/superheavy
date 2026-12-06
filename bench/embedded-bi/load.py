@@ -1,5 +1,6 @@
 """Closed-loop load: N concurrent viewers, each on its own connection, loading dashboard tiles back to back."""
 
+import collections
 import multiprocessing
 import os
 import queue
@@ -20,13 +21,13 @@ def viewer(target, account, schema, viewer_index, viewers, tag, cached, ready, s
     try:
         session = targets.open_session(target, account, tenant, tag, cached)
     except Exception as error:
-        failures.append(targets.error_code(error))
+        failures.append(("connect", targets.error_code(error)))
         ready.release()
         return
     ready.release()
     start.wait()
     try:
-        for tile, sql in workload.requests(viewer_index, viewers, schema, cached):
+        for tile, sql in workload.requests(viewer_index, viewers, schema, cached, tag):
             if time.time() >= deadline.value:
                 break
             began = time.time()
@@ -42,7 +43,7 @@ def viewer(target, account, schema, viewer_index, viewers, tag, cached, ready, s
                 try:
                     session = targets.open_session(target, account, tenant, tag, cached)
                 except Exception as reconnect:
-                    failures.append(targets.error_code(reconnect))
+                    failures.append(("reconnect", targets.error_code(reconnect)))
                     return
     finally:
         try:
@@ -183,7 +184,9 @@ def run_cell(target, account, schema, viewers, cached, warmup, duration, tag, se
             "warmup_s": warmup,
             "duration_s": duration,
             "connect_s": connected_in,
-            "connect_errors": len(failures),
+            "connect_errors": sum(1 for phase, _ in failures if phase == "connect"),
+            "dropped_viewers": sum(1 for phase, _ in failures if phase == "reconnect"),
+            "viewer_failure_codes": dict(collections.Counter(code for _, code in failures)),
             "started_at": started,
             "window_start": window_start,
             "window_end": window_end,

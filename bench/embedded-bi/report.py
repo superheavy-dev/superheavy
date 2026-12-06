@@ -47,14 +47,16 @@ def summarize(cells, rates):
             "p95_max": spread([r["p95_ms"] for r in runs])[1],
             "p99_ms": median([r["p99_ms"] for r in runs]),
             "requests": sum(r["requests"] for r in runs),
-            "errors": sum(r["errors"] for r in runs) + sum(r.get("connect_errors", 0) for r in runs),
+            "errors": sum(r["errors"] for r in runs),
+            "viewers_lost": sum(r.get("connect_errors", 0) + r.get("dropped_viewers", 0) for r in runs),
+            "attempts_per_s": median([r["requests"] / r["duration_s"] for r in runs]),
             "error_codes": dict(sum((collections.Counter(r["error_codes"]) for r in runs), collections.Counter())),
             "server_cores": median([r.get("server_cores_mean") for r in runs]),
             "server_rss_mb": max((r.get("server_rss_mb_max") or 0) for r in runs) or None,
             "generator_cores": median([r.get("generator_cores_mean") for r in runs]),
             "load1": median([r.get("load1_mean") for r in runs]),
         }
-        row["dollars_per_hour"] = (float(fixed) + float(per_query or 0) * row["qps"] * 3600) if fixed else None
+        row["dollars_per_hour"] = (float(fixed) + float(per_query or 0) * row["attempts_per_s"] * 3600) if fixed else None
         row["error_rate"] = row["errors"] / row["requests"] if row["requests"] else math.nan
         row["queries_per_dollar"] = row["qps"] * 3600 / row["dollars_per_hour"] if row["dollars_per_hour"] else None
         rows.append(row)
@@ -69,15 +71,15 @@ def fmt(value, digits=0):
 
 def markdown(rows, names):
     lines = [
-        "| System | Viewers | QPS (median, range) | p50 ms | p95 ms (median, range) | p99 ms | Errors | Superheavy CPU cores / RSS MB | Queries per dollar |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| System | Viewers | QPS (median, range) | p50 ms | p95 ms (median, range) | p99 ms | Statement errors | Viewers lost | Superheavy CPU cores / RSS MB | Queries per dollar |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in rows:
         resources = f"{fmt(r['server_cores'], 1)} / {fmt(r['server_rss_mb'])}" if r["server_rss_mb"] else "n/a"
         lines.append(
             f"| {names.get(r['target'], r['target'])} | {r['viewers']} | {fmt(r['qps'], 1)} ({fmt(r['qps_min'], 1)}–{fmt(r['qps_max'], 1)}) "
             f"| {fmt(r['p50_ms'])} | {fmt(r['p95_ms'])} ({fmt(r['p95_min'])}–{fmt(r['p95_max'])}) | {fmt(r['p99_ms'])} "
-            f"| {r['errors']} / {r['requests']:,} | {resources} | {fmt(r['queries_per_dollar'])} |"
+            f"| {r['errors']} / {r['requests']:,} | {r['viewers_lost']} of {r['viewers'] * r['runs']} | {resources} | {fmt(r['queries_per_dollar'])} |"
         )
     return "\n".join(lines) + "\n"
 
