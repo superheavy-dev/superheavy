@@ -581,7 +581,7 @@ fn iso_text_cast(value: &str, to: SqlType) -> String {
     )
 }
 
-// DuckDB has no binding for a value inside one expression, so a guard that names its input several
+// DuckDB: an expression cannot bind a value to a name, so a guard that names its input several
 // times would repeat the input's SQL and nested guards would grow exponentially; a lambda over a
 // one-element list takes the input once and names it `v` in the body.
 fn once(value: &str, body: &str) -> String {
