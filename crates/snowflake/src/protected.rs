@@ -199,3 +199,134 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         Ok((at, observed))
     }
 }
+
+#[cfg(test)]
+mod plan_matches_run {
+    use super::*;
+    use crate::metadata::{ColumnType, ShowColumn, ShowTable};
+    use superheavy_core::policy::{MappingTable, RowAccess};
+    use superheavy_core::{Ident, SourceId};
+
+    fn t(path: &str) -> TableRef {
+        TableRef {
+            source: SourceId("acct".into()),
+            path: path.split('.').map(|p| Ident(p.into())).collect(),
+        }
+    }
+
+    fn subsets(items: &[&'static str]) -> Vec<Vec<&'static str>> {
+        (0..1u32 << items.len())
+            .map(|mask| {
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, s)| *s)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mirrorable_matches_what_run_copies() {
+        let table = t("DB.S.T");
+        let role_only = |database_roles: &[&str], mapping: &[&str]| Classification::RoleOnly {
+            roles: ["ANALYST".to_string()].into(),
+            database_roles: database_roles.iter().map(|r| r.to_string()).collect(),
+            tests_current_role: true,
+            mapping_tables: mapping
+                .iter()
+                .map(|m| MappingTable {
+                    table: t(m),
+                    created_on: 0,
+                    change_token: "c".into(),
+                })
+                .collect(),
+        };
+        let row_accesses: Vec<Option<(Classification, &str)>> = vec![
+            None,
+            Some((role_only(&[], &[]), "DB.GOV.R")),
+            Some((role_only(&[], &["OTHER.M.T"]), "OTHER.GOV.R")),
+            Some((role_only(&["DR"], &[]), "DB.GOV.R")),
+            Some((role_only(&["DR"], &[]), "OTHER.GOV.R")),
+            Some((role_only(&["DR"], &["DB.M.T"]), "DB.GOV.R")),
+            Some((role_only(&["DR"], &["OTHER.M.T"]), "DB.GOV.R")),
+            Some((
+                Classification::Unclassifiable {
+                    reason: "CURRENT_USER".into(),
+                },
+                "DB.GOV.R",
+            )),
+        ];
+        let mut agree = 0;
+        let mut drift = Vec::new();
+        for live in [vec![], vec!["aggregation policy DB.GOV.A".to_string()]] {
+            for columns in [vec![], vec!["A"], vec!["A", "B"]] {
+                for excluded in subsets(&["A", "B", "Z"]) {
+                    for row_access in &row_accesses {
+                        for serve_as in [vec![], vec![Ident("BI".into())]] {
+                            let read = ReadPolicies {
+                                created_on: 7,
+                                columns: columns
+                                    .iter()
+                                    .map(|c| (Ident((*c).into()), "VARCHAR".into()))
+                                    .collect(),
+                                excluded: excluded.iter().map(|c| Ident((*c).into())).collect(),
+                                live: live.iter().cloned().collect(),
+                                row_access: row_access.as_ref().map(|(c, p)| RowAccess {
+                                    policy: t(p),
+                                    body_hash: "00".into(),
+                                    classification: c.clone(),
+                                }),
+                            };
+                            let facts = TableFacts {
+                                table: ShowTable {
+                                    name: Ident("T".into()),
+                                    created_on: 7,
+                                    rows: 1,
+                                    retention_days: 1,
+                                    change_tracking: true,
+                                    unsupported_kind: None,
+                                },
+                                columns: columns
+                                    .iter()
+                                    .map(|c| ShowColumn {
+                                        table: Ident("T".into()),
+                                        name: Ident((*c).into()),
+                                        data_type: "VARCHAR".into(),
+                                        ty: ColumnType::Boolean,
+                                        nullable: true,
+                                    })
+                                    .collect(),
+                            };
+                            let policies = Policies {
+                                tag: "t".into(),
+                                read: Ok(read.clone()),
+                            };
+                            let run = if read.row_access.is_some() {
+                                !serve_as.is_empty() && policies.class_facts(&table, &facts).is_ok()
+                            } else {
+                                policies.copied_facts(&facts).is_ok()
+                            };
+                            let plan = read.mirrorable(&table, &serve_as).is_ok();
+                            if plan == run {
+                                agree += 1;
+                            } else {
+                                drift.push(format!(
+                                    "plan={plan} run={run} live={live:?} columns={columns:?} excluded={excluded:?} ra={:?} serve_as={}",
+                                    row_access.as_ref().map(|r| (r.1, matches!(r.0, Classification::RoleOnly { .. }))),
+                                    serve_as.len()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("agree={agree} drift={}", drift.len());
+        for d in &drift {
+            println!("DRIFT {d}");
+        }
+        assert!(drift.is_empty(), "drift");
+    }
+}

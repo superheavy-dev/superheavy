@@ -32,7 +32,8 @@ only for reading policies.
 `superheavy sync plan` and `superheavy sync approve` read the policies of each protected table the
 same way and accept it only when the mirror can hold a copy that keeps them: no aggregation or join
 policy, inactive row access policy or unknown policy kind is attached, the policies were read for
-the table and columns the plan lists, a masking or projection policy leaves at least one column,
+the table the plan lists and exclude only columns that read saw, a masking or projection policy
+leaves at least one column,
 and a row access policy is role-only, keeps its database roles in the table's database, and has a
 serve-as role to copy under. Set `SNOWFLAKE_SERVE_AS_ROLES` for `plan` and `approve` as for
 `run`. Every other protected table, and every table whose policies cannot be read, stays blocked
