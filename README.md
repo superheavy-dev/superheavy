@@ -34,14 +34,17 @@ At 200 concurrent viewers:
 
 | Target | Queries per second | p95 latency | Queries per dollar |
 | --- | ---: | ---: | ---: |
-| Superheavy pgwire | 662 | 507 ms | 582,645 |
+| Superheavy pgwire, cold | 662 | 507 ms | 582,645 |
 | Snowflake XS, cold | 132 | 1,815 ms | 18,672 |
 | Snowflake XS, warm (result cache) | 2,204 | 255 ms | 49,974 |
-| Snowflake Interactive XS | 170 | 1,249 ms | 61,172 |
+| Snowflake Interactive XS, cold | 170 | 1,249 ms | 61,172 |
 
-At 10 viewers, pgwire's p95 is 28 ms, against 96 ms on Interactive XS and 244 ms on XS cold.
+At 10 viewers, pgwire's p95 is 28 ms, against 96 ms on Interactive XS and 244 ms on XS cold. pgwire
+ran on the load generator's host; Snowflake ran in AWS ap-northeast-2, 46 ms away for a constant
+`SELECT`.
 Queries per dollar use $3.00 a credit (Enterprise, US). Snowflake pays warehouse credits plus the
-cloud-services credits measured per statement, 4.5 to 15 per million queries. pgwire pays a
+gross cloud-services credits measured per statement, 4.5 to 15 per million queries, before the
+daily allowance that waives up to 10% of warehouse credits. pgwire pays a
 c8g.4xlarge at $0.638 an hour plus the sync daemon's warehouse at 1.15 credits an hour.
 
 The server and the load generator shared one Mac mini (Apple M5 Pro, 18 cores, 64 GB), where pgwire
@@ -80,9 +83,9 @@ Estimate the savings with a read-only role ([setup SQL](docs/estimate.mdx)):
 superheavy estimate --credit-price 2.60 --html superheavy-estimate.html
 ```
 
-`--html` writes the report below, shown for a sample account: net savings a month and a year, the
-reads the mirror answers, why the rest stay on Snowflake, and what each warehouse saves once the
-served reads move.
+`--html` writes a report that opens offline. The top of it, for a sample account, shows net savings
+a month and a year and the reads the mirror answers; the rest lists why reads stay on Snowflake and
+what each warehouse saves once the served reads move.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/estimate-report-dark.png">
