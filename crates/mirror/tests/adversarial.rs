@@ -215,7 +215,7 @@ async fn mirror(
         &root.join("local"),
         &root,
         RESOURCES,
-        || true,
+        async { || true },
     )
     .await?
     .path;
@@ -808,7 +808,7 @@ async fn a_cancelled_local_build_leaves_the_retry_whole() {
             &target,
             &m.root,
             RESOURCES,
-            || true,
+            async { || true },
         ),
     )
     .await;
@@ -823,7 +823,7 @@ async fn a_cancelled_local_build_leaves_the_retry_whole() {
         &target,
         &m.root,
         RESOURCES,
-        || true,
+        async { || true },
     )
     .await;
     assert!(

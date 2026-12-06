@@ -338,7 +338,7 @@ pub(crate) async fn run<S: MirrorStore>(
                     &dirs.local.join(snapshot.mirror.table.key()),
                     &dirs.work,
                     Resources::default(),
-                    still_committed(&local_catalog, &withdrawn, &latest, &snapshot.mirror).await,
+                    still_committed(&local_catalog, &withdrawn, &latest, &snapshot.mirror),
                 )
                 .await;
                 log.write(local_copy_event(&snapshot.mirror, built));
@@ -537,7 +537,7 @@ impl<S: MirrorStore> LocalCopies<'_, S> {
             dir,
             &self.dirs.work,
             Resources::default(),
-            still_committed(self.catalog, self.withdrawn, self.latest, &copy.mirror).await,
+            still_committed(self.catalog, self.withdrawn, self.latest, &copy.mirror),
         )
         .await
     }
@@ -6598,6 +6598,7 @@ mod tests {
         reads: bool,
         hold_first_refresh: bool,
         startup_race: Option<Arc<StartupRace>>,
+        resume_read: Option<Arc<Notify>>,
         held: Arc<Notify>,
     }
 
@@ -6613,6 +6614,7 @@ mod tests {
                 reads: false,
                 hold_first_refresh: false,
                 startup_race: None,
+                resume_read: None,
                 held: Arc::new(Notify::new()),
             }
         }
@@ -6652,7 +6654,10 @@ mod tests {
             }
             if self.reads && self.stops_here(path) {
                 self.held.notify_one();
-                return std::future::pending().await;
+                match &self.resume_read {
+                    Some(resume) => resume.notified().await,
+                    None => return std::future::pending().await,
+                }
             }
             self.store.get(path).await
         }
@@ -7153,6 +7158,56 @@ mod tests {
     #[tokio::test]
     async fn startup_repairs_an_unreadable_pointer_before_the_first_copy_round() {
         startup_repairs_damage_before_the_first_copy_round("pointer").await;
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_publish_a_copy_withdrawn_from_the_shared_catalog_during_data_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        tracked_daemon(root, &knobs, committed_locally(root, 1)).await;
+        let snapshot = committed_snapshot(root).await.unwrap();
+        assert_eq!(local_rows(root), Some((snapshot.0, expected(&ROWS))));
+        std::fs::remove_dir_all(root.join("local")).unwrap();
+        let resume = Arc::new(Notify::new());
+        let store = StopAt {
+            under: "/data/",
+            reads: true,
+            hold_first_refresh: true,
+            resume_read: Some(resume.clone()),
+            ..StopAt::new(root, 1, false, true)
+        };
+        let held = store.held.clone();
+        let steps = async {
+            held.notified().await;
+            let catalog = FileCatalog::new(directory_store(root).unwrap());
+            loop {
+                let (mut state, token) = catalog.load(&table()).await.unwrap().unwrap();
+                assert_eq!(state.copy.as_ref().unwrap().mirror.snapshot, snapshot);
+                state.withdraw();
+                match catalog.commit(&state, Some(&token)).await {
+                    Ok(_) => break,
+                    Err(CatalogError::Conflict(_)) => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            resume.notify_one();
+        };
+        stop_when_held(
+            root,
+            store,
+            knobs,
+            None,
+            held.clone(),
+            steps,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(committed_snapshot(root).await, None);
+        assert_eq!(local_rows(root), None);
     }
 
     struct StartupRace {

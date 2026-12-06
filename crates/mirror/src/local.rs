@@ -30,9 +30,10 @@ pub struct LocalCopy {
 /// replaces are removed. Data files are downloaded into a fresh directory below `work_dir`,
 /// which is removed afterwards.
 ///
-/// The copy is installed only if `still_committed`, called while the table's copies are
-/// locked as by [`lock_local_copies`], returns true; otherwise the build is discarded and the
-/// call fails with [`Error::Withdrawn`].
+/// Once the database file is built, `still_committed` is awaited without any lock held, and the
+/// check it yields is called while the table's copies are locked as by [`lock_local_copies`].
+/// The copy is installed only if that check returns true; otherwise the build is discarded and
+/// the call fails with [`Error::Withdrawn`].
 pub async fn build_local_copy<S: ObjectStore + Sync>(
     store: &S,
     snapshot: &Snapshot,
@@ -40,7 +41,7 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
     root: &Path,
     work_dir: &Path,
     resources: Resources,
-    still_committed: impl FnOnce() -> bool + Send + 'static,
+    still_committed: impl Future<Output = impl FnOnce() -> bool + Send + 'static>,
 ) -> Result<LocalCopy, Error> {
     for column in &layout.index_on {
         if !snapshot.columns.iter().any(|c| c.name == *column) {
@@ -103,32 +104,41 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
         )
     };
     let spill = work.path().join("spill");
-    tokio::task::spawn_blocking(move || -> Result<LocalCopy, Error> {
-        let wal = building.with_extension("building.wal");
-        let built = (|| {
-            let conn = connect(&resources, &spill, None)?;
-            conn.execute_batch(&format!(
-                "ATTACH {} AS building_copy; CREATE TABLE {table} ({columns}); {insert} {indexes} \
-                 CREATE SCHEMA building_copy.superheavy; \
-                 CREATE TABLE building_copy.superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id, \
-                 CAST({} AS BIGINT) AS sequence_number; \
-                 CHECKPOINT building_copy; DETACH building_copy;",
-                literal(&building.to_string_lossy()),
-                copy.snapshot.0,
-                copy.sequence_number,
-            ))?;
-            drop(conn);
-            publish(&root, &dir, &building, &copy, still_committed)
-        })();
-        if built.is_err() {
-            for path in [&building, &wal] {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-        built.map(|()| copy)
+    let unfinished = Unfinished(building);
+    let unfinished = tokio::task::spawn_blocking(move || -> Result<Unfinished, Error> {
+        let conn = connect(&resources, &spill, None)?;
+        conn.execute_batch(&format!(
+            "ATTACH {} AS building_copy; CREATE TABLE {table} ({columns}); {insert} {indexes} \
+             CREATE SCHEMA building_copy.superheavy; \
+             CREATE TABLE building_copy.superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id, \
+             CAST({} AS BIGINT) AS sequence_number; \
+             CHECKPOINT building_copy; DETACH building_copy;",
+            literal(&unfinished.0.to_string_lossy()),
+            copy.snapshot.0,
+            copy.sequence_number,
+        ))?;
+        drop(conn);
+        std::fs::File::open(&unfinished.0)?.sync_all()?;
+        Ok(unfinished)
+    })
+    .await
+    .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+    let still_committed = still_committed.await;
+    tokio::task::spawn_blocking(move || {
+        publish(&root, &dir, &unfinished.0, &copy, still_committed).map(|()| copy)
     })
     .await
     .map_err(|e| Error::Io(std::io::Error::other(e)))?
+}
+
+struct Unfinished(PathBuf);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        for path in [self.0.clone(), self.0.with_extension("building.wal")] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 pub fn local_copy(root: &Path, table_uuid: uuid::Uuid) -> Result<Option<LocalCopy>, Error> {
