@@ -500,7 +500,11 @@ impl<S: MirrorStore> LocalCopies<'_, S> {
         )
         .await?;
         let lineage = dir.join(snapshot.table_uuid.to_string());
-        if local_copy(dir, snapshot.table_uuid)?.is_some_and(|held| !local_copy_holds(&held)) {
+        let broken = match local_copy(dir, snapshot.table_uuid) {
+            Ok(held) => held.is_some_and(|held| !local_copy_holds(&held)),
+            Err(_) => true,
+        };
+        if broken {
             let _lock = lock_local_copies(dir)?;
             std::fs::remove_dir_all(&lineage)?;
         }
@@ -6568,6 +6572,7 @@ mod tests {
         land_first: bool,
         under: &'static str,
         reads: bool,
+        hold_first_refresh: bool,
         held: Arc<Notify>,
     }
 
@@ -6581,6 +6586,7 @@ mod tests {
                 land_first,
                 under: "",
                 reads: false,
+                hold_first_refresh: false,
                 held: Arc::new(Notify::new()),
             }
         }
@@ -6618,6 +6624,10 @@ mod tests {
         }
 
         async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+            if self.hold_first_refresh && prefix.0 == "_superheavy/tables/" {
+                self.held.notify_one();
+                return std::future::pending().await;
+            }
             self.store.list(prefix).await
         }
 
@@ -7038,6 +7048,61 @@ mod tests {
             }
             the_next_run_converges(root, knobs, &APPENDED).await;
         }
+    }
+
+    async fn startup_repairs_damage_before_the_first_copy_round(damage: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        tracked_daemon(root, &knobs, committed_locally(root, 1)).await;
+        let snapshot = committed_snapshot(root).await.unwrap();
+        let want = (snapshot.0, expected(&ROWS));
+        assert_eq!(local_rows(root), Some(want.clone()));
+        let [copy] = local_copies(&root.join("local").join(table().key()))
+            .try_into()
+            .unwrap();
+        match damage {
+            "database" => std::fs::write(&copy.path, b"not a duckdb").unwrap(),
+            "pointer" => {
+                std::fs::write(copy.path.with_file_name("current"), b"not a pointer").unwrap()
+            }
+            _ => panic!("unknown damage"),
+        }
+        let store = StopAt {
+            hold_first_refresh: true,
+            ..StopAt::new(root, 1, false, false)
+        };
+        let held = store.held.clone();
+        let stopped = stop_when_held(
+            root,
+            store,
+            knobs,
+            None,
+            held,
+            async {},
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(committed_snapshot(root).await, Some(snapshot));
+        assert_eq!(
+            local_rows(root),
+            Some(want),
+            "startup did not repair the {damage}: {:?}",
+            kind(&stopped.events, "local_copy")
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_repairs_an_unopenable_database_before_the_first_copy_round() {
+        startup_repairs_damage_before_the_first_copy_round("database").await;
+    }
+
+    #[tokio::test]
+    async fn startup_repairs_an_unreadable_pointer_before_the_first_copy_round() {
+        startup_repairs_damage_before_the_first_copy_round("pointer").await;
     }
 
     #[tokio::test]
