@@ -275,13 +275,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 Err(SourceError::Snowflake(crate::Error::Statement { .. })) => false,
                 held => held.map(|()| true)?,
             };
-        if tracked {
+        if time_travel {
             from.push_str(&format!(" AT(STATEMENT => {})", literal(&statement.0)));
-        } else if time_travel {
-            from.push_str(&format!(
-                " AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))",
-                read_at.0
-            ));
         }
         if let Some(tests) = &tests {
             self.require_mapping_read(table, tests).await?;
