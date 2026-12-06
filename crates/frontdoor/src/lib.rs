@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod protocol;
 pub mod serving;
 pub mod session;
+mod stall;
 pub mod statement;
 pub mod store;
 
@@ -29,7 +30,7 @@ use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde_json::{Value as Json, json};
 use superheavy_router::{Context, Decision, MetadataKey, Route, Upstream, Written};
 use superheavy_telemetry::Fallbacks;
@@ -41,6 +42,7 @@ use crate::edge::Edge;
 use crate::protocol::{Endpoint, MAX_BODY_BYTES};
 use crate::serving::MirrorRouter;
 use crate::session::{Session, SessionId, Sessions, TokenHash};
+use crate::stall::WriteDeadline;
 use crate::statement::{Kind, SecondaryRoles};
 use crate::store::SessionStore;
 use superheavy_store::{DirectoryStore, MemoryStore};
@@ -70,6 +72,16 @@ const UPLOAD_CHUNK: usize = 256 << 10;
 const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+const CLIENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+const PROXY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+const MAX_CONNECTIONS: usize = 1024;
+
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 const SOURCE_HEADER: &str = "x-superheavy-source";
 
@@ -232,12 +244,17 @@ impl FrontDoor {
                 self.shared.bypass.clone(),
             ));
         }
+        let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         loop {
-            let Ok((stream, peer)) = self.listener.accept().await else {
-                continue;
-            };
+            let slot = connections
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("the connection semaphore is never closed");
+            let (stream, peer) = accept(&self.listener).await;
             let shared = self.shared.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 let service = hyper::service::service_fn(|request| {
                     let shared = shared.clone();
                     let handled =
@@ -252,24 +269,59 @@ impl FrontDoor {
                         }))
                     }
                 });
-                let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                let result = match &shared.edge.tls {
-                    Some(tls) => match tls.accept(stream).await {
-                        Ok(stream) => {
-                            builder
-                                .serve_connection(TokioIo::new(stream), service)
-                                .await
+                let deadline = if shared.edge.is_proxy(peer.ip()) {
+                    PROXY_DEADLINE
+                } else {
+                    CLIENT_DEADLINE
+                };
+                let refused = shared.edge.refuses(peer.ip());
+                stall::wake_writes_per_128_kib_read(&stream);
+                let stream = WriteDeadline::new(stream, deadline);
+                let mut builder = hyper::server::conn::http1::Builder::new();
+                builder
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(deadline)
+                    .keep_alive(!refused);
+                let served = async {
+                    match &shared.edge.tls {
+                        Some(tls) => {
+                            if let Ok(Ok(stream)) =
+                                tokio::time::timeout(HANDSHAKE_DEADLINE, tls.accept(stream)).await
+                            {
+                                let _ = builder
+                                    .serve_connection(TokioIo::new(stream), service)
+                                    .await;
+                            }
                         }
-                        Err(_) => return,
-                    },
-                    None => {
-                        builder
-                            .serve_connection(TokioIo::new(stream), service)
-                            .await
+                        None => {
+                            let _ = builder
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await;
+                        }
                     }
                 };
-                drop(result);
+                if refused {
+                    let _ = tokio::time::timeout(deadline, served).await;
+                } else {
+                    served.await;
+                }
             });
+        }
+    }
+}
+
+async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
         }
     }
 }

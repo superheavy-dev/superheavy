@@ -100,9 +100,7 @@ fn escape(value: &str) -> String {
 
 pub(crate) async fn serve(listener: TcpListener, metrics: Arc<Metrics>, bypass: Option<PathBuf>) {
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
+        let (stream, _) = crate::accept(&listener).await;
         let metrics = metrics.clone();
         let bypass = bypass.clone();
         tokio::spawn(async move {
