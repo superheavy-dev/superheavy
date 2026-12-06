@@ -7,6 +7,7 @@ use superheavy_core::{
     SourceId, SourceInstant, SourceVersion, StoreError, TableRef,
 };
 
+use crate::delta::Statement;
 use crate::metadata::{self, ListedContainer, ShowColumn, TableFacts};
 use crate::siblings::{self, Census, Container, ListedTable, Standing, Within};
 use crate::stage::Landing;
@@ -49,18 +50,6 @@ pub enum SourceError {
     SiblingCheckInterval {
         every: Duration,
         tolerance: Duration,
-    },
-    /// The source clock read the instant a delta reads the table at as earlier than the
-    /// statement that read the table's version before it, so the delta could hold data older
-    /// than that version.
-    #[error(
-        "the source clock read {read_at} for the copy of {table:?}, before its opening read at \
-         {opened_at}; copy it again"
-    )]
-    ClockBehind {
-        table: TableRef,
-        read_at: i64,
-        opened_at: i64,
     },
     #[error(
         "{0:?} shares its created_on and change token with another table, live or dropped, so no \
@@ -730,7 +719,19 @@ async fn case_sensitive_identifiers(client: &Client) -> Result<(), SourceError> 
 }
 
 pub(crate) async fn server_now(client: &Client) -> Result<SourceInstant, SourceError> {
-    let rows = client.query(&format!("SELECT {SERVER_NOW}"), &[]).await?;
+    instant(client.query(&format!("SELECT {SERVER_NOW}"), &[]).await?)
+}
+
+pub(crate) async fn server_now_statement(
+    client: &Client,
+) -> Result<(SourceInstant, Statement), SourceError> {
+    let (rows, handle) = client
+        .query_handle(&format!("SELECT {SERVER_NOW}"), &[])
+        .await?;
+    Ok((instant(rows)?, Statement(handle)))
+}
+
+fn instant(rows: Vec<Vec<Option<String>>>) -> Result<SourceInstant, SourceError> {
     match rows.as_slice() {
         [row] => match row.as_slice() {
             [Some(nanos)] => nanos.parse().map(SourceInstant).ok(),
@@ -1409,9 +1410,19 @@ mod tests {
         let current_role = std::sync::Mutex::new("R".to_string());
         let current_database = std::sync::Mutex::new(None::<String>);
         let copied = std::sync::atomic::AtomicBool::new(false);
+        let issued = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
         let (client, requests, timeouts) = crate::fake::fake_account_before(
-            move |sql| {
+            move |sql, handle| {
+                let unknown = sql
+                    .split("STATEMENT => '")
+                    .skip(1)
+                    .filter_map(|rest| rest.split('\'').next())
+                    .find(|id| !issued.lock().unwrap().contains(*id));
+                if let Some(id) = unknown {
+                    return Err(format!("000707 Statement {id} not found"));
+                }
                 Ok(if sql == CLOCK {
+                    issued.lock().unwrap().insert(handle.to_owned());
                     let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     rows(&["NOW"], &[&[&now.to_string()]])
                 } else if sql == CASE {
@@ -4979,7 +4990,7 @@ mod tests {
         assert_eq!(synced.full_because, None);
         crate::Base {
             read_at: staged.read_at,
-            lineage: synced.lineage.expect("a staged copy reports its lineage"),
+            anchor: synced.anchor.expect("a staged copy reports its anchor"),
             columns: staged.columns,
             rows: staged.rows,
         }
@@ -5010,23 +5021,26 @@ mod tests {
             .iter()
             .find(|sql| sql.starts_with(CHANGES))
             .unwrap();
-        let at =
-            |instant: SourceInstant| format!("TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9)", instant.0);
+        let at = |statement: &crate::Statement| format!("STATEMENT => '{}'", statement.0);
+        let (opened, closed) = (&base.anchor.statement, &delta.statement);
+        assert_ne!(opened, closed);
         let name = r#""SUPERHEAVY_TEST"."M2_ADAPTER"."A""#;
+        let copy = requests
+            .iter()
+            .find(|sql| sql.starts_with("COPY INTO"))
+            .unwrap();
+        assert!(
+            copy.contains(&format!("FROM {name} AT({})", at(opened))),
+            "{copy}"
+        );
         for part in [
             format!(
                 "FROM {name} CHANGES(INFORMATION => DEFAULT) AT({}) END({}))",
-                at(base.read_at),
-                at(delta.staged.read_at)
+                at(opened),
+                at(closed)
             ),
-            format!(
-                "(SELECT COUNT(*) AS N FROM {name} AT({})) T",
-                at(base.read_at)
-            ),
-            format!(
-                "(SELECT COUNT(*) AS N FROM {name} AT({})) R",
-                at(delta.staged.read_at)
-            ),
+            format!("(SELECT COUNT(*) AS N FROM {name} AT({})) T", at(opened)),
+            format!("(SELECT COUNT(*) AS N FROM {name} AT({})) R", at(closed)),
             "COALESCE(COUNT_IF(METADATA$ACTION = 'DELETE'), 0) AS REMOVED".to_owned(),
         ] {
             assert!(counts.contains(&part), "{counts}\n{part}");
@@ -5037,7 +5051,7 @@ mod tests {
     async fn a_delta_falls_back_to_a_full_copy_whenever_it_cannot_prove_an_append() {
         let t = table("M2_ADAPTER", "A");
         type Edit = fn(&mut crate::Base);
-        let cases: [(&str, Account, Edit, crate::Fallback, bool); 7] = [
+        let cases: [(&str, Account, Edit, crate::Fallback, bool); 8] = [
             (
                 "tracking off",
                 one_table_account("A", false),
@@ -5055,7 +5069,7 @@ mod tests {
             (
                 "other lineage",
                 tracked(one_table_account("A", false)),
-                |base| base.lineage.0.push('x'),
+                |base| base.anchor.lineage.0.push('x'),
                 crate::Fallback::Lineage,
                 false,
             ),
@@ -5065,6 +5079,13 @@ mod tests {
                 |base| base.columns.clear(),
                 crate::Fallback::Lineage,
                 false,
+            ),
+            (
+                "expired statement",
+                tracked(one_table_account("A", false)),
+                |base| base.anchor.statement.0 = "01b2c3d4-0000-1111-0000-abcdefabcdef".into(),
+                crate::Fallback::Changes("000707".into()),
+                true,
             ),
             (
                 "past retention",

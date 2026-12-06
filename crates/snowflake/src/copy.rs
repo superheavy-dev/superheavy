@@ -6,11 +6,14 @@ use superheavy_core::{
 };
 
 use crate::classes::{ClassKey, ClassSession};
-use crate::delta::{Base, Fallback, Lineage, Synced};
+use crate::delta::{Anchor, Base, Fallback, Synced};
 use crate::iceberg::{self, Copied, ICEBERG_KIND, IcebergCopy};
 use crate::metadata::TableFacts;
 use crate::siblings::{self, Census, Standing};
-use crate::source::{Observation, SnowflakeSource, SourceError, case_stable, quote, server_now};
+use crate::source::{
+    Observation, SnowflakeSource, SourceError, case_stable, literal, quote, server_now,
+    server_now_statement,
+};
 use crate::stage::{Landing, Unloaded, parse_unloaded};
 
 const MAX_FILE_SIZE: u64 = 268_435_456;
@@ -126,8 +129,11 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 Ok(delta) => {
                     held.staged = true;
                     return Ok(Synced {
+                        anchor: Some(Anchor {
+                            lineage: base.anchor.lineage.clone(),
+                            statement: delta.statement.clone(),
+                        }),
                         copied: Copied::Delta(delta),
-                        lineage: Some(base.lineage.clone()),
                         full_because: None,
                     });
                 }
@@ -145,9 +151,9 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             staged.lost_since = claimed.map(|lost| lost.since);
             held.staged = true;
         }
-        outcome.map(|(copied, _, lineage)| Synced {
+        outcome.map(|(copied, _, anchor)| Synced {
             copied,
-            lineage,
+            anchor,
             full_because,
         })
     }
@@ -176,7 +182,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         serve_as: Option<&Ident>,
         staging: &ObjectPath,
         in_place: bool,
-    ) -> Result<(Copied, Option<ClassKey>, Option<Lineage>), SourceError> {
+    ) -> Result<(Copied, Option<ClassKey>, Option<Anchor>), SourceError> {
         self.require_containers_listed()?;
         let path = self.path(table)?;
         let owned = path.map(Clone::clone);
@@ -258,13 +264,10 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if check_case {
             self.require_case_sensitive_identifiers().await?;
         }
-        let read_at = server_now(&self.client).await?;
+        let (read_at, statement) = server_now_statement(&self.client).await?;
         let mut from = path.map(quote).join(".");
         if time_travel {
-            from.push_str(&format!(
-                " AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))",
-                read_at.0
-            ));
+            from.push_str(&format!(" AT(STATEMENT => {})", literal(&statement.0)));
         }
         if let Some(tests) = &tests {
             self.require_mapping_read(table, tests).await?;
@@ -362,7 +365,10 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 files,
             })),
             unloaded_as,
-            Some(before.lineage()),
+            Some(Anchor {
+                lineage: before.lineage(),
+                statement,
+            }),
         ))
     }
 

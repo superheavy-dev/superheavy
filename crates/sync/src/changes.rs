@@ -6,14 +6,14 @@ use superheavy_core::{
     Catalog, FileCatalog, ObjectPath, ObjectStore, PutMode, SnapshotId, SourceInstant, StagedCopy,
     StoreError, TableRef,
 };
-use superheavy_snowflake::{Base, DeltaCopy, Lineage};
+use superheavy_snowflake::{Anchor, Base, DeltaCopy, Lineage, Statement};
 
 const MAX_APPENDED_FILES: u64 = 64;
 
 pub(crate) type Pending = Arc<Mutex<BTreeMap<(TableRef, SourceInstant), Staged>>>;
 
 pub(crate) struct Staged {
-    pub lineage: Lineage,
+    pub anchor: Anchor,
     pub delta: Option<Delta>,
 }
 
@@ -74,18 +74,25 @@ impl Changes {
         {
             return full("the last delta of the table did not commit");
         }
-        let lineage = match store
+        let recorded = match store
             .get(&lineage_path(&copy.metadata, copy.mirror.snapshot))
             .await
         {
-            Ok(object) => serde_json::from_slice::<serde_json::Value>(&object.bytes)
-                .ok()
-                .and_then(|v| v["lineage"].as_str().map(|l| Lineage(l.to_owned()))),
+            Ok(object) => serde_json::from_slice::<serde_json::Value>(&object.bytes).ok(),
             Err(StoreError::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
-        let Some(lineage) = lineage else {
+        let text = |key: &str| {
+            recorded
+                .as_ref()
+                .and_then(|v| v[key].as_str())
+                .map(str::to_owned)
+        };
+        let Some(lineage) = text("lineage").map(Lineage) else {
             return full("the committed copy records no lineage");
+        };
+        let Some(statement) = text("statement").map(Statement) else {
+            return full("the committed copy records no statement that read it");
         };
         let appended = superheavy_mirror::appended(&store.get(&copy.metadata).await?.bytes)
             .map_err(|e| StoreError::Other(e.to_string().into()))?;
@@ -96,7 +103,7 @@ impl Changes {
             Some(Based {
                 base: Base {
                     read_at: copy.read_at,
-                    lineage,
+                    anchor: Anchor { lineage, statement },
                     columns: copy.columns,
                     rows: copy.rows,
                 },
@@ -122,7 +129,10 @@ impl Changes {
         self.pending.lock().expect("lock poisoned").insert(
             (table.clone(), total.read_at),
             Staged {
-                lineage: based.base.lineage,
+                anchor: Anchor {
+                    lineage: based.base.anchor.lineage,
+                    statement: delta.statement,
+                },
                 delta: Some(Delta {
                     metadata: based.metadata,
                     snapshot: based.snapshot,
@@ -134,12 +144,12 @@ impl Changes {
         total
     }
 
-    pub(crate) fn staged_full(&self, table: &TableRef, read_at: SourceInstant, lineage: Lineage) {
+    pub(crate) fn staged_full(&self, table: &TableRef, read_at: SourceInstant, anchor: Anchor) {
         self.full_next.lock().expect("lock poisoned").remove(table);
         self.pending.lock().expect("lock poisoned").insert(
             (table.clone(), read_at),
             Staged {
-                lineage,
+                anchor,
                 delta: None,
             },
         );
@@ -171,12 +181,16 @@ pub(crate) async fn record_lineage<S: ObjectStore + Sync>(
     store: &S,
     metadata: &ObjectPath,
     snapshot: SnapshotId,
-    lineage: &Lineage,
+    anchor: &Anchor,
 ) -> Result<(), StoreError> {
     store
         .put(
             &lineage_path(metadata, snapshot),
-            serde_json::to_vec(&json!({ "lineage": lineage.0 })).expect("JSON values serialize"),
+            serde_json::to_vec(&json!({
+                "lineage": anchor.lineage.0,
+                "statement": anchor.statement.0,
+            }))
+            .expect("JSON values serialize"),
             PutMode::Create,
         )
         .await

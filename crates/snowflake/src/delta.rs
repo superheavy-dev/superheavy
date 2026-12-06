@@ -4,7 +4,9 @@ use crate::copy::{HeldLanding, named};
 use crate::iceberg::Copied;
 use crate::metadata::parse_number;
 use crate::siblings::{self, Standing};
-use crate::source::{SnowflakeSource, SourceError, case_stable, quote, server_now};
+use crate::source::{
+    SnowflakeSource, SourceError, case_stable, literal, quote, server_now_statement,
+};
 
 const NANOS_PER_HOUR: i64 = 3_600_000_000_000;
 
@@ -13,13 +15,27 @@ const NANOS_PER_HOUR: i64 = 3_600_000_000_000;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Lineage(pub String);
 
+/// A statement by its query ID, which Snowflake's `AT(STATEMENT => ...)` and
+/// `END(STATEMENT => ...)` clauses accept to read a table as that statement read it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Statement(pub String);
+
+/// What a staged copy or delta must record for a later delta to extend it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    /// The table's lineage over the copy.
+    pub lineage: Lineage,
+    /// The statement that read the table as the copy holds it.
+    pub statement: Statement,
+}
+
 /// A committed copy of a table that a delta may extend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Base {
     /// The source instant the copy reads the table at.
     pub read_at: SourceInstant,
-    /// The table's lineage when it was copied, as [`Synced::lineage`] reported it.
-    pub lineage: Lineage,
+    /// The anchor [`Synced::anchor`] reported for the copy.
+    pub anchor: Anchor,
     pub columns: Vec<MirrorColumn>,
     pub rows: u64,
 }
@@ -32,14 +48,17 @@ pub struct DeltaCopy {
     pub staged: StagedCopy,
     /// The base's instant.
     pub since: SourceInstant,
+    /// The statement that read the table at the instant `staged` was read at.
+    pub statement: Statement,
 }
 
 /// The result of [`SnowflakeSource::sync_copy`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Synced {
     pub copied: Copied,
-    /// The table's lineage over the staged copy or delta, when it staged one.
-    pub lineage: Option<Lineage>,
+    /// What a later delta needs to extend the staged copy or delta, when it staged one that a
+    /// delta can extend.
+    pub anchor: Option<Anchor>,
     /// Why a base was given but the table was copied in full.
     pub full_because: Option<Fallback>,
 }
@@ -114,7 +133,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if facts.retention_days == 0 {
             return Ok(Err(Fallback::NoTimeTravel));
         }
-        if before.lineage() != base.lineage {
+        if before.lineage() != base.anchor.lineage {
             return Ok(Err(Fallback::Lineage));
         }
         let copied = match &before.policies {
@@ -135,25 +154,17 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if check_case {
             self.require_case_sensitive_identifiers().await?;
         }
-        let read_at = server_now(&self.client).await?;
-        if read_at.0 < before.at.0 {
-            return Err(SourceError::ClockBehind {
-                table: table.clone(),
-                read_at: read_at.0,
-                opened_at: before.at.0,
-            });
-        }
+        let (read_at, statement) = server_now_statement(&self.client).await?;
         let retention = i64::from(facts.retention_days) * 24 * NANOS_PER_HOUR;
         if read_at.0 <= base.read_at.0 || read_at.0 - base.read_at.0 > retention - NANOS_PER_HOUR {
             return Ok(Err(Fallback::Retention));
         }
         let name = path.map(quote).join(".");
-        let at =
-            |instant: SourceInstant| format!("TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9)", instant.0);
+        let at = |statement: &Statement| format!("STATEMENT => {}", literal(&statement.0));
         let changes = format!(
             "{name} CHANGES(INFORMATION => DEFAULT) AT({}) END({})",
-            at(base.read_at),
-            at(read_at)
+            at(&base.anchor.statement),
+            at(&statement)
         );
         let counts = format!(
             "SELECT C.REMOVED, C.INSERTED, T.N, R.N FROM \
@@ -161,8 +172,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
              COALESCE(COUNT_IF(METADATA$ACTION = 'INSERT'), 0) AS INSERTED FROM {changes}) C, \
              (SELECT COUNT(*) AS N FROM {name} AT({})) T, \
              (SELECT COUNT(*) AS N FROM {name} AT({})) R",
-            at(base.read_at),
-            at(read_at)
+            at(&base.anchor.statement),
+            at(&statement)
         );
         let rows = match self.client.query(&counts, &[]).await {
             Ok(rows) => rows,
@@ -232,7 +243,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let Some(Some(after)) = observed.into_iter().next() else {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         };
-        if after.lineage() != base.lineage || after.policies != before.policies {
+        if after.lineage() != base.anchor.lineage || after.policies != before.policies {
             return Err(SourceError::ChangedDuringCopy(table.clone()));
         }
         if self.require_unshared(table, &after).await? {
@@ -259,6 +270,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 files,
             },
             since: base.read_at,
+            statement,
         }))
     }
 }

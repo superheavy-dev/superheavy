@@ -28,7 +28,7 @@ pub use classes::{
     CLASS_PART, ClassCopies, ClassCopy, ClassKey, CurrentRole, Loss, class_table, class_version,
 };
 pub use constructs::unsupported_constructs;
-pub use delta::{Base, DeltaCopy, Fallback, Lineage, Synced};
+pub use delta::{Anchor, Base, DeltaCopy, Fallback, Lineage, Statement, Synced};
 pub use iceberg::{Copied, IcebergCopy};
 pub use oauth::sign_in_with_browser;
 pub use policy::PolicyPoller;

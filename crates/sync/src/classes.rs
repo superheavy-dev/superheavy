@@ -393,10 +393,10 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
                         "because": because,
                     }));
                 }
-                if let (CopyOutcome::Staged(staged), Some(changes), Some(lineage)) =
-                    (&outcome, changes, synced.lineage)
+                if let (CopyOutcome::Staged(staged), Some(changes), Some(anchor)) =
+                    (&outcome, changes, synced.anchor)
                 {
-                    changes.staged_full(table, staged.read_at, lineage);
+                    changes.staged_full(table, staged.read_at, anchor);
                 }
                 return Ok(outcome);
             }
