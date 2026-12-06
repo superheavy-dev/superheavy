@@ -68,6 +68,17 @@ pub const UNANSWERABLE: &str = "superheavy: no DuckDB answer";
 /// cut through rows that tie on every ORDER BY key, so Snowflake may return any of them.
 pub const LIMIT_THROUGH_TIES: &str = "LIMIT cuts through tied rows";
 
+/// The token ending the DuckDB error a translation raises when a text value it casts to DATE or
+/// TIMESTAMP_NTZ is not in the ISO form that DuckDB and Snowflake read the same way.
+pub const TEXT_NOT_ISO: &str = "[superheavy:temporal_text]";
+
+/// Whether an engine error is the one a translation raises for text that is not in ISO form.
+// DuckDB: error() raises an Invalid Input Error whose whole message is the text it was given,
+// while errors that quote a data value carry more text around it.
+pub fn text_not_iso(error: &str) -> bool {
+    error == format!("Invalid Input Error: {UNANSWERABLE}: {TEXT_NOT_ISO}")
+}
+
 const LIMIT_MAX: i64 = 1 << 62;
 
 const CUT_COLUMN: &str = "__superheavy_cut_";
@@ -548,6 +559,23 @@ fn iso_temporal(text: &str, target: SqlType, fraction: usize) -> bool {
                 && !time.ends_with('.')
         }
     }
+}
+
+// DuckDB: CAST from text also reads 'infinity', 'epoch', '24:00:00', 'BC', offsets and zone names,
+// which Snowflake reads differently or not at all, so only the forms iso_temporal admits for
+// literals are cast and any other value raises an error that sends the statement to Snowflake.
+fn iso_text_cast(value: &str, to: SqlType) -> String {
+    let year = "(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})";
+    let pattern = match to {
+        SqlType::Date => format!("{year}-[0-9]{{2}}-[0-9]{{2}}"),
+        _ => format!(
+            "{year}-[0-9]{{2}}-[0-9]{{2}}( ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{{1,6}}0{{0,3}})?)?"
+        ),
+    };
+    let ty = to.duckdb().expect("DATE and NTZ map");
+    format!(
+        "(CASE WHEN {value} IS NULL THEN NULL WHEN regexp_full_match({value}, '{pattern}') THEN coalesce(TRY_CAST({value} AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END)"
+    )
 }
 
 fn string_literal(text: &str) -> String {
@@ -3347,6 +3375,9 @@ impl Binder<'_> {
                 "(CASE WHEN {v} IS NULL THEN NULL WHEN lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END)",
                 v = e.sql
             )
+        } else if from == Varchar && constant.is_none() && matches!(to, Date | TimestampNtz { .. })
+        {
+            iso_text_cast(&e.sql, to)
         } else {
             format!("{cast}({} AS {})", e.sql, to.duckdb().expect("checked"))
         };

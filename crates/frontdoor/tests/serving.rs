@@ -967,6 +967,41 @@ async fn an_engine_error_falls_back_to_snowflake() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn text_cast_to_date_is_served_only_in_iso_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::new();
+    let o = table_ref("ORDERS");
+    let table = orders(&[
+        (1, "2025-01-01", 100),
+        (2, "infinity", 200),
+        (3, "epoch", 300),
+    ]);
+    mirror.copy(&o, &table, at(-20), b"o1").await;
+    mirror.policies(&o, &table, &[], None).await;
+    let snowflake = Snowflake::new("json");
+    let iso = "select region::date as d from orders where id = 1";
+    let loose = [
+        "select region::date as d from orders where id = 2",
+        "select (region || '')::date as d from orders where id = 3",
+        "with c(v) as (select region from orders where id = 2) select v::date as d from c",
+    ];
+    for sql in std::iter::once(iso).chain(loose) {
+        snowflake.describes(sql, json!([column("D", "date", None)]));
+    }
+    let addr = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, addr, "").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let answer = client.query(iso).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(answer.json["data"]["rowset"], json!([["20089"]]));
+    for sql in loose {
+        live_because(&client.query(sql).await, "temporal_text");
+        assert_eq!(snowflake.ran(sql), 1, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_limit_that_may_have_cut_rows_goes_live() {
     let (_dir, _mirror, snowflake, door) = setup("json").await;
     let cut = "select region from orders limit 2";

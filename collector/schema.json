@@ -1083,6 +1083,7 @@
               "stale",
               "state_changed",
               "statement_parameters",
+              "temporal_text",
               "type_mismatch",
               "udf",
               "unmirrored",
