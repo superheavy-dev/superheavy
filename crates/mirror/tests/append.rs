@@ -163,7 +163,7 @@ async fn appends_serve_the_base_rows_and_every_delta_row_exactly_once() {
         &root.join("local"),
         &root,
         resources(),
-        || true,
+        async { || true },
     )
     .await
     .unwrap();

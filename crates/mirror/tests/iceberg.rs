@@ -762,7 +762,7 @@ async fn extreme_values_survive_and_an_emptied_table_is_the_next_snapshot() {
         &root.join("local"),
         &root,
         Resources::default(),
-        || true,
+        async { || true },
     )
     .await
     .unwrap();

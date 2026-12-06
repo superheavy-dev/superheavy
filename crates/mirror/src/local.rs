@@ -30,9 +30,10 @@ pub struct LocalCopy {
 /// replaces are removed. Data files are downloaded into a fresh directory below `work_dir`,
 /// which is removed afterwards.
 ///
-/// The copy is installed only if `still_committed`, called while the table's copies are
-/// locked as by [`lock_local_copies`], returns true; otherwise the build is discarded and the
-/// call fails with [`Error::Withdrawn`].
+/// Once the database file is built, `still_committed` is awaited without any lock held, and the
+/// check it yields is called while the table's copies are locked as by [`lock_local_copies`].
+/// The copy is installed only if that check returns true; otherwise the build is discarded and
+/// the call fails with [`Error::Withdrawn`].
 pub async fn build_local_copy<S: ObjectStore + Sync>(
     store: &S,
     snapshot: &Snapshot,
@@ -40,7 +41,7 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
     root: &Path,
     work_dir: &Path,
     resources: Resources,
-    still_committed: impl FnOnce() -> bool + Send + 'static,
+    still_committed: impl Future<Output = impl FnOnce() -> bool + Send + 'static>,
 ) -> Result<LocalCopy, Error> {
     for column in &layout.index_on {
         if !snapshot.columns.iter().any(|c| c.name == *column) {
@@ -103,32 +104,41 @@ pub async fn build_local_copy<S: ObjectStore + Sync>(
         )
     };
     let spill = work.path().join("spill");
-    tokio::task::spawn_blocking(move || -> Result<LocalCopy, Error> {
-        let wal = building.with_extension("building.wal");
-        let built = (|| {
-            let conn = connect(&resources, &spill, None)?;
-            conn.execute_batch(&format!(
-                "ATTACH {} AS building_copy; CREATE TABLE {table} ({columns}); {insert} {indexes} \
-                 CREATE SCHEMA building_copy.superheavy; \
-                 CREATE TABLE building_copy.superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id, \
-                 CAST({} AS BIGINT) AS sequence_number; \
-                 CHECKPOINT building_copy; DETACH building_copy;",
-                literal(&building.to_string_lossy()),
-                copy.snapshot.0,
-                copy.sequence_number,
-            ))?;
-            drop(conn);
-            publish(&root, &dir, &building, &copy, still_committed)
-        })();
-        if built.is_err() {
-            for path in [&building, &wal] {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-        built.map(|()| copy)
+    let unfinished = Unfinished(building);
+    let unfinished = tokio::task::spawn_blocking(move || -> Result<Unfinished, Error> {
+        let conn = connect(&resources, &spill, None)?;
+        conn.execute_batch(&format!(
+            "ATTACH {} AS building_copy; CREATE TABLE {table} ({columns}); {insert} {indexes} \
+             CREATE SCHEMA building_copy.superheavy; \
+             CREATE TABLE building_copy.superheavy.snapshot AS SELECT CAST({} AS BIGINT) AS snapshot_id, \
+             CAST({} AS BIGINT) AS sequence_number; \
+             CHECKPOINT building_copy; DETACH building_copy;",
+            literal(&unfinished.0.to_string_lossy()),
+            copy.snapshot.0,
+            copy.sequence_number,
+        ))?;
+        drop(conn);
+        std::fs::File::open(&unfinished.0)?.sync_all()?;
+        Ok(unfinished)
+    })
+    .await
+    .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+    let still_committed = still_committed.await;
+    tokio::task::spawn_blocking(move || {
+        publish(&root, &dir, &unfinished.0, &copy, still_committed).map(|()| copy)
     })
     .await
     .map_err(|e| Error::Io(std::io::Error::other(e)))?
+}
+
+struct Unfinished(PathBuf);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        for path in [self.0.clone(), self.0.with_extension("building.wal")] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 pub fn local_copy(root: &Path, table_uuid: uuid::Uuid) -> Result<Option<LocalCopy>, Error> {
@@ -138,6 +148,37 @@ pub fn local_copy(root: &Path, table_uuid: uuid::Uuid) -> Result<Option<LocalCop
         sequence_number,
         path: dir.join(format!("{sequence_number}.duckdb")),
     }))
+}
+
+/// Whether `copy`'s database file opens read-only, records `copy`'s snapshot and sequence
+/// number, and is as long as the blocks DuckDB records for it, as every copy
+/// [`build_local_copy`] installs does.
+pub fn local_copy_holds(copy: &LocalCopy) -> bool {
+    let read = || -> Result<(i64, i64), Error> {
+        let config = duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)?
+            .enable_autoload_extension(false)?;
+        let conn = duckdb::Connection::open_with_flags(&copy.path, config)?;
+        let held = conn.query_row(
+            "SELECT snapshot_id, sequence_number FROM superheavy.snapshot",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (block_size, blocks) = conn.query_row(
+            "SELECT block_size, total_blocks FROM pragma_database_size() \
+             WHERE database_name = current_database()",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        let len = std::fs::metadata(&copy.path)?.len();
+        if len < u64::try_from(block_size * blocks).unwrap_or(u64::MAX) {
+            return Err(Error::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        Ok(held)
+    };
+    read().is_ok_and(|held| held == (copy.snapshot.0, copy.sequence_number))
 }
 
 fn current(dir: &Path) -> Result<Option<(i64, SnapshotId)>, Error> {
@@ -186,6 +227,7 @@ fn publish(
         return Err(Error::Superseded(snapshot));
     }
     std::fs::rename(building, &copy.path)?;
+    std::fs::File::open(dir)?.sync_all()?;
     let temp = dir.join(format!("{POINTER}.{}.tmp", uuid::Uuid::new_v4()));
     let written = (|| {
         let mut file = std::fs::File::create(&temp)?;
@@ -197,6 +239,7 @@ fn publish(
         let _ = std::fs::remove_file(&temp);
     }
     written?;
+    std::fs::File::open(dir)?.sync_all()?;
     if let Some((replaced, _)) = previous {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();

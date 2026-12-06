@@ -7,7 +7,7 @@ mod stats;
 use std::path::Path;
 
 pub use adopt::{AdoptError, Adopted, Verified, adopt};
-pub use local::{LocalCopy, build_local_copy, local_copy, lock_local_copies};
+pub use local::{LocalCopy, build_local_copy, local_copy, local_copy_holds, lock_local_copies};
 
 use sha2::{Digest, Sha256};
 use superheavy_core::{
@@ -273,6 +273,49 @@ pub async fn append_snapshot<S: ObjectStore + Sync>(
     let mut all = carried_files;
     all.extend(files);
     store_metadata(store, written, destination, copy, all).await
+}
+
+/// Reads back the snapshot that [`write_snapshot`] or [`append_snapshot`] wrote below
+/// `destination` with Iceberg metadata file `metadata`, for a process that did not write it,
+/// such as one rebuilding the snapshot's local copy after a restart. `columns` are the
+/// snapshot's columns as committed. Fails unless the metadata's current snapshot is `snapshot`.
+pub async fn read_snapshot<S: ObjectStore + Sync>(
+    store: &S,
+    destination: &Destination,
+    metadata: &ObjectPath,
+    snapshot: SnapshotId,
+    columns: Vec<MirrorColumn>,
+) -> Result<Snapshot, Error> {
+    let previous = load_previous(store, destination, metadata).await?;
+    let Some((current, sequence_number)) = previous.current() else {
+        return Err(Error::PreviousMetadata(format!(
+            "{metadata:?} has no current snapshot"
+        )));
+    };
+    if current != snapshot.0 {
+        return Err(Error::PreviousMetadata(format!(
+            "{metadata:?} holds snapshot {current}, not {}",
+            snapshot.0
+        )));
+    }
+    let field_ids = iceberg::field_ids(&columns, Some(&previous));
+    let files = live_files(store, destination, &previous)
+        .await?
+        .iter()
+        .map(|file| file.data_file(&field_ids, |uri| object(destination, uri)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(Snapshot {
+        mirror: MirrorTable {
+            table: destination.table.clone(),
+            iceberg: destination.location.clone(),
+            snapshot,
+        },
+        metadata: metadata.clone(),
+        table_uuid: previous.table_uuid()?,
+        sequence_number,
+        columns,
+        files,
+    })
 }
 
 struct TableParts<'a> {

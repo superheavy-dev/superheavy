@@ -13,12 +13,12 @@ use superheavy_controller::{
 };
 use superheavy_core::policy::PolicyStates;
 use superheavy_core::{
-    Catalog, CatalogError, FileCatalog, IcebergLocation, ObjectPath, ObjectStore, SnapshotId,
-    StagedCopy, TableRef,
+    Catalog, CatalogError, CommittedCopy, FileCatalog, IcebergLocation, MirrorTable, ObjectPath,
+    ObjectStore, SnapshotId, StagedCopy, TableRef,
 };
 use superheavy_mirror::{
-    Base, Destination, Resources, Snapshot, append_snapshot, build_local_copy, local_copy,
-    lock_local_copies, write_snapshot,
+    Base, Destination, LocalCopy, Resources, Snapshot, append_snapshot, build_local_copy,
+    local_copy, local_copy_holds, lock_local_copies, read_snapshot, write_snapshot,
 };
 use superheavy_snowflake::{Cancellation, Cancelled, SnowflakeSource, SourceError, Statements};
 use superheavy_store::{DirectoryStore, S3Store};
@@ -139,9 +139,12 @@ pub(crate) async fn run<S: MirrorStore>(
     std::fs::create_dir_all(root)?;
     let dirs = Dirs::new(&root.canonicalize()?);
     std::fs::create_dir_all(&dirs.local)?;
-    std::fs::create_dir_all(&dirs.work)?;
     let url = store.url();
     let (log, truncated) = Log::open(&dirs.lock, &dirs.log)?;
+    match std::fs::remove_dir_all(&dirs.work) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => std::fs::create_dir_all(&dirs.work)?,
+    }
     let reported = Mutex::new(reported_copies(&dirs.log)?);
     let log = Arc::new(log);
     if let Some(bytes) = truncated {
@@ -190,15 +193,17 @@ pub(crate) async fn run<S: MirrorStore>(
     let written: Arc<Mutex<BTreeMap<i64, (Snapshot, superheavy_mirror::Layout)>>> = Arc::default();
     let withdrawn: Arc<Mutex<BTreeSet<i64>>> = Arc::default();
     let committed: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let latest: Latest = Arc::default();
     let writer = MirrorWriter {
         store: store.clone(),
         catalog: FileCatalog::new(store.clone()),
-        url,
+        url: url.clone(),
         work: dirs.work.clone(),
         written: written.clone(),
         adopted: adopted.clone(),
         pending: pending.clone(),
     };
+    let layouts = approved.clone();
     let mut config = Config::new(ELIGIBILITY_RULES.into());
     config.poll_timeout = timing.poll_timeout;
     let controller = Controller::start(
@@ -212,7 +217,12 @@ pub(crate) async fn run<S: MirrorStore>(
     )
     .await?
     .with_events({
-        let (log, written, committed) = (log.clone(), written.clone(), committed.clone());
+        let (log, written, committed, latest) = (
+            log.clone(),
+            written.clone(),
+            committed.clone(),
+            latest.clone(),
+        );
         move |event| {
             let mut line = serde_json::to_value(event).expect("events always serialize");
             if let Event::Copy { record, recovered } = event {
@@ -225,7 +235,14 @@ pub(crate) async fn run<S: MirrorStore>(
                 }
                 return;
             }
-            if let Event::Commit { snapshot, .. } = event {
+            if let Event::Commit {
+                snapshot, table, ..
+            } = event
+            {
+                latest
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert(table.clone(), *snapshot);
                 line["sequence"] = json!(
                     written
                         .lock()
@@ -267,14 +284,26 @@ pub(crate) async fn run<S: MirrorStore>(
         stopping.send_replace(true);
         outcome
     };
+    let local_copies = LocalCopies {
+        store: &store,
+        catalog: &local_catalog,
+        url: &url,
+        dirs: &dirs,
+        withdrawn: &withdrawn,
+        latest: &latest,
+    };
     let copying = async {
         let mut stopped = stopped.clone();
+        for table in &tables {
+            for line in local_copies.converge(table, &layouts[table]).await {
+                log.write(line);
+            }
+        }
         loop {
             let next = Instant::now() + timing.poll_every;
             source.copy_round_starts().await;
             let refreshed = Box::pin(source.refresh(&tables)).await;
-            let classes: Vec<TableRef> = refreshed.derived.keys().cloned().collect();
-            controller.derive(refreshed.derived);
+            controller.derive(refreshed.derived.clone());
             for table in &refreshed.retired {
                 match controller.withdraw(table).await {
                     Ok(false) => {}
@@ -302,20 +331,6 @@ pub(crate) async fn run<S: MirrorStore>(
                 built
             };
             for (snapshot, layout) in built {
-                let still_committed = {
-                    let (catalog, withdrawn) = (local_catalog.clone(), withdrawn.clone());
-                    let (table, id) = (snapshot.mirror.table.clone(), snapshot.mirror.snapshot);
-                    let runtime = tokio::runtime::Handle::current();
-                    move || {
-                        !withdrawn.lock().expect("lock poisoned").contains(&id.0)
-                            && runtime
-                                .block_on(catalog.load(&table))
-                                .ok()
-                                .flatten()
-                                .and_then(|(state, _)| state.copy)
-                                .is_some_and(|copy| copy.mirror.snapshot == id)
-                    }
-                };
                 let built = build_local_copy(
                     &store,
                     &snapshot,
@@ -323,38 +338,14 @@ pub(crate) async fn run<S: MirrorStore>(
                     &dirs.local.join(snapshot.mirror.table.key()),
                     &dirs.work,
                     Resources::default(),
-                    still_committed,
+                    still_committed(&local_catalog, &withdrawn, &latest, &snapshot.mirror),
                 )
                 .await;
-                log.write(match built {
-                    Ok(copy) => json!({
-                        "event": "local_copy",
-                        "table": names(&snapshot.mirror.table),
-                        "snapshot": copy.snapshot.0,
-                        "sequence": copy.sequence_number,
-                        "path": copy.path,
-                    }),
-                    Err(e) => json!({
-                        "event": "local_copy",
-                        "table": names(&snapshot.mirror.table),
-                        "snapshot": snapshot.mirror.snapshot.0,
-                        "error": e.to_string(),
-                    }),
-                });
+                log.write(local_copy_event(&snapshot.mirror, built));
             }
-            for table in tables.iter().chain(&classes) {
-                match local_catalog.load(table).await {
-                    Ok(state) => {
-                        let committed = state
-                            .and_then(|(state, _)| state.copy)
-                            .map(|copy| copy.mirror.snapshot);
-                        log.write_some(remove_local_copies(&dirs.local, table, committed));
-                    }
-                    Err(e) => log.write(json!({
-                        "event": "error",
-                        "during": "local_copy",
-                        "error": e.to_string(),
-                    })),
+            for (table, base) in tables.iter().map(|t| (t, t)).chain(&refreshed.derived) {
+                for line in local_copies.converge(table, &layouts[base]).await {
+                    log.write(line);
                 }
             }
             if rest(&mut stopped, next).await {
@@ -454,6 +445,165 @@ fn cancelled_event(cancelled: Cancelled) -> Json {
     })
 }
 
+struct LocalCopies<'a, S> {
+    store: &'a S,
+    catalog: &'a Arc<FileCatalog<S>>,
+    url: &'a str,
+    dirs: &'a Dirs,
+    withdrawn: &'a Arc<Mutex<BTreeSet<i64>>>,
+    latest: &'a Latest,
+}
+
+impl<S: MirrorStore> LocalCopies<'_, S> {
+    async fn converge(&self, table: &TableRef, layout: &Layout) -> Vec<Json> {
+        let committed = match self.catalog.load(table).await {
+            Ok(state) => state.and_then(|(state, _)| state.copy),
+            Err(e) => {
+                return vec![json!({
+                    "event": "error",
+                    "during": "local_copy",
+                    "table": names(table),
+                    "error": e.to_string(),
+                })];
+            }
+        };
+        let dir = self.dirs.local.join(table.key());
+        let mut lines = Vec::new();
+        if let Some(copy) = &committed
+            && !self
+                .withdrawn
+                .lock()
+                .expect("lock poisoned")
+                .contains(&copy.mirror.snapshot.0)
+            && copy
+                .metadata
+                .0
+                .starts_with(&format!("mirror/{}/", table.key()))
+            && !installed(&dir)
+                .iter()
+                .any(|held| held.snapshot == copy.mirror.snapshot && local_copy_holds(held))
+        {
+            let built = self.rebuild(copy, layout, &dir).await;
+            lines.push(local_copy_event(&copy.mirror, built));
+        }
+        lines.extend(remove_local_copies(
+            &self.dirs.local,
+            table,
+            committed.map(|copy| copy.mirror.snapshot),
+        ));
+        lines
+    }
+
+    async fn rebuild(
+        &self,
+        copy: &CommittedCopy,
+        layout: &Layout,
+        dir: &Path,
+    ) -> Result<LocalCopy, superheavy_mirror::Error> {
+        let root = history(&copy.metadata);
+        let destination = Destination {
+            table: copy.mirror.table.clone(),
+            location: location(self.url, &root),
+            root,
+        };
+        let snapshot = read_snapshot(
+            self.store,
+            &destination,
+            &copy.metadata,
+            copy.mirror.snapshot,
+            copy.columns.clone(),
+        )
+        .await?;
+        let lineage = dir.join(snapshot.table_uuid.to_string());
+        let broken = match local_copy(dir, snapshot.table_uuid) {
+            Ok(held) => held.is_some_and(|held| !local_copy_holds(&held)),
+            Err(_) => true,
+        };
+        if broken {
+            let _lock = lock_local_copies(dir)?;
+            std::fs::remove_dir_all(&lineage)?;
+        }
+        let withheld = layout
+            .sort
+            .iter()
+            .chain(&layout.index)
+            .filter(|ident| !copy.columns.iter().any(|column| column.name == **ident))
+            .cloned()
+            .collect();
+        build_local_copy(
+            self.store,
+            &snapshot,
+            &copy_layout(layout, &withheld),
+            dir,
+            &self.dirs.work,
+            Resources::default(),
+            still_committed(self.catalog, self.withdrawn, self.latest, &copy.mirror),
+        )
+        .await
+    }
+}
+
+fn installed(dir: &Path) -> Vec<LocalCopy> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let uuid = uuid::Uuid::parse_str(entry.ok()?.file_name().to_str()?).ok()?;
+            local_copy(dir, uuid).ok().flatten()
+        })
+        .collect()
+}
+
+type Latest = Arc<Mutex<BTreeMap<Vec<String>, i64>>>;
+
+async fn still_committed<S: MirrorStore>(
+    catalog: &FileCatalog<S>,
+    withdrawn: &Arc<Mutex<BTreeSet<i64>>>,
+    latest: &Latest,
+    mirror: &MirrorTable,
+) -> impl FnOnce() -> bool + Send + 'static {
+    let id = mirror.snapshot.0;
+    let committed = catalog
+        .load(&mirror.table)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|(state, _)| state.copy)
+        .is_some_and(|copy| copy.mirror.snapshot.0 == id);
+    let (withdrawn, latest, table) = (withdrawn.clone(), latest.clone(), names(&mirror.table));
+    move || {
+        committed
+            && !withdrawn.lock().expect("lock poisoned").contains(&id)
+            && latest
+                .lock()
+                .expect("lock poisoned")
+                .get(&table)
+                .is_none_or(|latest| *latest == id)
+    }
+}
+
+fn local_copy_event(
+    mirror: &MirrorTable,
+    built: Result<LocalCopy, superheavy_mirror::Error>,
+) -> Json {
+    match built {
+        Ok(copy) => json!({
+            "event": "local_copy",
+            "table": names(&mirror.table),
+            "snapshot": copy.snapshot.0,
+            "sequence": copy.sequence_number,
+            "path": copy.path,
+        }),
+        Err(e) => json!({
+            "event": "local_copy",
+            "table": names(&mirror.table),
+            "snapshot": mirror.snapshot.0,
+            "error": e.to_string(),
+        }),
+    }
+}
+
 fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>) -> Option<Json> {
     let dir = local.join(table.key());
     let removed = (|| -> Result<Vec<PathBuf>, superheavy_mirror::Error> {
@@ -480,6 +630,21 @@ fn remove_local_copies(local: &Path, table: &TableRef, keep: Option<SnapshotId>)
             if keep.is_none() || holds != keep {
                 std::fs::remove_dir_all(&path)?;
                 removed.push(path);
+                continue;
+            }
+            for entry in std::fs::read_dir(&path)? {
+                let path = entry?.path();
+                let unfinished =
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.contains(".building")
+                                || (name.starts_with("current.") && name.ends_with(".tmp"))
+                        });
+                if unfinished {
+                    std::fs::remove_file(&path)?;
+                    removed.push(path);
+                }
             }
         }
         Ok(removed)
@@ -6430,6 +6595,10 @@ mod tests {
         at: u64,
         land_first: bool,
         under: &'static str,
+        reads: bool,
+        hold_first_refresh: bool,
+        startup_race: Option<Arc<StartupRace>>,
+        resume_read: Option<Arc<Notify>>,
         held: Arc<Notify>,
     }
 
@@ -6442,19 +6611,54 @@ mod tests {
                 at,
                 land_first,
                 under: "",
+                reads: false,
+                hold_first_refresh: false,
+                startup_race: None,
+                resume_read: None,
                 held: Arc::new(Notify::new()),
             }
         }
 
         fn stops_here(&self, path: &ObjectPath) -> bool {
             self.armed.load(Ordering::SeqCst)
-                && path.0.starts_with(self.under)
+                && path.0.contains(self.under)
                 && self.seen.fetch_add(1, Ordering::SeqCst) + 1 == self.at
         }
     }
 
     impl ObjectStore for StopAt {
         async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+            if let Some(race) = &self.startup_race {
+                if path.0.starts_with("_superheavy/polls/")
+                    && race.poll_reads.fetch_add(1, Ordering::SeqCst) == 2
+                {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), race.poll_can_read.notified())
+                            .await;
+                }
+                if path.0.starts_with("_superheavy/tables/") {
+                    if std::thread::current().id() != race.daemon
+                        && !race.publisher_waiting.swap(true, Ordering::SeqCst)
+                    {
+                        let reply = race.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            reply.catalog_reply.notify_one();
+                        });
+                        race.poll_can_read.notify_one();
+                        race.catalog_reply.notified().await;
+                    } else if race.publisher_waiting.load(Ordering::SeqCst) {
+                        race.poll_reading_table.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            if self.reads && self.stops_here(path) {
+                self.held.notify_one();
+                match &self.resume_read {
+                    Some(resume) => resume.notified().await,
+                    None => return std::future::pending().await,
+                }
+            }
             self.store.get(path).await
         }
 
@@ -6464,7 +6668,7 @@ mod tests {
             bytes: Vec<u8>,
             mode: PutMode,
         ) -> Result<superheavy_core::ETag, StoreError> {
-            if self.stops_here(path) {
+            if !self.reads && self.stops_here(path) {
                 if self.land_first {
                     let _ = self.store.put(path, bytes, mode).await;
                 }
@@ -6475,11 +6679,15 @@ mod tests {
         }
 
         async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+            if self.hold_first_refresh && prefix.0 == "_superheavy/tables/" {
+                self.held.notify_one();
+                return std::future::pending().await;
+            }
             self.store.list(prefix).await
         }
 
         async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
-            if self.stops_here(path) {
+            if !self.reads && self.stops_here(path) {
                 if self.land_first {
                     let _ = self.store.delete(path).await;
                 }
@@ -6560,18 +6768,101 @@ mod tests {
         )
     }
 
-    async fn the_front_door_converges(root: &Path, knobs: Knobs, rows: &[Row]) {
+    async fn committed_snapshot(root: &Path) -> Option<SnapshotId> {
+        let (state, _) = FileCatalog::new(directory_store(root).unwrap())
+            .load(&table())
+            .await
+            .unwrap()?;
+        Some(state.copy?.mirror.snapshot)
+    }
+
+    type LocalRows = (i64, Vec<(i64, Option<String>)>);
+
+    fn local_rows(root: &Path) -> Option<LocalRows> {
+        let copies = local_copies(&root.join("local").join(table().key()));
+        let [copy] = copies.as_slice() else {
+            return None;
+        };
+        let config = duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)
+            .unwrap();
+        let db = duckdb::Connection::open_with_flags(&copy.path, config).ok()?;
+        let snapshot = db
+            .query_row("SELECT snapshot_id FROM superheavy.snapshot", [], |row| {
+                row.get(0)
+            })
+            .ok()?;
+        let mut rows = db
+            .prepare("SELECT CAST(ID AS BIGINT), NAME FROM main.T ORDER BY ID")
+            .ok()?;
+        let rows = rows
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .ok()?
+            .collect::<Result<_, _>>()
+            .ok()?;
+        Some((snapshot, rows))
+    }
+
+    fn unfinished_local_files(root: &Path) -> Vec<PathBuf> {
+        walkdir(&root.join("local"))
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".building") || name.ends_with(".tmp"))
+            })
+            .collect()
+    }
+
+    fn walkdir(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flat_map(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walkdir(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
+    }
+
+    async fn the_next_run_converges(root: &Path, knobs: Knobs, rows: &[Row]) {
         let unexpected = Arc::new(Mutex::new(Vec::new()));
         let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
         let want = expected(rows);
-        let served = async {
-            while front_door_rows(root).await.as_ref() != Some(&want) {
+        let converged = async {
+            loop {
+                if front_door_rows(root).await.as_ref() == Some(&want)
+                    && let Some(snapshot) = committed_snapshot(root).await
+                    && local_rows(root) == Some((snapshot.0, want.clone()))
+                    && unfinished_local_files(root).is_empty()
+                {
+                    return;
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), drive(root, client, served))
+        tokio::time::timeout(Duration::from_secs(30), drive(root, client, converged))
             .await
-            .expect("the next run serves the source's rows in time")
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the next run serves the source's rows and installs one local copy of the \
+                     committed snapshot in time: local {:?}, unfinished {:?}, events {:#?}",
+                    local_rows(root),
+                    unfinished_local_files(root),
+                    events(root)
+                        .into_iter()
+                        .filter(|e| e["during"] == "local_copy"
+                            || e["event"]
+                                .as_str()
+                                .is_some_and(|k| k.starts_with("local_copy")))
+                        .collect::<Vec<_>>(),
+                )
+            })
             .unwrap();
         assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
     }
@@ -6621,7 +6912,7 @@ mod tests {
                     vec![None, Some(expected(&ROWS))]
                 };
                 assert!(valid.contains(&served), "{served:?}");
-                the_front_door_converges(root, knobs, if delta { &APPENDED } else { &ROWS }).await;
+                the_next_run_converges(root, knobs, if delta { &APPENDED } else { &ROWS }).await;
             }
         }
     }
@@ -6684,7 +6975,7 @@ mod tests {
             };
             assert!(valid.contains(&served), "{served:?}");
             knobs.hold = None;
-            the_front_door_converges(root, knobs, if delta { &APPENDED } else { &ROWS }).await;
+            the_next_run_converges(root, knobs, if delta { &APPENDED } else { &ROWS }).await;
         }
     }
 
@@ -6736,6 +7027,311 @@ mod tests {
         let polls = kind(&events, "poll");
         let first_held = polls.iter().find(|p| p["held_since"].is_i64()).unwrap();
         assert_eq!(first_held["held_since"], mark, "{polls:#?}");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Damage {
+        Missing,
+        Stale,
+        Lost,
+        Unfinished,
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            let target = to.join(path.file_name().unwrap());
+            if path.is_dir() {
+                copy_dir(&path, &target);
+            } else {
+                std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_rebuilds_a_missing_stale_lost_or_unfinished_local_copy_of_the_committed_snapshot()
+     {
+        for damage in [
+            Damage::Missing,
+            Damage::Stale,
+            Damage::Lost,
+            Damage::Unfinished,
+        ] {
+            eprintln!("{damage:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let saved = root.join("saved");
+            let knobs = Knobs {
+                feed: Some(Feed::tracked(&ROWS)),
+                ..Knobs::new()
+            };
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account_with(root.join("store"), unexpected.clone(), knobs.clone()).await;
+            let steps = async {
+                committed_locally(root, 1).await;
+                copy_dir(&root.join("local"), &saved);
+                rewrite(&knobs, &APPENDED);
+                committed_locally(root, 2).await;
+            };
+            tokio::time::timeout(Duration::from_secs(30), drive(root, client, steps))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+            let local = root.join("local");
+            let [copy] = local_copies(&local.join(table().key())).try_into().unwrap();
+            match damage {
+                Damage::Missing => std::fs::remove_dir_all(&local).unwrap(),
+                Damage::Stale => {
+                    std::fs::remove_dir_all(&local).unwrap();
+                    std::fs::rename(&saved, &local).unwrap();
+                }
+                Damage::Lost => std::fs::remove_file(&copy.path).unwrap(),
+                Damage::Unfinished => {
+                    let dir = copy.path.parent().unwrap();
+                    let building = dir.join(format!("9.duckdb.{}.building", uuid::Uuid::new_v4()));
+                    std::fs::write(&building, b"partial").unwrap();
+                    std::fs::write(building.with_extension("building.wal"), b"partial").unwrap();
+                    std::fs::write(
+                        dir.join(format!("current.{}.tmp", uuid::Uuid::new_v4())),
+                        b"9",
+                    )
+                    .unwrap();
+                }
+            }
+            the_next_run_converges(root, knobs, &APPENDED).await;
+        }
+    }
+
+    async fn startup_repairs_damage_before_the_first_copy_round(damage: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        tracked_daemon(root, &knobs, committed_locally(root, 1)).await;
+        let snapshot = committed_snapshot(root).await.unwrap();
+        let want = (snapshot.0, expected(&ROWS));
+        assert_eq!(local_rows(root), Some(want.clone()));
+        let [copy] = local_copies(&root.join("local").join(table().key()))
+            .try_into()
+            .unwrap();
+        match damage {
+            "database" => std::fs::write(&copy.path, b"not a duckdb").unwrap(),
+            "pointer" => {
+                std::fs::write(copy.path.with_file_name("current"), b"not a pointer").unwrap()
+            }
+            _ => panic!("unknown damage"),
+        }
+        let store = StopAt {
+            hold_first_refresh: true,
+            ..StopAt::new(root, 1, false, false)
+        };
+        let held = store.held.clone();
+        let stopped = stop_when_held(
+            root,
+            store,
+            knobs,
+            None,
+            held,
+            async {},
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(committed_snapshot(root).await, Some(snapshot));
+        assert_eq!(
+            local_rows(root),
+            Some(want),
+            "startup did not repair the {damage}: {:?}",
+            kind(&stopped.events, "local_copy")
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_repairs_an_unopenable_database_before_the_first_copy_round() {
+        startup_repairs_damage_before_the_first_copy_round("database").await;
+    }
+
+    #[tokio::test]
+    async fn startup_repairs_an_unreadable_pointer_before_the_first_copy_round() {
+        startup_repairs_damage_before_the_first_copy_round("pointer").await;
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_publish_a_copy_withdrawn_from_the_shared_catalog_during_data_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        tracked_daemon(root, &knobs, committed_locally(root, 1)).await;
+        let snapshot = committed_snapshot(root).await.unwrap();
+        assert_eq!(local_rows(root), Some((snapshot.0, expected(&ROWS))));
+        std::fs::remove_dir_all(root.join("local")).unwrap();
+        let resume = Arc::new(Notify::new());
+        let store = StopAt {
+            under: "/data/",
+            reads: true,
+            hold_first_refresh: true,
+            resume_read: Some(resume.clone()),
+            ..StopAt::new(root, 1, false, true)
+        };
+        let held = store.held.clone();
+        let steps = async {
+            held.notified().await;
+            let catalog = FileCatalog::new(directory_store(root).unwrap());
+            loop {
+                let (mut state, token) = catalog.load(&table()).await.unwrap().unwrap();
+                assert_eq!(state.copy.as_ref().unwrap().mirror.snapshot, snapshot);
+                state.withdraw();
+                match catalog.commit(&state, Some(&token)).await {
+                    Ok(_) => break,
+                    Err(CatalogError::Conflict(_)) => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            resume.notify_one();
+        };
+        stop_when_held(
+            root,
+            store,
+            knobs,
+            None,
+            held.clone(),
+            steps,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(committed_snapshot(root).await, None);
+        assert_eq!(local_rows(root), None);
+    }
+
+    struct StartupRace {
+        daemon: std::thread::ThreadId,
+        poll_reads: AtomicU64,
+        publisher_waiting: AtomicBool,
+        poll_reading_table: AtomicBool,
+        poll_can_read: Notify,
+        catalog_reply: Notify,
+        deadline_hit: AtomicBool,
+    }
+
+    #[tokio::test]
+    async fn startup_rebuild_does_not_block_a_guard_withdrawal_waiting_on_catalog_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        std::fs::remove_dir_all(root.join("local")).unwrap();
+        let knobs = Knobs::new();
+        knobs.rows.store(4, Ordering::SeqCst);
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let race = Arc::new(StartupRace {
+            daemon: std::thread::current().id(),
+            poll_reads: AtomicU64::default(),
+            publisher_waiting: AtomicBool::default(),
+            poll_reading_table: AtomicBool::default(),
+            poll_can_read: Notify::new(),
+            catalog_reply: Notify::new(),
+            deadline_hit: AtomicBool::default(),
+        });
+        let (done, watchdog) = std::sync::mpsc::channel();
+        let watchdog = {
+            let race = race.clone();
+            std::thread::spawn(move || {
+                if watchdog.recv_timeout(Duration::from_secs(7)).is_err() {
+                    race.deadline_hit.store(true, Ordering::SeqCst);
+                    race.catalog_reply.notify_one();
+                    race.poll_can_read.notify_one();
+                }
+            })
+        };
+        let store = StopAt {
+            startup_race: Some(race.clone()),
+            ..StopAt::new(root, 1, false, false)
+        };
+        let guarded = wait_for(root, |log| {
+            kind(log, "guard")
+                .iter()
+                .any(|g| g["check"] == "poll" && g["fired"] == true && g["actual_rows"] == 4)
+        });
+        let ran = tokio::time::timeout(
+            Duration::from_secs(15),
+            run(
+                root,
+                approved_table(),
+                store,
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop::on(guarded),
+            ),
+        )
+        .await;
+        let _ = done.send(());
+        watchdog.join().unwrap();
+        ran.unwrap().unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        assert!(
+            !race.deadline_hit.load(Ordering::SeqCst),
+            "runtime stopped driving catalog I/O until the independent watchdog released it (publish waiting: {}, poll reading table: {})",
+            race.publisher_waiting.load(Ordering::SeqCst),
+            race.poll_reading_table.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_a_commit_and_its_local_copy_serves_the_commit_and_the_next_run_builds_the_copy()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = StopAt {
+            under: "/data/",
+            reads: true,
+            ..StopAt::new(root, 1, false, false)
+        };
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let steps = {
+            let (knobs, armed) = (knobs.clone(), store.armed.clone());
+            async move {
+                committed_locally(root, 1).await;
+                rewrite(&knobs, &APPENDED);
+                armed.store(true, Ordering::SeqCst);
+            }
+        };
+        let held = store.held.clone();
+        let stopped = stop_when_held(
+            root,
+            store,
+            knobs.clone(),
+            None,
+            held,
+            steps,
+            Duration::from_secs(5),
+        )
+        .await;
+        stopped.assert_prompt();
+        assert_eq!(
+            kind(&stopped.events, "commit").len(),
+            2,
+            "{:#?}",
+            stopped.events
+        );
+        assert_eq!(kind(&stopped.events, "local_copy").len(), 1);
+        assert_eq!(front_door_rows(root).await, Some(expected(&APPENDED)));
+        the_next_run_converges(root, knobs, &APPENDED).await;
     }
 
     #[tokio::test]
@@ -7162,6 +7758,417 @@ mod tests {
             assert!(!status.success(), "{status}");
             assert!(took < Duration::from_secs(2), "{second} {took:?}");
             assert!(kind(&events(root), "stopped").is_empty());
+        }
+    }
+
+    mod adversarial_local_rebuild {
+        use super::*;
+
+        fn commits(root: &Path) -> Vec<i64> {
+            kind(&events(root), "commit")
+                .iter()
+                .filter_map(|c| c["snapshot"].as_i64())
+                .collect()
+        }
+
+        type Held = ((i64, i64), Vec<(i64, Option<String>)>);
+
+        fn db_rows(path: &Path) -> Option<Held> {
+            let config = duckdb::Config::default()
+                .access_mode(duckdb::AccessMode::ReadOnly)
+                .unwrap();
+            let db = duckdb::Connection::open_with_flags(path, config).ok()?;
+            let held = db
+                .query_row(
+                    "SELECT snapshot_id, sequence_number FROM superheavy.snapshot",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok()?;
+            let mut rows = db
+                .prepare("SELECT CAST(ID AS BIGINT), NAME FROM main.T ORDER BY ID")
+                .ok()?;
+            let rows = rows
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .ok()?
+                .collect::<Result<_, _>>()
+                .ok()?;
+            Some((held, rows))
+        }
+
+        struct Watch {
+            stop: Arc<AtomicBool>,
+            thread: std::thread::JoinHandle<(Vec<String>, u64, u64)>,
+        }
+
+        fn watch_pointer(root: &Path, expect: BTreeMap<i64, Vec<(i64, Option<String>)>>) -> Watch {
+            let stop = Arc::new(AtomicBool::new(false));
+            let dir = root.join("local").join(table().key());
+            let thread = std::thread::spawn({
+                let stop = stop.clone();
+                move || {
+                    let mut violations = Vec::new();
+                    let (mut opened, mut dangling) = (0, 0);
+                    while !stop.load(Ordering::SeqCst) {
+                        for copy in installed(&dir) {
+                            match db_rows(&copy.path) {
+                                None => dangling += 1,
+                                Some((held, rows)) => {
+                                    opened += 1;
+                                    if held != (copy.snapshot.0, copy.sequence_number) {
+                                        violations.push(format!(
+                                            "pointer {:?} names a DB recording {held:?}",
+                                            (copy.snapshot.0, copy.sequence_number)
+                                        ));
+                                    } else if expect.get(&held.0) != Some(&rows) {
+                                        violations.push(format!(
+                                            "pointer names {held:?} with rows {rows:?}, expected {:?}",
+                                            expect.get(&held.0)
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    (violations, opened, dangling)
+                }
+            });
+            Watch { stop, thread }
+        }
+
+        impl Watch {
+            fn finish(self) -> (Vec<String>, u64, u64) {
+                self.stop.store(true, Ordering::SeqCst);
+                self.thread.join().unwrap()
+            }
+        }
+
+        async fn two_commits(root: &Path) -> (Knobs, PathBuf) {
+            let saved = root.join("saved");
+            let knobs = Knobs {
+                feed: Some(Feed::tracked(&ROWS)),
+                ..Knobs::new()
+            };
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account_with(root.join("store"), unexpected.clone(), knobs.clone()).await;
+            let steps = async {
+                committed_locally(root, 1).await;
+                copy_dir(&root.join("local"), &saved);
+                rewrite(&knobs, &APPENDED);
+                committed_locally(root, 2).await;
+            };
+            tokio::time::timeout(Duration::from_secs(30), drive(root, client, steps))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+            (knobs, saved)
+        }
+
+        fn expectations(root: &Path) -> BTreeMap<i64, Vec<(i64, Option<String>)>> {
+            let c = commits(root);
+            assert_eq!(c.len(), 2, "{c:?}");
+            BTreeMap::from([(c[0], expected(&ROWS)), (c[1], expected(&APPENDED))])
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Damage {
+            Stale,
+            RenamedNotPointed,
+            PointerGone,
+            CorruptPointer,
+            EmptyPointer,
+            PointerAhead,
+            Truncated,
+        }
+
+        fn damage(root: &Path, saved: &Path, damage: Damage) {
+            let local = root.join("local");
+            let dir = local.join(table().key());
+            let [copy] = local_copies(&dir).try_into().unwrap();
+            let lineage = copy.path.parent().unwrap().to_path_buf();
+            match damage {
+                Damage::Stale => {
+                    std::fs::remove_dir_all(&local).unwrap();
+                    std::fs::rename(saved, &local).unwrap();
+                }
+                Damage::RenamedNotPointed => {
+                    let newest = std::fs::read(&copy.path).unwrap();
+                    std::fs::remove_dir_all(&local).unwrap();
+                    std::fs::rename(saved, &local).unwrap();
+                    std::fs::write(&copy.path, newest).unwrap();
+                }
+                Damage::PointerGone => {
+                    std::fs::remove_file(lineage.join("current")).unwrap();
+                }
+                Damage::CorruptPointer => {
+                    std::fs::write(lineage.join("current"), b"garbage").unwrap();
+                }
+                Damage::EmptyPointer => {
+                    std::fs::write(lineage.join("current"), b"").unwrap();
+                }
+                Damage::PointerAhead => {
+                    std::fs::write(
+                        lineage.join("current"),
+                        format!("{} {}\n", copy.sequence_number + 5, copy.snapshot.0),
+                    )
+                    .unwrap();
+                }
+                Damage::Truncated => {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&copy.path)
+                        .unwrap();
+                    let len = file.metadata().unwrap().len();
+                    file.set_len(len / 2).unwrap();
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn extra_damage_states_converge_and_a_reader_never_sees_a_wrong_copy() {
+            for d in [
+                Damage::Stale,
+                Damage::RenamedNotPointed,
+                Damage::PointerGone,
+                Damage::CorruptPointer,
+                Damage::EmptyPointer,
+                Damage::PointerAhead,
+                Damage::Truncated,
+            ] {
+                eprintln!("DAMAGE {d:?}");
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let (knobs, saved) = two_commits(root).await;
+                let expect = expectations(root);
+                damage(root, &saved, d);
+                let watch = watch_pointer(root, expect);
+                let converged =
+                    std::panic::AssertUnwindSafe(the_next_run_converges(root, knobs, &APPENDED));
+                let result = futures_util::FutureExt::catch_unwind(converged).await;
+                let (violations, opened, dangling) = watch.finish();
+                eprintln!(
+                    "DAMAGE {d:?}: converged={} opened={opened} dangling={dangling} violations={violations:?}",
+                    result.is_ok()
+                );
+                let leftovers: Vec<_> = walkdir(&root.join("local"))
+                    .into_iter()
+                    .filter(|p| p.extension().is_some_and(|e| e == "duckdb"))
+                    .collect();
+                eprintln!("DAMAGE {d:?}: duckdb files after {leftovers:?}");
+                assert!(violations.is_empty(), "{d:?}: {violations:?}");
+                if let Err(e) = result {
+                    std::panic::resume_unwind(e);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stop_at_every_store_read_of_the_rebuild_converges() {
+            let points: Vec<u64> = if std::env::var_os("SUPERHEAVY_FULL_SWEEP").is_some() {
+                (1..=8).collect()
+            } else {
+                vec![1, 3, 5]
+            };
+            for at in points {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let (knobs, saved) = two_commits(root).await;
+                let expect = expectations(root);
+                damage(root, &saved, Damage::Stale);
+                let store = StopAt {
+                    under: "mirror/",
+                    reads: true,
+                    ..StopAt::new(root, at, false, true)
+                };
+                let held = store.held.clone();
+                let watch = watch_pointer(root, expect.clone());
+                let stopped = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    stop_when_held(
+                        root,
+                        store,
+                        knobs.clone(),
+                        None,
+                        held,
+                        async {},
+                        Duration::from_secs(5),
+                    ),
+                )
+                .await;
+                let (violations, opened, dangling) = watch.finish();
+                let local: Vec<_> = kind(&events(root), "local_copy")
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                eprintln!(
+                    "STOP at read {at}: held={} opened={opened} dangling={dangling} violations={violations:?} local_copy events={}",
+                    stopped.is_ok(),
+                    local.len()
+                );
+                assert!(violations.is_empty(), "{at}: {violations:?}");
+                if stopped.is_err() {
+                    eprintln!("STOP at read {at}: never reached; ending sweep");
+                    break;
+                }
+                let watch = watch_pointer(root, expect);
+                the_next_run_converges(root, knobs, &APPENDED).await;
+                let (violations, _, _) = watch.finish();
+                assert!(violations.is_empty(), "{at}: {violations:?}");
+            }
+        }
+        #[tokio::test]
+        async fn a_guard_withdrawal_racing_the_startup_rebuild_never_leaves_the_withdrawn_copy_visible()
+         {
+            let rounds = if std::env::var_os("SUPERHEAVY_FULL_SWEEP").is_some() {
+                6
+            } else {
+                2
+            };
+            let mut raced = 0;
+            for round in 0..rounds {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let knobs = Knobs {
+                    others: &["U", "V", "W"],
+                    ..Knobs::new()
+                };
+                let mut approved = approved_table();
+                for name in knobs.others {
+                    let mut other = table();
+                    other.path[2] = Ident(name.to_string());
+                    approved.insert(other, approved[&table()].clone());
+                }
+                let target = json!(["D", "S", "T"]);
+                let drive_with = |client, stop| {
+                    run(
+                        root,
+                        approved.clone(),
+                        directory_store(root).unwrap(),
+                        |store| {
+                            SnowflakeSource::new(
+                                client,
+                                SourceId("acct".into()),
+                                store,
+                                external_stage(),
+                            )
+                            .check_siblings_every(
+                                Duration::from_millis(500),
+                                Duration::from_secs(1),
+                            )
+                            .unwrap()
+                        },
+                        Serving::default(),
+                        Timing {
+                            poll_every: Duration::from_millis(40),
+                            poll_timeout: Duration::from_secs(2),
+                        },
+                        Stop::on(stop),
+                    )
+                };
+                let unexpected = Arc::new(Mutex::new(Vec::new()));
+                let client =
+                    account_with(root.join("store"), unexpected.clone(), knobs.clone()).await;
+                let first = drive_with(
+                    client,
+                    Box::pin(async {
+                        wait_for(root, |log| {
+                            kind(log, "local_copy")
+                                .iter()
+                                .filter(|c| c["error"].is_null())
+                                .count()
+                                >= 4
+                        })
+                        .await;
+                    }) as std::pin::Pin<Box<dyn Future<Output = ()> + '_>>,
+                );
+                tokio::time::timeout(Duration::from_secs(30), first)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                settled(root).await;
+                let copies = root.join("local").join(table().key());
+                let withdrawn = committed_snapshot(root).await.unwrap();
+                std::fs::remove_dir_all(&copies).unwrap();
+                let before = events(root).len();
+                knobs.rows.store(4, Ordering::SeqCst);
+                let client =
+                    account_with(root.join("store"), unexpected.clone(), knobs.clone()).await;
+                let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+                let fired = move |log: &[Json]| {
+                    kind(&log[before..], "guard").iter().any(|line| {
+                        line["table"] == target && line["check"] == "poll" && line["fired"] == true
+                    })
+                };
+                let stop = async {
+                    wait_for(root, |log| fired(log)).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                };
+                let daemon = drive_with(client, Box::pin(stop));
+                let reader = async {
+                    let (mut checked, mut seen_local) = (0, 0);
+                    loop {
+                        let visible: Vec<_> = installed(&copies)
+                            .into_iter()
+                            .filter(|copy| copy.snapshot == withdrawn)
+                            .collect();
+                        if !visible.is_empty() {
+                            seen_local += 1;
+                        }
+                        let gone = catalog
+                            .load(&table())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .0
+                            .copy
+                            .is_none_or(|c| c.mirror.snapshot != withdrawn);
+                        if gone {
+                            checked += 1;
+                            let visible: Vec<_> = installed(&copies)
+                                .into_iter()
+                                .filter(|copy| copy.snapshot == withdrawn)
+                                .collect();
+                            assert!(
+                                visible.is_empty(),
+                                "round {round}: the catalog withdrew {withdrawn:?}, but a reader can open {visible:?}"
+                            );
+                        }
+                        if kind(&events(root)[before..], "stopped").len() == 1 {
+                            return (checked, seen_local);
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                let (result, (checked, seen_local)) =
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        tokio::join!(daemon, reader)
+                    })
+                    .await
+                    .unwrap();
+                result.unwrap();
+                settled(root).await;
+                let after: Vec<_> = installed(&copies)
+                    .into_iter()
+                    .filter(|copy| copy.snapshot == withdrawn)
+                    .collect();
+                let log = events(root);
+                let rebuilt = kind(&log[before..], "local_copy")
+                    .iter()
+                    .filter(|c| c["table"] == json!(["D", "S", "T"]))
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>();
+                if seen_local > 0 {
+                    raced += 1;
+                }
+                eprintln!(
+                    "RACE round {round}: checked={checked} rebuilt_seen_before_withdrawal={seen_local} after={after:?} local_copy events for T={rebuilt:?}"
+                );
+                assert!(after.is_empty(), "round {round}: {after:?}");
+                assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+            }
+            eprintln!("RACE rebuilt before the withdrawal in {raced}/{rounds} rounds");
         }
     }
 }

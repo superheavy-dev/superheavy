@@ -311,6 +311,23 @@ impl Previous {
         appended(&self.metadata)
     }
 
+    pub fn table_uuid(&self) -> Result<uuid::Uuid, Error> {
+        self.metadata["table-uuid"]
+            .as_str()
+            .and_then(|uuid| uuid::Uuid::parse_str(uuid).ok())
+            .ok_or_else(|| {
+                Error::PreviousMetadata(format!("{}: table-uuid is not a UUID", self.uri))
+            })
+    }
+
+    pub fn current(&self) -> Option<(i64, i64)> {
+        let snapshot = self.current_snapshot()?;
+        Some((
+            snapshot["snapshot-id"].as_i64()?,
+            snapshot["sequence-number"].as_i64()?,
+        ))
+    }
+
     fn current_snapshot(&self) -> Option<&Json> {
         let id = &self.metadata["current-snapshot-id"];
         self.metadata["snapshots"]
@@ -633,12 +650,7 @@ impl Table<'_> {
             .unwrap_or(0)
             .max(self.field_ids.iter().copied().max().map_or(0, i64::from));
         let table_uuid = match self.previous {
-            Some(p) => p.metadata["table-uuid"]
-                .as_str()
-                .and_then(|uuid| uuid::Uuid::parse_str(uuid).ok())
-                .ok_or_else(|| {
-                    Error::PreviousMetadata(format!("{}: table-uuid is not a UUID", p.uri))
-                })?,
+            Some(p) => p.table_uuid()?,
             None => self.new_table_uuid,
         };
         let metadata = json!({
