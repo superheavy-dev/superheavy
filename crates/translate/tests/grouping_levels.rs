@@ -223,6 +223,344 @@ fn a_window_function_inside_a_window_definition_is_refused() {
     assert!(rows("select min(k) over () as w, w as z from bench qualify z > 0").is_empty());
 }
 
+const WIDE: [(&str, &str, &str); 13] = [
+    ("ID", "NUMBER(38,0)", "DECIMAL(38,0)"),
+    ("V", "VARCHAR(100)", "VARCHAR"),
+    ("D", "DATE", "DATE"),
+    ("T", "TIMESTAMP_NTZ(9)", "TIMESTAMP"),
+    ("F", "FLOAT", "DOUBLE"),
+    ("N", "NUMBER(10,2)", "DECIMAL(10,2)"),
+    ("A", "NUMBER(38,0)", "DECIMAL(38,0)"),
+    ("P", "NUMBER(38,0)", "DECIMAL(38,0)"),
+    ("X", "NUMBER(38,0)", "DECIMAL(38,0)"),
+    ("B", "NUMBER(38,0)", "DECIMAL(38,0)"),
+    ("S", "VARCHAR(100)", "VARCHAR"),
+    ("G", "FLOAT", "DOUBLE"),
+    ("K", "NUMBER(38,0)", "DECIMAL(38,0)"),
+];
+
+const PROBES: &[(&str, Option<&str>)] = &[
+    (
+        "select count(*) from bench having count(*) > 0 and 'a' <> ' OVER ('",
+        None,
+    ),
+    (
+        "select max(n) from bench having max(n) > 0 or upper('see OVER (x)') = 'Y'",
+        None,
+    ),
+    (
+        "select count(*) from bench having count(*) >= (select max(s) from (select sum(x) over () s from t2))",
+        None,
+    ),
+    ("select 4 from bench having 1 = 1 order by min(d)", None),
+    (
+        "select 4 from bench where n > 0 having 1 = 1 order by min(n)",
+        None,
+    ),
+    (
+        "select count(*) from bench having count(*) >= (select max(s) from (select sum(x) over () s from t2))",
+        None,
+    ),
+    (
+        "select count(*) from bench having max(v) <> ' OVER ('",
+        None,
+    ),
+    (
+        "select count(*) c from bench having count(*) > 0 and max(v) <> 'a OVER (b'",
+        None,
+    ),
+    (
+        "select count(*) from bench having count(*) in (select sum(x) over () from t2)",
+        None,
+    ),
+    (
+        "select max(x) from bench having max(x) > (select max(r) from (select rank() over (order by x) r from t2))",
+        None,
+    ),
+    (
+        "select (select sum(u.x) from t2 u where u.k = t.k) from bench t",
+        None,
+    ),
+    (
+        "select t.id, (select sum(u.x + t.x) from t2 u where u.k = t.k) from bench t",
+        None,
+    ),
+    (
+        "select t.id, (select sum(t.x) from t2 u where u.k = t.k) from bench t",
+        Some("aggregate of outer columns only in a subquery"),
+    ),
+    (
+        "select t.id, (select count(t.x) from t2 u) from bench t",
+        Some("aggregate of outer columns only in a subquery"),
+    ),
+    (
+        "select t.id, (select sum(k) from t2 a join texts b using (k) where a.id = t.id) from bench t",
+        None,
+    ),
+    ("select x from bench qualify sum(x) over () > 0", None),
+    (
+        "select x, sum(x) over () s from bench qualify s > 1",
+        Some("name is both a column and an alias:S"),
+    ),
+    (
+        "select k, sum(x) from bench group by k having sum(x) > 0",
+        None,
+    ),
+    ("select k, sum(x) from bench group by k having k > 0", None),
+    ("select x, rank() over (order by x) from bench", None),
+    (
+        "select sum(x) over (partition by k order by id) from bench",
+        None,
+    ),
+    ("select 1 from bench having 1 = 1", None),
+    ("select x from bench having x > 0", None),
+    ("select x, sum(x) over () from bench having x > 1", None),
+    ("select x from bench where id > 0 having x > 0", None),
+    ("select count(*) from bench having 1=1", None),
+    (
+        "select count(*) from bench having x > 1",
+        Some("column outside an aggregate without GROUP BY"),
+    ),
+    (
+        "select x from bench having count(*) > 0",
+        Some("column outside an aggregate without GROUP BY"),
+    ),
+    (
+        "select (select sum(t.x)) from bench t",
+        Some("aggregate of outer columns only in a subquery"),
+    ),
+    (
+        "select count(*), (select sum(t.x) from t2) from bench t",
+        Some("aggregate of outer columns only in a subquery"),
+    ),
+    (
+        "select x from bench qualify x > 2",
+        Some("QUALIFY without a window function"),
+    ),
+    (
+        "select sum(x) over (partition by (select max(r) from (select rank() over (order by x) r from t2))) from bench",
+        Some("window function inside a window definition"),
+    ),
+    (
+        "select x, count(*) from bench",
+        Some("column outside an aggregate without GROUP BY"),
+    ),
+    (
+        "with c as (select x from bench having x > 1) select * from c",
+        None,
+    ),
+    ("select * from (select x from bench having x > 1) d", None),
+    (
+        "select x from bench having x > 1 union all select x from t2 having x > 2",
+        None,
+    ),
+    (
+        "with c as (select x from bench) select (select sum(c.x) from t2) from c",
+        Some("aggregate of outer columns only in a subquery"),
+    ),
+    (
+        "select * from (select t.id, (select sum(t.x) from t2) s from bench t)",
+        Some("aggregate of outer columns only in a subquery"),
+    ),
+    (
+        "select x from bench union all select x from t2 qualify x > 2",
+        Some("QUALIFY without a window function"),
+    ),
+    (
+        "with c as (select x from bench qualify x > 2) select * from c",
+        Some("QUALIFY without a window function"),
+    ),
+    (
+        "select * from bench where exists (select 1 from t2 u having sum(bench.x) > 0)",
+        Some("aggregate of outer columns only in a subquery"),
+    ),
+    (
+        "select * from (select x, sum(x) over (partition by (select max(r) from (select rank() over (order by x) r from t2))) from bench)",
+        Some("window function inside a window definition"),
+    ),
+    (
+        "with c as (select x, count(*) from bench) select * from c",
+        Some("column outside an aggregate without GROUP BY"),
+    ),
+    (
+        "select count(*) as c from bench union all select count(*) from t2 order by c",
+        None,
+    ),
+    (
+        "select count(*) as c from bench union all select count(*) from t2 order by 1",
+        None,
+    ),
+    ("select count(*) from bench order by count(*)", None),
+    (
+        "select sum(x) from bench qualify rank() over (order by sum(x)) = 1",
+        None,
+    ),
+    (
+        "select count(*), 'x' as label from bench order by label",
+        None,
+    ),
+    ("select max(n) as m from bench order by m", None),
+    (
+        "select max(n) from bench where d > (select min(u.d) from t2 u where u.k = bench.k)",
+        None,
+    ),
+    (
+        "select max(n) from bench b where exists (select 1 from t2 u where u.k = b.k)",
+        None,
+    ),
+    (
+        "select k, max(n) from bench b group by k having max(n) > (select avg(u.n) from t2 u where u.k = b.k)",
+        None,
+    ),
+    (
+        "select x from bench b where x > (select avg(u.x) from t2 u where u.k = b.k)",
+        None,
+    ),
+    (
+        "select x from bench b where x in (select max(u.x) from t2 u group by u.k)",
+        None,
+    ),
+    (
+        "select k, (select max(b.k) from t2 u) from bench b group by k",
+        Some("aggregate of outer columns only in a subquery"),
+    ),
+    (
+        "select b.id, (select max(u.n) from t2 u where u.k = b.k having count(*) > 0) from bench b",
+        Some("scalar subquery that may return several rows"),
+    ),
+    (
+        "select * from (select x, rank() over (order by x) r from bench) d qualify r > 1",
+        Some("QUALIFY without a window function"),
+    ),
+    (
+        "select x, rank() over (order by x) r from bench qualify r = 1",
+        None,
+    ),
+    (
+        "select x from bench qualify x > (select max(r) from (select rank() over (order by x) r from t2))",
+        Some("QUALIFY without a window function"),
+    ),
+    (
+        "select x from bench qualify rank() over (order by x) = 1 and x > 0",
+        None,
+    ),
+    (
+        "select x from bench order by rank() over (order by x)",
+        None,
+    ),
+    (
+        "select x, sum(x) over (partition by k order by (select max(u.x) from t2 u)) from bench",
+        None,
+    ),
+    (
+        "select x, sum(x) over (partition by k order by x) from bench where x > (select max(r) from (select rank() over (order by x) r from t2))",
+        None,
+    ),
+    (
+        "select count(*) from bench having count(*) > (select count(*) from t2)",
+        None,
+    ),
+    (
+        "select count(*) from bench having sum(x) > 0 qualify rank() over (order by count(*)) = 1",
+        None,
+    ),
+    (
+        "select max(n) from bench having max(n) > 0 order by 1",
+        None,
+    ),
+    ("select 1 from bench having count(*) > 0", None),
+    (
+        "select count(*) from bench b where b.k in (select u.k from t2 u having count(*) > 0)",
+        Some("column outside an aggregate without GROUP BY"),
+    ),
+    (
+        "select (select count(*) from t2 u where u.k = b.k having count(*) > 1) from bench b",
+        Some("scalar subquery that may return several rows"),
+    ),
+    (
+        "select (select max(u.x) from t2 u where u.k = b.k qualify rank() over (order by u.x) = 1) from bench b",
+        Some("column outside an aggregate without GROUP BY"),
+    ),
+    (
+        "with a as (select k, count(*) c from bench group by k) select * from a where c > (select avg(c) from a)",
+        None,
+    ),
+    (
+        "with a as (select x from bench) select x from a having x > 1",
+        None,
+    ),
+    ("select x from bench having x > 1 order by x", None),
+    ("select distinct x from bench having x > 1", None),
+    ("select x, x as y from bench having y > 1", None),
+    (
+        "select x as y from bench having y > 1 qualify rank() over (order by y) = 1",
+        None,
+    ),
+    ("select sum(x) over () from bench having x > 1", None),
+    ("select x from bench having x > 1 limit 2", None),
+    (
+        "select x from bench having x > (select avg(u.x) from t2 u)",
+        None,
+    ),
+    (
+        "select x from bench having exists (select 1 from t2 u where u.k = bench.k)",
+        None,
+    ),
+    (
+        "select x from bench b having x > (select max(u.x) from t2 u where u.k = b.k)",
+        None,
+    ),
+    (
+        "select x from bench where k > 0 having x > 1 qualify sum(x) over () > 2",
+        None,
+    ),
+];
+
+#[test]
+fn level_detectors_refuse_only_the_shapes_they_name() {
+    let mut catalog = MemoryCatalog::default();
+    let db = Connection::open_in_memory().unwrap();
+    for table in TABLES {
+        add_table(
+            &mut catalog,
+            ["SALES", "PUBLIC", table],
+            WIDE.iter().map(|(name, ty, _)| col(name, ty)).collect(),
+        );
+        let columns: Vec<String> = WIDE
+            .iter()
+            .map(|(name, _, ty)| format!("{name} {ty}"))
+            .collect();
+        db.execute_batch(&format!(
+            "CREATE TABLE sales_public_{}({})",
+            table.to_lowercase(),
+            columns.join(", ")
+        ))
+        .unwrap();
+    }
+    for (sql, expected) in PROBES {
+        match (translate(sql, &session(), &catalog).outcome, expected) {
+            (Ok(candidate), None) => {
+                if let Err(e) = db.prepare(candidate.unproven_sql()) {
+                    panic!("{sql}: {e}\n{}", candidate.unproven_sql());
+                }
+            }
+            (Ok(candidate), Some(reason)) => {
+                panic!(
+                    "{sql}: translated, expected {reason}\n{}",
+                    candidate.unproven_sql()
+                )
+            }
+            (Err(refusals), None) => panic!("{sql}: refused for {refusals:?}"),
+            (Err(refusals), Some(reason)) => assert!(
+                refusals
+                    .iter()
+                    .any(|r| matches!(r, Refusal::Unsupported(what) if what == reason)),
+                "{sql}: {refusals:?}, expected {reason}"
+            ),
+        }
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
