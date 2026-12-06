@@ -585,9 +585,12 @@ fn iso_text_cast(v: &str, to: SqlType) -> String {
 // DuckDB: an expression cannot bind a value to a name, so a guard that names its input several
 // times repeats the input's SQL, and nesting one guard inside another would grow exponentially. A
 // lambda over a one-element list takes the input once, but costs a list per row and stops constant
-// folding, so it is used only when the input already holds a guard.
+// folding, so it is used only when the input already holds a guard and is long enough for the
+// repetition to cost more than the list.
+const INLINE_GUARD_INPUT: usize = 512;
+
 fn once(input: &E, body: impl Fn(&str) -> String) -> String {
-    if input.guarded {
+    if input.guarded && input.sql.len() > INLINE_GUARD_INPUT {
         format!(
             "list_transform([{}], lambda v: {})[1]",
             input.sql,
@@ -595,6 +598,17 @@ fn once(input: &E, body: impl Fn(&str) -> String) -> String {
         )
     } else {
         format!("({})", body(&input.sql))
+    }
+}
+
+fn once_pair(l: &str, r: &str, guarded: bool, body: impl Fn(&str, &str) -> String) -> String {
+    if guarded && l.len() + r.len() > INLINE_GUARD_INPUT {
+        format!(
+            "list_transform([{{'l': {l}, 'r': {r}}}], lambda v: {})[1]",
+            body("v['l']", "v['r']")
+        )
+    } else {
+        body(l, r)
     }
 }
 
@@ -942,7 +956,7 @@ fn unsigned_group_keys(items: &mut [(E, Option<Ident>)], keys: &mut [String]) ->
             && e.ty == Ty::Of(SqlType::Float)
         {
             *key = e.sql.clone();
-            e.sql = grouped_float(e);
+            e.sql = grouped_float(key);
             e.guarded = true;
             guarded = true;
         }
@@ -959,21 +973,10 @@ fn resolved_keys(keys: &[String], items: &[(E, Option<Ident>)]) -> Vec<String> {
         .collect()
 }
 
-// DuckDB: a lambda cannot hold an aggregate, so a key that holds a guard is bound once per row
-// inside one aggregate, and the group's value is read back from that aggregate.
-fn grouped_float(key: &E) -> String {
-    let mixed = format!("error('{UNANSWERABLE}: a FLOAT group holds -0.0 and 0.0')");
-    if key.guarded {
-        format!(
-            "list_transform([list(DISTINCT list_transform([{}], lambda v: {{'k': v, 'n': signbit(v)}})[1])], lambda g: CASE WHEN len(list_distinct(list_transform(g, lambda x: x.n))) > 1 THEN {mixed} ELSE g[1].k END)[1]",
-            key.sql
-        )
-    } else {
-        let key = &key.sql;
-        format!(
-            "(CASE WHEN min(signbit({key})) IS NOT DISTINCT FROM max(signbit({key})) THEN {key} ELSE {mixed} END)"
-        )
-    }
+fn grouped_float(key: &str) -> String {
+    format!(
+        "(CASE WHEN min(signbit({key})) IS NOT DISTINCT FROM max(signbit({key})) THEN {key} ELSE error('{UNANSWERABLE}: a FLOAT group holds -0.0 and 0.0') END)"
+    )
 }
 
 impl Binder<'_> {
@@ -1846,7 +1849,7 @@ impl Binder<'_> {
         }
         let e = self.expr(expr);
         let ty = e.ty;
-        let grouped = grouped_float(&e);
+        let grouped = grouped_float(&e.sql);
         if let Some(position) = items
             .iter()
             .position(|(item, _)| item.sql == e.sql || item.sql == grouped)
@@ -3284,6 +3287,7 @@ impl Binder<'_> {
     }
 
     fn arithmetic(&mut self, l: E, op: &BinaryOperator, r: E) -> E {
+        let guarded = l.guarded || r.guarded;
         let key = format!("op:{op}({},{})", ty_class(l.ty), ty_class(r.ty));
         let arith = match op {
             BinaryOperator::Plus | BinaryOperator::Minus => Arith::Add,
@@ -3326,18 +3330,23 @@ impl Binder<'_> {
                             format!("CAST({product} AS DECIMAL(38,{scale}))")
                         }
                     }
-                    Arith::Modulo => format!(
-                        "(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} % {r} END)",
-                        l = l.sql,
-                        r = r.sql
-                    ),
+                    Arith::Modulo => {
+                        self.guards += 1;
+                        once_pair(&l.sql, &r.sql, guarded, |l, r| {
+                            format!(
+                                "(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} % {r} END)"
+                            )
+                        })
+                    }
                     Arith::Divide => {
                         if l.sql.len() + r.sql.len() > MAX_DIVISION_OPERAND {
                             self.refuse("nested division");
                             return E::refused();
                         }
                         self.guards += 1;
-                        exact_divide(&l.sql, a.1, &r.sql, b.1, scale, true)
+                        once_pair(&l.sql, &r.sql, guarded, |l, r| {
+                            exact_divide(l, a.1, r, b.1, scale, true)
+                        })
                     }
                 };
                 self.construct(key);
@@ -3353,14 +3362,17 @@ impl Binder<'_> {
             }
             _ => {
                 self.construct(key);
-                let (l, r) = (
-                    format!("CAST({} AS DOUBLE)", l.sql),
-                    format!("CAST({} AS DOUBLE)", r.sql),
-                );
+                let double = |sql: &str| format!("CAST({sql} AS DOUBLE)");
                 let sql = if arith == Arith::Divide {
-                    format!("(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} / {r} END)")
+                    self.guards += 1;
+                    once_pair(&l.sql, &r.sql, guarded, |l, r| {
+                        let (l, r) = (double(l), double(r));
+                        format!(
+                            "(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} / {r} END)"
+                        )
+                    })
                 } else {
-                    format!("({l} {op} {r})")
+                    format!("({} {op} {})", double(&l.sql), double(&r.sql))
                 };
                 E {
                     guarded: false,
@@ -3917,9 +3929,15 @@ impl Binder<'_> {
                     } else {
                         number_result(Arith::Divide, (38, scale), (18, 0))
                     };
+                    if args[0].guarded && sum.len() + count.len() > MAX_DIVISION_OPERAND {
+                        self.refuse("nested division");
+                        return None;
+                    }
                     self.guards += 1;
                     e(
-                        exact_divide(&sum, scale, &count, 0, result_scale, over.is_none()),
+                        once_pair(&sum, &count, args[0].guarded, |sum, count| {
+                            exact_divide(sum, scale, count, 0, result_scale, over.is_none())
+                        }),
                         Ty::Of(Number {
                             precision,
                             scale: result_scale,

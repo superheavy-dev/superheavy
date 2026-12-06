@@ -12,6 +12,8 @@ const LOWER_CHAR: &str = "LOWER of a character DuckDB cases differently";
 const YEAR: &str = "TO_CHAR of a year outside 1000 to 9999";
 const RANGE: &str = "CONVERT_TIMEZONE outside 1970 to 2037";
 const MIXED_ZERO: &str = "a FLOAT group holds -0.0 and 0.0";
+const DIVISION: &str = "Division by zero";
+const DEPTH_TEN_BOUND: usize = 16384;
 
 struct Chain {
     name: &'static str,
@@ -19,7 +21,7 @@ struct Chain {
     step: &'static str,
 }
 
-const CHAINS: [Chain; 9] = [
+const CHAINS: [Chain; 11] = [
     Chain {
         name: "date",
         start: "v",
@@ -54,6 +56,16 @@ const CHAINS: [Chain; 9] = [
         name: "float group",
         start: "v",
         step: "upper(@)",
+    },
+    Chain {
+        name: "float division",
+        start: "v::float",
+        step: "(1e0 / @)",
+    },
+    Chain {
+        name: "modulo",
+        start: "v::number(10, 0)",
+        step: "(5 % @)",
     },
     Chain {
         name: "mixed text",
@@ -112,17 +124,17 @@ fn duckdb_sql(catalog: &MemoryCatalog, sql: &str) -> String {
 }
 
 #[test]
-fn each_nested_guard_adds_the_same_number_of_bytes() {
+fn nested_guards_grow_linearly_once_their_input_passes_the_inline_limit() {
     let (_, catalog) = inputs();
     for chain in &CHAINS {
         let sizes: Vec<usize> = (1..=10)
             .map(|depth| duckdb_sql(&catalog, &query(chain, depth)).len())
             .collect();
-        let per_level = sizes[2] - sizes[1];
-        for pair in sizes[1..].windows(2) {
+        let per_level = sizes[9] - sizes[8];
+        for pair in sizes[5..].windows(2) {
             assert_eq!(pair[1] - pair[0], per_level, "{}: {sizes:?}", chain.name);
         }
-        assert!(sizes[9] < 10240, "{}: {sizes:?}", chain.name);
+        assert!(sizes[9] < DEPTH_TEN_BOUND, "{}: {sizes:?}", chain.name);
     }
 }
 
@@ -156,7 +168,7 @@ fn guards_reached_through_an_alias_or_a_subquery_grow_linearly() {
             .map(|depth| duckdb_sql(&catalog, &shape(depth)).len())
             .collect();
         let steps: Vec<usize> = sizes.windows(2).map(|p| p[1] - p[0]).collect();
-        let bends: Vec<usize> = steps.windows(2).map(|p| p[1] - p[0]).collect();
+        let bends: Vec<usize> = steps[2..].windows(2).map(|p| p[1] - p[0]).collect();
         let (low, high) = (bends.iter().min().unwrap(), bends.iter().max().unwrap());
         assert!(high - low <= 8, "{name}: {sizes:?}");
     }
@@ -257,6 +269,18 @@ fn deeply_nested_guards_answer_and_fail_as_one_guard_does() {
         text("mixed text", Some("0999-12-31"), Err(YEAR)),
         text("mixed boolean", Some("yes"), Ok(Some("TRUE"))),
         text("mixed boolean", Some("maybe"), Err(BOOLEAN)),
+        Case {
+            one: Ok(Some("0.5")),
+            ten: Ok(Some("2.0")),
+            ..text("float division", Some("2"), Ok(None))
+        },
+        text("float division", Some("0"), Err(DIVISION)),
+        Case {
+            one: Ok(Some("2")),
+            ten: Err(DIVISION),
+            ..text("modulo", Some("3"), Ok(None))
+        },
+        text("modulo", None, Ok(None)),
     ];
     for case in cases {
         let chain = CHAINS.iter().find(|c| c.name == case.chain).unwrap();
@@ -352,6 +376,16 @@ fn range_guard(v: &str) -> String {
     )
 }
 
+fn double_quotient(l: &str, r: &str) -> String {
+    format!(
+        "(CASE WHEN CAST({r} AS DOUBLE) = 0 THEN error('{DIVISION}') ELSE CAST({l} AS DOUBLE) / CAST({r} AS DOUBLE) END)"
+    )
+}
+
+fn remainder(l: &str, r: &str) -> String {
+    format!("(CASE WHEN {r} = 0 THEN error('{DIVISION}') ELSE {l} % {r} END)")
+}
+
 fn group_guard(k: &str) -> String {
     format!(
         "(CASE WHEN min(signbit({k})) IS NOT DISTINCT FROM max(signbit({k})) THEN {k} ELSE error('{UNANSWERABLE}: {MIXED_ZERO}') END)"
@@ -369,6 +403,10 @@ fn a_guard_over_an_unguarded_input_is_the_inline_case() {
         )
     };
     let ts = "CAST('2025-01-31 10:00:00' AS TIMESTAMP)";
+    let one = "CAST('1e0' AS DOUBLE)";
+    let five = "CAST('5' AS DECIMAL(1,0))";
+    let f_plus = r#"CAST(r1."F" AS DOUBLE) + CAST(CAST('1000' AS DECIMAL(4,0)) AS DOUBLE)"#;
+    let id_plus = r#"r1."ID" + CAST('6' AS DECIMAL(1,0))"#;
     let tz = "convert_timezone('UTC', 'America/New_York',";
     let cases = [
         (
@@ -442,6 +480,36 @@ fn a_guard_over_an_unguarded_input_is_the_inline_case() {
             select(&range_guard(&format!(r#"coalesce(r1."T", {ts})"#))),
         ),
         (
+            "select 5 % id from texts",
+            select(
+                r#"(CASE WHEN r1."ID" = 0 THEN error('Division by zero') ELSE CAST('5' AS DECIMAL(1,0)) % r1."ID" END)"#,
+            ),
+        ),
+        (
+            "select 1e0 / f from texts",
+            select(
+                r#"(CASE WHEN CAST(r1."F" AS DOUBLE) = 0 THEN error('Division by zero') ELSE CAST(CAST('1e0' AS DOUBLE) AS DOUBLE) / CAST(r1."F" AS DOUBLE) END)"#,
+            ),
+        ),
+        (
+            "select upper(upper(v)) from texts",
+            select(&upper_guard(&upper_guard(r#"r1."V""#))),
+        ),
+        (
+            "select 1e0 / (1e0 / (f + 1000)) from texts",
+            select(&double_quotient(
+                one,
+                &format!("({})", double_quotient(one, &format!("(({f_plus}))"))),
+            )),
+        ),
+        (
+            "select 5 % (5 % (id + 6)) from texts",
+            select(&remainder(
+                five,
+                &format!("({})", remainder(five, &format!("(({id_plus}))"))),
+            )),
+        ),
+        (
             "select f, count(*) from texts group by 1",
             grouped(r#"r1."F""#, r#" AS "F""#),
         ),
@@ -511,5 +579,67 @@ fn a_quotient_repeats_its_operands_so_a_guard_over_it_binds_it_once() {
         let sql = duckdb_sql(&catalog, source);
         assert!(sql.contains("lambda v:"), "{source}: {sql}");
         check(answer(&db, &sql), Ok(Some(want)), source);
+    }
+}
+
+#[test]
+fn nested_averages_and_quotients_grow_linearly_until_they_are_refused() {
+    let (db, catalog) = inputs();
+    db.execute("INSERT INTO sales_public_texts (ID, V) VALUES (1, '8')", [])
+        .unwrap();
+    let average = |depth: usize| {
+        let inner = (0..depth).fold("id".to_owned(), |sql, _| {
+            format!("(select avg({sql}) from texts)")
+        });
+        format!("select {inner} from texts")
+    };
+    let quotient = |depth: usize| {
+        let inner = (0..depth).fold("v::number(10, 0)".to_owned(), |sql, _| {
+            format!("({sql} / 2)")
+        });
+        format!("select {inner} from texts")
+    };
+    let sizes: Vec<usize> = (1..=2)
+        .map(|depth| duckdb_sql(&catalog, &average(depth)).len())
+        .collect();
+    assert!(sizes[1] < 4 * sizes[0], "{sizes:?}");
+    assert!(
+        translate(&average(3), &session(), &catalog)
+            .outcome
+            .is_err()
+    );
+    check(
+        answer(&db, &duckdb_sql(&catalog, &average(2))),
+        Ok(Some("1.000000000000")),
+        "average",
+    );
+    let sizes: Vec<usize> = (1..=5)
+        .map(|depth| duckdb_sql(&catalog, &quotient(depth)).len())
+        .collect();
+    let steps: Vec<usize> = sizes.windows(2).map(|p| p[1] - p[0]).collect();
+    assert!(steps[1..].iter().all(|s| *s == steps[1]), "{sizes:?}");
+    check(
+        answer(&db, &duckdb_sql(&catalog, &quotient(3))),
+        Ok(Some("1.000000000000")),
+        "quotient",
+    );
+}
+
+#[test]
+fn a_guarded_input_stays_inline_up_to_512_bytes() {
+    let (_, catalog) = inputs();
+    let input = |pad: usize| format!("(upper(v) || '{}')", "q".repeat(pad));
+    let wrapper = r#"SELECT  FROM "sales_public_texts" AS r1"#.len();
+    let length = |pad: usize| {
+        duckdb_sql(&catalog, &format!("select {} from texts", input(pad))).len() - wrapper
+    };
+    let at_limit = (0..1024).find(|&pad| length(pad) == 512).unwrap();
+    for (pad, lambda) in [(at_limit, false), (at_limit + 1, true)] {
+        assert_eq!(length(pad), 512 + pad - at_limit);
+        for outer in ["upper(@)", "lower(@)", "@::boolean", "@::date"] {
+            let source = format!("select {} from texts", outer.replace('@', &input(pad)));
+            let sql = duckdb_sql(&catalog, &source);
+            assert_eq!(sql.contains("lambda v:"), lambda, "{source}: {sql}");
+        }
     }
 }
