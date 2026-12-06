@@ -2,15 +2,15 @@ name: Container and deploy kit
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   pull_request:
     paths:
       - .github/workflows/container.yml
       - Dockerfile
       - .dockerignore
+      - rust-toolchain.toml
       - deploy/**
-      - crates/frontdoor/src/metrics.rs
-      - crates/frontdoor/src/config.rs
   workflow_dispatch:
 
 permissions:

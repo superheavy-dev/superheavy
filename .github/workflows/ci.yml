@@ -26,35 +26,57 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
+      conformance: ${{ steps.paths.outputs.conformance }}
+      collector: ${{ steps.paths.outputs.collector }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Decide whether the change needs the Rust jobs
+      - name: Decide which jobs the change needs
         id: paths
         env:
           EVENT: ${{ github.event_name }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
-          if [ "$EVENT" != pull_request ]; then
-            echo "$EVENT run: every job runs, so main saves fresh caches."
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"; then
+          everything() {
+            printf '%s=true\n' rust conformance collector >> "$GITHUB_OUTPUT"
+          }
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            merge_group)
+              base="$QUEUE_BASE"
+              if ! git fetch --quiet --no-tags --depth=1 origin "$base"; then
+                echo "::warning::Fetching the queue base failed, so every job runs."
+                everything
+                exit 0
+              fi
+              ;;
+            *)
+              echo "$EVENT run: every job runs, so main saves fresh caches."
+              everything
+              exit 0
+              ;;
+          esac
+          if ! changed="$(git diff --name-only --no-renames "$base" HEAD)" || [ -z "$changed" ]; then
             echo "::warning::Listing the changed paths failed, so every job runs."
-            echo "rust=true" >> "$GITHUB_OUTPUT"
+            everything
             exit 0
           fi
           printf 'Changed files:\n%s\n' "$changed"
+          touches() {
+            if grep -Eq "$1" <<<"$changed"; then echo true; else echo false; fi
+          }
           status=0
           grep -Evq '^(docs/.*|[^/]*\.md|LICENSE)$' <<<"$changed" || status=$?
-          if [ -n "$changed" ] && [ "$status" -eq 1 ]; then
+          if [ "$status" -eq 1 ]; then
             echo "Only documentation changed, so the Rust jobs skip."
             echo "rust=false" >> "$GITHUB_OUTPUT"
           else
             echo "rust=true" >> "$GITHUB_OUTPUT"
           fi
+          echo "conformance=$(touches '^(conformance/|crates/translate/sweep/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "collector=$(touches '^(collector/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
 
   lint:
     needs: [changes]
@@ -82,6 +104,8 @@ jobs:
         run: cargo test --doc --workspace --locked
 
   conformance-harness:
+    needs: [changes]
+    if: needs.changes.outputs.conformance == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -101,6 +125,8 @@ jobs:
           "$RUNNER_TEMP/sweep/bin/python" crates/translate/sweep/test_sweep.py
 
   collector:
+    needs: [changes]
+    if: needs.changes.outputs.collector == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -115,8 +141,19 @@ jobs:
         run: node --test
 
   test:
+    name: test (${{ matrix.shard }})
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core and store
+            filter: package(superheavy-core) | package(superheavy-store)
+          - shard: translate
+            filter: package(superheavy-translate)
+          - shard: rest
+            filter: not (package(superheavy-core) | package(superheavy-store) | package(superheavy-translate))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -128,13 +165,34 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-${{ hashFiles('Cargo.toml') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'rest' }}
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run --workspace --locked --profile ci --no-tests=pass
+      - run: cargo nextest run --workspace --locked --profile ci --no-tests=pass -E "$FILTER"
         env:
+          FILTER: ${{ matrix.filter }}
           TZ: America/Los_Angeles
+
+  test-result:
+    name: test
+    needs: [changes, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every test shard to pass, or the shards to skip for a documentation-only change
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUST: ${{ needs.changes.outputs.rust }}
+          SHARDS: ${{ needs.test.result }}
+        run: |
+          if [ "$CHANGES" = success ] && { [ "$SHARDS" = success ] || { [ "$SHARDS" = skipped ] && [ "$RUST" = false ]; }; }; then
+            echo "Test shards: $SHARDS."
+          else
+            echo "::error::The changes job ended $CHANGES and the test shards ended $SHARDS."
+            exit 1
+          fi
 
   drivers:
     needs: [changes]
