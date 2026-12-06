@@ -160,6 +160,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Ok(Err(Fallback::Retention));
         }
         let name = path.map(quote).join(".");
+        self.require_held_at(table, &name, read_at, &statement)
+            .await?;
         let at = |statement: &Statement| format!("STATEMENT => {}", literal(&statement.0));
         let changes = format!(
             "{name} CHANGES(INFORMATION => DEFAULT) AT({}) END({})",
@@ -272,6 +274,45 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             since: base.read_at,
             statement,
         }))
+    }
+}
+
+impl<S: ObjectStore + Sync> SnowflakeSource<S> {
+    pub(crate) async fn require_held_at(
+        &self,
+        table: &TableRef,
+        name: &str,
+        read_at: SourceInstant,
+        statement: &Statement,
+    ) -> Result<(), SourceError> {
+        let instant = format!("TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9)", read_at.0);
+        let statement = format!("STATEMENT => {}", literal(&statement.0));
+        let changes = |from: &str, to: &str| {
+            format!(
+                "(SELECT COUNT(*) FROM {name} CHANGES(INFORMATION => DEFAULT) AT({from}) END({to}))"
+            )
+        };
+        let moved = format!(
+            "SELECT {} + {} AS MOVED",
+            changes(&instant, &statement),
+            changes(&statement, &instant)
+        );
+        let rows = self.client.query(&moved, &[]).await?;
+        match rows.as_slice() {
+            [row] if row.len() == 1 && row[0].as_deref() == Some("0") => Ok(()),
+            [row]
+                if row.len() == 1
+                    && parse_number::<u64>(row[0].as_deref().unwrap_or("")).is_ok() =>
+            {
+                Err(SourceError::ClockBehind {
+                    table: table.clone(),
+                    read_at: read_at.0,
+                })
+            }
+            _ => Err(SourceError::Unexpected(format!(
+                "the changes between the copy's instant and its statement returned {rows:?}"
+            ))),
+        }
     }
 }
 

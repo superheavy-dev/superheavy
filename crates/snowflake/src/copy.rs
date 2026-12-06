@@ -264,10 +264,18 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if check_case {
             self.require_case_sensitive_identifiers().await?;
         }
+        let tracked = time_travel && before.facts.table.change_tracking;
         let (read_at, statement) = server_now_statement(&self.client).await?;
         let mut from = path.map(quote).join(".");
-        if time_travel {
+        if tracked {
+            self.require_held_at(table, &from, read_at, &statement)
+                .await?;
             from.push_str(&format!(" AT(STATEMENT => {})", literal(&statement.0)));
+        } else if time_travel {
+            from.push_str(&format!(
+                " AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))",
+                read_at.0
+            ));
         }
         if let Some(tests) = &tests {
             self.require_mapping_read(table, tests).await?;
@@ -365,7 +373,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 files,
             })),
             unloaded_as,
-            Some(Anchor {
+            tracked.then(|| Anchor {
                 lineage: before.lineage(),
                 statement,
             }),

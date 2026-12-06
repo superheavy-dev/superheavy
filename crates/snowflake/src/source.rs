@@ -51,6 +51,14 @@ pub enum SourceError {
         every: Duration,
         tolerance: Duration,
     },
+    /// The table changed between the source clock's reading of a copy's instant and the
+    /// statement that read the table for the copy, so the copy does not hold the table as it
+    /// was at that instant.
+    #[error(
+        "{table:?} changed between the source clock's reading {read_at} and the statement that \
+         read it for the copy; copy it again"
+    )]
+    ClockBehind { table: TableRef, read_at: i64 },
     #[error(
         "{0:?} shares its created_on and change token with another table, live or dropped, so no \
          read tells their data apart; copy it again after either is written or dropped for good"
@@ -1279,6 +1287,7 @@ mod tests {
         iceberg_listing: [Option<&'static str>; 3],
         iceberg_information: Result<&'static str, &'static str>,
         changes: Result<[&'static str; 4], &'static str>,
+        moved: &'static str,
     }
 
     type Containers = std::sync::Arc<std::sync::Mutex<Listing>>;
@@ -1373,6 +1382,7 @@ mod tests {
                     r#"{"metadataLocation":"s3://lake/A.x1/metadata/00002-b.metadata.json","status":"success"}"#,
                 ),
                 changes: Ok(["0", "0", "0", "0"]),
+                moved: "0",
             }
         }
     }
@@ -1419,7 +1429,7 @@ mod tests {
                     .filter_map(|rest| rest.split('\'').next())
                     .find(|id| !issued.lock().unwrap().contains(*id));
                 if let Some(id) = unknown {
-                    return Err(format!("000707 Statement {id} not found"));
+                    return Err(format!("000709 Statement {id} not found"));
                 }
                 Ok(if sql == CLOCK {
                     issued.lock().unwrap().insert(handle.to_owned());
@@ -1526,6 +1536,10 @@ mod tests {
                     rows(&["INFO"], &[&[account.iceberg_information?]])
                 } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
                     rows(&["status"], &[])
+                } else if sql.starts_with("SELECT (SELECT COUNT(*) FROM")
+                    && sql.ends_with("AS MOVED")
+                {
+                    rows(&["MOVED"], &[&[account.moved]])
                 } else if sql.starts_with("SELECT C.REMOVED, C.INSERTED, T.N, R.N FROM") {
                     rows(&["REMOVED", "INSERTED", "N", "N"], &[&account.changes?])
                 } else if sql.starts_with("COPY INTO") {
@@ -4990,7 +5004,10 @@ mod tests {
         assert_eq!(synced.full_because, None);
         crate::Base {
             read_at: staged.read_at,
-            anchor: synced.anchor.expect("a staged copy reports its anchor"),
+            anchor: synced.anchor.unwrap_or_else(|| crate::Anchor {
+                lineage: crate::Lineage(String::new()),
+                statement: crate::Statement(String::new()),
+            }),
             columns: staged.columns,
             rows: staged.rows,
         }
@@ -5048,6 +5065,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_tracked_copy_reads_at_its_statement_and_proves_its_instant() {
+        let t = table("M2_ADAPTER", "A");
+        let name = r#""SUPERHEAVY_TEST"."M2_ADAPTER"."A""#;
+        let (untracked, requests) = source(one_table_account("A", false)).await;
+        let synced = untracked
+            .sync_copy(&t, &ObjectPath("staging".into()), false, None)
+            .await
+            .unwrap();
+        let crate::Copied::Outcome(CopyOutcome::Staged(staged)) = &synced.copied else {
+            panic!("{synced:?}")
+        };
+        assert_eq!(synced.anchor, None);
+        let at = format!(
+            "FROM {name} AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))",
+            staged.read_at.0
+        );
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with("COPY INTO") && sql.contains(&at)),
+            "{requests:?}"
+        );
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.ends_with("AS MOVED"))
+        );
+
+        let (tracking, requests) = source(tracked(one_table_account("A", false))).await;
+        let base = base_of(&tracking).await;
+        let (instant, statement) = (
+            format!("TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9)", base.read_at.0),
+            format!("STATEMENT => '{}'", base.anchor.statement.0),
+        );
+        let moved = format!(
+            "SELECT (SELECT COUNT(*) FROM {name} CHANGES(INFORMATION => DEFAULT) AT({instant}) \
+             END({statement})) + (SELECT COUNT(*) FROM {name} CHANGES(INFORMATION => DEFAULT) \
+             AT({statement}) END({instant})) AS MOVED"
+        );
+        assert!(requests.lock().unwrap().contains(&moved), "{requests:?}");
+
+        let (lagging, requests) = source(Account {
+            moved: "1",
+            ..tracked(one_table_account("A", false))
+        })
+        .await;
+        let refused = lagging
+            .sync_copy(&t, &ObjectPath("staging".into()), false, None)
+            .await;
+        assert!(
+            matches!(refused, Err(SourceError::ClockBehind { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(asked(&requests, "COPY INTO"), 0);
+    }
+
+    #[tokio::test]
     async fn a_delta_falls_back_to_a_full_copy_whenever_it_cannot_prove_an_append() {
         let t = table("M2_ADAPTER", "A");
         type Edit = fn(&mut crate::Base);
@@ -5084,7 +5162,7 @@ mod tests {
                 "expired statement",
                 tracked(one_table_account("A", false)),
                 |base| base.anchor.statement.0 = "01b2c3d4-0000-1111-0000-abcdefabcdef".into(),
-                crate::Fallback::Changes("000707".into()),
+                crate::Fallback::Changes("000709".into()),
                 true,
             ),
             (

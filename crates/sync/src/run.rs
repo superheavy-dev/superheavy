@@ -983,7 +983,7 @@ mod tests {
                     .unwrap()
                     .get(id)
                     .cloned()
-                    .ok_or_else(|| format!("000707 Statement {id} not found")),
+                    .ok_or_else(|| format!("000709 Statement {id} not found")),
             )
         }
 
@@ -1251,6 +1251,11 @@ mod tests {
                     listed.rows[0][7] = Some(feed.current.lock().unwrap().len().to_string());
                 }
                 listed
+            } else if let (Some(feed), true) = (&knobs.feed, sql.ends_with(") AS MOVED")) {
+                let read = feed.at(sql, "END").expect("the check reads a statement")?;
+                let at_instant = feed.rows_at_end();
+                let moved = minus(&read, &at_instant).len() + minus(&at_instant, &read).len();
+                rows(&["MOVED"], &[&[Some(&moved.to_string())]])
             } else if let (Some(feed), true) =
                 (&knobs.feed, sql.starts_with("SELECT C.REMOVED, C.INSERTED"))
             {
@@ -4843,6 +4848,33 @@ mod tests {
         assert_eq!(summary["total-records"], "7");
     }
 
+    fn refused_behind_the_clock(all: &[Json]) {
+        let copy = &kind(all, "copy")[1];
+        assert_eq!(copy["result"], "source_failed", "{all:#?}");
+        assert!(
+            copy["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("changed between the source clock's reading")),
+            "{all:#?}"
+        );
+    }
+
+    async fn equal_only_after(root: &Path, replaced_at: i64) {
+        let reading = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+            .reading(&table())
+            .await
+            .unwrap()
+            .unwrap();
+        let superheavy_core::Watermark::Copied { equal_at, .. } = reading.watermark() else {
+            panic!("the copy has no watermark");
+        };
+        assert!(
+            equal_at.iter().all(|t| t.0 >= replaced_at),
+            "the mirror holds the replacement made at {replaced_at}, but claims it equals the \
+             source earlier: {equal_at:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_delta_must_not_confirm_rows_older_than_the_opening_token() {
         let dir = tempfile::tempdir().unwrap();
@@ -4866,16 +4898,11 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e}: {:?}", events(root)));
             *feed.lagged_end.lock().unwrap() = None;
-            let all = events(root);
-            assert_eq!(kind(&all, "copy")[1]["result"], "committed", "{all:#?}");
-            assert_eq!(
-                kind(&all, "full_copy")[0]["because"],
-                "1 rows were updated or deleted since the base copy",
-                "{all:#?}"
-            );
+            refused_behind_the_clock(&events(root));
             committed_locally(root, 2).await;
             wait_for(root, |log| confirmed_after_commit(log, 2)).await;
             assert_eq!(served_rows(root, false), expected(&latest));
+            equal_only_after(root, end).await;
         })
         .await;
     }
@@ -4908,20 +4935,11 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e}: {:?}", events(root)));
             *feed.lagged_end.lock().unwrap() = None;
-            let all = events(root);
-            assert_eq!(kind(&all, "copy")[1]["result"], "committed", "{all:#?}");
-            assert_eq!(
-                kind(&all, "full_copy")[0]["because"],
-                "1 rows were updated or deleted since the base copy",
-                "{all:#?}"
-            );
+            refused_behind_the_clock(&events(root));
             committed_locally(root, 2).await;
             wait_for(root, |log| confirmed_after_commit(log, 2)).await;
-            let end = kind(&events(root), "commit")[1]["read_at"]
-                .as_i64()
-                .unwrap();
-            assert!(base < end && end < replacement_committed_at);
             assert_eq!(served_rows(root, false), expected(&latest));
+            equal_only_after(root, replacement_committed_at).await;
         })
         .await;
     }
@@ -5024,7 +5042,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|sql| sql.contains("CHANGES("))
+                .any(|sql| sql.starts_with("SELECT C.REMOVED"))
         );
         let all = events(root);
         assert_eq!(
@@ -5336,7 +5354,10 @@ mod tests {
             wait_for(root, |log| kind(log, "commit").len() >= 2).await;
         })
         .await;
-        let changes: Vec<&String> = trace.iter().filter(|s| s.contains("CHANGES(")).collect();
+        let changes: Vec<&String> = trace
+            .iter()
+            .filter(|s| s.contains("CHANGES(") && !s.contains(" AS MOVED"))
+            .collect();
         assert!(changes.is_empty(), "{changes:#?}");
         let log = events(root);
         assert!(kind(&log, "delta").is_empty(), "{log:#?}");
