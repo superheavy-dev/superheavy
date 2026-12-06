@@ -382,7 +382,11 @@ async fn policies_read_from_recorded_show_columns_keep_every_type_servable() {
     mirror(&store).await;
 
     let (client, _) = fake_account(answer).await;
-    let poller = PolicyPoller::new(client, type_matrix().source);
+    let poller = PolicyPoller::new(
+        client,
+        type_matrix().source,
+        std::time::Duration::from_secs(60),
+    );
     let states = poller.cycle(&[type_matrix()]).await.unwrap();
     let [state] = states.as_slice() else {
         panic!("{states:?}")
@@ -434,7 +438,11 @@ fn s_last() -> Vec<(String, String, MirrorType)> {
 
 async fn publish_changed_s(store: &Store, replacement: &'static str) -> TablePolicies {
     let (client, _) = fake_account(move |statement| changed_s_type(statement, replacement)).await;
-    let poller = PolicyPoller::new(client, type_matrix().source);
+    let poller = PolicyPoller::new(
+        client,
+        type_matrix().source,
+        std::time::Duration::from_secs(60),
+    );
     let states = poller.cycle(&[type_matrix()]).await.unwrap();
     let [state] = states.as_slice() else {
         panic!("{states:?}")

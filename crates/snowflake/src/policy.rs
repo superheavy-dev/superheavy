@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use superheavy_core::policy::{
@@ -35,6 +36,7 @@ const ACTIVE: &str = "ACTIVE";
 pub struct PolicyPoller {
     client: Client,
     source: SourceId,
+    every: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,9 +88,20 @@ impl PolicyPoller {
     /// Reads the tables of `source` through `client`, whose role holds APPLY MASKING POLICY,
     /// APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY, APPLY PROJECTION POLICY and APPLY JOIN
     /// POLICY on the account, REFERENCES on each mirrored table, SELECT on each mapping table,
-    /// and a warehouse: POLICY_REFERENCES and the mapping-table reads need one.
-    pub fn new(client: Client, source: SourceId) -> Self {
-        Self { client, source }
+    /// and a warehouse: POLICY_REFERENCES and the mapping-table reads need one. A cycle starts
+    /// every `every`, and each state it writes serves for [`PolicyState::max_age_for`] that
+    /// interval.
+    pub fn new(client: Client, source: SourceId, every: Duration) -> Self {
+        Self {
+            client,
+            source,
+            every,
+        }
+    }
+
+    /// How often a cycle starts.
+    pub fn every(&self) -> Duration {
+        self.every
     }
 
     /// One cycle: the state of each of `tables`, in order. Fails only when the source clock
@@ -109,6 +122,7 @@ impl PolicyPoller {
                 table: table.clone(),
                 read_from,
                 read_until,
+                max_age_seconds: PolicyState::max_age_for(self.every).as_secs(),
                 policies: match &read {
                     Ok(policies) => policies[i].clone(),
                     Err(reason) => TablePolicies::Unknown {

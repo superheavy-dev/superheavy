@@ -76,8 +76,6 @@ const AUTHORIZATION_TTL: Duration = Duration::from_secs(5);
 /// withdrawn within the same bound as a privilege revoked outside the front door.
 pub const STATE_TTL: Duration = AUTHORIZATION_TTL;
 
-const POLICY_MAX_AGE: Duration = Duration::from_secs(150);
-
 const METADATA_TTL: Duration = Duration::from_secs(60);
 
 const SESSION_PARAMETERS_TTL: Duration = Duration::from_secs(60);
@@ -343,6 +341,8 @@ struct Table {
     reading: Arc<Reading>,
     copy: superheavy_core::CommittedCopy,
     class_key: Option<ClassKey>,
+    policies_from: SourceInstant,
+    policies_until: SourceInstant,
 }
 
 impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
@@ -683,6 +683,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             && encoded.columns == described.columns
         {
             self.unchanged(epoch)?;
+            self.policies_still_current(&fresh)?;
             return Ok(Served {
                 body: reply::body(&query_id, &encoded, &names),
                 query_id,
@@ -713,6 +714,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let encoded =
             encode(format, &described, &batches, rows).map_err(|e| format!("encode_error:{e}"))?;
         self.unchanged(epoch)?;
+        self.policies_still_current(&fresh)?;
         let body = reply::body(&query_id, &encoded, &names);
         let tags = fresh.iter().map(|t| t.table.key()).collect();
         self.results
@@ -762,6 +764,17 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         Ok((Some(common.staleness), copies))
     }
 
+    fn policies_still_current(&self, fresh: &[Table]) -> Result<(), String> {
+        let now = self.clock.now().ok_or("source_clock_unknown")?;
+        match fresh
+            .iter()
+            .find(|t| now < t.policies_from || now > t.policies_until)
+        {
+            Some(t) => Err(format!("policy_unknown:{}", display(&t.table))),
+            None => Ok(()),
+        }
+    }
+
     fn unchanged(&self, epoch: u64) -> Result<(), String> {
         if self.epoch.load(Ordering::SeqCst) == epoch {
             Ok(())
@@ -801,8 +814,9 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 .await
                 .map_err(|_| format!("policy_unknown:{name}"))?
                 .ok_or_else(|| format!("policy_unknown:{name}"))?;
+            let checked_at = self.clock.now().ok_or("source_clock_unknown")?;
             let policies = state
-                .current(now, POLICY_MAX_AGE)
+                .current(checked_at.max(now))
                 .map_err(|_| format!("policy_unknown:{name}"))?
                 .clone();
             if !policies.live.is_empty() {
@@ -870,6 +884,14 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 reading,
                 copy,
                 class_key,
+                policies_from: state.read_from,
+                policies_until: SourceInstant(
+                    state.read_from.0.saturating_add(
+                        i64::try_from(state.max_age_seconds)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(1_000_000_000),
+                    ),
+                ),
             });
         }
         Ok(fresh)

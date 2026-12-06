@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
-use superheavy_core::policy::{PolicyState, TablePolicies};
+use superheavy_core::policy::{LONGEST_POLL, PolicyState, TablePolicies};
 use superheavy_core::selection::{
     CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
 };
@@ -58,11 +58,15 @@ APPLY PROJECTION POLICY and APPLY JOIN POLICY on the account, held directly or t
 role: Snowflake hides policies from a role without them, so without them every table is blocked.
 It also needs USAGE on each database and schema and a privilege such as REFERENCES on each
 table it checks, or the read fails and the table is blocked. These privileges can also change policies, so keep them on a role used only for reading them.
-run reads the policies of every approved table in that role every 60 s, on SNOWFLAKE_WAREHOUSE,
+run reads the policies of every approved table in that role every 300 s, on SNOWFLAKE_WAREHOUSE,
 and stores them beside the mirror: the columns masking and projection policies reach, policies
 that keep a table live, and each row access policy with a hash of its body and the role names
 of the tables the body reads, which the role needs SELECT on. A cycle that cannot prove the role
-sees every policy marks every table's policies unknown.
+sees every policy marks every table's policies unknown. SUPERHEAVY_POLICY_EVERY_SECONDS sets
+another whole number of seconds from 60 to 3600; a table whose policies were last read more than
+two intervals and 30 s before goes to Snowflake. Right after each read, SNOWFLAKE_ROLE suspends
+SNOWFLAKE_WAREHOUSE unless a copy round or another statement is running on it, which needs
+OPERATE on the warehouse.
 
 For each selected table the plan lists the other tables, live or dropped, with the same
 created_on; tables created in the same millisecond count as well as tables cloned together. A
@@ -126,6 +130,7 @@ const SYNC_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"sync"}"#;
 const STAGE: &str = "SYNC_STAGE";
 const POLL_EVERY_SECONDS: u64 = 60;
 const CENSUS_EVERY_SECONDS: u64 = 600;
+const POLICY_EVERY: Duration = Duration::from_secs(300);
 const LONGEST_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 const POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const RESUME_MINIMUM_SECONDS: f64 = 60.0;
@@ -279,7 +284,7 @@ struct PolicyCheck {
 impl PolicyCheck {
     async fn new(client: Client, account: SourceId) -> Self {
         Self {
-            poller: PolicyPoller::new(client.clone(), account.clone()),
+            poller: PolicyPoller::new(client.clone(), account.clone(), POLICY_EVERY),
             blind_spot: policy_blind_spot(&client).await,
             serve_as: serve_as_roles(std::env::var("SNOWFLAKE_SERVE_AS_ROLES").ok()),
             client,
@@ -631,6 +636,7 @@ async fn run_daemon(path: &Path, root: &Path, telemetry: &Telemetry) -> Result<(
             poll_timeout: POLL_TIMEOUT,
         },
         every.census,
+        every.policy,
         run::shutdown,
         |beat| telemetry.send(&[Event::SyncHeartbeat(beat)]),
     )
@@ -648,6 +654,7 @@ async fn daemon<S: Future<Output = ()>>(
     connect: impl FnOnce() -> Result<(Client, Client), Box<dyn Error>>,
     timing: run::Timing,
     census_every: Duration,
+    policy_every: Duration,
     stop: impl FnOnce() -> std::io::Result<S>,
     heartbeat: impl Fn(SyncHeartbeat),
 ) -> Result<(), Box<dyn Error>> {
@@ -680,7 +687,7 @@ async fn daemon<S: Future<Output = ()>>(
         kind,
     };
     client.query(&stage.create_statement(), &[]).await?;
-    let poller = PolicyPoller::new(policy_client.clone(), account.clone());
+    let poller = PolicyPoller::new(policy_client.clone(), account.clone(), policy_every);
     let census_client = var("SNOWFLAKE_POLICY_ROLE").map(|_| policy_client);
     let serving = classes::Serving {
         policies: Some(poller),
@@ -759,7 +766,7 @@ fn daemon_source<S>(
     census_every: Duration,
 ) -> SnowflakeSource<S> {
     let source = SnowflakeSource::new(client, account, store, stage)
-        .with_policy_states(crate::policies::POLICY_MAX_AGE)
+        .with_policy_states()
         .check_siblings_every(census_every, Duration::MAX)
         .expect("intervals are above zero and at most a day");
     match census_client {
@@ -772,16 +779,18 @@ fn daemon_source<S>(
 struct Intervals {
     poll: Duration,
     census: Duration,
+    policy: Duration,
 }
 
 fn intervals(
     var: &impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Intervals, String> {
-    let seconds = |name: &str, default: u64| {
+    let within = |name: &str, default: u64, range: std::ops::RangeInclusive<u64>| {
         let refused = |value: &dyn std::fmt::Debug| {
             format!(
-                "{name} must be a whole number of seconds from 1 to {LONGEST_INTERVAL_SECONDS}, \
-                 not {value:?}"
+                "{name} must be a whole number of seconds from {} to {}, not {value:?}",
+                range.start(),
+                range.end()
             )
         };
         let value = match var(name) {
@@ -790,15 +799,19 @@ fn intervals(
             Err(std::env::VarError::NotUnicode(value)) => return Err(refused(&value)),
         };
         match value.parse::<u64>() {
-            Ok(seconds) if (1..=LONGEST_INTERVAL_SECONDS).contains(&seconds) => {
-                Ok(Duration::from_secs(seconds))
-            }
+            Ok(seconds) if range.contains(&seconds) => Ok(Duration::from_secs(seconds)),
             _ => Err(refused(&value)),
         }
     };
+    let seconds = |name: &str, default: u64| within(name, default, 1..=LONGEST_INTERVAL_SECONDS);
     Ok(Intervals {
         poll: seconds("SUPERHEAVY_POLL_EVERY_SECONDS", POLL_EVERY_SECONDS)?,
         census: seconds("SUPERHEAVY_CENSUS_EVERY_SECONDS", CENSUS_EVERY_SECONDS)?,
+        policy: within(
+            "SUPERHEAVY_POLICY_EVERY_SECONDS",
+            POLICY_EVERY.as_secs(),
+            RESUME_MINIMUM_SECONDS as u64..=LONGEST_POLL.as_secs(),
+        )?,
     })
 }
 
@@ -1039,6 +1052,7 @@ mod tests {
                 poll_timeout: POLL_TIMEOUT,
             },
             Duration::from_secs(600),
+            Duration::from_secs(300),
             || -> std::io::Result<std::future::Pending<()>> { panic!("started") },
             |_| panic!("heartbeat"),
         )
@@ -1052,46 +1066,70 @@ mod tests {
     }
 
     #[test]
-    fn unset_intervals_poll_every_minute_and_list_siblings_every_ten_minutes() {
+    fn unset_intervals_poll_every_minute_list_siblings_every_ten_and_read_policies_every_five() {
         assert_eq!(
             intervals(&|_: &str| Err(std::env::VarError::NotPresent)),
             Ok(Intervals {
                 poll: Duration::from_secs(60),
                 census: Duration::from_secs(600),
+                policy: Duration::from_secs(300),
             })
         );
     }
 
     #[test]
     fn intervals_are_read_in_whole_seconds_from_the_environment() {
-        let set = |poll: &'static str, census: &'static str| {
+        let set = |poll: &'static str, census: &'static str, policy: &'static str| {
             intervals(&move |name: &str| match name {
                 "SUPERHEAVY_POLL_EVERY_SECONDS" => Ok(poll.into()),
                 "SUPERHEAVY_CENSUS_EVERY_SECONDS" => Ok(census.into()),
+                "SUPERHEAVY_POLICY_EVERY_SECONDS" => Ok(policy.into()),
                 _ => Err(std::env::VarError::NotPresent),
             })
         };
         assert_eq!(
-            set("300", "3600"),
+            set("300", "3600", "900"),
             Ok(Intervals {
                 poll: Duration::from_secs(300),
                 census: Duration::from_secs(3600),
+                policy: Duration::from_secs(900),
             })
         );
         assert_eq!(
-            set("1", "86400"),
+            set("1", "86400", "60"),
             Ok(Intervals {
                 poll: Duration::from_secs(1),
                 census: Duration::from_secs(86400),
+                policy: Duration::from_secs(60),
             })
         );
         assert_eq!(
-            set("120", "30"),
+            set("120", "30", "3600"),
             Ok(Intervals {
                 poll: Duration::from_secs(120),
                 census: Duration::from_secs(30),
+                policy: Duration::from_secs(3600),
             })
         );
+    }
+
+    #[test]
+    fn a_policy_interval_under_a_minute_or_over_an_hour_is_refused() {
+        for value in ["1", "59", "3601", "86400"] {
+            let error = intervals(&|asked: &str| {
+                (asked == "SUPERHEAVY_POLICY_EVERY_SECONDS")
+                    .then(|| value.to_string())
+                    .ok_or(std::env::VarError::NotPresent)
+            })
+            .unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    "SUPERHEAVY_POLICY_EVERY_SECONDS must be a whole number of seconds from 60 to \
+                     3600, not {value:?}"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1099,6 +1137,7 @@ mod tests {
         for name in [
             "SUPERHEAVY_POLL_EVERY_SECONDS",
             "SUPERHEAVY_CENSUS_EVERY_SECONDS",
+            "SUPERHEAVY_POLICY_EVERY_SECONDS",
         ] {
             for value in [
                 "0",
@@ -1278,6 +1317,7 @@ mod tests {
             table: table.clone(),
             read_from: superheavy_core::SourceInstant(0),
             read_until: superheavy_core::SourceInstant(1),
+            max_age_seconds: 150,
             policies,
         }
     }

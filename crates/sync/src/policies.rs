@@ -1,13 +1,7 @@
-use std::time::Duration;
-
 use serde_json::{Value as Json, json};
 use superheavy_core::policy::{PolicyStates, TablePolicies};
 use superheavy_core::{ObjectStore, TableRef};
 use superheavy_snowflake::PolicyPoller;
-
-pub(crate) const POLICY_EVERY: Duration = Duration::from_secs(60);
-
-pub(crate) const POLICY_MAX_AGE: Duration = Duration::from_secs(150);
 
 pub(crate) async fn poll<S: ObjectStore + Sync>(
     poller: &PolicyPoller,

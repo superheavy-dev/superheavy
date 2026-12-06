@@ -181,6 +181,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             return Err("limit_reached".into());
         }
         self.unchanged(epoch)?;
+        self.policies_still_current(&fresh)?;
         Ok(Answer {
             output: servable.output().to_vec(),
             batches,

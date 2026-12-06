@@ -231,6 +231,7 @@ async fn policies(store: &Store, table: TableRef, policies: TablePolicies) {
             table,
             read_from: at(-10),
             read_until: at(-9),
+            max_age_seconds: 150,
             policies,
         })
         .await

@@ -183,7 +183,11 @@ async fn faulty(fault: Fault) -> PolicyPoller {
         panic!("unexpected statement {statement}");
     })
     .await;
-    PolicyPoller::new(client, SourceId("ACME-PROD".into()))
+    PolicyPoller::new(
+        client,
+        SourceId("ACME-PROD".into()),
+        std::time::Duration::from_secs(60),
+    )
 }
 
 #[tokio::test]

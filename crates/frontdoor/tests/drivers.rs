@@ -227,6 +227,7 @@ async fn mirror(root: &Path) -> PathBuf {
             table: target.clone(),
             read_from: SourceInstant(BASE * SECOND - 10 * SECOND),
             read_until: SourceInstant(BASE * SECOND - 9 * SECOND),
+            max_age_seconds: 150,
             policies: TablePolicies::Read(Box::new(ReadPolicies {
                 created_on: 0,
                 columns: table

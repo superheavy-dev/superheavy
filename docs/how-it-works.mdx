@@ -27,9 +27,9 @@ Nothing is mirrored until it is approved.
 `superheavy sync run` copies each approved table by unloading it through a Snowflake stage, checks
 its row count, and commits it to the mirror's catalog with the Snowflake instant the copy is equal
 at. It polls every 60 seconds, or every third of the tightest approved `tolerance_seconds` when
-that is shorter, and copies a table again when Snowflake reports a change. Each copy round suspends
-the warehouse when nothing else runs on it, so the warehouse bills no idle time while the round
-writes the mirror.
+that is shorter, and copies a table again when Snowflake reports a change. Each copy round and each
+policy read suspends the warehouse when nothing else runs on it, so the warehouse bills no idle
+time while the round writes the mirror or between policy reads.
 
 With `SUPERHEAVY_S3_BUCKET` and `SUPERHEAVY_S3_PREFIX` set, the mirror is in S3 and unloads go
 through an external stage on `SNOWFLAKE_STORAGE_INTEGRATION`. Otherwise the mirror is in

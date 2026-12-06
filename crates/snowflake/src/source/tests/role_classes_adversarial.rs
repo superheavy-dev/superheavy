@@ -234,7 +234,7 @@ async fn a_mapping_change_during_the_unload_stages_no_class() {
         ..account
     })
     .await;
-    let source = source.with_policy_states(Duration::from_secs(60));
+    let source = source.with_policy_states();
     superheavy_core::policy::PolicyStates::new(&source.store)
         .write(&class_state(&t, false, "7", "h1"))
         .await

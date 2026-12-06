@@ -39,6 +39,8 @@ pub(crate) struct DaemonSource<S> {
     store: S,
     serve_as: Vec<Ident>,
     warehouse: Option<Warehouse>,
+    copying: AtomicBool,
+    round_gate: tokio::sync::Mutex<()>,
     known: Mutex<BTreeMap<TableRef, Class>>,
     losses: Mutex<Losses>,
     report: Box<dyn Fn(Json) + Send + Sync>,
@@ -78,11 +80,43 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             store,
             serve_as,
             warehouse,
+            copying: AtomicBool::new(false),
+            round_gate: tokio::sync::Mutex::new(()),
             known: Mutex::default(),
             losses: Mutex::default(),
             report: Box::new(report),
             in_place: None,
             changes: None,
+        }
+    }
+
+    pub(crate) async fn copy_round_starts(&self) {
+        let _gate = self.round_gate.lock().await;
+        self.copying.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn copy_round_ended(&self) {
+        self.copying.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn policies_read(&self) {
+        let Some(warehouse) = &self.warehouse else {
+            return;
+        };
+        let _gate = self.round_gate.lock().await;
+        let event = if self.copying.load(Ordering::SeqCst) {
+            Some(json!({
+                "event": "warehouse_suspend",
+                "after": "policies",
+                "warehouse": warehouse.name,
+                "suspended": false,
+                "copying": true,
+            }))
+        } else {
+            warehouse.suspend("policies").await
+        };
+        if let Some(event) = event {
+            (self.report)(event);
         }
     }
 
@@ -339,7 +373,7 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
 
     async fn round_staged(&self) {
         if let Some(warehouse) = &self.warehouse
-            && let Some(event) = warehouse.suspend().await
+            && let Some(event) = warehouse.suspend("copy_round").await
         {
             (self.report)(event);
         }
@@ -524,12 +558,16 @@ impl Warehouse {
         }
     }
 
-    async fn suspend(&self) -> Option<Json> {
+    async fn suspend(&self, after: &str) -> Option<Json> {
         if self.refused.load(Ordering::SeqCst) {
             return None;
         }
         let report = |fields: Json| {
-            let mut event = json!({ "event": "warehouse_suspend", "warehouse": self.name });
+            let mut event = json!({
+                "event": "warehouse_suspend",
+                "after": after,
+                "warehouse": self.name,
+            });
             if let (Some(event), Json::Object(fields)) = (event.as_object_mut(), fields) {
                 event.extend(fields);
             }
@@ -545,11 +583,12 @@ impl Warehouse {
             Err(e) => return report(json!({ "suspended": false, "error": e.to_string() })),
         };
         let column = |name: &str| shown.columns.iter().position(|c| c == name);
-        let (Some(name), Some(state), Some(running), Some(queued)) = (
+        let (Some(name), Some(state), Some(running), Some(queued), Some(auto_resume)) = (
             column("name"),
             column("state"),
             column("running"),
             column("queued"),
+            column("auto_resume"),
         ) else {
             return report(
                 json!({ "suspended": false, "error": "SHOW WAREHOUSES lacks a column" }),
@@ -592,10 +631,18 @@ impl Warehouse {
                 "queued": queued,
             }));
         }
+        if !field(auto_resume).is_some_and(|on| on.eq_ignore_ascii_case("true")) {
+            return report(json!({ "suspended": false, "auto_resume": false }));
+        }
         let exact = field(name).expect("the row is named");
         let suspend = format!("ALTER WAREHOUSE \"{}\" SUSPEND", exact.replace('"', "\"\""));
         match self.client.query(&suspend, &[]).await {
             Ok(_) => report(json!({ "suspended": true })),
+            Err(superheavy_snowflake::Error::Statement { code, .. })
+                if code == ALREADY_SUSPENDED =>
+            {
+                report(json!({ "suspended": false, "state": "SUSPENDED" }))
+            }
             Err(e) => {
                 let refused = matches!(
                     &e,
@@ -617,3 +664,7 @@ impl Warehouse {
 // Snowflake: 003001 is the error code for a statement the role lacks a privilege for, such as
 // ALTER WAREHOUSE ... SUSPEND without OPERATE.
 const INSUFFICIENT_PRIVILEGES: &str = "003001";
+
+// Snowflake: 090064 is the error code for suspending a warehouse that is already suspended,
+// such as one AUTO_SUSPEND stopped after SHOW WAREHOUSES listed it as started.
+const ALREADY_SUSPENDED: &str = "090064";
