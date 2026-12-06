@@ -326,7 +326,10 @@ fn enforced(
 }
 
 fn created_on_nanos(listed: &str) -> Option<i64> {
-    let utc = listed.strip_suffix("+00:00")?;
+    // Snowflake renders TZH:TZM of a UTC timestamp as "Z", not "+00:00".
+    let utc = listed
+        .strip_suffix('Z')
+        .or_else(|| listed.strip_suffix("+00:00"))?;
     let at = humantime::parse_rfc3339(&format!("{utc}Z")).ok()?;
     i64::try_from(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()).ok()
 }
@@ -2092,13 +2095,18 @@ mod tests {
         fn created_on_must_match_to_the_nanosecond_in_utc() {
             let table = t("DB.S.T");
             let good = || Some(read_as(&table, read(&[], &["ID", "SSN"], &["SSN"], None)));
-            assert_eq!(
-                enforced(names(), good(), &table, Some(CREATED_ON), &bi()),
-                Policy::Enforced(names())
-            );
+            for listed in [CREATED_ON, "2026-12-01T00:00:00.000000000Z"] {
+                assert_eq!(
+                    enforced(names(), good(), &table, Some(listed), &bi()),
+                    Policy::Enforced(names()),
+                    "{listed:?}"
+                );
+            }
             for listed in [
-                "2026-12-01T00:00:00.000000000Z",
                 "2026-12-01T00:00:00.000000000+0000",
+                "2026-12-01T00:00:00.000000001Z",
+                "2026-12-01T00:00:00.000000000+00:00Z",
+                "Z",
                 "2026-12-01T00:00:00.000000000 +00:00",
                 " 2026-12-01T00:00:00.000000000+00:00",
                 "2026-12-01T09:00:00.000000000+09:00",

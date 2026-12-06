@@ -637,9 +637,11 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
             location: location(&self.url, &root),
             root,
         };
+        let copied =
+            |ident: &&superheavy_core::Ident| staged.columns.iter().any(|c| c.name == **ident);
         let layout = superheavy_mirror::Layout {
-            sort_by: layout.sort.clone(),
-            index_on: layout.index.clone(),
+            sort_by: layout.sort.iter().filter(copied).cloned().collect(),
+            index_on: layout.index.iter().filter(copied).cloned().collect(),
         };
         let delta = staged_as.as_ref().and_then(|s| s.delta.as_ref());
         let snapshot = match delta {
@@ -1540,6 +1542,19 @@ mod tests {
         unexpected: &Arc<Mutex<Vec<String>>>,
         done: fn(&[Json]) -> bool,
     ) {
+        let layout = Layout {
+            sort: vec![Ident("ID".into())],
+            index: vec![Ident("ID".into())],
+        };
+        run_with_layout_until(root, unexpected, layout, done).await;
+    }
+
+    async fn run_with_layout_until(
+        root: &Path,
+        unexpected: &Arc<Mutex<Vec<String>>>,
+        layout: Layout,
+        done: fn(&[Json]) -> bool,
+    ) {
         let client = account(root.join("store"), unexpected.clone()).await;
         let stage = Stage {
             database: Ident("D".into()),
@@ -1550,13 +1565,7 @@ mod tests {
                 integration: Ident("I".into()),
             },
         };
-        let approved = BTreeMap::from([(
-            table(),
-            Layout {
-                sort: vec![Ident("ID".into())],
-                index: vec![Ident("ID".into())],
-            },
-        )]);
+        let approved = BTreeMap::from([(table(), layout)]);
         let timing = Timing {
             poll_every: Duration::from_millis(200),
             poll_timeout: Duration::from_secs(2),
@@ -1602,6 +1611,28 @@ mod tests {
             .iter()
             .position(|e| e["event"] == "poll" && e["tables"][0]["confirmed_now"] == true)
             .map(|at| takeover + at)
+    }
+
+    #[tokio::test]
+    async fn a_layout_column_the_copy_does_not_hold_is_left_out_instead_of_failing_every_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let layout = Layout {
+            sort: vec![Ident("ID".into()), Ident("SSN".into())],
+            index: vec![Ident("SSN".into())],
+        };
+        run_with_layout_until(root.path(), &unexpected, layout, |events| {
+            confirmed_after_commit(events, 1)
+        })
+        .await;
+        let all = events(root.path());
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        assert_eq!(kind(&all, "commit").len(), 1, "{all:#?}");
+        let failed: Vec<_> = kind(&all, "copy")
+            .into_iter()
+            .filter(|e| e["result"] != "committed")
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[tokio::test]
