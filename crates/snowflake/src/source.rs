@@ -1426,7 +1426,12 @@ mod tests {
         let current_database = std::sync::Mutex::new(None::<String>);
         let copied = std::sync::atomic::AtomicBool::new(false);
         let issued = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
-        let (client, requests, timeouts) = crate::fake::fake_account_before(
+        let crate::fake::FakeAccount {
+            client,
+            requests,
+            timeouts,
+            ..
+        } = crate::fake::fake_account_before(
             move |sql, handle| {
                 let unknown = sql
                     .split("STATEMENT => '")

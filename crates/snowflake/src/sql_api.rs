@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
+use crate::Statements;
+
+const FIRST_POLL: Duration = Duration::from_millis(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TOKEN_LIFETIME_SECS: u64 = 3_540;
 
@@ -31,6 +34,9 @@ pub enum Error {
     },
     #[error("unexpected response (HTTP {status}): {body}")]
     Response { status: u16, body: String },
+    /// The client's statements were stopped, so it sends no new ones.
+    #[error("the client is stopping and sends no new statements")]
+    Stopping,
 }
 
 #[derive(Clone)]
@@ -121,6 +127,7 @@ pub struct Client {
     credential: Credential,
     query_tag: String,
     statement_timeout: u64,
+    statements: Option<Statements>,
 }
 
 #[derive(Serialize)]
@@ -185,6 +192,7 @@ impl Client {
             credential,
             query_tag: "superheavy".to_string(),
             statement_timeout: 600,
+            statements: None,
         })
     }
 
@@ -213,6 +221,15 @@ impl Client {
     #[cfg(any(test, feature = "fake"))]
     pub(crate) fn with_base_url(mut self, base_url: String) -> Self {
         self.base_url = base_url;
+        self
+    }
+
+    /// Has `statements` track every statement this client and its clones send from now on, so
+    /// that once they stop, the client refuses new statements and the ones in flight can be
+    /// cancelled. A tracked client submits each statement asynchronously, so Snowflake returns
+    /// its handle at once rather than after up to 45 s.
+    pub fn tracked_by(mut self, statements: &Statements) -> Self {
+        self.statements = Some(statements.clone());
         self
     }
 
@@ -330,14 +347,52 @@ impl Client {
             self.base_url,
             uuid::Uuid::new_v4()
         );
-        let response = self.send(self.http.post(url).json(&request)).await?;
-        self.finish(response).await
+        let Some(statements) = &self.statements else {
+            let response = self.send(self.http.post(url).json(&request)).await?;
+            return self.finish(response).await;
+        };
+        let ticket = statements.begin(self.untracked(), sql)?;
+        let post = self.http.post(format!("{url}&async=true")).json(&request);
+        let (client, tracker, id) = (self.untracked(), statements.clone(), ticket.id);
+        let sent = tokio::spawn(async move {
+            if tracker.is_stopped() {
+                tracker.submitted(id, None);
+                return Err(Error::Stopping);
+            }
+            let sent = client.send(post).await;
+            let handle = sent.as_ref().ok().and_then(|r| r.statement_handle.clone());
+            tracker.submitted(id, handle);
+            sent
+        })
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
+        let finished = self.finish(sent).await;
+        ticket.end();
+        finished
+    }
+
+    fn untracked(&self) -> Self {
+        Self {
+            statements: None,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) async fn cancel(&self, handle: &str) -> Result<(), Error> {
+        self.send(self.http.post(format!(
+            "{}/api/v2/statements/{handle}/cancel",
+            self.base_url
+        )))
+        .await
+        .map(drop)
     }
 
     async fn finish(&self, mut response: StatementResponse) -> Result<StatementResponse, Error> {
+        let mut wait = FIRST_POLL;
         while response.result_set_meta_data.is_none() {
             let handle = statement_handle(&response)?;
-            tokio::time::sleep(POLL_INTERVAL).await;
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(POLL_INTERVAL);
             response = self
                 .send(
                     self.http
@@ -571,5 +626,202 @@ mod tests {
             parse.err()
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cancel {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{Instant, sleep, timeout};
+
+    use super::*;
+    use crate::{Cancellation, Statements};
+
+    type Trace = Arc<Mutex<Vec<String>>>;
+
+    fn handle(sql: &str) -> &str {
+        match sql {
+            "known" => "a-a",
+            "hang" => "b-b",
+            "error" => "c-c",
+            "finished" => "d-d",
+            _ => panic!("unexpected statement {sql}"),
+        }
+    }
+
+    async fn respond(stream: TcpStream, trace: Trace) {
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        stream.read_line(&mut request).await.unwrap();
+        let path = request.split_whitespace().nth(1).unwrap();
+        let mut size = 0;
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; size];
+        stream.read_exact(&mut body).await.unwrap();
+        let submit = path.starts_with("/api/v2/statements?");
+        let sql = if submit {
+            let body: Json = serde_json::from_slice(&body).unwrap();
+            body["statement"].as_str().unwrap().to_owned()
+        } else {
+            path.strip_prefix("/api/v2/statements/").unwrap().to_owned()
+        };
+        trace.lock().unwrap().push(sql.clone());
+        let (status, body) = match sql.as_str() {
+            "unknown" | "b-b/cancel" => std::future::pending().await,
+            "d-d/cancel" => (
+                "422 Unprocessable Entity",
+                json!({"code":"000605", "message":"statement already finished"}),
+            ),
+            "c-c/cancel" => (
+                "503 Service Unavailable",
+                json!({"code":"390000", "message":"cancel temporarily unavailable"}),
+            ),
+            x if x.ends_with("/cancel") => ("200 OK", json!({"code":"000000"})),
+            _ => (
+                "202 Accepted",
+                json!({"statementHandle": if submit { handle(&sql) } else { &sql }}),
+            ),
+        };
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.get_mut().write_all(response.as_bytes()).await;
+    }
+
+    async fn fixture() -> (Client, Statements, Trace) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let trace = Trace::default();
+        tokio::spawn({
+            let trace = trace.clone();
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(respond(stream, trace.clone()));
+                }
+            }
+        });
+        let statements = Statements::default();
+        let client = Client::with_credential(
+            Connection {
+                account: "fixture".into(),
+                user: "fixture".into(),
+                role: "fixture".into(),
+                warehouse: "fixture".into(),
+                database: "fixture".into(),
+                schema: None,
+            },
+            Credential::OAuth("fixture".into()),
+        )
+        .unwrap()
+        .with_base_url(endpoint)
+        .tracked_by(&statements);
+        (client, statements, trace)
+    }
+
+    fn inflight(client: &Client, sql: &'static str) -> tokio::task::JoinHandle<()> {
+        let client = client.clone();
+        tokio::spawn(async move { drop(client.query(sql, &[]).await) })
+    }
+
+    async fn saw(trace: &Trace, predicate: impl Fn(&[String]) -> bool) {
+        timeout(Duration::from_secs(3), async {
+            while !predicate(&trace.lock().unwrap()) {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("wire barrier not reached: {:?}", trace.lock().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_known_handle_is_cancelled_while_another_submit_never_answers() {
+        let (client, tracker, trace) = fixture().await;
+        let known = inflight(&client, "known");
+        let unknown = inflight(&client, "unknown");
+        saw(&trace, |trace| {
+            trace.iter().any(|x| x == handle("known")) && trace.iter().any(|x| x == "unknown")
+        })
+        .await;
+        let start = Instant::now();
+        tracker.stop();
+        assert!(matches!(
+            client.query("must-not-start", &[]).await,
+            Err(Error::Stopping)
+        ));
+        known.abort();
+        unknown.abort();
+        let cancelled = tracker.cancel(start + Duration::from_secs(1)).await;
+        sleep(Duration::from_millis(50)).await;
+        let trace = trace.lock().unwrap().clone();
+        assert_eq!(cancelled.len(), 2);
+        assert!(
+            cancelled
+                .iter()
+                .any(|c| c.handle.is_none() && c.outcome == Cancellation::TimedOut)
+        );
+        assert!(trace.iter().any(|x| x == "a-a/cancel"), "{trace:?}");
+        assert!(
+            cancelled
+                .iter()
+                .any(|c| c.handle.as_deref() == Some(handle("known"))
+                    && c.outcome == Cancellation::Confirmed)
+        );
+    }
+
+    #[tokio::test]
+    async fn each_cancellation_reports_its_own_outcome_and_a_hung_one_ends_at_the_deadline() {
+        let (client, tracker, trace) = fixture().await;
+        let sql = ["hang", "error", "finished", "known"];
+        let queries = sql.map(|x| inflight(&client, x));
+        saw(&trace, |trace| {
+            sql.iter().all(|x| trace.iter().any(|t| t == handle(x)))
+        })
+        .await;
+        let start = Instant::now();
+        tracker.stop();
+        for query in queries {
+            query.abort();
+        }
+        let cancelled = tracker.cancel(start + Duration::from_secs(1)).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(cancelled.len(), 4);
+        for (id, expected) in [
+            ("hang", Cancellation::TimedOut),
+            ("known", Cancellation::Confirmed),
+        ] {
+            assert_eq!(
+                cancelled
+                    .iter()
+                    .find(|x| x.statement == id)
+                    .unwrap()
+                    .outcome,
+                expected
+            );
+        }
+        for id in ["error", "finished"] {
+            assert!(matches!(
+                cancelled
+                    .iter()
+                    .find(|x| x.statement == id)
+                    .unwrap()
+                    .outcome,
+                Cancellation::Failed(_)
+            ));
+        }
     }
 }
