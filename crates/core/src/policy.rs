@@ -23,6 +23,12 @@ pub struct PolicyState {
     pub policies: TablePolicies,
 }
 
+/// The longest interval a policy poller may read at.
+pub const LONGEST_POLL: Duration = Duration::from_secs(3600);
+
+/// The longest a policy state may serve: [`PolicyState::max_age_for`] the longest interval.
+pub const MAX_AGE_CEILING: Duration = Duration::from_secs(2 * 3600 + 30);
+
 fn sixty_second_cycle_max_age() -> u64 {
     PolicyState::max_age_for(Duration::from_secs(60)).as_secs()
 }
@@ -191,15 +197,35 @@ impl PolicyState {
     }
 
     /// The policies this state read, when it read them and its cycle began no more than
-    /// `max_age_seconds` before `at`, a source instant; otherwise why the table's policies are
-    /// unknown at `at`.
+    /// `max_age_seconds` before `at`, an upper bound on the source's clock; otherwise why the
+    /// table's policies are unknown at `at`. A cycle that began after `at` has no age that can
+    /// be checked, and a stamp above [`MAX_AGE_CEILING`] was not written by a poller, so both
+    /// are unknown too.
     pub fn current(&self, at: SourceInstant) -> Result<&ReadPolicies, String> {
+        if self.read_from > at {
+            return Err(
+                "the policies were read after the source instant they are checked at".into(),
+            );
+        }
+        self.current_from(at)
+    }
+
+    /// Like [`PolicyState::current`], except that a cycle that began after `at` counts as
+    /// current: for a reader whose `at` is when it observed the table, before the state was
+    /// read, rather than the source's clock now.
+    pub fn current_from(&self, at: SourceInstant) -> Result<&ReadPolicies, String> {
         let policies = match &self.policies {
             TablePolicies::Unknown { reason } => return Err(reason.clone()),
             TablePolicies::Read(policies) => policies,
         };
-        let age = at.0.saturating_sub(self.read_from.0);
-        if u128::try_from(age).unwrap_or(0) > u128::from(self.max_age_seconds) * 1_000_000_000 {
+        if self.max_age_seconds > MAX_AGE_CEILING.as_secs() {
+            return Err(format!(
+                "the policies claim to serve for {}s, longer than any poller allows",
+                self.max_age_seconds
+            ));
+        }
+        let age = i128::from(at.0) - i128::from(self.read_from.0);
+        if age > i128::from(self.max_age_seconds) * 1_000_000_000 {
             return Err(format!(
                 "the policies were last read {}s before, longer than {}s",
                 age / 1_000_000_000,
@@ -390,8 +416,12 @@ mod tests {
         const SECOND: i64 = 1_000_000_000;
         let state = read(100 * SECOND);
         assert!(state.current(SourceInstant(160 * SECOND)).is_ok());
-        assert!(state.current(SourceInstant(50 * SECOND)).is_ok());
+        assert!(state.current(SourceInstant(100 * SECOND)).is_ok());
+        assert!(state.current(SourceInstant(100 * SECOND - 1)).is_err());
+        assert!(state.current(SourceInstant(50 * SECOND)).is_err());
+        assert!(state.current_from(SourceInstant(50 * SECOND)).is_ok());
         assert!(state.current(SourceInstant(160 * SECOND + 1)).is_err());
+        assert!(state.current_from(SourceInstant(160 * SECOND + 1)).is_err());
         let unknown = PolicyState {
             policies: TablePolicies::Unknown {
                 reason: "no privilege".into(),
@@ -414,6 +444,21 @@ mod tests {
             PolicyState::max_age_for(Duration::from_secs(300)),
             Duration::from_secs(630)
         );
+    }
+
+    #[test]
+    fn a_stamp_above_the_longest_interval_window_is_unknown() {
+        const SECOND: i64 = 1_000_000_000;
+        assert_eq!(MAX_AGE_CEILING, PolicyState::max_age_for(LONGEST_POLL));
+        let mut state = read(0);
+        state.max_age_seconds = 7230;
+        assert!(state.current(SourceInstant(7230 * SECOND)).is_ok());
+        assert!(state.current(SourceInstant(7230 * SECOND + 1)).is_err());
+        state.max_age_seconds = 7231;
+        assert!(state.current(SourceInstant(SECOND)).is_err());
+        assert!(state.current_from(SourceInstant(SECOND)).is_err());
+        state.max_age_seconds = u64::MAX;
+        assert!(state.current(SourceInstant(SECOND)).is_err());
     }
 
     #[test]

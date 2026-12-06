@@ -23,7 +23,7 @@ impl Policies {
     fn read(state: Option<&PolicyState>, at: SourceInstant) -> Self {
         let read = match state {
             None => Err("the policy poller has not read the table's policies".to_string()),
-            Some(state) => state.current(at).cloned(),
+            Some(state) => state.current_from(at).cloned(),
         };
         let tag = match &read {
             Ok(read) => {

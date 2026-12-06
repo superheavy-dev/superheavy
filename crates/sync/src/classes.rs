@@ -40,6 +40,7 @@ pub(crate) struct DaemonSource<S> {
     serve_as: Vec<Ident>,
     warehouse: Option<Warehouse>,
     copying: AtomicBool,
+    round_gate: tokio::sync::Mutex<()>,
     known: Mutex<BTreeMap<TableRef, Class>>,
     losses: Mutex<Losses>,
     report: Box<dyn Fn(Json) + Send + Sync>,
@@ -80,6 +81,7 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             serve_as,
             warehouse,
             copying: AtomicBool::new(false),
+            round_gate: tokio::sync::Mutex::new(()),
             known: Mutex::default(),
             losses: Mutex::default(),
             report: Box::new(report),
@@ -88,14 +90,20 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
         }
     }
 
-    pub(crate) fn copying(&self, copying: bool) {
-        self.copying.store(copying, Ordering::SeqCst);
+    pub(crate) async fn copy_round_starts(&self) {
+        let _gate = self.round_gate.lock().await;
+        self.copying.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn copy_round_ended(&self) {
+        self.copying.store(false, Ordering::SeqCst);
     }
 
     pub(crate) async fn policies_read(&self) {
         let Some(warehouse) = &self.warehouse else {
             return;
         };
+        let _gate = self.round_gate.lock().await;
         let event = if self.copying.load(Ordering::SeqCst) {
             Some(json!({
                 "event": "warehouse_suspend",
@@ -575,11 +583,12 @@ impl Warehouse {
             Err(e) => return report(json!({ "suspended": false, "error": e.to_string() })),
         };
         let column = |name: &str| shown.columns.iter().position(|c| c == name);
-        let (Some(name), Some(state), Some(running), Some(queued)) = (
+        let (Some(name), Some(state), Some(running), Some(queued), Some(auto_resume)) = (
             column("name"),
             column("state"),
             column("running"),
             column("queued"),
+            column("auto_resume"),
         ) else {
             return report(
                 json!({ "suspended": false, "error": "SHOW WAREHOUSES lacks a column" }),
@@ -621,6 +630,9 @@ impl Warehouse {
                 "running": running,
                 "queued": queued,
             }));
+        }
+        if !field(auto_resume).is_some_and(|on| on.eq_ignore_ascii_case("true")) {
+            return report(json!({ "suspended": false, "auto_resume": false }));
         }
         let exact = field(name).expect("the row is named");
         let suspend = format!("ALTER WAREHOUSE \"{}\" SUSPEND", exact.replace('"', "\"\""));

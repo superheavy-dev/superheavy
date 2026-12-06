@@ -231,7 +231,7 @@ pub(crate) async fn run<S: MirrorStore>(
         let mut stopped = stopped.clone();
         loop {
             let next = Instant::now() + timing.poll_every;
-            source.copying(true);
+            source.copy_round_starts().await;
             let refreshed = Box::pin(source.refresh(&tables)).await;
             let classes: Vec<TableRef> = refreshed.derived.keys().cloned().collect();
             controller.derive(refreshed.derived);
@@ -252,7 +252,7 @@ pub(crate) async fn run<S: MirrorStore>(
             if let Err(e) = Box::pin(controller.copy()).await {
                 log.write(json!({ "event": "error", "during": "copy", "error": e.to_string() }));
             }
-            source.copying(false);
+            source.copy_round_ended();
             adopted.lock().expect("lock poisoned").clear();
             let built: Vec<(Snapshot, superheavy_mirror::Layout)> = {
                 let ids = std::mem::take(&mut *committed.lock().expect("lock poisoned"));
@@ -1474,7 +1474,15 @@ mod tests {
                 rows(&["CURRENT_ROLE()"], &[&row])
             } else if knobs.suspend.is_some() && sql == "SHOW WAREHOUSES LIKE 'SYNC_WH'" {
                 rows(
-                    &["name", "state", "type", "size", "running", "queued"],
+                    &[
+                        "name",
+                        "state",
+                        "type",
+                        "size",
+                        "running",
+                        "queued",
+                        "auto_resume",
+                    ],
                     &[&[
                         Some("SYNC_WH"),
                         Some("STARTED"),
@@ -1482,6 +1490,7 @@ mod tests {
                         Some("X-Small"),
                         Some("0"),
                         Some("0"),
+                        Some("true"),
                     ]],
                 )
             } else if let (Some(answer), "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND") =
@@ -3773,12 +3782,13 @@ mod tests {
                         _ => ("0", "0"),
                     };
                     Ok(rows(
-                        &["name", "state", "running", "queued"],
+                        &["name", "state", "running", "queued", "auto_resume"],
                         &[&[
                             Some("SYNC_WH"),
                             Some("STARTED"),
                             Some(running),
                             Some(queued),
+                            Some("true"),
                         ]],
                     ))
                 }
@@ -3827,8 +3837,14 @@ mod tests {
             let alters = alters.clone();
             move |sql| match sql {
                 "SHOW WAREHOUSES LIKE 'SYNC_WH'" => Ok(rows(
-                    &["name", "state", "running", "queued"],
-                    &[&[Some("SYNC_WH"), Some("STARTED"), Some("0"), Some("0")]],
+                    &["name", "state", "running", "queued", "auto_resume"],
+                    &[&[
+                        Some("SYNC_WH"),
+                        Some("STARTED"),
+                        Some("0"),
+                        Some("0"),
+                        Some("true"),
+                    ]],
                 )),
                 "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND" => {
                     alters.fetch_add(1, Ordering::SeqCst);
@@ -3859,14 +3875,14 @@ mod tests {
                 move |event| events.lock().unwrap().push(event)
             },
         );
-        source.copying(true);
+        source.copy_round_starts().await;
         source.policies_read().await;
         assert!(
             sent.lock().unwrap().is_empty(),
             "{:?}",
             sent.lock().unwrap()
         );
-        source.copying(false);
+        source.copy_round_ended();
         source.policies_read().await;
         assert_eq!(alters.load(Ordering::SeqCst), 1);
         let events = events.lock().unwrap();
@@ -3882,6 +3898,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_suspend_cannot_race_a_copy_round_start() {
+        let (client, sent) = superheavy_snowflake::fake::fake_account(|sql| match sql {
+            "SHOW WAREHOUSES LIKE 'SYNC_WH'" => Ok(rows(
+                &["name", "state", "running", "queued", "auto_resume"],
+                &[&[
+                    Some("SYNC_WH"),
+                    Some("STARTED"),
+                    Some("0"),
+                    Some("0"),
+                    Some("true"),
+                ]],
+            )),
+            "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND" => Ok(rows(
+                &["status"],
+                &[&[Some("Statement executed successfully.")]],
+            )),
+            other => panic!("unexpected statement: {other}"),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = directory_store(dir.path()).unwrap();
+        let source = DaemonSource::new(
+            SnowflakeSource::new(
+                client.clone(),
+                SourceId("acct".into()),
+                store.clone(),
+                external_stage(),
+            ),
+            store,
+            Vec::new(),
+            Some(crate::classes::Warehouse::new(client, "SYNC_WH".into())),
+            |_| {},
+        );
+        let mut suspending = std::pin::pin!(source.policies_read());
+        let mut starting = std::pin::pin!(source.copy_round_starts());
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(suspending.as_mut(), cx).is_pending());
+            assert!(
+                std::future::Future::poll(starting.as_mut(), cx).is_pending(),
+                "a copy round started while a policy suspend was in flight"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        suspending.await;
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                "SHOW WAREHOUSES LIKE 'SYNC_WH'",
+                "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND"
+            ]
+        );
+        starting.await;
+        source.policies_read().await;
+        assert_eq!(sent.lock().unwrap().len(), 2, "{:?}", sent.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_warehouse_without_auto_resume_is_never_suspended() {
+        use superheavy_core::SourceAdapter;
+
+        let (client, sent) = superheavy_snowflake::fake::fake_account(|sql| match sql {
+            "SHOW WAREHOUSES LIKE 'SYNC_WH'" => Ok(rows(
+                &["name", "state", "running", "queued", "auto_resume"],
+                &[&[
+                    Some("SYNC_WH"),
+                    Some("STARTED"),
+                    Some("0"),
+                    Some("0"),
+                    Some("false"),
+                ]],
+            )),
+            other => panic!("unexpected statement: {other}"),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = directory_store(dir.path()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let source = DaemonSource::new(
+            SnowflakeSource::new(
+                client.clone(),
+                SourceId("acct".into()),
+                store.clone(),
+                external_stage(),
+            ),
+            store,
+            Vec::new(),
+            Some(crate::classes::Warehouse::new(client, "SYNC_WH".into())),
+            {
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event)
+            },
+        );
+        source.policies_read().await;
+        source.round_staged().await;
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                "SHOW WAREHOUSES LIKE 'SYNC_WH'",
+                "SHOW WAREHOUSES LIKE 'SYNC_WH'"
+            ]
+        );
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|e| e["suspended"] == false && e["auto_resume"] == false),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_already_suspended_warehouse_is_not_suspended_again_after_a_policy_read() {
         for listed in ["SUSPENDED", "STARTED"] {
             already_suspended_after_a_policy_read(listed).await;
@@ -3891,8 +4019,14 @@ mod tests {
     async fn already_suspended_after_a_policy_read(listed: &'static str) {
         let (client, sent) = superheavy_snowflake::fake::fake_account(move |sql| match sql {
             "SHOW WAREHOUSES LIKE 'SYNC_WH'" => Ok(rows(
-                &["name", "state", "running", "queued"],
-                &[&[Some("SYNC_WH"), Some(listed), Some("0"), Some("0")]],
+                &["name", "state", "running", "queued", "auto_resume"],
+                &[&[
+                    Some("SYNC_WH"),
+                    Some(listed),
+                    Some("0"),
+                    Some("0"),
+                    Some("true"),
+                ]],
             )),
             "ALTER WAREHOUSE \"SYNC_WH\" SUSPEND" if listed == "STARTED" => {
                 Err("090064 Invalid state. Warehouse 'SYNC_WH' cannot be suspended.".into())

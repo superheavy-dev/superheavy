@@ -3269,6 +3269,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_state_for_copy_is_aged_by_the_poller_stamp() {
+        let t = table("M2_ADAPTER", "A");
+        for max_age_seconds in [150, 630] {
+            let mut state = policy_state(&t, 1_000 - 600_000_000_000, &["X"], &[]);
+            state.max_age_seconds = max_age_seconds;
+            let (source, requests) = policy_source(&[], Some(state)).await;
+            let copy = source.full_copy(&t, &ObjectPath("staging".into())).await;
+            if max_age_seconds == 630 {
+                assert!(matches!(copy, Ok(CopyOutcome::Staged(_))), "{copy:?}");
+                assert!(unload(&requests).is_some());
+            } else {
+                assert!(
+                    matches!(copy, Err(SourceError::Policies { .. })),
+                    "{copy:?}"
+                );
+                assert_eq!(unload(&requests), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_policy_state_for_copy_stamped_above_the_ceiling_is_not_copied() {
+        let t = table("M2_ADAPTER", "A");
+        let mut state = policy_state(&t, 1_000, &["X"], &[]);
+        state.max_age_seconds = superheavy_core::policy::MAX_AGE_CEILING.as_secs() + 1;
+        let (source, requests) = policy_source(&[], Some(state)).await;
+        let copy = source.full_copy(&t, &ObjectPath("staging".into())).await;
+        assert!(
+            matches!(copy, Err(SourceError::Policies { .. })),
+            "{copy:?}"
+        );
+        assert_eq!(unload(&requests), None);
+    }
+
+    #[tokio::test]
     async fn a_table_is_not_copied_until_a_current_state_read_its_columns() {
         use superheavy_core::policy::{Classification, PolicyState, RowAccess, TablePolicies};
         let t = table("M2_ADAPTER", "A");

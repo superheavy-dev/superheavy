@@ -799,8 +799,9 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 .await
                 .map_err(|_| format!("policy_unknown:{name}"))?
                 .ok_or_else(|| format!("policy_unknown:{name}"))?;
+            let checked_at = self.clock.now().ok_or("source_clock_unknown")?;
             let policies = state
-                .current(now)
+                .current(checked_at.max(now))
                 .map_err(|_| format!("policy_unknown:{name}"))?
                 .clone();
             if !policies.live.is_empty() {

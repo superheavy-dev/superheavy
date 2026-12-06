@@ -401,6 +401,113 @@ async fn a_policy_state_serves_only_within_the_age_its_poller_stamped() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn policy_state_from_ahead_of_the_source_clock_is_not_served() {
+    let (store, router) = mirror(Duration::ZERO).await;
+    policies_read(&store, -60, 630).await;
+    live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_state_that_expires_during_load_is_not_served() {
+    let (store, router) = mirror(Duration::ZERO).await;
+    policies_read(&store, 630, 630).await;
+    store.0.hold_policy.store(true, Ordering::SeqCst);
+    let mut statement = std::pin::pin!(query(&router));
+    pending(statement.as_mut()).await;
+    assert!(!store.0.hold_policy.load(Ordering::SeqCst));
+    router.clock().0.store(SECOND, Ordering::SeqCst);
+    store.0.release_policy.notify_one();
+    live_because(&statement.await, "policy_unknown:SALES.PUBLIC.ORDERS");
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_state_without_stamp_expires_after_legacy_limit() {
+    let (store, router) = mirror(Duration::ZERO).await;
+    policies_read(&store, 150, 630).await;
+    let key = ObjectPath(format!("_superheavy/policies/{}.json", orders().key()));
+    let mut state: Json = serde_json::from_slice(&store.get(&key).await.unwrap().bytes).unwrap();
+    state.as_object_mut().unwrap().remove("max_age_seconds");
+    store
+        .put(
+            &key,
+            serde_json::to_vec(&state).unwrap(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    served(&query(&router).await);
+    router.clock().0.store(1, Ordering::SeqCst);
+    live_because(&query(&router).await, "policy_unknown:SALES.PUBLIC.ORDERS");
+}
+
+async fn policies_stamped(store: &Store, seconds_ago: i64, max_age: Option<Json>) {
+    let mut state = serde_json::to_value(PolicyState {
+        table: orders(),
+        read_from: at(-seconds_ago),
+        read_until: at(1 - seconds_ago),
+        max_age_seconds: 150,
+        policies: servable(),
+    })
+    .unwrap();
+    let object = state.as_object_mut().unwrap();
+    match max_age {
+        None => {
+            object.remove("max_age_seconds");
+        }
+        Some(v) => {
+            object.insert("max_age_seconds".into(), v);
+        }
+    }
+    store
+        .put(
+            &ObjectPath(format!("_superheavy/policies/{}.json", orders().key())),
+            serde_json::to_vec(&state).unwrap(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forged_extreme_or_future_policy_stamp_is_never_served() {
+    let (store, router) = mirror(Duration::ZERO).await;
+    let big: Json = serde_json::from_str("18446744073709551616").unwrap();
+    let cases: Vec<(i64, Option<Json>, bool)> = vec![
+        (10, None, true),
+        (150, None, true),
+        (151, None, false),
+        (10, Some(json!(-1)), false),
+        (10, Some(Json::Null), false),
+        (10, Some(json!("630")), false),
+        (10, Some(json!(630.0)), false),
+        (10, Some(json!(1e30)), false),
+        (10, Some(big), false),
+        (0, Some(json!(0)), true),
+        (1, Some(json!(0)), false),
+        (7230, Some(json!(7230)), true),
+        (7231, Some(json!(7230)), false),
+        (10, Some(json!(7231)), false),
+        (10, Some(json!(u64::MAX)), false),
+        (-1, Some(json!(630)), false),
+        (-3600, Some(json!(0)), false),
+    ];
+    for (ago, value, serves) in cases {
+        policies_stamped(&store, ago, value.clone()).await;
+        let route = query(&router).await;
+        match (serves, &route) {
+            (true, Route::Mirror(_)) => served(&route),
+            (false, Route::Live(reason)) => {
+                assert_eq!(
+                    reason, "policy_unknown:SALES.PUBLIC.ORDERS",
+                    "{ago} {value:?}"
+                )
+            }
+            _ => panic!("{ago}s ago, max age {value:?}: expected serves={serves}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_policy_change_is_withdrawn_once_the_ttl_passes() {
     let (store, router) = mirror(STATE_TTL).await;
     served(&query(&router).await);

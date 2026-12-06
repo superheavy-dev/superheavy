@@ -82,6 +82,12 @@ async fn suspending_a_suspended_warehouse_is_refused_with_a_statement_error() {
         .await
         .unwrap();
     let state = shown.columns.iter().position(|c| c == "state").unwrap();
+    let auto_resume = shown
+        .columns
+        .iter()
+        .position(|c| c == "auto_resume")
+        .unwrap();
+    assert!(["true", "false"].contains(&shown.rows[0][auto_resume].as_deref().unwrap()));
     if shown.rows[0][state].as_deref() != Some("SUSPENDED") {
         return;
     }

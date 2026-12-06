@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
-use superheavy_core::policy::{PolicyState, TablePolicies};
+use superheavy_core::policy::{LONGEST_POLL, PolicyState, TablePolicies};
 use superheavy_core::selection::{
     CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
 };
@@ -63,7 +63,7 @@ and stores them beside the mirror: the columns masking and projection policies r
 that keep a table live, and each row access policy with a hash of its body and the role names
 of the tables the body reads, which the role needs SELECT on. A cycle that cannot prove the role
 sees every policy marks every table's policies unknown. SUPERHEAVY_POLICY_EVERY_SECONDS sets
-another whole number of seconds from 1 to 86400; a table whose policies were last read more than
+another whole number of seconds from 60 to 3600; a table whose policies were last read more than
 two intervals and 30 s before goes to Snowflake. Right after each read, SNOWFLAKE_ROLE suspends
 SNOWFLAKE_WAREHOUSE unless a copy round or another statement is running on it, which needs
 OPERATE on the warehouse.
@@ -785,11 +785,12 @@ struct Intervals {
 fn intervals(
     var: &impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Intervals, String> {
-    let seconds = |name: &str, default: u64| {
+    let within = |name: &str, default: u64, range: std::ops::RangeInclusive<u64>| {
         let refused = |value: &dyn std::fmt::Debug| {
             format!(
-                "{name} must be a whole number of seconds from 1 to {LONGEST_INTERVAL_SECONDS}, \
-                 not {value:?}"
+                "{name} must be a whole number of seconds from {} to {}, not {value:?}",
+                range.start(),
+                range.end()
             )
         };
         let value = match var(name) {
@@ -798,16 +799,19 @@ fn intervals(
             Err(std::env::VarError::NotUnicode(value)) => return Err(refused(&value)),
         };
         match value.parse::<u64>() {
-            Ok(seconds) if (1..=LONGEST_INTERVAL_SECONDS).contains(&seconds) => {
-                Ok(Duration::from_secs(seconds))
-            }
+            Ok(seconds) if range.contains(&seconds) => Ok(Duration::from_secs(seconds)),
             _ => Err(refused(&value)),
         }
     };
+    let seconds = |name: &str, default: u64| within(name, default, 1..=LONGEST_INTERVAL_SECONDS);
     Ok(Intervals {
         poll: seconds("SUPERHEAVY_POLL_EVERY_SECONDS", POLL_EVERY_SECONDS)?,
         census: seconds("SUPERHEAVY_CENSUS_EVERY_SECONDS", CENSUS_EVERY_SECONDS)?,
-        policy: seconds("SUPERHEAVY_POLICY_EVERY_SECONDS", POLICY_EVERY.as_secs())?,
+        policy: within(
+            "SUPERHEAVY_POLICY_EVERY_SECONDS",
+            POLICY_EVERY.as_secs(),
+            RESUME_MINIMUM_SECONDS as u64..=LONGEST_POLL.as_secs(),
+        )?,
     })
 }
 
@@ -1100,13 +1104,32 @@ mod tests {
             })
         );
         assert_eq!(
-            set("120", "30", "86400"),
+            set("120", "30", "3600"),
             Ok(Intervals {
                 poll: Duration::from_secs(120),
                 census: Duration::from_secs(30),
-                policy: Duration::from_secs(86400),
+                policy: Duration::from_secs(3600),
             })
         );
+    }
+
+    #[test]
+    fn a_policy_interval_under_a_minute_or_over_an_hour_is_refused() {
+        for value in ["1", "59", "3601", "86400"] {
+            let error = intervals(&|asked: &str| {
+                (asked == "SUPERHEAVY_POLICY_EVERY_SECONDS")
+                    .then(|| value.to_string())
+                    .ok_or(std::env::VarError::NotPresent)
+            })
+            .unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    "SUPERHEAVY_POLICY_EVERY_SECONDS must be a whole number of seconds from 60 to \
+                     3600, not {value:?}"
+                )
+            );
+        }
     }
 
     #[test]

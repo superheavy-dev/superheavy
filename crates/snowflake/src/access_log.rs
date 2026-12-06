@@ -577,11 +577,15 @@ async fn missing_privileges(
     while let Some(role) = pending.pop() {
         let listed = grants(&role).await?;
         let column = |name: &str| {
-            listed
+            let mut named = listed
                 .columns
                 .iter()
-                .position(|c| c == name)
-                .ok_or_else(|| malformed("SHOW GRANTS columns", &listed.columns.join(", ")))
+                .enumerate()
+                .filter(|(_, c)| c.eq_ignore_ascii_case(name));
+            match (named.next(), named.next()) {
+                (Some((at, _)), None) => Ok(at),
+                _ => Err(malformed("SHOW GRANTS columns", &listed.columns.join(", "))),
+            }
         };
         let (privilege, granted_on, name) =
             (column("privilege")?, column("granted_on")?, column("name")?);
@@ -1114,6 +1118,56 @@ mod tests {
         );
         assert_eq!(missing("FULL"), Vec::<String>::new());
         assert_eq!(missing("SELECT_ONLY"), POLICY_PRIVILEGES);
+    }
+
+    #[tokio::test]
+    async fn policy_privileges_ignore_column_case_and_find_each_missing_grant() {
+        let mut outcomes = Vec::new();
+        for columns in [
+            ["extra", "name", "granted_on", "privilege"],
+            ["extra", "NAME", "GRANTED_on", "Privilege"],
+        ] {
+            for omitted in POLICY_PRIVILEGES {
+                let (client, _) = crate::fake::fake_account(move |statement| {
+                    let outcome = match statement {
+                        "select current_role()" => crate::Rows {
+                            columns: vec!["CURRENT_ROLE()".into()],
+                            rows: vec![vec![Some("POLL_ROLE".into())]],
+                        },
+                        r#"show grants to role "POLL_ROLE""# => crate::Rows {
+                            columns: columns.map(String::from).to_vec(),
+                            rows: vec![
+                                ["noise", "APPLIER", "ROLE", "USAGE"]
+                                    .map(|cell| Some(cell.to_string()))
+                                    .to_vec(),
+                            ],
+                        },
+                        r#"show grants to role "APPLIER""# => crate::Rows {
+                            columns: columns.map(String::from).to_vec(),
+                            rows: POLICY_PRIVILEGES
+                                .into_iter()
+                                .filter(|privilege| *privilege != omitted)
+                                .map(|privilege| {
+                                    ["noise", "ACCT", "ACCOUNT", privilege]
+                                        .map(|cell| Some(cell.to_string()))
+                                        .to_vec()
+                                })
+                                .collect(),
+                        },
+                        other => return Err(format!("002003 unexpected statement {other}")),
+                    };
+                    Ok(outcome)
+                })
+                .await;
+                outcomes.push((columns, omitted, missing_policy_privileges(&client).await));
+            }
+        }
+        for (columns, omitted, actual) in outcomes {
+            assert!(
+                matches!(&actual, Ok(missing) if missing.len() == 1 && missing[0] == omitted),
+                "metadata={columns:?}, expected only {omitted:?}, got {actual:?}"
+            );
+        }
     }
 
     const SHOW_GRANTS_COLUMNS: [&str; 8] = [
