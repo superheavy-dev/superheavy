@@ -818,6 +818,23 @@ mod tests {
     }
 
     #[test]
+    fn a_projection_can_withhold_a_column_whose_name_the_offset_column_reuses() {
+        let full = TableFacts {
+            table: tables(KINDS).remove(2),
+            columns: vec![column("TS", TZ), column("TS$offset", INT)],
+        };
+        let mut projected = full.clone();
+        projected.columns.truncate(1);
+        let staged = projected.mirror_columns().unwrap();
+        assert_eq!(
+            crate::protected::withheld(&full, &projected),
+            [Ident("TS$offset".into())].into()
+        );
+        assert_eq!(staged[1].name.0, "TS$offset");
+        assert!(staged[1].source.is_none());
+    }
+
+    #[test]
     fn version_changes_with_each_part_and_only_with_them() {
         let base = facts(KINDS, KIND_COLUMNS, "P_TRANSIENT");
         let v = |f: &TableFacts, token: &str| f.version(token);

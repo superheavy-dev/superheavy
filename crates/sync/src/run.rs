@@ -572,10 +572,9 @@ fn complete_lines(file: &mut File, len: u64) -> std::io::Result<u64> {
 
 fn copy_layout(
     layout: &Layout,
-    held: &[superheavy_core::Ident],
-    excluded: &BTreeSet<superheavy_core::Ident>,
+    withheld: &BTreeSet<superheavy_core::Ident>,
 ) -> superheavy_mirror::Layout {
-    let kept = |ident: &&superheavy_core::Ident| !excluded.contains(*ident) || held.contains(ident);
+    let kept = |ident: &&superheavy_core::Ident| !withheld.contains(*ident);
     superheavy_mirror::Layout {
         sort_by: layout.sort.iter().filter(kept).cloned().collect(),
         index_on: layout.index.iter().filter(kept).cloned().collect(),
@@ -649,8 +648,7 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
             location: location(&self.url, &root),
             root,
         };
-        let held: Vec<_> = staged.columns.iter().map(|c| c.name.clone()).collect();
-        let layout = copy_layout(layout, &held, &staged.withheld);
+        let layout = copy_layout(layout, &staged.withheld);
         let delta = staged_as.as_ref().and_then(|s| s.delta.as_ref());
         let snapshot = match delta {
             Some(delta) => {
@@ -816,7 +814,7 @@ mod tests {
         listed
     }
 
-    fn show_columns() -> Rows {
+    fn show_columns(projected: Option<&str>) -> Rows {
         let column = |name, ty| {
             [
                 Some("T"),
@@ -834,7 +832,7 @@ mod tests {
                 None,
             ]
         };
-        rows(
+        let mut listed = rows(
             &[
                 "table_name",
                 "schema_name",
@@ -860,7 +858,13 @@ mod tests {
                     r#"{"type":"TEXT","length":16777216,"byteLength":16777216,"nullable":true,"fixed":false}"#,
                 ),
             ],
-        )
+        );
+        if let Some(name) = projected {
+            let mut extra = listed.rows[1].clone();
+            extra[2] = Some(name.into());
+            listed.rows.push(extra);
+        }
+        listed
     }
 
     fn staged_file(data: &[(i128, &str)]) -> Vec<u8> {
@@ -934,6 +938,7 @@ mod tests {
         history_fails: Option<Arc<AtomicBool>>,
         iceberg: Option<Iceberg>,
         feed: Option<Feed>,
+        projected_column: Option<&'static str>,
     }
 
     type Row = (i128, &'static str);
@@ -1181,6 +1186,7 @@ mod tests {
                 history_fails: None,
                 iceberg: None,
                 feed: None,
+                projected_column: None,
             }
         }
     }
@@ -1372,7 +1378,7 @@ mod tests {
                     ]],
                 )
             } else if sql.starts_with("SHOW COLUMNS IN TABLE") {
-                let mut listed = show_columns();
+                let mut listed = show_columns(knobs.projected_column);
                 if knobs
                     .feed
                     .as_ref()
@@ -1387,7 +1393,7 @@ mod tests {
                 }
                 listed
             } else if sql.starts_with("SHOW COLUMNS IN SCHEMA") {
-                let mut listed = show_columns();
+                let mut listed = show_columns(knobs.projected_column);
                 let sample = listed.rows.clone();
                 for name in knobs.others {
                     listed.rows.extend(sample.iter().cloned().map(|mut row| {
@@ -1628,18 +1634,104 @@ mod tests {
             sort: ids(&["ID", "EMAIL", "GONE"]),
             index: ids(&["EMAIL", "ID"]),
         };
-        let held = ids(&["ID", "NAME"]);
-        let excluded: BTreeSet<Ident> = ids(&["EMAIL", "PHONE"]).into_iter().collect();
-        let written = copy_layout(&layout, &held, &excluded);
+        let withheld: BTreeSet<Ident> = ids(&["EMAIL", "PHONE"]).into_iter().collect();
+        let written = copy_layout(&layout, &withheld);
         assert_eq!(written.sort_by, ids(&["ID", "GONE"]));
         assert_eq!(written.index_on, ids(&["ID"]));
-        let unprotected = copy_layout(&layout, &held, &BTreeSet::new());
+        let unprotected = copy_layout(&layout, &BTreeSet::new());
         assert_eq!(unprotected.sort_by, layout.sort);
         assert_eq!(unprotected.index_on, layout.index);
-        let still_held: BTreeSet<Ident> = ids(&["ID"]).into_iter().collect();
-        assert_eq!(
-            copy_layout(&layout, &held, &still_held).sort_by,
-            layout.sort
+    }
+
+    #[tokio::test]
+    async fn a_layout_column_a_policy_withholds_is_left_out_and_the_copy_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = directory_store(root).unwrap();
+        let mut state = policies_now(None);
+        let TablePolicies::Read(read) = &mut state.policies else {
+            unreachable!()
+        };
+        read.columns
+            .push((Ident("SSN".into()), "VARCHAR(16777216)".into()));
+        read.excluded.insert(Ident("SSN".into()));
+        PolicyStates::new(&store).write(&state).await.unwrap();
+
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(
+            root.join("store"),
+            unexpected.clone(),
+            Knobs {
+                projected_column: Some("SSN"),
+                ..Knobs::new()
+            },
+        )
+        .await;
+        let layout = Layout {
+            sort: vec![Ident("ID".into()), Ident("SSN".into())],
+            index: vec![Ident("SSN".into()), Ident("ID".into())],
+        };
+        let stop = async {
+            loop {
+                let all = events(root);
+                if confirmed_after_commit(&all, 1)
+                    || kind(&all, "copy")
+                        .iter()
+                        .any(|e| e["result"] != "committed")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run(
+                root,
+                BTreeMap::from([(state.table.clone(), layout)]),
+                store,
+                |store| {
+                    SnowflakeSource::new(
+                        client,
+                        state.table.source.clone(),
+                        store,
+                        external_stage(),
+                    )
+                    .with_policy_states(crate::policies::POLICY_MAX_AGE)
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                stop,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{:#?}", events(root)))
+        .unwrap();
+        let all = events(root);
+        assert!(confirmed_after_commit(&all, 1), "{all:#?}");
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+    }
+
+    #[test]
+    fn a_withheld_layout_column_is_left_out_even_when_a_generated_column_reuses_its_name() {
+        let alias = Ident("TS$offset".into());
+        let layout = Layout {
+            sort: vec![alias.clone()],
+            index: vec![alias.clone()],
+        };
+        let effective = copy_layout(&layout, &[alias].into());
+        assert!(
+            effective.sort_by.is_empty(),
+            "retained {:?}",
+            effective.sort_by
+        );
+        assert!(
+            effective.index_on.is_empty(),
+            "retained {:?}",
+            effective.index_on
         );
     }
 
