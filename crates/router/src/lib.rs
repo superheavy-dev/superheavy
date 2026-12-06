@@ -50,7 +50,7 @@ use superheavy_snowflake::{
     ClassKey, CurrentRole, RowType, arrow_rowset, class_table, json_rowset,
 };
 use superheavy_translate::{
-    Allowlist, ColumnSet, LIMIT_THROUGH_TIES, OutputColumn, Servable, SqlType, TEXT_NOT_ISO,
+    Allowlist, ColumnSet, LIMIT_THROUGH_TIES, OutputColumn, Servable, SqlType, text_not_iso,
     translate,
 };
 
@@ -1082,7 +1082,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
 fn engine_refusal(error: String) -> String {
     if error.contains(LIMIT_THROUGH_TIES) {
         "limit_reached".into()
-    } else if error.contains(TEXT_NOT_ISO) {
+    } else if text_not_iso(&error) {
         "temporal_text".into()
     } else {
         "engine_error".into()
@@ -1163,4 +1163,36 @@ fn encode(
         rows,
         bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engine_refusal;
+
+    #[test]
+    fn only_the_guard_error_itself_is_a_temporal_text_refusal() {
+        let guard = "Invalid Input Error: superheavy: no DuckDB answer: [superheavy:temporal_text]";
+        for (error, reason) in [
+            (guard.to_owned(), "temporal_text"),
+            (
+                "Conversion Error: Could not convert string \"[superheavy:temporal_text]\" to DECIMAL(38,0)".to_owned(),
+                "engine_error",
+            ),
+            (
+                format!("Conversion Error: Could not convert string \"{guard}\" to DECIMAL(38,0)"),
+                "engine_error",
+            ),
+            (
+                format!("Conversion Error: invalid date field format: \"{guard}\""),
+                "engine_error",
+            ),
+            (format!("{guard} "), "engine_error"),
+            (
+                "Invalid Input Error: superheavy: no DuckDB answer: UPPER of a character DuckDB cases differently".to_owned(),
+                "engine_error",
+            ),
+        ] {
+            assert_eq!(engine_refusal(error.clone()), reason, "{error}");
+        }
+    }
 }

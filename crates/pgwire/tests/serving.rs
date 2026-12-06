@@ -642,7 +642,13 @@ async fn text_cast_to_date_returns_rows_only_in_iso_form() {
         "select ('2025-01-01 24:00:00' || '')::date from orders where id = 1",
     ] {
         let error = client.simple_query(sql).await.unwrap_err();
-        assert_eq!(code(&error), "22007", "{sql}: {error:?}");
+        assert_eq!(code(&error), "0A000", "{sql}: {error:?}");
+        assert!(
+            error
+                .as_db_error()
+                .is_some_and(|e| e.message().ends_with(": temporal_text")),
+            "{sql}: {error:?}"
+        );
     }
 }
 

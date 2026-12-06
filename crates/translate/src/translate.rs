@@ -68,9 +68,16 @@ pub const UNANSWERABLE: &str = "superheavy: no DuckDB answer";
 /// cut through rows that tie on every ORDER BY key, so Snowflake may return any of them.
 pub const LIMIT_THROUGH_TIES: &str = "LIMIT cuts through tied rows";
 
-/// Part of the DuckDB error a translation raises when a text value it casts to DATE or
+/// The token ending the DuckDB error a translation raises when a text value it casts to DATE or
 /// TIMESTAMP_NTZ is not in the ISO form that DuckDB and Snowflake read the same way.
-pub const TEXT_NOT_ISO: &str = "text is not an ISO date or timestamp";
+pub const TEXT_NOT_ISO: &str = "[superheavy:temporal_text]";
+
+/// Whether an engine error is the one a translation raises for text that is not in ISO form.
+// DuckDB: error() raises an Invalid Input Error whose whole message is the text it was given,
+// while errors that quote a data value carry more text around it.
+pub fn text_not_iso(error: &str) -> bool {
+    error == format!("Invalid Input Error: {UNANSWERABLE}: {TEXT_NOT_ISO}")
+}
 
 const LIMIT_MAX: i64 = 1 << 62;
 
@@ -562,7 +569,7 @@ fn iso_text_cast(value: &str, to: SqlType) -> String {
     let pattern = match to {
         SqlType::Date => format!("{year}-[0-9]{{2}}-[0-9]{{2}}"),
         _ => format!(
-            "{year}-[0-9]{{2}}-[0-9]{{2}} ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{{1,6}}0{{0,3}})?"
+            "{year}-[0-9]{{2}}-[0-9]{{2}}( ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{{1,6}}0{{0,3}})?)?"
         ),
     };
     let ty = to.duckdb().expect("DATE and NTZ map");

@@ -2,7 +2,9 @@ mod common;
 
 use common::{add_table, col, retail, session};
 use duckdb::Connection;
-use superheavy_translate::{Allowlist, MemoryCatalog, TEXT_NOT_ISO, UNANSWERABLE, translate};
+use superheavy_translate::{
+    Allowlist, MemoryCatalog, TEXT_NOT_ISO, UNANSWERABLE, text_not_iso, translate,
+};
 
 fn inputs() -> (Connection, MemoryCatalog) {
     let mut catalog = retail();
@@ -30,6 +32,7 @@ fn inputs() -> (Connection, MemoryCatalog) {
     (db, catalog)
 }
 
+#[derive(Debug)]
 enum Outcome {
     Refused,
     Unanswerable(String),
@@ -216,7 +219,7 @@ fn submicrosecond_text_in_a_column_is_never_cast() {
         store(&db, Some(text));
         for sql in spellings(text, "timestamp_ntz(6)") {
             assert!(
-                matches!(run(&db, &catalog, &sql, false), Outcome::Unanswerable(m) if m.contains(TEXT_NOT_ISO)),
+                matches!(run(&db, &catalog, &sql, false), Outcome::Unanswerable(m) if text_not_iso(&m)),
                 "{text:?} {sql}"
             );
         }
@@ -226,7 +229,7 @@ fn submicrosecond_text_in_a_column_is_never_cast() {
 #[test]
 fn iso_text_in_a_column_is_cast_as_snowflake_reads_it() {
     let (db, catalog) = inputs();
-    let cases: [(&str, &str, &str); 9] = [
+    let cases: [(&str, &str, &str); 10] = [
         ("date", "2025-01-01", "2025-01-01"),
         ("date", "2024-02-29", "2024-02-29"),
         ("date", "0001-01-01", "0001-01-01"),
@@ -236,6 +239,7 @@ fn iso_text_in_a_column_is_cast_as_snowflake_reads_it() {
             "2025-01-01 00:00:00",
             "2025-01-01 00:00:00",
         ),
+        ("timestamp_ntz(6)", "2025-01-01", "2025-01-01 00:00:00"),
         (
             "timestamp_ntz(6)",
             "2024-02-29 23:59:59.5",
@@ -275,6 +279,50 @@ fn iso_text_in_a_column_is_cast_as_snowflake_reads_it() {
 }
 
 #[test]
+fn a_column_value_is_cast_exactly_when_the_same_literal_is() {
+    let (db, catalog) = inputs();
+    let iso = [
+        "2025-01-01",
+        "2024-02-29",
+        "0001-01-01",
+        "9999-12-31",
+        "2025-01-01 00:00:00",
+        "2025-01-01 23:59:59.5",
+        "2025-01-01 23:59:59.999999",
+        "2025-01-01 23:59:59.999999000",
+        "2025-01-01 23:59:59.9999990",
+        "2025-01-01 23:59:59.9999991",
+        "2025-01-01 23:59:59.999999001",
+        "2025-01-01 23:59:59.1234567890",
+        "2025-01-01 00:00:00.",
+    ];
+    let mut differ = Vec::new();
+    for text in iso.into_iter().chain(LOOSE_TEXT) {
+        store(&db, Some(text));
+        for ty in ["date", "timestamp_ntz(6)"] {
+            let literal = run(
+                &db,
+                &catalog,
+                &format!("select '{text}'::{ty} from texts"),
+                false,
+            );
+            let column = run(&db, &catalog, &format!("select v::{ty} from texts"), false);
+            let agree = match (&literal, &column) {
+                (Outcome::Served(a), Outcome::Served(b)) => a == b,
+                (Outcome::Refused, Outcome::Unanswerable(m)) => text_not_iso(m),
+                _ => false,
+            };
+            if !agree {
+                differ.push(format!(
+                    "{text:?}::{ty}: literal {literal:?}, column {column:?}"
+                ));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+#[test]
 fn null_text_casts_to_null() {
     let (db, catalog) = inputs();
     store(&db, None);
@@ -302,6 +350,59 @@ fn a_shipped_column_cast_to_date_is_served_with_the_guard() {
     store(&db, Some("infinity"));
     assert!(matches!(
         run(&db, &catalog, "select v::date from texts", true),
-        Outcome::Unanswerable(m) if m.contains(TEXT_NOT_ISO)
+        Outcome::Unanswerable(m) if text_not_iso(&m)
     ));
+}
+
+#[test]
+fn only_the_guard_itself_raises_the_temporal_text_error() {
+    let (db, catalog) = inputs();
+    store(&db, Some("infinity"));
+    let Outcome::Unanswerable(guard) = run(&db, &catalog, "select v::date from texts", true) else {
+        panic!("the guard did not fire");
+    };
+    assert!(text_not_iso(&guard), "{guard}");
+    for value in [
+        TEXT_NOT_ISO.to_owned(),
+        format!("{UNANSWERABLE}: {TEXT_NOT_ISO}"),
+        guard.clone(),
+    ] {
+        store(&db, Some(&value));
+        for sql in [
+            "SELECT CAST(V AS DECIMAL(38,0)) FROM sales_public_texts",
+            "SELECT CAST(V AS DATE) FROM sales_public_texts",
+            "SELECT CAST(V AS INTEGER) FROM sales_public_texts",
+        ] {
+            let error = db
+                .query_row(sql, [], |r| r.get::<_, Option<String>>(0))
+                .unwrap_err()
+                .to_string();
+            assert!(!text_not_iso(&error), "{sql} on {value:?}: {error}");
+        }
+    }
+}
+
+#[test]
+fn the_shipped_allowlist_reaches_the_guard_only_through_date_casts() {
+    let (_, catalog) = inputs();
+    let admitted = |sql: &str| {
+        Allowlist::shipped()
+            .admit(&translate(sql, &session(), &catalog))
+            .is_ok()
+    };
+    for sql in [
+        "select v::date from texts",
+        "select cast(v as date) from texts",
+    ] {
+        assert!(admitted(sql), "{sql}");
+    }
+    for sql in [
+        "select v::timestamp_ntz from texts",
+        "select v::timestamp_ntz(9) from texts",
+        "select v::timestamp_ntz(6) from texts",
+        "select try_cast(v as date) from texts",
+        "select try_cast(v as timestamp_ntz(6)) from texts",
+    ] {
+        assert!(!admitted(sql), "{sql}");
+    }
 }

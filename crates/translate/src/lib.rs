@@ -17,6 +17,6 @@ pub use catalog::{
 };
 pub use translate::{
     Candidate, ColumnRef, ColumnSet, Construct, LIMIT_THROUGH_TIES, OutputColumn, Refusal,
-    STABLE_TIME_ZONES, TEXT_NOT_ISO, Translation, UNANSWERABLE, translate,
+    STABLE_TIME_ZONES, TEXT_NOT_ISO, Translation, UNANSWERABLE, text_not_iso, translate,
 };
 pub use types::{SqlType, TimestampMapping};
