@@ -610,7 +610,7 @@ struct Repeating {
     ten: &'static str,
 }
 
-const REPEATING: [Repeating; 9] = [
+const REPEATING: [Repeating; 10] = [
     Repeating {
         name: "quotient dividend",
         start: "(id + 1)",
@@ -690,6 +690,16 @@ const REPEATING: [Repeating; 9] = [
         f: 0.0,
         one: "",
         ten: "a",
+    },
+    Repeating {
+        name: "nullif value",
+        start: "(id / 3)",
+        step: "nullif(@, 99)",
+        id: 8,
+        v: "",
+        f: 0.0,
+        one: "2.666667",
+        ten: "2.666667",
     },
     Repeating {
         name: "upper over a remainder",
@@ -834,6 +844,31 @@ fn a_bound_divisor_keeps_the_inline_case_null_and_error_order() {
         (format!("1e0 / ({deep_ok} / {deep_ok})"), Ok(Some("1.0"))),
         (format!("CAST(NULL AS NUMBER) / {deep_bad}"), Ok(None)),
         (format!("{quotients} / 2"), Ok(Some("0.018518500000"))),
+        (
+            "year(upper(v)::date) / (1e0 / (1e0 / null::float))".to_owned(),
+            Ok(None),
+        ),
+        (
+            format!("split_part(null::varchar, ',', {deep_zero})"),
+            Ok(None),
+        ),
+        (
+            format!("split_part(v, null::varchar, {deep_zero})"),
+            Ok(None),
+        ),
+        (
+            "split_part(nullif(v, v), split_part(split_part(v, ',', 1), ',', 1), year(upper(v)::date))"
+                .to_owned(),
+            Ok(None),
+        ),
+        (
+            format!("split_part({deep_bad}::varchar, ',', null::number)"),
+            Ok(None),
+        ),
+        (
+            format!("nullif(nullif(nullif(CAST(NULL AS NUMBER), 1), 1), {deep_zero})"),
+            Ok(None),
+        ),
         (format!("2 / {quotients}"), Ok(Some("54.000054"))),
     ] {
         let source = format!("select {source} from texts");
@@ -854,6 +889,13 @@ fn averages_and_float_groups_answer_two_levels_deep_and_are_refused_at_three() {
     let average = |depth: usize| {
         (0..depth).fold("id".to_owned(), |sql, _| {
             format!("(select avg({sql}) from texts)")
+        })
+    };
+    let window = |depth: usize| {
+        (0..depth).fold("id".to_owned(), |sql, _| {
+            format!(
+                "(select max(z) from (select avg(id) over (partition by {sql}) as z from texts) t)"
+            )
         })
     };
     let group = |depth: usize| {
@@ -881,6 +923,14 @@ fn averages_and_float_groups_answer_two_levels_deep_and_are_refused_at_three() {
                 assert!(refused.contains(refusal), "{source}: {refused}");
             }
         }
+    }
+    for depth in [3, 4] {
+        let source = format!("select ({})::float from texts limit 1", window(depth));
+        let refused = format!(
+            "{:?}",
+            translate(&source, &session(), &catalog).outcome.err()
+        );
+        assert!(refused.contains("nested division"), "{source}: {refused}");
     }
 }
 

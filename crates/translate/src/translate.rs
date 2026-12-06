@@ -1027,7 +1027,8 @@ impl Binder<'_> {
         self.single(&cast, cast.nesting.repeats >= MAX_INLINE_REPEATS, body)
     }
 
-    // DuckDB: a CASE tests the divisor before it evaluates the dividend. The single-evaluation
+    // DuckDB: a CASE tests the divisor before it evaluates the dividend, and a constant NULL
+    // divisor folds the quotient to NULL without evaluating the dividend. The single-evaluation
     // form keeps a dividend that does not repeat in the divisor's lambda body; a lambda body cannot
     // hold a subquery and is bound twice per enclosing lambda, so any other dividend is evaluated
     // after the checked divisor, which raises the same error first.
@@ -1039,17 +1040,99 @@ impl Binder<'_> {
             self.repeated(r);
             format!("({})", check(&r.sql, &format!("{} {op} {}", l.sql, r.sql)))
         } else if l.nesting.repeats < MAX_INLINE_REPEATS && !l.nesting.subquery {
-            format!(
-                "list_transform([{}], lambda v: {})[1]",
-                r.sql,
-                check("v", &format!("{} {op} v", l.sql))
-            )
+            let body = check("v", &format!("{} {op} v", l.sql));
+            let body = if constant(r) {
+                format!("CASE WHEN v IS NULL THEN NULL ELSE {body} END")
+            } else {
+                body
+            };
+            format!("list_transform([{}], lambda v: {body})[1]", r.sql)
         } else {
-            format!(
+            let quotient = format!(
                 "list_transform([{{'d': list_transform([{}], lambda v: {})[1], 'n': {}}}], lambda p: p.n {op} p.d)[1]",
                 r.sql,
                 check("v", "v"),
                 l.sql
+            );
+            if constant(r) {
+                format!(
+                    "(CASE WHEN {} IS NULL THEN NULL ELSE {quotient} END)",
+                    r.sql
+                )
+            } else {
+                quotient
+            }
+        }
+    }
+
+    // DuckDB: split_part is a macro that names its string, delimiter and position twice, tests
+    // them for NULL in that order before evaluating the next, and folds a constant NULL argument
+    // to NULL without evaluating the others. A lambda body cannot hold a subquery and is bound
+    // twice per enclosing lambda, so an argument that repeats or holds a subquery is bound in a
+    // list behind a NULL test of the arguments before it, and the others stay inline.
+    fn split_part_once(&mut self, args: &[E]) -> String {
+        let names = ["s", "d", "p"];
+        let values = [
+            args[0].sql.clone(),
+            args[1].sql.clone(),
+            format!("CAST({} AS BIGINT)", args[2].sql),
+        ];
+        let bound: Vec<bool> = args
+            .iter()
+            .map(|a| a.nesting.repeats >= MAX_INLINE_REPEATS || a.nesting.subquery)
+            .collect();
+        let first = bound.iter().position(|b| *b).unwrap_or(args.len());
+        if args[first + 1..]
+            .iter()
+            .zip(&bound[first + 1..])
+            .any(|(a, b)| *b && a.nesting.subquery)
+        {
+            return format!(
+                "list_transform([{{'s': {}, 'd': {}, 'p': {}}}], lambda x: split_part(x.s, x.d, {}))[1]",
+                values[0],
+                values[1],
+                values[2],
+                one_based("x.p")
+            );
+        }
+        let arg = |i: usize| {
+            if bound[i] {
+                names[i]
+            } else {
+                values[i].as_str()
+            }
+        };
+        let mut sql = format!("split_part({}, {}, {})", arg(0), arg(1), one_based(arg(2)));
+        for i in (0..args.len()).rev() {
+            if !bound[i] {
+                continue;
+            }
+            sql = format!(
+                "list_transform([{}], lambda {}: {sql})[1]",
+                values[i], names[i]
+            );
+            let before: Vec<String> = (0..i).map(|j| format!("{} IS NULL", arg(j))).collect();
+            if !before.is_empty() {
+                sql = format!("CASE WHEN {} THEN NULL ELSE {sql} END", before.join(" OR "));
+            }
+        }
+        for (a, b) in args.iter().zip(&bound) {
+            if !b {
+                self.repeated(a);
+            }
+        }
+        let constants: Vec<String> = args
+            .iter()
+            .zip(&values)
+            .filter(|(a, _)| constant(a))
+            .map(|(_, v)| format!("{v} IS NULL"))
+            .collect();
+        if constants.is_empty() {
+            format!("({sql})")
+        } else {
+            format!(
+                "(CASE WHEN {} THEN NULL ELSE {sql} END)",
+                constants.join(" OR ")
             )
         }
     }
@@ -4049,7 +4132,11 @@ impl Binder<'_> {
                     } else {
                         number_result(Arith::Divide, (38, scale), (18, 0))
                     };
-                    if self.unshared(&args[0]).is_none() {
+                    let input = E {
+                        nesting: args[0].nesting.max(self.nesting),
+                        ..args[0].clone()
+                    };
+                    if self.unshared(&input).is_none() {
                         self.refuse("nested division");
                         return Some(E::refused());
                     }
@@ -4147,8 +4234,34 @@ impl Binder<'_> {
                     ty,
                 )
             }
+            // DuckDB: nullif is a macro that names its first argument twice and folds a constant
+            // NULL first argument to NULL without evaluating the second.
             ("NULLIF", 2) if comparable(ty(0)?, ty(1)?) => {
-                e(format!("nullif({}, {})", sql(0), sql(1)), ty(0)?)
+                let (value, other) = (&args[0], &args[1]);
+                let sql = if value.nesting.repeats < MAX_INLINE_REPEATS {
+                    self.repeated(value);
+                    format!("nullif({}, {})", sql(0), sql(1))
+                } else if other.nesting.repeats < MAX_INLINE_REPEATS && !other.nesting.subquery {
+                    let body = format!("nullif(v, {})", sql(1));
+                    let body = if constant(value) {
+                        format!("CASE WHEN v IS NULL THEN NULL ELSE {body} END")
+                    } else {
+                        body
+                    };
+                    format!("list_transform([{}], lambda v: {body})[1]", sql(0))
+                } else {
+                    let pair = format!(
+                        "list_transform([{{'v': {}, 'o': {}}}], lambda x: nullif(x.v, x.o))[1]",
+                        sql(0),
+                        sql(1)
+                    );
+                    if constant(value) {
+                        format!("(CASE WHEN {} IS NULL THEN NULL ELSE {pair} END)", sql(0))
+                    } else {
+                        pair
+                    }
+                };
+                e(sql, ty(0)?)
             }
             ("CONCAT", n) if n >= 1 && args.iter().all(|a| text(Some(a.ty))) => {
                 let list: Vec<&str> = args.iter().map(|a| a.sql.as_str()).collect();
@@ -4179,22 +4292,8 @@ impl Binder<'_> {
                     Ty::Of(Varchar),
                 )
             }
-            // DuckDB: split_part is a macro that names its string, delimiter and position twice,
-            // so when one already repeats the whole call is bound once over all three.
             ("SPLIT_PART", 3) if text(ty(0)) && text(ty(1)) && integer(ty(2)) => {
-                let deep = args.iter().any(|a| a.nesting.repeats >= MAX_INLINE_REPEATS);
-                if deep {
-                    e(
-                        format!(
-                            "list_transform([{{'s': {}, 'd': {}, 'p': CAST({} AS BIGINT)}}], lambda x: split_part(x.s, x.d, {}))[1]",
-                            sql(0),
-                            sql(1),
-                            sql(2),
-                            one_based("x.p")
-                        ),
-                        Ty::Of(Varchar),
-                    )
-                } else {
+                if args.iter().all(|a| a.nesting.repeats < MAX_INLINE_REPEATS) {
                     self.repeated(&args[0]);
                     self.repeated(&args[1]);
                     let part = self.bigint_once(&args[2], one_based);
@@ -4202,6 +4301,8 @@ impl Binder<'_> {
                         format!("split_part({}, {}, {part})", sql(0), sql(1)),
                         Ty::Of(Varchar),
                     )
+                } else {
+                    e(self.split_part_once(args), Ty::Of(Varchar))
                 }
             }
             ("YEAR" | "MONTH" | "DAY" | "QUARTER", 1) if temporal(ty(0)) => e(
@@ -4453,38 +4554,56 @@ fn single_row_aggregate(query: &ast::Query) -> bool {
 
 // DuckDB: a CASE evaluates the divisor only where the dividend is not NULL and folds a constant
 // NULL operand to NULL without evaluating the other, so a divisor that does not repeat is kept in
-// the dividend's lambda body and constant operands are tested first. A lambda body cannot hold a
+// the dividend's lambda body and a constant one is tested first. A lambda body cannot hold a
 // subquery and is bound twice per enclosing lambda, so a divisor that repeats or holds a
 // subquery is bound next to the dividend instead, which also evaluates it where the dividend is
-// NULL, as Snowflake does.
+// NULL, as Snowflake does; a constant divisor is bound first and tested for NULL.
 fn exact_divide_once(l: &E, l_scale: u8, r: &E, r_scale: u8, scale: u8, captured: bool) -> String {
-    let quotient = if captured {
+    let quotient = |a: &str, b: &str| exact_divide(a, l_scale, b, r_scale, scale, true);
+    let null_first = |tests: &[&E], sql: String| {
+        let tests: Vec<String> = tests.iter().map(|e| format!("{} IS NULL", e.sql)).collect();
         format!(
-            "list_transform([{}], lambda a: {})[1]",
-            l.sql,
-            exact_divide("a", l_scale, &r.sql, r_scale, scale, true)
+            "(CASE WHEN {} THEN NULL ELSE {sql} END)",
+            tests.join(" OR ")
         )
-    } else {
+    };
+    let pair = || {
         format!(
             "list_transform([{{'a': {}, 'b': {}}}], lambda p: {})[1]",
             l.sql,
             r.sql,
-            exact_divide("p.a", l_scale, "p.b", r_scale, scale, true)
+            quotient("p.a", "p.b")
         )
     };
-    let constants: Vec<String> = [l, r]
-        .into_iter()
-        .filter(|e| !e.guarded && !e.nesting.columns && !e.nesting.subquery)
-        .map(|e| format!("{} IS NULL", e.sql))
-        .collect();
-    if constants.is_empty() {
-        quotient
-    } else {
+    if captured {
+        let sql = format!(
+            "list_transform([{}], lambda a: {})[1]",
+            l.sql,
+            quotient("a", &r.sql)
+        );
+        if constant(r) {
+            null_first(&[r], sql)
+        } else {
+            sql
+        }
+    } else if constant(r) && !l.nesting.subquery {
         format!(
-            "(CASE WHEN {} THEN NULL ELSE {quotient} END)",
-            constants.join(" OR ")
+            "list_transform([{}], lambda b: CASE WHEN b IS NULL THEN NULL ELSE list_transform([{}], lambda a: {})[1] END)[1]",
+            r.sql,
+            l.sql,
+            quotient("a", "b")
         )
+    } else if constant(r) {
+        null_first(&[r], pair())
+    } else if constant(l) {
+        null_first(&[l], pair())
+    } else {
+        pair()
     }
+}
+
+fn constant(e: &E) -> bool {
+    !e.guarded && !e.nesting.columns && !e.nesting.subquery
 }
 
 // DuckDB: divides DECIMAL through DOUBLE, so Snowflake's exact NUMBER quotient is computed on the
