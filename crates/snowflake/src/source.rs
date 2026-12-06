@@ -1274,6 +1274,7 @@ mod tests {
         account_tables: Rows,
         later_account_tables: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, Rows)>,
         ignore_case: Vec<&'static str>,
+        clock_step: i64,
         token_clock: fn(i64) -> i64,
         token: fn(&str) -> &'static str,
         recreated_after_first_read: bool,
@@ -1360,6 +1361,7 @@ mod tests {
                 ))),
                 later_account_tables: None,
                 ignore_case: Vec::new(),
+                clock_step: 1,
                 token_clock: |now| now,
                 token: |_| "7",
                 recreated_after_first_read: false,
@@ -1436,7 +1438,8 @@ mod tests {
                 }
                 Ok(if sql == CLOCK {
                     issued.lock().unwrap().insert(handle.to_owned());
-                    let now = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let now =
+                        clock.fetch_add(account.clock_step, std::sync::atomic::Ordering::SeqCst);
                     rows(&["NOW"], &[&[&now.to_string()]])
                 } else if sql == CASE {
                     let mut values = ignore_case.lock().unwrap();
@@ -3281,6 +3284,34 @@ mod tests {
         assert!(
             matches!(copy, Err(SourceError::Policies { .. })),
             "{copy:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_clock_resample_rejects_an_expired_policy_before_unload() {
+        const STEP: i64 = 200_000_000_000;
+        let t = table("M2_ADAPTER", "A");
+        let (source, requests) = source(Account {
+            clock_step: STEP,
+            token_clock: |now| now - STEP,
+            ..created_at(one_table_account("A", false), "0.000000100")
+        })
+        .await;
+        let source = source.with_policy_states();
+        let mut state = policy_state(&t, 2_000, &["X"], &[]);
+        state.max_age_seconds = 150;
+        superheavy_core::policy::PolicyStates::new(&source.store)
+            .write(&state)
+            .await
+            .unwrap();
+        let result = source.full_copy(&t, &ObjectPath("staging".into())).await;
+        assert!(
+            unload(&requests).is_none(),
+            "expired policy permitted COPY INTO: {result:?}"
+        );
+        assert!(
+            matches!(result, Err(SourceError::Policies { .. })),
+            "{result:?}"
         );
     }
 

@@ -341,6 +341,7 @@ struct Table {
     reading: Arc<Reading>,
     copy: superheavy_core::CommittedCopy,
     class_key: Option<ClassKey>,
+    policies_from: SourceInstant,
     policies_until: SourceInstant,
 }
 
@@ -765,7 +766,10 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
 
     fn policies_still_current(&self, fresh: &[Table]) -> Result<(), String> {
         let now = self.clock.now().ok_or("source_clock_unknown")?;
-        match fresh.iter().find(|t| now > t.policies_until) {
+        match fresh
+            .iter()
+            .find(|t| now < t.policies_from || now > t.policies_until)
+        {
             Some(t) => Err(format!("policy_unknown:{}", display(&t.table))),
             None => Ok(()),
         }
@@ -880,6 +884,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 reading,
                 copy,
                 class_key,
+                policies_from: state.read_from,
                 policies_until: SourceInstant(
                     state.read_from.0.saturating_add(
                         i64::try_from(state.max_age_seconds)
