@@ -83,8 +83,9 @@ pub enum Classification {
 }
 
 impl ReadPolicies {
-    /// Whether the mirror can copy `table` under these policies: no policy keeps it live, a
-    /// masking or projection policy leaves at least one column, and a row access policy depends
+    /// Whether the mirror can copy `table` under these policies: no policy keeps it live, every
+    /// excluded column is one of the table's columns, a masking or projection policy leaves at
+    /// least one column, and a row access policy depends
     /// only on role context, resolves its database roles in `table`'s database and has
     /// `serve_as` roles to copy its classes under. Otherwise why every query on it stays live.
     pub fn mirrorable(&self, table: &TableRef, serve_as: &[Ident]) -> Result<(), String> {
@@ -92,6 +93,16 @@ impl ReadPolicies {
             return Err(format!(
                 "{} keeps every query on the table live",
                 self.live.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if let Some(missing) = self
+            .excluded
+            .iter()
+            .find(|name| !self.columns.iter().any(|(column, _)| column == *name))
+        {
+            return Err(format!(
+                "the policies exclude {}, which the table does not have",
+                missing.0
             ));
         }
         if self
@@ -342,6 +353,12 @@ mod tests {
         assert_eq!(
             refused(live, &serve_as),
             "aggregation policy SALES.GOV.AGG keeps every query on the table live"
+        );
+        let mut dropped = masked_and_filtered(role_only(&[]), "SALES");
+        dropped.columns.retain(|(name, _)| name.0 != "SSN");
+        assert_eq!(
+            refused(dropped, &serve_as),
+            "the policies exclude SSN, which the table does not have"
         );
         let mut all_masked = masked_and_filtered(role_only(&[]), "SALES");
         all_masked.excluded.insert(ident("ID"));
