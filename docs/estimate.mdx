@@ -139,9 +139,9 @@ and by day.
 
 **Eligible share.** A read is eligible only if it ran on a warehouse, read base tables only,
 touched no table under a row access or masking policy, and used only constructs on a short
-allowlist. Reads the result cache answered cost nothing today and are not counted. Eligible reads
-are served only when they save at least twice the sync cost of the tables they need, and only while
-those tables fit in 500 GB.
+allowlist. Reads the result cache answered use no warehouse compute and are not counted.
+Eligible reads are served only when they save at least twice the sync cost of the tables they need,
+and only while those tables fit in 500 GB.
 
 **Savings per warehouse hour, not per query.** A read moved off Snowflake saves money only if the
 warehouse it ran on then stops sooner, shrinks to fewer clusters, or never resumes. For each
@@ -255,7 +255,7 @@ All dollar figures are per month unless marked.
    Cloud services, partly covered last day (estimate)         $467   35%
    Serverless and other services                                $0    0%
    Total                                                    $1,319
-   26657 successful SELECTs were answered without a warehouse (result cache or metadata) and cost nothing.
+   26657 successful SELECTs were answered by the result cache or metadata and use no warehouse compute.
 
    Reads by role, user:
      ANALYST / APP_SVC                                              $254     36123 queries
@@ -286,7 +286,7 @@ All dollar figures are per month unless marked.
    only, touches no table or data under a row or column policy, and uses only constructs on a
    conservative allowlist. Served reads are the eligible ones that save at least twice the sync
    cost of their tables while the mirror stays within 500 GB. Reads answered by the result cache
-   are already free and are not counted.
+   use no warehouse compute and are not counted.
    reads a view or other non-table object, or has no lineage          $172   65%
    uses a construct outside the allowlist                              $33   12%
    reads a table of unknown size (shared database or dropped)          $60   23%
