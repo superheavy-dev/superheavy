@@ -38,8 +38,8 @@ fn each_nested_guard_adds_the_same_number_of_bytes() {
         let sizes: Vec<usize> = (1..=10)
             .map(|depth| duckdb_sql(&catalog, &nested(step, depth)).len())
             .collect();
-        let per_level = sizes[1] - sizes[0];
-        for pair in sizes.windows(2) {
+        let per_level = sizes[2] - sizes[1];
+        for pair in sizes[1..].windows(2) {
             assert_eq!(pair[1] - pair[0], per_level, "{step}: {sizes:?}");
         }
         assert!(sizes[9] < 4096, "{step}: {sizes:?}");
