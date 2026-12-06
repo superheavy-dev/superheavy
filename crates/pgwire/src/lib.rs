@@ -1222,6 +1222,7 @@ fn refused(reason: String) -> Failure {
         | "mirror_columns" => "42501",
         "bind" | "invalid bind value for type 0" => "22P02",
         "engine_error" | "encode" => "XX000",
+        "temporal_text" => "22007",
         _ => "0A000",
     };
     (

@@ -624,6 +624,29 @@ async fn writes_and_unanswerable_statements_fail_and_never_return_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn text_cast_to_date_returns_rows_only_in_iso_form() {
+    let mirror = Mirror::standard().await;
+    let addr = serve(&mirror, "").await;
+    let client = connect(addr, None).await.unwrap();
+    assert_eq!(
+        texts(
+            &client,
+            "select ('2025-01-' || '01')::date from orders where id = 1"
+        )
+        .await,
+        rows(&[&["2025-01-01"]])
+    );
+    for sql in [
+        "select region::date from orders where id = 1",
+        "select ('infinity' || '')::date from orders where id = 1",
+        "select ('2025-01-01 24:00:00' || '')::date from orders where id = 1",
+    ] {
+        let error = client.simple_query(sql).await.unwrap_err();
+        assert_eq!(code(&error), "22007", "{sql}: {error:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_copy_older_than_the_tolerance_is_refused() {
     let mirror = Mirror::new();
     let o = table_ref("ORDERS");

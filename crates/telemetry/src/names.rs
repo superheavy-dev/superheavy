@@ -574,6 +574,7 @@ const FALLBACK_CLASSES: &[&str] = &[
     "source_clock_unknown",
     "stale",
     "state_changed",
+    "temporal_text",
     "type_mismatch",
     "unmirrored",
     "write_fence",

@@ -50,7 +50,8 @@ use superheavy_snowflake::{
     ClassKey, CurrentRole, RowType, arrow_rowset, class_table, json_rowset,
 };
 use superheavy_translate::{
-    Allowlist, ColumnSet, LIMIT_THROUGH_TIES, OutputColumn, Servable, SqlType, translate,
+    Allowlist, ColumnSet, LIMIT_THROUGH_TIES, OutputColumn, Servable, SqlType, TEXT_NOT_ISO,
+    translate,
 };
 
 use crate::cache::{Bounded, Key};
@@ -1081,6 +1082,8 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
 fn engine_refusal(error: String) -> String {
     if error.contains(LIMIT_THROUGH_TIES) {
         "limit_reached".into()
+    } else if error.contains(TEXT_NOT_ISO) {
+        "temporal_text".into()
     } else {
         "engine_error".into()
     }
