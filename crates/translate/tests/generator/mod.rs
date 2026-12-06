@@ -1436,6 +1436,10 @@ impl Gen<'_> {
             "s.city <> 'New York' AND s.qty <= 2 AND s.price > 0",
             "(s.qty <= 2 AND s.store_id <= 1) OR s.note IS NULL",
             "LOWER(s.city) LIKE '%o%' AND s.id <= 4",
+            "CAST(s.sold_at AS TIMESTAMP_NTZ) >= '2024-01-15' AND CAST(s.sold_at AS TIMESTAMP_NTZ) < '2024-02-01'",
+            "CAST(s.shipped_at AS TIMESTAMP_NTZ) > CAST(s.sold_at AS TIMESTAMP_NTZ) OR CAST(s.sold_at AS TIMESTAMP_NTZ) <= '2024-01-31 23:59:59.999999'",
+            "CAST(s.sold_at AS TIMESTAMP_NTZ) <> CAST(s.shipped_at AS TIMESTAMP_NTZ) AND CAST(s.sold_at AS TIMESTAMP_NTZ) BETWEEN '2024-01-01' AND '2024-01-31 23:59:59.999999'",
+            "CAST(s.sold_at AS TIMESTAMP_NTZ) = CAST(s.shipped_at AS TIMESTAMP_NTZ) OR s.sold_at IS NULL",
         ]))
         .into()
     }

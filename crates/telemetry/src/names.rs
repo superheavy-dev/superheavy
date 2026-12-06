@@ -724,6 +724,7 @@ pub(crate) const CLAUSES: &[&str] = &[
     "GROUP BY ALL",
     "HAVING",
     "LIMIT",
+    "LIMIT cut by ORDER BY",
     "LIMIT in subquery",
     "QUALIFY",
     "WHERE",

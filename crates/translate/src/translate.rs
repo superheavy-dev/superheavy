@@ -64,6 +64,10 @@ impl fmt::Display for Construct {
 /// DuckDB can give as Snowflake does; the router answers such a statement from Snowflake.
 pub const UNANSWERABLE: &str = "superheavy: no DuckDB answer";
 
+/// Part of the DuckDB error a translation raises when its outermost LIMIT, FETCH or TOP would
+/// cut through rows that tie on every ORDER BY key, so Snowflake may return any of them.
+pub const LIMIT_THROUGH_TIES: &str = "LIMIT cuts through tied rows";
+
 const LIMIT_MAX: i64 = 1 << 62;
 
 /// Why a statement cannot be answered from the mirror.
@@ -115,6 +119,11 @@ pub struct Candidate {
     pub(crate) probe: Option<Probe>,
     pub(crate) constructs: BTreeSet<Construct>,
     pub(crate) output: Vec<OutputColumn>,
+}
+
+struct Cut {
+    at: usize,
+    keys: String,
 }
 
 #[derive(Clone, Debug)]
@@ -461,15 +470,13 @@ fn ntz_value_fits(ty: SqlType, text: Option<&str>) -> bool {
     };
     match text {
         _ if precision < 6 => false,
-        Some(text) => {
-            let time = text.trim().split_once([' ', 'T']).map_or("", |(_, t)| t);
-            let digits = time.split_once('.').map_or("", |(_, f)| f);
+        Some(text) => text.split('.').skip(1).all(|digits| {
             digits
                 .bytes()
                 .take_while(u8::is_ascii_digit)
                 .skip(6)
                 .all(|b| b == b'0')
-        }
+        }),
         None => precision == 6,
     }
 }
@@ -792,6 +799,18 @@ fn constant_sort_key(expr: &Expr) -> bool {
     }
 }
 
+// Snowflake: orders FLOAT -0.0 before 0.0 where DuckDB ties them.
+fn sort_key(key: &str, value: &str, direction: &str, item: &ast::OrderByExpr, ty: Ty) -> String {
+    if ty != Ty::Of(SqlType::Float) {
+        return format!("{key}{direction}");
+    }
+    let negative_first = matches!(item.options.sort, None | Some(OrderBySort::Asc));
+    format!(
+        "{key}{direction}, ({value} = 0 AND signbit({value})) {}",
+        if negative_first { "DESC" } else { "ASC" }
+    )
+}
+
 // DuckDB: rejects a volatile function such as error() in a window PARTITION BY or ORDER BY key, and
 // treats a conversion error as constant, evaluating it only on the rows that reach it.
 fn window_key(sql: String) -> String {
@@ -966,9 +985,11 @@ impl Binder<'_> {
                 }
             },
         };
+        let mut cut = None;
         let (mut sql, cols) = match query.body.as_ref() {
             SetExpr::Select(select) => {
-                let (sql, cols, top) = self.select(select, naming, order.map(|v| v.as_slice()));
+                let (sql, cols, top, select_cut) =
+                    self.select(select, naming, order.map(|v| v.as_slice()));
                 if let Some(top) = top {
                     if limit.is_none() {
                         limit = Some(top);
@@ -976,6 +997,7 @@ impl Binder<'_> {
                         self.refuse("TOP with LIMIT");
                     }
                 }
+                cut = select_cut;
                 (sql, cols)
             }
             body => {
@@ -997,9 +1019,23 @@ impl Binder<'_> {
             .as_ref()
             .and_then(|f| self.fetch(f, limit, over_select));
         let rows = limit.or(fetch);
+        let checked = match (rows, cut) {
+            (Some(n), Some(cut)) if n > 0 && self.query_depth == 1 => {
+                self.construct("clause:LIMIT cut by ORDER BY");
+                let window = format!(" OVER (ORDER BY {})", cut.keys);
+                sql.insert_str(
+                    cut.at,
+                    &format!(
+                        " QUALIFY (CASE WHEN rank(){window} <= {n} AND count(*){window} > {n} THEN error('{UNANSWERABLE}: {LIMIT_THROUGH_TIES}') ELSE true END)"
+                    ),
+                );
+                true
+            }
+            _ => false,
+        };
         let probe = rows
             .filter(|_| self.query_depth == 1)
-            .map(|n| format!("{sql} LIMIT {}", n + i64::from(n > 0)));
+            .map(|n| format!("{sql} LIMIT {}", n + i64::from(n > 0 && !checked)));
         if let Some(n) = rows {
             sql.push_str(&format!(" LIMIT {n}"));
         }
@@ -1098,7 +1134,7 @@ impl Binder<'_> {
     fn set_expr(&mut self, body: &SetExpr, naming: Naming) -> Bound {
         match body {
             SetExpr::Select(select) => {
-                let (sql, cols, top) = self.select(select, naming, None);
+                let (sql, cols, top, _) = self.select(select, naming, None);
                 if top.is_some() {
                     self.refuse("TOP in a set operation");
                 }
@@ -1213,17 +1249,9 @@ impl Binder<'_> {
         format!("{position}{}", self.direction(item, ty))
     }
 
-    // Snowflake: orders FLOAT -0.0 before 0.0 where DuckDB ties them.
     fn sort_key(&mut self, key: &str, value: &str, item: &ast::OrderByExpr, ty: Ty) -> String {
         let direction = self.direction(item, ty);
-        if ty != Ty::Of(SqlType::Float) {
-            return format!("{key}{direction}");
-        }
-        let negative_first = matches!(item.options.sort, None | Some(OrderBySort::Asc));
-        format!(
-            "{key}{direction}, signbit({value}) {}",
-            if negative_first { "DESC" } else { "ASC" }
-        )
+        sort_key(key, value, &direction, item, ty)
     }
 
     fn direction(&mut self, item: &ast::OrderByExpr, ty: Ty) -> String {
@@ -1258,7 +1286,7 @@ impl Binder<'_> {
         select: &ast::Select,
         naming: Naming,
         order: Option<&[ast::OrderByExpr]>,
-    ) -> (String, Vec<OutCol>, Option<i64>) {
+    ) -> (String, Vec<OutCol>, Option<i64>, Option<Cut>) {
         if select.into.is_some()
             || !select.lateral_views.is_empty()
             || select.prewhere.is_some()
@@ -1492,9 +1520,13 @@ impl Binder<'_> {
             sql.push_str(&format!(" QUALIFY {}", e.sql));
         }
 
+        let mut cut = None;
         if let Some(order) = order {
             self.frame().clause = Some(Clause::Order);
             let mut keys = Vec::new();
+            let plain = select.qualify.is_none()
+                && matches!(select.distinct, None | Some(ast::Distinct::All));
+            let mut cut_keys = plain.then(Vec::new);
             for item in order {
                 let (key, ty) = self.positional_or_expr(&item.expr, &items);
                 if constant_sort_key(&item.expr) {
@@ -1504,9 +1536,23 @@ impl Binder<'_> {
                     Ok(n) => items[n - 1].0.sql.clone(),
                     Err(_) => key.clone(),
                 };
-                keys.push(self.sort_key(&key, &value, item, ty));
+                let direction = self.direction(item, ty);
+                keys.push(sort_key(&key, &value, &direction, item, ty));
+                if value.contains(" OVER (")
+                    || value.contains(&format!("error('{UNANSWERABLE}"))
+                    || window_key(value.clone()) != value
+                {
+                    cut_keys = None;
+                }
+                if let Some(cut_keys) = &mut cut_keys {
+                    cut_keys.push(sort_key(&value, &value, &direction, item, ty));
+                }
             }
             if !keys.is_empty() {
+                cut = cut_keys.map(|k| Cut {
+                    at: sql.len(),
+                    keys: k.join(", "),
+                });
                 sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
             }
         }
@@ -1550,7 +1596,7 @@ impl Binder<'_> {
                 self.refuse(format!("window that picks among ties:{name}"));
             }
         }
-        (sql, cols, top)
+        (sql, cols, top, cut)
     }
 
     fn grouping_set_key(&mut self, expr: &Expr, items: &[(E, Option<Ident>)]) -> String {

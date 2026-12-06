@@ -75,6 +75,10 @@ construct = "clause:LIMIT"
 cases = ["window-and-limit/limit-larger-than-result", "window-and-limit/limit-that-cuts-ties"]
 
 [[entry]]
+construct = "clause:LIMIT cut by ORDER BY"
+cases = ["top-n-and-time-range/category-top-n-in-time-range", "top-n-and-time-range/drilldown-top-n-in-time-range", "top-n-and-time-range/explicit-nulls-first-ascending", "top-n-and-time-range/fetch-by-timestamp", "top-n-and-time-range/float-negative-zero-at-the-cut", "top-n-and-time-range/sort-key-not-selected", "top-n-and-time-range/text-key-beyond-ascii", "top-n-and-time-range/top-ascending", "top-n-and-time-range/top-n-by-measure-clean-cut", "top-n-and-time-range/top-n-ties-inside-the-cut", "top-n-and-time-range/unique-group-key-tiebreak"]
+
+[[entry]]
 construct = "clause:QUALIFY"
 cases = ["window-and-limit/qualify-rank"]
 
@@ -519,8 +523,20 @@ construct = "op:<(TIMESTAMP_NTZ(6),TIMESTAMP_NTZ(9))"
 cases = ["bi-dates-pivot-top-n/current-timestamp-last-30-days-across-daylight-saving", "bi-dates-pivot-top-n/current-timestamp-last-30-days-utc"]
 
 [[entry]]
+construct = "op:<(TIMESTAMP_NTZ(9),TIMESTAMP_NTZ(9))"
+cases = ["top-n-and-time-range/category-top-n-in-time-range", "top-n-and-time-range/drilldown-top-n-in-time-range", "top-n-and-time-range/ntz9-range-with-text-bounds"]
+
+[[entry]]
 construct = "op:<=(NUMBER(*,0),NUMBER(*,0))"
 cases = ["bi-filters-and-measures/embedded-rank-filter", "bi-filters-and-measures/integer-comparisons", "bi-filters-and-measures/looker-pivot"]
+
+[[entry]]
+construct = "op:<=(TIMESTAMP_NTZ(9),TIMESTAMP_NTZ(9))"
+cases = ["top-n-and-time-range/ntz9-at-most-last-microsecond"]
+
+[[entry]]
+construct = "op:<>(TIMESTAMP_NTZ(9),TIMESTAMP_NTZ(9))"
+cases = ["top-n-and-time-range/ntz9-column-not-equal-column"]
 
 [[entry]]
 construct = "op:<>(VARCHAR,VARCHAR)"
@@ -537,6 +553,10 @@ cases = ["float/group-negative-zero"]
 [[entry]]
 construct = "op:=(NUMBER(*,0),NUMBER(*,0))"
 cases = ["arithmetic-scale/integer-overflow", "division/division-by-zero", "division/null-by-zero", "float/float-overflow", "float/nan-equals-nan", "policy-columns/join-on-unmasked-columns", "strings/trim-spaces-only", "timestamps/date-add-month-end", "window-and-limit/qualify-rank"]
+
+[[entry]]
+construct = "op:=(TIMESTAMP_NTZ(9),TIMESTAMP_NTZ(9))"
+cases = ["top-n-and-time-range/ntz9-column-equals-column"]
 
 [[entry]]
 construct = "op:=(VARCHAR,VARCHAR)"
@@ -559,6 +579,10 @@ construct = "op:>(NUMBER(*,6),NUMBER(*,6))"
 cases = ["division/division-in-a-filter"]
 
 [[entry]]
+construct = "op:>(TIMESTAMP_NTZ(9),TIMESTAMP_NTZ(9))"
+cases = ["top-n-and-time-range/ntz9-column-greater-than-column"]
+
+[[entry]]
 construct = "op:>=(DATE,DATE)"
 cases = ["bi-dates-pivot-top-n/current-date-month-bucket", "bi-dates-pivot-top-n/current-date-relative-filter"]
 
@@ -575,12 +599,20 @@ construct = "op:>=(TIMESTAMP_NTZ(6),TIMESTAMP_NTZ(9))"
 cases = ["bi-dates-pivot-top-n/current-timestamp-day-bucket-london", "bi-dates-pivot-top-n/current-timestamp-last-30-days-across-daylight-saving", "bi-dates-pivot-top-n/current-timestamp-last-30-days-utc", "bi-dates-pivot-top-n/current-timestamp-month-bucket"]
 
 [[entry]]
+construct = "op:>=(TIMESTAMP_NTZ(9),TIMESTAMP_NTZ(9))"
+cases = ["top-n-and-time-range/category-top-n-in-time-range", "top-n-and-time-range/drilldown-top-n-in-time-range", "top-n-and-time-range/ntz9-against-dateadd", "top-n-and-time-range/ntz9-range-with-text-bounds"]
+
+[[entry]]
 construct = "op:AND"
 cases = ["bi-filters-and-measures/and-filter", "bi-filters-and-measures/and-three-valued", "bi-filters-and-measures/integer-comparisons"]
 
 [[entry]]
 construct = "op:BETWEEN(DATE,DATE)"
 cases = ["bi-filters-and-measures/between-date-strings", "bi-filters-and-measures/not-between-date-strings"]
+
+[[entry]]
+construct = "op:BETWEEN(TIMESTAMP_NTZ(9),TIMESTAMP_NTZ(9))"
+cases = ["top-n-and-time-range/ntz9-between-microsecond-bounds"]
 
 [[entry]]
 construct = "op:CASE(NUMBER(*,0))"

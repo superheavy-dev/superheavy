@@ -1,0 +1,365 @@
+area = "Top-N cuts and TIMESTAMP_NTZ(9) ranges"
+sources = [
+    "https://docs.snowflake.com/en/sql-reference/constructs/limit",
+    "https://docs.snowflake.com/en/sql-reference/constructs/order-by",
+    "https://docs.snowflake.com/en/sql-reference/data-types-datetime",
+]
+
+[[table]]
+name = "ORDERS"
+columns = [
+    { name = "ORDER_ID", type = "NUMBER(38,0)" },
+    { name = "CATEGORY", type = "VARCHAR" },
+    { name = "AMOUNT", type = "NUMBER(12,2)" },
+    { name = "SCORE", type = "FLOAT" },
+    { name = "ORDER_TS", type = "TIMESTAMP_NTZ(9)" },
+    { name = "SHIPPED_TS", type = "TIMESTAMP_NTZ(9)" },
+]
+rows = [
+    ["1", "books", "120.00", "1.5", "2025-12-01 00:00:00.000000", "2025-12-01 00:00:00.000001"],
+    ["2", "books", "80.00", "0.0", "2025-12-01 00:00:00.000001", "2025-12-03 10:00:00.000000"],
+    ["3", "games", "120.00", "-0.0", "2025-11-30 23:59:59.999999", "\\N"],
+    ["4", "garden", "\\N", "2.5", "2025-12-31 23:59:59.999999", "2026-01-01 00:00:00.000000"],
+    ["5", "Éclairs", "99.99", "-1.0", "2025-12-15 12:30:00.500000", "2025-12-15 12:30:00.500000"],
+    ["6", "toys", "45.10", "\\N", "2026-01-01 00:00:00.000000", "2026-01-01 00:00:00.000000"],
+    ["7", "toys", "80.00", "3.0", "\\N", "2025-12-02 00:00:00.000000"],
+    ["8", "cafe", "15.00", "0.0", "2025-12-20 08:00:00.000000", "2025-12-19 08:00:00.000000"],
+]
+
+[[case]]
+name = "top-n-by-measure-clean-cut"
+sql = "SELECT category, SUM(amount) AS revenue FROM orders GROUP BY category ORDER BY revenue DESC LIMIT 3"
+ordered = true
+expect = "recorded"
+documented = "DESC puts NULLs first: garden (NULL), books 200.00, toys 125.10; the next row is 120.00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CATEGORY", "VARCHAR"], ["REVENUE", "NUMBER(24,2)"]]
+rows = [
+    ["garden", "\\N"],
+    ["books", "200.00"],
+    ["toys", "125.10"],
+]
+[[case]]
+name = "top-n-ties-at-the-cut"
+sql = "SELECT order_id, amount FROM orders ORDER BY amount DESC LIMIT 2"
+expect = "recorded"
+documented = "orders 1 and 3 tie at 120.00 across the cut, so Snowflake may return either; the mirror leaves it to Snowflake"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"], ["AMOUNT", "NUMBER(12,2)"]]
+rows = [
+    ["4", "\\N"],
+    ["3", "120.00"],
+]
+[[case]]
+name = "top-n-ties-inside-the-cut"
+sql = "SELECT order_id, amount FROM orders ORDER BY amount DESC NULLS LAST LIMIT 2"
+expect = "recorded"
+documented = "orders 1 and 3 tie at 120.00 inside the cut; the next row is 99.99"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"], ["AMOUNT", "NUMBER(12,2)"]]
+rows = [
+    ["1", "120.00"],
+    ["3", "120.00"],
+]
+[[case]]
+name = "explicit-nulls-first-ascending"
+sql = "SELECT order_id FROM orders ORDER BY score ASC NULLS FIRST, order_id LIMIT 3"
+ordered = true
+expect = "recorded"
+documented = "NULL (6), -1.0 (5), then -0.0 (3) before 0.0"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["6"],
+    ["5"],
+    ["3"],
+]
+[[case]]
+name = "float-negative-zero-at-the-cut"
+sql = "SELECT order_id FROM orders ORDER BY score LIMIT 2"
+ordered = true
+expect = "recorded"
+documented = "-1.0 (5), -0.0 (3); 0.0 (2 and 8) sorts after -0.0"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["5"],
+    ["3"],
+]
+[[case]]
+name = "text-key-beyond-ascii"
+sql = "SELECT category FROM orders GROUP BY category ORDER BY category DESC LIMIT 2"
+ordered = true
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:48Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CATEGORY", "VARCHAR"]]
+rows = [
+    ["Éclairs"],
+    ["toys"],
+]
+[[case]]
+name = "unique-group-key-tiebreak"
+sql = "SELECT category, SUM(amount) AS revenue FROM orders GROUP BY category ORDER BY revenue DESC NULLS LAST, category LIMIT 2"
+ordered = true
+expect = "recorded"
+documented = "books 200.00, toys 125.10"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CATEGORY", "VARCHAR"], ["REVENUE", "NUMBER(24,2)"]]
+rows = [
+    ["books", "200.00"],
+    ["toys", "125.10"],
+]
+[[case]]
+name = "top-ascending"
+sql = "SELECT TOP 2 order_id, amount FROM orders ORDER BY amount"
+ordered = true
+expect = "recorded"
+documented = "15.00 (8), 45.10 (6)"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"], ["AMOUNT", "NUMBER(12,2)"]]
+rows = [
+    ["8", "15.00"],
+    ["6", "45.10"],
+]
+[[case]]
+name = "fetch-by-timestamp"
+sql = "SELECT order_id FROM orders ORDER BY order_ts DESC NULLS LAST FETCH FIRST 2 ROWS ONLY"
+ordered = true
+expect = "recorded"
+documented = "2026-01-01 (6), then 2025-12-31 23:59:59.999999 (4)"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["6"],
+    ["4"],
+]
+[[case]]
+name = "sort-key-not-selected"
+sql = "SELECT order_id FROM orders ORDER BY shipped_ts, order_id LIMIT 3"
+ordered = true
+expect = "recorded"
+documented = "1, 7, 2"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["7"],
+    ["2"],
+]
+[[case]]
+name = "sort-key-not-selected-ties"
+sql = "SELECT category FROM orders ORDER BY shipped_ts DESC NULLS LAST LIMIT 1"
+expect = "recorded"
+documented = "orders 4 and 6 both shipped at 2026-01-01 00:00:00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CATEGORY", "VARCHAR"]]
+rows = [
+    ["garden"],
+]
+[[case]]
+name = "ntz9-range-with-text-bounds"
+sql = "SELECT order_id FROM orders WHERE order_ts >= '2025-12-01' AND order_ts < '2026-01-01'"
+expect = "recorded"
+documented = "1, 2, 4, 5, 8"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+    ["4"],
+    ["5"],
+    ["8"],
+]
+[[case]]
+name = "ntz9-column-greater-than-column"
+sql = "SELECT order_id FROM orders WHERE shipped_ts > order_ts"
+expect = "recorded"
+documented = "1 (one microsecond later), 2, 4"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+    ["4"],
+]
+[[case]]
+name = "ntz9-column-equals-column"
+sql = "SELECT order_id FROM orders WHERE shipped_ts = order_ts"
+expect = "recorded"
+documented = "5, 6"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["5"],
+    ["6"],
+]
+[[case]]
+name = "ntz9-column-not-equal-column"
+sql = "SELECT order_id FROM orders WHERE shipped_ts <> order_ts"
+expect = "recorded"
+documented = "1, 2, 4, 8"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+    ["4"],
+    ["8"],
+]
+[[case]]
+name = "ntz9-between-microsecond-bounds"
+sql = "SELECT order_id FROM orders WHERE order_ts BETWEEN '2025-12-01 00:00:00.000001' AND '2025-12-31 23:59:59.999999'"
+expect = "recorded"
+documented = "2, 4, 5, 8"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["2"],
+    ["4"],
+    ["5"],
+    ["8"],
+]
+[[case]]
+name = "ntz9-at-most-last-microsecond"
+sql = "SELECT order_id FROM orders WHERE order_ts <= '2025-11-30 23:59:59.999999'"
+expect = "recorded"
+documented = "3"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["3"],
+]
+[[case]]
+name = "ntz9-against-dateadd"
+sql = "SELECT order_id FROM orders WHERE order_ts >= DATEADD(day, -1, '2026-01-01'::timestamp_ntz)"
+expect = "recorded"
+documented = "4, 6"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["4"],
+    ["6"],
+]
+[[case]]
+name = "ntz9-nanosecond-literal"
+sql = "SELECT order_id FROM orders WHERE order_ts > '2025-12-01 00:00:00.0000005'"
+expect = "recorded"
+documented = "2, 4, 5, 6, 8; a literal finer than a microsecond is left to Snowflake"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"]]
+rows = [
+    ["2"],
+    ["4"],
+    ["5"],
+    ["6"],
+    ["8"],
+]
+[[case]]
+name = "drilldown-top-n-in-time-range"
+sql = "SELECT order_id, order_ts, amount FROM orders WHERE order_ts >= '2025-12-01' AND order_ts < '2026-01-01' ORDER BY amount DESC NULLS LAST LIMIT 3"
+ordered = true
+expect = "recorded"
+documented = "1 (120.00), 5 (99.99), 2 (80.00); the next row is 15.00"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:49Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ORDER_ID", "NUMBER(38,0)"], ["ORDER_TS", "TIMESTAMP_NTZ(9)"], ["AMOUNT", "NUMBER(12,2)"]]
+rows = [
+    ["1", "2025-12-01 00:00:00.000000000", "120.00"],
+    ["5", "2025-12-15 12:30:00.500000000", "99.99"],
+    ["2", "2025-12-01 00:00:00.000001000", "80.00"],
+]
+[[case]]
+name = "category-top-n-in-time-range"
+sql = "SELECT category, COUNT(*) AS orders, SUM(amount) AS revenue FROM orders WHERE order_ts >= '2025-12-01' AND order_ts < '2026-01-01' GROUP BY category ORDER BY revenue DESC LIMIT 2"
+ordered = true
+expect = "recorded"
+documented = "garden (NULL), books 200.00; the next row is 99.99"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T07:53:50Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["CATEGORY", "VARCHAR"], ["ORDERS", "NUMBER(18,0)"], ["REVENUE", "NUMBER(24,2)"]]
+rows = [
+    ["garden", "1", "\\N"],
+    ["books", "2", "200.00"],
+]

@@ -84,7 +84,10 @@ impl Servable {
 
     /// The statement to run to serve: [Servable::sql] with the outermost LIMIT, FETCH or TOP
     /// raised by one row when it asks for any rows. A limit of zero is run as it is, since
-    /// Snowflake answers it with no rows whatever the table holds.
+    /// Snowflake answers it with no rows whatever the table holds. A limit under an ORDER BY
+    /// of a single SELECT is run as it is too: the statement fails in the engine when the limit
+    /// would cut through rows that tie on every sort key, and otherwise Snowflake returns the
+    /// same rows.
     pub fn run_sql(&self) -> &str {
         self.probe.as_ref().map_or(&self.sql, |p| &p.sql)
     }

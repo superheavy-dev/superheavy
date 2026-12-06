@@ -112,10 +112,13 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             .as_ref()
             .map(|c| c.constructs().iter().cloned().collect())
             .unwrap_or_default();
-        if let Some(limit) = constructs
-            .iter()
-            .find(|c| c.0.contains("LIMIT") && c.0 != "clause:LIMIT")
-        {
+        if let Some(limit) = constructs.iter().find(|c| {
+            c.0.contains("LIMIT")
+                && !matches!(
+                    c.0.as_str(),
+                    "clause:LIMIT" | "clause:LIMIT cut by ORDER BY"
+                )
+        }) {
             return Err(format!("unsupported:{}", limit.0));
         }
 
@@ -169,7 +172,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             .worker
             .run(session.time_zone, &run_sql, &pins)
             .await
-            .map_err(|_| "engine_error".to_string())?;
+            .map_err(crate::engine_refusal)?;
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         if servable
             .row_limit()
