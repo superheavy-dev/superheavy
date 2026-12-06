@@ -269,7 +269,7 @@ mod plan_matches_run {
                                 created_on: 7,
                                 columns: columns
                                     .iter()
-                                    .map(|c| (Ident((*c).into()), "VARCHAR".into()))
+                                    .map(|c| (Ident((*c).into()), "BOOLEAN".into()))
                                     .collect(),
                                 excluded: excluded.iter().map(|c| Ident((*c).into())).collect(),
                                 live: live.iter().cloned().collect(),
@@ -293,7 +293,7 @@ mod plan_matches_run {
                                     .map(|c| ShowColumn {
                                         table: Ident("T".into()),
                                         name: Ident((*c).into()),
-                                        data_type: "VARCHAR".into(),
+                                        data_type: r#"{"type":"BOOLEAN","nullable":true}"#.into(),
                                         ty: ColumnType::Boolean,
                                         nullable: true,
                                     })
