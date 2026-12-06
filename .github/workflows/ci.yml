@@ -97,10 +97,10 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check comments follow the comment rule
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         run: cargo run --quiet --locked -p superheavy-lint
       - name: Run the doctests, which nextest does not run
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         run: cargo test --doc --workspace --locked
 
   conformance-harness:
