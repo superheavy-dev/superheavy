@@ -86,49 +86,58 @@ impl Statements {
         self.state().stopped
     }
 
-    /// Waits until Snowflake has returned the handle of every statement in flight, then asks it
-    /// to cancel each one, giving up on any answer still missing at `deadline`.
+    /// Asks Snowflake to cancel each statement in flight as soon as its handle is known, giving
+    /// up on any handle or answer still missing at `deadline`.
     pub async fn cancel(&self, deadline: Instant) -> Vec<Cancelled> {
+        let mut cancels = tokio::task::JoinSet::new();
+        let mut cancelled = BTreeMap::new();
         loop {
             let submitted = self.shared.submitted.notified();
             tokio::pin!(submitted);
             submitted.as_mut().enable();
-            let submitting = self.state().running.values().any(|r| r.handle.is_none());
-            if !submitting || tokio::time::timeout_at(deadline, submitted).await.is_err() {
+            let known: Vec<_> = self
+                .state()
+                .running
+                .extract_if(.., |_, r| r.handle.is_some())
+                .collect();
+            for (id, running) in known {
+                let Some(handle) = running.handle.clone() else {
+                    continue;
+                };
+                cancels.spawn(async move {
+                    let outcome =
+                        match tokio::time::timeout_at(deadline, running.client.cancel(&handle))
+                            .await
+                        {
+                            Ok(Ok(())) => Cancellation::Confirmed,
+                            Ok(Err(e)) => Cancellation::Failed(e.to_string()),
+                            Err(_) => Cancellation::TimedOut,
+                        };
+                    (
+                        id,
+                        Cancelled {
+                            statement: running.statement,
+                            handle: Some(handle),
+                            outcome,
+                        },
+                    )
+                });
+            }
+            if self.state().running.is_empty()
+                || tokio::time::timeout_at(deadline, submitted).await.is_err()
+            {
                 break;
             }
         }
-        let running = std::mem::take(&mut self.state().running);
-        let mut cancels = tokio::task::JoinSet::new();
-        let mut cancelled = BTreeMap::new();
-        for (id, running) in running {
-            let Some(handle) = running.handle.clone() else {
-                cancelled.insert(
-                    id,
-                    Cancelled {
-                        statement: running.statement,
-                        handle: None,
-                        outcome: Cancellation::TimedOut,
-                    },
-                );
-                continue;
-            };
-            cancels.spawn(async move {
-                let outcome =
-                    match tokio::time::timeout_at(deadline, running.client.cancel(&handle)).await {
-                        Ok(Ok(())) => Cancellation::Confirmed,
-                        Ok(Err(e)) => Cancellation::Failed(e.to_string()),
-                        Err(_) => Cancellation::TimedOut,
-                    };
-                (
-                    id,
-                    Cancelled {
-                        statement: running.statement,
-                        handle: Some(handle),
-                        outcome,
-                    },
-                )
-            });
+        for (id, running) in std::mem::take(&mut self.state().running) {
+            cancelled.insert(
+                id,
+                Cancelled {
+                    statement: running.statement,
+                    handle: running.handle,
+                    outcome: Cancellation::TimedOut,
+                },
+            );
         }
         while let Some(joined) = cancels.join_next().await {
             let (id, outcome) =
