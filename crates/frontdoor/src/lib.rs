@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod protocol;
 pub mod serving;
 pub mod session;
+mod stall;
 pub mod statement;
 pub mod store;
 
@@ -41,6 +42,7 @@ use crate::edge::Edge;
 use crate::protocol::{Endpoint, MAX_BODY_BYTES};
 use crate::serving::MirrorRouter;
 use crate::session::{Session, SessionId, Sessions, TokenHash};
+use crate::stall::WriteDeadline;
 use crate::statement::{Kind, SecondaryRoles};
 use crate::store::SessionStore;
 use superheavy_store::{DirectoryStore, MemoryStore};
@@ -73,9 +75,9 @@ const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-const CLIENT_HEADER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+const CLIENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-const PROXY_HEADER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+const PROXY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 const MAX_CONNECTIONS: usize = 1024;
 
@@ -267,14 +269,16 @@ impl FrontDoor {
                         }))
                     }
                 });
+                let deadline = if shared.edge.is_proxy(peer.ip()) {
+                    PROXY_DEADLINE
+                } else {
+                    CLIENT_DEADLINE
+                };
+                let stream = WriteDeadline::new(stream, deadline);
                 let mut builder = hyper::server::conn::http1::Builder::new();
-                builder.timer(TokioTimer::new()).header_read_timeout(
-                    if shared.edge.is_proxy(peer.ip()) {
-                        PROXY_HEADER_DEADLINE
-                    } else {
-                        CLIENT_HEADER_DEADLINE
-                    },
-                );
+                builder
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(deadline);
                 let result = match &shared.edge.tls {
                     Some(tls) => {
                         match tokio::time::timeout(HANDSHAKE_DEADLINE, tls.accept(stream)).await {

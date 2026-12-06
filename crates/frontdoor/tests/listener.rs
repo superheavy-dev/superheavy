@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -307,5 +308,156 @@ async fn a_query_snowflake_answers_after_minutes_is_not_cut_off() {
             "{answer}"
         );
         assert!(waited >= SNOWFLAKE_THINKS, "{waited:?}");
+    }
+}
+
+const NOT_ALLOWED: &str = "[clients]\nallow = [\"10.0.0.0/8\"]\n";
+
+fn full_sweep() -> bool {
+    std::env::var_os("SUPERHEAVY_FULL_SWEEP").is_some()
+}
+
+struct Unread {
+    read: tokio::net::tcp::OwnedReadHalf,
+    refused: tokio::sync::oneshot::Receiver<Instant>,
+}
+
+async fn pipeline_without_reading(addr: SocketAddr) -> Unread {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let (read, mut write) = socket.connect(addr).await.unwrap().into_split();
+    let written = Arc::new(AtomicUsize::new(0));
+    let progress = written.clone();
+    let (refused_at, refused) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let batch = b"GET /x HTTP/1.1\r\nhost: front-door\r\n\r\n".repeat(1000);
+        while write.write_all(&batch).await.is_ok() {
+            progress.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = refused_at.send(Instant::now());
+    });
+    let mut last = usize::MAX;
+    while written.load(Ordering::SeqCst) != last {
+        last = written.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    Unread { read, refused }
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_closed_after_thirty_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = door(dir.path(), snowflake().await.addr, NOT_ALLOWED).await;
+    let unread = pipeline_without_reading(addr).await;
+    tokio::time::pause();
+    let stalled = Instant::now();
+    let refused = unread.refused.await.unwrap();
+    assert_between(refused - stalled, 30);
+}
+
+#[tokio::test]
+async fn a_client_that_reads_slowly_is_not_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = door(dir.path(), snowflake().await.addr, NOT_ALLOWED).await;
+    let mut unread = pipeline_without_reading(addr).await;
+    let mut buf = vec![0; 64 << 10];
+    for _ in 0..4 {
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        let mut drained = 0;
+        while drained < 256 << 10 {
+            let n = unread.read.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed while the client was still reading");
+            drained += n;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(unread.refused.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_past_the_cap_wait_for_a_slot_that_a_reset_frees() {
+    if !full_sweep() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let addr = door(dir.path(), snowflake().await.addr, DIRECT).await;
+    let mut held = Vec::new();
+    for _ in 0..1024 {
+        held.push(TcpStream::connect(addr).await.unwrap());
+    }
+    let waiting = tokio::spawn(async move {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        login(&mut stream).await;
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!waiting.is_finished(), "served past the cap");
+    for stream in held.drain(..) {
+        stream.set_zero_linger().unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    for i in 0..1024 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let part: &[u8] = match i % 3 {
+            0 => b"POST /session/v1/login-request HTTP/1.1\r\nhost: d\r\nx-a: ",
+            1 => b"POST /session/v1/login-request HTTP/1.1\r\nhost: d\r\ncontent-length: 100\r\n\r\n{",
+            _ => b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        };
+        stream.write_all(part).await.unwrap();
+        held.push(stream);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for stream in held.drain(..) {
+        stream.set_zero_linger().unwrap();
+    }
+    let backlog = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut logins = tokio::task::JoinSet::new();
+    for _ in 0..1024 {
+        let backlog = backlog.clone();
+        logins.spawn(async move {
+            let _turn = backlog.acquire_owned().await.unwrap();
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), login(&mut stream)).await
+        });
+    }
+    let mut served = 0;
+    while let Some(result) = logins.join_next().await {
+        served += usize::from(matches!(result, Ok(Ok(()))));
+    }
+    assert_eq!(served, 1024);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_five_minute_query_on_the_real_clock_is_answered() {
+    if !full_sweep() {
+        return;
+    }
+    let mut queries = tokio::task::JoinSet::new();
+    for clients in [DIRECT, BEHIND_A_PROXY] {
+        queries.spawn(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let addr = door(dir.path(), snowflake().await.addr, clients).await;
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            login(&mut stream).await;
+            let statement = json!({"sqlText": "select 1", "asyncExec": false, "sequenceId": 1});
+            let start = std::time::Instant::now();
+            let (status, answer) = exchange(
+                &mut stream,
+                "/queries/v1/query-request?requestId=r1",
+                Some("t1"),
+                &statement,
+            )
+            .await;
+            assert_eq!((status, &answer["data"]["queryId"]), (200, &json!("q1")));
+            assert!(start.elapsed() >= SNOWFLAKE_THINKS);
+        });
+    }
+    while let Some(query) = queries.join_next().await {
+        query.unwrap();
     }
 }
