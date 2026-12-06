@@ -2686,6 +2686,18 @@ mod tests {
         let read_at = commit["read_at"].as_i64().unwrap();
         let claimed = equal_at(root, &table(), commit["snapshot"].as_i64().unwrap()).await;
         assert!(!claimed.contains(&read_at), "{claimed:?}");
+        let reading = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+            .reading(&table())
+            .await
+            .unwrap()
+            .unwrap();
+        let state = reading.state();
+        let kept = state.copy.as_ref().unwrap().confirmed_at;
+        let capped = state
+            .copying
+            .as_ref()
+            .is_some_and(|copying| kept.is_some_and(|at| copying.begun_at <= at));
+        assert_eq!(claimed.is_empty(), capped, "{state:?}");
         let confirmed_before = kind(&all, "poll").into_iter().filter_map(|p| {
             let polled = &p["tables"][0];
             (polled["confirmed_now"] == true && polled["observed_at"].as_i64().unwrap() <= flipped)
@@ -2706,16 +2718,10 @@ mod tests {
             assert_eq!(polled["confirmed_now"], false, "{poll}");
             let confirmed_at = polled["confirmed_at"].as_i64();
             assert!(
-                confirmed_at.is_none_or(|at| at > read_at && at <= newest),
+                confirmed_at.map_or(capped, |at| at > read_at && at <= newest),
                 "{poll}"
             );
         }
-        assert!(
-            after.last().unwrap()["tables"][0]["confirmed_at"]
-                .as_i64()
-                .is_some(),
-            "{all:#?}"
-        );
     }
 
     #[derive(Clone)]
