@@ -573,9 +573,25 @@ fn iso_text_cast(value: &str, to: SqlType) -> String {
         ),
     };
     let ty = to.duckdb().expect("DATE and NTZ map");
-    format!(
-        "(CASE WHEN {value} IS NULL THEN NULL WHEN regexp_full_match({value}, '{pattern}') THEN coalesce(TRY_CAST({value} AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END)"
-    )
+    once(value, |v| {
+        format!(
+            "CASE WHEN {v}{GUARD}regexp_full_match({v}, '{pattern}') THEN coalesce(TRY_CAST({v} AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END"
+        )
+    })
+}
+
+const GUARD: &str = " IS NULL THEN NULL WHEN ";
+
+// DuckDB: an expression cannot bind a value to a name, so a guard that names its input several
+// times repeats the input's SQL, and nesting one guard inside another would grow exponentially. A
+// lambda over a one-element list takes the input once, but costs a list per row and stops constant
+// folding, so it is used only when the input already holds a guard.
+fn once(value: &str, body: impl Fn(&str) -> String) -> String {
+    if value.contains(GUARD) {
+        format!("list_transform([{value}], lambda v: {})[1]", body("v"))
+    } else {
+        format!("({})", body(value))
+    }
 }
 
 fn string_literal(text: &str) -> String {
@@ -3371,10 +3387,11 @@ impl Binder<'_> {
             } else {
                 "error('Boolean value is not recognized')"
             };
-            format!(
-                "(CASE WHEN {v} IS NULL THEN NULL WHEN lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END)",
-                v = e.sql
-            )
+            once(&e.sql, |v| {
+                format!(
+                    "CASE WHEN {v}{GUARD}lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END"
+                )
+            })
         } else if from == Varchar && constant.is_none() && matches!(to, Date | TimestampNtz { .. })
         {
             iso_text_cast(&e.sql, to)
