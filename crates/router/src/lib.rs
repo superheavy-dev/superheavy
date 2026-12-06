@@ -43,8 +43,8 @@ use base64::Engine as _;
 use serde_json::Value as Json;
 use superheavy_core::policy::{Classification, PolicyState, PolicyStates, ReadPolicies};
 use superheavy_core::{
-    Catalog as _, FileCatalog, Ident, MirrorTable, ObjectStore, Reading, SnapshotId, SourceId,
-    SourceInstant, TableRef,
+    Catalog as _, CommittedCopy, FileCatalog, Ident, MirrorTable, ObjectStore, Reading, SnapshotId,
+    SourceId, SourceInstant, TableRef,
 };
 use superheavy_snowflake::{
     ClassKey, CurrentRole, RowType, arrow_rowset, class_table, json_rowset,
@@ -607,20 +607,8 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             return Err("columns_incomplete".into());
         }
 
-        let watermarks: Vec<_> = fresh.iter().map(|t| t.reading.watermark()).collect();
-        let pinned: Vec<Pinned<'_>> = fresh
-            .iter()
-            .zip(&watermarks)
-            .map(|(t, watermark)| Pinned {
-                name: display(&t.table),
-                watermark,
-                fenced: t.reading.state().fenced(),
-                written: self.written(&t.table),
-                tolerance: self.config.tolerance(&t.table),
-            })
-            .collect();
-        let staleness = common_instant(&pinned, now)?.map(|(_, staleness)| staleness);
-        let pins: Vec<MirrorTable> = fresh.iter().map(|t| t.copy.mirror.clone()).collect();
+        let (staleness, copies) = self.pin_copies(&fresh, now)?;
+        let pins: Vec<MirrorTable> = copies.iter().map(|c| c.mirror.clone()).collect();
         let class_keys: Vec<String> = fresh
             .iter()
             .filter_map(|t| t.class_key.as_ref())
@@ -665,7 +653,8 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
 
         let snapshots: Vec<(TableRef, SnapshotId)> = fresh
             .iter()
-            .map(|t| (t.served.clone(), t.copy.mirror.snapshot))
+            .zip(&copies)
+            .map(|(t, copy)| (t.served.clone(), copy.mirror.snapshot))
             .collect();
         let key = Key::of(&(
             &identity,
@@ -731,6 +720,41 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             snapshots,
             class_keys,
         })
+    }
+
+    fn pin_copies<'a>(
+        &self,
+        fresh: &'a [Table],
+        now: SourceInstant,
+    ) -> Result<(Option<Duration>, Vec<&'a CommittedCopy>), String> {
+        let watermarks: Vec<_> = fresh.iter().map(|t| t.reading.watermark()).collect();
+        let retired: Vec<_> = fresh.iter().map(|t| t.reading.retired()).collect();
+        let pinned: Vec<Pinned<'_>> = fresh
+            .iter()
+            .zip(&watermarks)
+            .zip(&retired)
+            .map(|((t, watermark), retired)| Pinned {
+                name: display(&t.table),
+                watermark,
+                retired: retired.as_ref().map(|(_, equal_at)| equal_at),
+                fenced: t.reading.state().fenced(),
+                written: self.written(&t.table),
+                tolerance: self.config.tolerance(&t.table),
+            })
+            .collect();
+        let Some(common) = common_instant(&pinned, now)? else {
+            return Ok((None, fresh.iter().map(|t| &t.copy).collect()));
+        };
+        let copies = fresh
+            .iter()
+            .zip(retired)
+            .zip(common.retired)
+            .map(|((t, retired), use_retired)| match retired {
+                Some((copy, _)) if use_retired => copy,
+                _ => &t.copy,
+            })
+            .collect();
+        Ok((Some(common.staleness), copies))
     }
 
     fn unchanged(&self, epoch: u64) -> Result<(), String> {

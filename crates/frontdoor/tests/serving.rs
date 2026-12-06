@@ -851,6 +851,57 @@ async fn tables_are_joined_only_at_an_instant_both_are_known_to_equal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_recopy_keeps_serving_the_replaced_snapshot_until_the_new_one_shares_an_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::new();
+    let (o, r) = (table_ref("ORDERS"), table_ref("REGIONS"));
+    mirror.copy(&o, &standard_orders(), at(-60), b"o1").await;
+    mirror.copy(&r, &regions(), at(-55), b"r1").await;
+    mirror.policies(&o, &standard_orders(), &[], None).await;
+    mirror.policies(&r, &regions(), &[], None).await;
+    mirror
+        .poll(&[(&o, at(-40), b"o1"), (&r, at(-40), b"r1")])
+        .await;
+    let snowflake = Snowflake::new("json");
+    snowflake.describes(
+        JOINED,
+        json!([
+            column("ID", "fixed", Some((38, 0))),
+            column("MANAGER", "text", None)
+        ]),
+    );
+    let addr = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, addr, "").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let before = json!([["1", "Avery"], ["2", "Jordan"], ["4", "Riley"]]);
+    let answer = client.query(JOINED).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(answer.json["data"]["rowset"], before);
+
+    let changed = orders(&[
+        (1, "WEST", 100),
+        (2, "EAST", 2025),
+        (3, "WEST", 500),
+        (4, "NORTH", 775),
+    ]);
+    mirror.copy(&o, &changed, at(-20), b"o2").await;
+    let answer = client.query(JOINED).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(answer.json["data"]["rowset"], before);
+
+    mirror
+        .poll(&[(&o, at(-5), b"o2"), (&r, at(-5), b"r1")])
+        .await;
+    let answer = client.query(JOINED).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(
+        answer.json["data"]["rowset"],
+        json!([["2", "Jordan"], ["4", "Riley"]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_write_through_the_front_door_holds_its_tables_until_a_later_poll() {
     let (_dir, mirror, _snowflake, door) = setup("json").await;
     let client = Client::login(&door).await;

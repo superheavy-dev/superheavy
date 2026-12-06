@@ -7,7 +7,6 @@ use serde_json::Value as Json;
 use superheavy_core::{MirrorColumn, ObjectStore, TableRef};
 use superheavy_translate::{ColumnSet, OutputColumn, translate};
 
-use crate::instant::{Pinned, common_instant};
 use crate::mirror::{self, Names};
 use crate::{Context, Router, SourceClock, Upstream, Worker, display, params, statement};
 
@@ -148,19 +147,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             return Err("columns_incomplete".into());
         }
 
-        let watermarks: Vec<_> = fresh.iter().map(|t| t.reading.watermark()).collect();
-        let pinned: Vec<Pinned<'_>> = fresh
-            .iter()
-            .zip(&watermarks)
-            .map(|(t, watermark)| Pinned {
-                name: display(&t.table),
-                watermark,
-                fenced: t.reading.state().fenced(),
-                written: self.written(&t.table),
-                tolerance: self.config.tolerance(&t.table),
-            })
-            .collect();
-        let staleness = common_instant(&pinned, now)?.map(|(_, staleness)| staleness);
+        let (staleness, copies) = self.pin_copies(&fresh, now)?;
 
         let names: Vec<String> = fresh
             .iter()
@@ -169,14 +156,15 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let relations: Vec<Relation<'_>> = fresh
             .iter()
             .zip(&names)
-            .map(|(t, name)| Relation {
+            .zip(&copies)
+            .map(|((t, name), copy)| Relation {
                 name,
                 table: &t.table,
-                columns: &t.copy.columns,
+                columns: &copy.columns,
             })
             .collect();
         let run_sql = scope(servable.run_sql(), &relations)?;
-        let pins: Vec<_> = fresh.iter().map(|t| t.copy.mirror.clone()).collect();
+        let pins: Vec<_> = copies.iter().map(|c| c.mirror.clone()).collect();
         let batches = self
             .worker
             .run(session.time_zone, &run_sql, &pins)
