@@ -140,19 +140,33 @@ pub fn local_copy(root: &Path, table_uuid: uuid::Uuid) -> Result<Option<LocalCop
     }))
 }
 
-/// Whether `copy`'s database file opens read-only and records `copy`'s snapshot and sequence
-/// number, as every copy [`build_local_copy`] installs does.
+/// Whether `copy`'s database file opens read-only, records `copy`'s snapshot and sequence
+/// number, and is as long as the blocks DuckDB records for it, as every copy
+/// [`build_local_copy`] installs does.
 pub fn local_copy_holds(copy: &LocalCopy) -> bool {
     let read = || -> Result<(i64, i64), Error> {
         let config = duckdb::Config::default()
             .access_mode(duckdb::AccessMode::ReadOnly)?
             .enable_autoload_extension(false)?;
         let conn = duckdb::Connection::open_with_flags(&copy.path, config)?;
-        Ok(conn.query_row(
+        let held = conn.query_row(
             "SELECT snapshot_id, sequence_number FROM superheavy.snapshot",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        )?)
+        )?;
+        let (block_size, blocks) = conn.query_row(
+            "SELECT block_size, total_blocks FROM pragma_database_size() \
+             WHERE database_name = current_database()",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        let len = std::fs::metadata(&copy.path)?.len();
+        if len < u64::try_from(block_size * blocks).unwrap_or(u64::MAX) {
+            return Err(Error::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        Ok(held)
     };
     read().is_ok_and(|held| held == (copy.snapshot.0, copy.sequence_number))
 }
