@@ -1549,3 +1549,349 @@ async fn one_tenant_cannot_hold_more_than_its_share_of_connections() {
         vec![1, 3, 5]
     );
 }
+
+mod slots {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn capped(mirror: &Mirror, per_tenant: usize) -> String {
+        hs256_tenancy(mirror).replace(
+            "[tenancy.columns]",
+            &format!("max_connections_per_tenant = {per_tenant}\n[tenancy.columns]"),
+        )
+    }
+
+    async fn message(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let kind = s.read_u8().await.ok()?;
+        let len = s.read_i32().await.ok()? as usize;
+        let mut body = vec![0; len - 4];
+        s.read_exact(&mut body).await.ok()?;
+        Some((kind, body))
+    }
+
+    fn sqlstate(body: &[u8]) -> String {
+        let mut i = 0;
+        while i < body.len() && body[i] != 0 {
+            let field = body[i];
+            let end = i + 1 + body[i + 1..].iter().position(|b| *b == 0).unwrap();
+            if field == b'C' {
+                return String::from_utf8_lossy(&body[i + 1..end]).into_owned();
+            }
+            i = end + 1;
+        }
+        String::new()
+    }
+
+    async fn raw_login(addr: SocketAddr, token: &str) -> Result<TcpStream, String> {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let params = b"user\0app\0database\0sales\0\0";
+        s.write_i32((8 + params.len()) as i32).await.unwrap();
+        s.write_i32(196_608).await.unwrap();
+        s.write_all(params).await.unwrap();
+        loop {
+            match message(&mut s).await {
+                Some((b'R', body)) if body[..4] == 3i32.to_be_bytes() => {
+                    s.write_u8(b'p').await.unwrap();
+                    s.write_i32((4 + token.len() + 1) as i32).await.unwrap();
+                    s.write_all(token.as_bytes()).await.unwrap();
+                    s.write_u8(0).await.unwrap();
+                }
+                Some((b'Z', _)) => return Ok(s),
+                Some((b'E', body)) => return Err(sqlstate(&body)),
+                Some(_) => {}
+                None => return Err("eof".into()),
+            }
+        }
+    }
+
+    async fn connect_until(addr: SocketAddr, token: &str, within: Duration) -> Client {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            match connect(addr, Some(token)).await {
+                Ok(c) => return c,
+                Err(e) if tokio::time::Instant::now() < deadline => {
+                    assert_eq!(code(&e), "53300", "{e:?}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("slot never freed: {e:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_session_gets_28000_at_expiry_and_frees_its_slots() {
+        let mirror = Mirror::standard().await;
+        let addr = serve(
+            &mirror,
+            &format!("max_connections = 2\n{}", capped(&mirror, 1)),
+        )
+        .await;
+        let lasting = connect(addr, Some(&tenant_token("globex"))).await.unwrap();
+        let exp = now_unix() + 1;
+        let short = token(&json!({ "tenant_id": "acme", "exp": exp }));
+        let mut idle = raw_login(addr, &short).await.unwrap();
+        assert_eq!(
+            raw_login(addr, &tenant_token("acme"))
+                .await
+                .err()
+                .as_deref(),
+            Some("53300")
+        );
+        assert_eq!(
+            raw_login(addr, &tenant_token("initech"))
+                .await
+                .err()
+                .as_deref(),
+            Some("53300")
+        );
+        let got = tokio::time::timeout(Duration::from_secs(15), message(&mut idle))
+            .await
+            .unwrap();
+        let closed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let (kind, body) = got.expect("no FATAL before close");
+        assert_eq!((kind, sqlstate(&body).as_str()), (b'E', "28000"));
+        assert!(closed_at >= (exp + 6) as f64 && closed_at < (exp + 8) as f64);
+        assert!(
+            message(&mut idle).await.is_none(),
+            "socket stayed open after FATAL"
+        );
+        let acme = connect_until(addr, &tenant_token("acme"), Duration::from_secs(2)).await;
+        assert_eq!(
+            ids(&acme, "select id from orders order by id").await,
+            vec![1, 3, 5]
+        );
+        assert_eq!(
+            ids(&lasting, "select id from orders order by id").await,
+            vec![2, 4]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_stalled_writing_is_dropped_after_expiry_and_frees_its_slots() {
+        let mirror = Mirror::standard().await;
+        let addr = serve(
+            &mirror,
+            &format!("max_connections = 2\n{}", capped(&mirror, 1)),
+        )
+        .await;
+        let lasting = connect(addr, Some(&tenant_token("globex"))).await.unwrap();
+        let exp = now_unix() + 2;
+        let short = token(&json!({ "tenant_id": "acme", "exp": exp }));
+        let stalled = raw_login(addr, &short).await.unwrap();
+        let wide = format!("select '{}' as s from orders", "x".repeat(1 << 20));
+        let (mut reader, mut writer) = stalled.into_split();
+        let pusher = tokio::spawn(async move {
+            for _ in 0..8 {
+                let mut q = vec![b'Q'];
+                q.extend_from_slice(&((4 + wide.len() + 1) as i32).to_be_bytes());
+                q.extend_from_slice(wide.as_bytes());
+                q.push(0);
+                if writer.write_all(&q).await.is_err() {
+                    break;
+                }
+            }
+            writer
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            raw_login(addr, &tenant_token("acme"))
+                .await
+                .err()
+                .as_deref(),
+            Some("53300"),
+            "stall not established"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match raw_login(addr, &tenant_token("acme")).await {
+                Ok(_) => break,
+                Err(c) if c == "53300" && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Err(c) => panic!("stalled session kept its slot: {c}"),
+            }
+        }
+        let freed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!(freed_at >= (exp + 7) as f64 && freed_at < (exp + 9) as f64);
+        let mut drained = 0usize;
+        let mut buf = vec![0; 1 << 16];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), reader.read(&mut buf))
+                .await
+                .unwrap()
+            {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+        let _writer = pusher.await.unwrap();
+        assert!(
+            drained > 1 << 20,
+            "no stall: the query never produced a large result"
+        );
+        assert!(
+            drained < 24 << 20,
+            "the whole result was delivered; the session was never stalled"
+        );
+        assert_eq!(
+            ids(&lasting, "select id from orders order by id").await,
+            vec![2, 4]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_tokens_never_claim_a_tenant_slot() {
+        let mirror = Mirror::standard().await;
+        let addr = serve(
+            &mirror,
+            &format!("max_connections = 50\n{}", capped(&mirror, 1)),
+        )
+        .await;
+        let forged = {
+            let t = tenant_token("acme");
+            let mut parts: Vec<String> = t.split('.').map(str::to_owned).collect();
+            parts[2] = parts[2].chars().rev().collect();
+            parts.join(".")
+        };
+        let expired = token(&json!({ "tenant_id": "acme", "exp": now_unix() - 60 }));
+        let early = token(
+            &json!({ "tenant_id": "acme", "exp": now_unix() + 3600, "nbf": now_unix() + 600 }),
+        );
+        let mut tasks = Vec::new();
+        for i in 0..30 {
+            let t = [&forged, &expired, &early][i % 3].clone();
+            tasks.push(tokio::spawn(async move { raw_login(addr, &t).await.err() }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap().as_deref(), Some("28P01"));
+        }
+        let acme = connect(addr, Some(&tenant_token("acme"))).await.unwrap();
+        for _ in 0..10 {
+            assert_eq!(
+                raw_login(addr, &tenant_token("acme"))
+                    .await
+                    .err()
+                    .as_deref(),
+                Some("53300")
+            );
+        }
+        drop(acme);
+        let again = connect_until(addr, &tenant_token("acme"), Duration::from_secs(2)).await;
+        assert_eq!(
+            ids(&again, "select id from orders order by id").await,
+            vec![1, 3, 5]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tenant_slot_is_released_on_reset_protocol_error_and_terminate() {
+        let mirror = Mirror::standard().await;
+        let addr = serve(
+            &mirror,
+            &format!("max_connections = 50\n{}", capped(&mirror, 1)),
+        )
+        .await;
+        for round in 0..20 {
+            let mut s = raw_login(addr, &tenant_token("acme")).await.unwrap();
+            match round % 4 {
+                0 => {
+                    s.set_zero_linger().unwrap();
+                    drop(s);
+                }
+                1 => {
+                    s.write_all(&[0xEE, 0, 0, 0, 4]).await.unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        while message(&mut s).await.is_some() {}
+                    })
+                    .await;
+                }
+                2 => {
+                    s.write_all(&[b'X', 0, 0, 0, 4]).await.unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        while message(&mut s).await.is_some() {}
+                    })
+                    .await;
+                }
+                _ => {
+                    s.write_all(&[b'Q', 0x7f, 0xff, 0xff, 0xff]).await.unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        while message(&mut s).await.is_some() {}
+                    })
+                    .await;
+                }
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match raw_login(addr, &tenant_token("acme")).await {
+                    Ok(_) => break,
+                    Err(c) if c == "53300" && tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(20)).await
+                    }
+                    Err(c) => panic!("round {round}: slot leaked: {c}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_far_future_exp_neither_panics_nor_expires() {
+        let mirror = Mirror::standard().await;
+        let addr = serve(
+            &mirror,
+            &format!("max_connections = 8\n{}", capped(&mirror, 4)),
+        )
+        .await;
+        for exp in [
+            253_402_300_799u64,
+            i64::MAX as u64 - 10,
+            u64::MAX - 10,
+            u64::MAX,
+        ] {
+            let t = token(&json!({ "tenant_id": "acme", "exp": exp }));
+            let c = connect(addr, Some(&t))
+                .await
+                .unwrap_or_else(|e| panic!("exp {exp}: {e:?}"));
+            assert_eq!(
+                ids(&c, "select id from orders order by id").await,
+                vec![1, 3, 5],
+                "exp {exp}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tenant_cap_must_be_a_positive_integer_below_max_connections() {
+        let mirror = Mirror::standard().await;
+        hs256_tenancy(&mirror);
+        for (value, ok) in [
+            ("0", false),
+            ("-1", false),
+            ("\"3\"", false),
+            ("1.5", false),
+            ("1", true),
+            ("3", true),
+            ("4", false),
+            ("100000", false),
+        ] {
+            let tenancy = hs256_tenancy(&mirror).replace(
+                "[tenancy.columns]",
+                &format!("max_connections_per_tenant = {value}\n[tenancy.columns]"),
+            );
+            let config = format!(
+                "listen = \"127.0.0.1:0\"\nmax_connections = 4\n{tenancy}\n[mirror]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
+            );
+            let path = write(&mirror.root, "pgwire.toml", &config);
+            let loaded = Config::load(&path);
+            assert_eq!(loaded.is_ok(), ok, "{value}");
+        }
+    }
+}

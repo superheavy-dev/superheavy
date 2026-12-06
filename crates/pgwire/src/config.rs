@@ -39,7 +39,8 @@ pub use superheavy_frontdoor::config::{Mirror, Tls};
 /// issuer = "https://auth.example.com/"
 /// audience = "analytics"
 /// # Connections past this many for one tenant are refused with SQLSTATE 53300, so one tenant
-/// # cannot hold every connection. Unset, a tenant may hold up to max_connections.
+/// # cannot hold every connection; it must be below max_connections. Unset, a tenant may hold
+/// # up to max_connections.
 /// max_connections_per_tenant = 20
 /// [tenancy.columns]
 /// "SALES.PUBLIC.ACCOUNTS" = "ACCOUNT_ID"
@@ -99,6 +100,8 @@ pub enum Error {
     Read(PathBuf, std::io::Error),
     #[error("{0}: {1}")]
     Parse(PathBuf, toml::de::Error),
+    #[error("{0}: {1}")]
+    Invalid(PathBuf, String),
 }
 
 impl Config {
@@ -106,6 +109,20 @@ impl Config {
         let text = std::fs::read_to_string(path).map_err(|e| Error::Read(path.to_owned(), e))?;
         let mut config: Self =
             toml::from_str(&text).map_err(|e| Error::Parse(path.to_owned(), e))?;
+        if let Some(cap) = config
+            .tenancy
+            .as_ref()
+            .and_then(|t| t.max_connections_per_tenant)
+            && cap.get() >= config.max_connections
+        {
+            return Err(Error::Invalid(
+                path.to_owned(),
+                format!(
+                    "max_connections_per_tenant ({cap}) must be below max_connections ({}), or one tenant can still hold every connection",
+                    config.max_connections
+                ),
+            ));
+        }
         let base = path.parent().unwrap_or(Path::new("."));
         let resolve = |p: &mut PathBuf| *p = base.join(&*p);
         resolve(&mut config.mirror.work_dir);

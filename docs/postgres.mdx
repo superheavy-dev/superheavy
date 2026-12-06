@@ -106,7 +106,8 @@ authentication_timeout_seconds = 10
 With tenancy, `max_connections_per_tenant` in `[tenancy]` caps the connections one tenant holds
 at once, so one tenant cannot take every connection and lock the others out. A tenant's
 connections past the cap are refused with SQLSTATE `53300` after its token verifies; other
-tenants still connect. Unset, a tenant may hold up to `max_connections`:
+tenants still connect. The cap must be below `max_connections`, or the configuration is refused.
+Unset, a tenant may hold up to `max_connections`:
 
 ```toml
 max_connections = 500
