@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     Expr, LimitClause, ObjectName, ObjectNamePart, Query, SetExpr, Statement, TopQuantity, Value,
-    visit_relations,
+    Visit, Visitor, visit_relations,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -63,14 +63,23 @@ pub enum Written {
     Named(Vec<Vec<String>>),
     /// The statement may have changed any table.
     Any,
+    /// The statement is one query that only reads.
+    Nothing,
 }
 
-/// Every table a DML statement names. A statement that cannot be parsed, names nothing, or
-/// is not plain DML may change any table.
+/// Every table a DML statement names, or nothing for a query that only reads. A statement
+/// that cannot be parsed, names nothing, or is neither plain DML nor a read-only query may
+/// change any table.
 pub fn written(sql: &str) -> Written {
     let Some(statement) = one(sql) else {
         return Written::Any;
     };
+    if let Statement::Query(query) = &statement {
+        return match query.visit(&mut ReadOnly) {
+            ControlFlow::Continue(()) => Written::Nothing,
+            ControlFlow::Break(()) => Written::Any,
+        };
+    }
     if !matches!(
         statement,
         Statement::Insert(_)
@@ -95,6 +104,33 @@ pub fn written(sql: &str) -> Written {
         return Written::Any;
     }
     Written::Named(named.into_iter().flatten().collect())
+}
+
+struct ReadOnly;
+
+impl Visitor for ReadOnly {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if query.locks.is_empty() && reads_only(&query.body) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
+    fn pre_visit_statement(&mut self, _: &Statement) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+}
+
+fn reads_only(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => select.into.is_none(),
+        SetExpr::Query(_) | SetExpr::Values(_) => true,
+        SetExpr::SetOperation { left, right, .. } => reads_only(left) && reads_only(right),
+        _ => false,
+    }
 }
 
 fn parts(name: &ObjectName) -> Option<Vec<String>> {
@@ -188,6 +224,71 @@ mod tests {
     }
 
     #[test]
+    fn a_query_that_only_reads_writes_nothing_however_it_is_wrapped() {
+        for sql in [
+            "select 1",
+            "(select 1)",
+            "((select 1))",
+            "(((select * from orders)))",
+            "(select * from orders) union all (select * from orders_archive)",
+            "((select a from t) union (select a from u)) intersect (select a from v)",
+            "(select a from t) except (select a from u)",
+            "(select a from t) minus (select a from u)",
+            "(select a from t order by a limit 3) union all (select a from u limit 1)",
+            "(select a from t order by a) limit 3",
+            "  /* note */ -- line\n  (select 1)",
+            "\n\t(select 1) ;",
+            "(select 1); -- tail",
+            "(with x as (select 1 a) select a from x)",
+            "with x as ((select 1 a)) (select a from x)",
+            "(values (1), (2))",
+            "(select * from (select a from t) s where a in (select a from u))",
+            "(select a from t where exists (select 1 from u where u.a = t.a))",
+        ] {
+            assert_eq!(written(sql), Written::Nothing, "{sql}");
+        }
+    }
+
+    #[test]
+    fn anything_that_is_not_one_read_only_query_may_write_any_table() {
+        for sql in [
+            "(select 1); insert into orders values (1, 'x', 1)",
+            "(select 1); (select 2)",
+            "select 1; delete from orders",
+            "(select 1",
+            "select 1)",
+            "(insert into orders values (1, 'x', 1))",
+            "(delete from orders)",
+            "(call refresh())",
+            "(execute immediate 'delete from orders')",
+            "select * into orders_copy from orders",
+            "(select * into orders_copy from orders)",
+            "(select a from t) union all (select * into orders_copy from orders)",
+            "with x as (insert into orders values (1, 'x', 1) returning *) select * from x",
+            "with x as (select 1) insert into orders select * from x",
+            "(select * from orders for update)",
+            "select * from orders for update",
+            "create table t as (select 1)",
+            "create view v as (select 1)",
+            "alter table orders swap with regions",
+            "drop table orders",
+            "truncate table orders",
+            "set v = (select 1)",
+            "unset v",
+            "use database sales",
+            "copy into orders from @s",
+            "call refresh()",
+            "execute immediate 'select 1'",
+            "begin insert into orders values (1, 'x', 1); end",
+            "frobnicate everything",
+            "",
+            "(",
+        ] {
+            assert_ne!(written(sql), Written::Nothing, "{sql}");
+        }
+    }
+
+    #[test]
     fn every_spelling_of_a_write_to_orders_fences_orders() {
         for sql in [
             "insert into orders values (5, 'SOUTH', 1.00)",
@@ -223,6 +324,7 @@ mod tests {
                 Written::Named(names) => names
                     .iter()
                     .any(|n| n.last().is_some_and(|t| t.eq_ignore_ascii_case("ORDERS"))),
+                Written::Nothing => false,
             };
             assert!(fenced, "{sql} => {:?}", written(sql));
         }

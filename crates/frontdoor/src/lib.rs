@@ -783,10 +783,8 @@ impl Shared {
                     ));
                 }
                 let written = self.router.as_ref().and_then(|_| match &effect {
-                    Kind::Dml => Some(superheavy_router::written(&sql_text)),
-                    Kind::Ddl { .. } | Kind::Procedure | Kind::Unknown | Kind::Commit => {
-                        Some(Written::Any)
-                    }
+                    Kind::Dml | Kind::Unknown => Some(superheavy_router::written(&sql_text)),
+                    Kind::Ddl { .. } | Kind::Procedure | Kind::Commit => Some(Written::Any),
                     _ => None,
                 });
                 let routed = self.router.is_some() && matches!(effect, Kind::Query);

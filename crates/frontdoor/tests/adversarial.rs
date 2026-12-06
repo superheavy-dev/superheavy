@@ -909,6 +909,77 @@ async fn a4_write_forms_through_the_driver_all_fence() {
     );
 }
 
+/// Reads BY_REGION from a second session after the first sent `sql`. The first session is
+/// pinned by any statement the front door does not classify, so only another session shows
+/// whether `sql` fenced ORDERS.
+async fn served_elsewhere_after(sql: &str) -> Answer {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::standard().await;
+    let snowflake = Snowflake::new("json");
+    snowflake.describes(BY_REGION, by_region_rowtype());
+    let addr = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, addr, "").await;
+    let first = Client::login(&door).await;
+    first.warm().await;
+    let before = first.query(BY_REGION).await;
+    assert!(
+        mirrored(&before),
+        "precondition: {:?} {}",
+        before.source,
+        before.json
+    );
+    first.query(sql).await;
+    let second = Client::login(&door).await;
+    second.warm().await;
+    let answer = second.query(BY_REGION).await;
+    drop(door);
+    drop(dir);
+    answer
+}
+
+/// A5. A top-level parenthesized query reaches Snowflake as a statement the front door does not
+/// classify, and it only reads, so ORDERS stays servable to other sessions after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a5_parenthesized_reads_leave_the_table_servable() {
+    let mut fenced = Vec::new();
+    for sql in [
+        "(select * from orders)",
+        "((select region from orders))",
+        "/* note */ -- line\n(select region from orders) union all (select region from orders)",
+        "(select region from orders) intersect (select region from orders)",
+        "(select region from orders) except (select region from orders)",
+        "(select region from orders order by region limit 1);",
+    ] {
+        let answer = served_elsewhere_after(sql).await;
+        if !mirrored(&answer) {
+            fenced.push((sql, answer.source));
+        }
+    }
+    assert!(fenced.is_empty(), "fenced after a read: {fenced:#?}");
+}
+
+/// A6. Statements the front door does not classify still fence ORDERS for every session unless
+/// they parse as one query that only reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a6_unclassified_statements_that_may_write_still_fence() {
+    let mut leaked = Vec::new();
+    for sql in [
+        "(select 1); insert into orders values (5, 'SOUTH', 1.00)",
+        "(select * into orders_copy from orders)",
+        "(insert into orders values (5, 'SOUTH', 1.00))",
+        "(call refresh_orders())",
+        "frobnicate orders",
+    ] {
+        if mirrored(&served_elsewhere_after(sql).await) {
+            leaked.push(sql);
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "served pre-write rows after: {leaked:#?}"
+    );
+}
+
 /// B1. A GRANT through the front door changes what SHOW GRANTS returns.
 #[tokio::test(flavor = "multi_thread")]
 async fn b1_show_grants_after_a_grant_is_not_the_cached_answer() {
