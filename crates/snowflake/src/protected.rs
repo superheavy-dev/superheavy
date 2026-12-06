@@ -123,8 +123,8 @@ fn servable(read: &ReadPolicies, facts: &TableFacts) -> Result<TableFacts, Strin
     if !facts
         .columns
         .iter()
-        .map(|c| (&c.name, &c.data_type))
-        .eq(read.columns.iter().map(|(name, ty)| (name, ty)))
+        .map(|c| (&c.name, crate::metadata::source_type(&c.ty)))
+        .eq(read.columns.iter().map(|(name, ty)| (name, ty.clone())))
     {
         return Err(
                 "the policies were read for other columns than the table has now; the next policy cycle reads them again"

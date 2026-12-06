@@ -37,7 +37,7 @@ impl SqlType {
                 }
                 let args = text[open + 1..close]
                     .split(',')
-                    .map(|a| a.trim().parse::<u8>().ok())
+                    .map(|a| a.trim().parse::<u32>().ok())
                     .collect::<Option<Vec<_>>>()?;
                 (text[..open].trim().to_string(), args)
             }
@@ -45,7 +45,7 @@ impl SqlType {
         };
         let precision = |default: u8| match args.as_slice() {
             [] => Some(default),
-            [p] if *p <= 9 => Some(*p),
+            [p] if *p <= 9 => u8::try_from(*p).ok(),
             _ => None,
         };
         let ty = match name.as_str() {
@@ -59,7 +59,10 @@ impl SqlType {
                 if !(1..=38).contains(&precision) || scale > precision {
                     return None;
                 }
-                SqlType::Number { precision, scale }
+                SqlType::Number {
+                    precision: u8::try_from(precision).ok()?,
+                    scale: u8::try_from(scale).ok()?,
+                }
             }
             "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT"
                 if args.is_empty() =>
@@ -231,6 +234,28 @@ mod tests {
         );
         assert_eq!(SqlType::parse("NUMBER(39,0)", TimestampMapping::Ntz), None);
         assert_eq!(SqlType::parse("NUMBER(5,6)", TimestampMapping::Ntz), None);
+    }
+
+    #[test]
+    fn snowflake_default_string_and_binary_lengths_parse() {
+        for (name, ty) in [
+            ("VARCHAR(16777216)", SqlType::Varchar),
+            ("VARCHAR(134217728)", SqlType::Varchar),
+            ("VARCHAR(9)", SqlType::Varchar),
+            ("BINARY(8388608)", SqlType::Binary),
+        ] {
+            assert_eq!(
+                SqlType::parse(name, TimestampMapping::Ntz),
+                Some(ty),
+                "{name}"
+            );
+        }
+        assert_eq!(SqlType::parse("NUMBER(256,0)", TimestampMapping::Ntz), None);
+        assert_eq!(SqlType::parse("TIME(265)", TimestampMapping::Ntz), None);
+        assert_eq!(
+            SqlType::parse("VARCHAR(99999999999)", TimestampMapping::Ntz),
+            None
+        );
     }
 
     #[test]
