@@ -2,6 +2,8 @@ area = "Window functions over ties and LIMIT"
 sources = [
     "https://docs.snowflake.com/en/sql-reference/functions-analytic",
     "https://docs.snowflake.com/en/sql-reference/constructs/limit",
+    "https://docs.snowflake.com/en/sql-reference/constructs/having",
+    "https://docs.snowflake.com/en/sql-reference/constructs/qualify",
 ]
 
 [[table]]
@@ -127,3 +129,84 @@ rows = [
     ["us-east"],
     ["none"],
 ]
+[[case]]
+name = "having-without-group-by-filters-rows"
+sql = "SELECT id FROM sales HAVING amount > 60"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T20:07:38Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["1"],
+    ["2"],
+    ["5"],
+]
+[[case]]
+name = "having-without-group-by-filters-before-windows"
+sql = "SELECT id, SUM(amount) OVER () AS s FROM sales HAVING amount > 60"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T20:07:38Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"], ["S", "NUMBER(24,2)"]]
+rows = [
+    ["1", "275.25"],
+    ["2", "275.25"],
+    ["5", "275.25"],
+]
+[[case]]
+name = "having-without-group-by-keeps-every-row"
+sql = "SELECT 1 AS one FROM sales HAVING 1 = 1"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T20:07:38Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ONE", "NUMBER(1,0)"]]
+rows = [
+    ["1"],
+    ["1"],
+    ["1"],
+    ["1"],
+    ["1"],
+]
+[[case]]
+name = "having-without-group-by-after-where"
+sql = "SELECT id FROM sales WHERE region LIKE 'us-%' HAVING amount < 100 OR amount IS NULL"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T20:07:38Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ID", "NUMBER(38,0)"]]
+rows = [
+    ["3"],
+    ["5"],
+]
+[[case]]
+name = "having-without-group-by-next-to-a-bare-column"
+sql = "SELECT id, COUNT(*) FROM sales HAVING COUNT(*) > 1"
+expect = "live"
+documented = "Snowflake rejects a column outside an aggregate when the level aggregates without GROUP BY"
+[[case]]
+name = "aggregate-of-outer-columns-in-a-subquery"
+sql = "SELECT MAX(amount) AS m, (SELECT MAX(s.amount) FROM sales t WHERE t.id = 1) AS o FROM sales s"
+expect = "live"
+documented = "Snowflake rejects an aggregate of outer columns only as an unsupported subquery type"
+[[case]]
+name = "qualify-without-a-window-function"
+sql = "SELECT id, amount AS a FROM sales QUALIFY a > 60"
+expect = "live"
+documented = "Snowflake rejects QUALIFY when neither the select list nor QUALIFY holds a window function"
+[[case]]
+name = "window-inside-a-window-definition"
+sql = "SELECT id, SUM(amount) OVER (PARTITION BY (SELECT MAX(r) FROM (SELECT RANK() OVER (ORDER BY id) AS r FROM sales))) AS s FROM sales"
+expect = "live"
+documented = "DuckDB rejects a window function anywhere inside a window's PARTITION BY or ORDER BY"
