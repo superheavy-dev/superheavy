@@ -15,8 +15,8 @@ mod text;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow_array::RecordBatch;
@@ -39,7 +39,7 @@ use crate::bind::{Bound, Placeholders};
 use crate::command::{Command, Function, SERVER_VERSION, Setting, command};
 use crate::config::{Config, Tenancy, Tls};
 use crate::encode::{PgType, Row, fields, rows};
-use crate::jwt::Verifier;
+use crate::jwt::{Refusal, Verifier};
 use crate::protocol::{Field, Frontend, Out, Startup};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
@@ -98,6 +98,44 @@ struct Tenants {
     verifier: Verifier,
     column: String,
     columns: HashMap<String, String>,
+    slots: Option<TenantSlots>,
+}
+
+struct TenantSlots {
+    limit: usize,
+    held: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl TenantSlots {
+    fn claim(&self, tenant: &str) -> Option<TenantSlot> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = held.entry(tenant.to_owned()).or_default();
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(TenantSlot {
+            held: self.held.clone(),
+            tenant: tenant.to_owned(),
+        })
+    }
+}
+
+struct TenantSlot {
+    held: Arc<Mutex<HashMap<String, usize>>>,
+    tenant: String,
+}
+
+impl Drop for TenantSlot {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.tenant) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.tenant);
+            }
+        }
+    }
 }
 
 impl Tenants {
@@ -181,6 +219,10 @@ fn tenants(tenancy: &Tenancy) -> Result<Tenants, Error> {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
+        slots: tenancy.max_connections_per_tenant.map(|limit| TenantSlots {
+            limit: limit.get(),
+            held: Arc::default(),
+        }),
     })
 }
 
@@ -395,6 +437,8 @@ struct Session<S> {
     out: Out,
     token: Option<String>,
     tenant: Option<String>,
+    expires: Option<Instant>,
+    slot: Option<TenantSlot>,
     user: String,
     database: Option<String>,
     settings: Settings,
@@ -475,6 +519,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             out: Out::default(),
             token: None,
             tenant: None,
+            expires: None,
+            slot: None,
             user: params.get("user").cloned().unwrap_or_default(),
             database: params.get("database").map(|d| snowflake_name(d)),
             settings: Settings {
@@ -507,10 +553,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 .collect();
             session.out.negotiate_protocol(0, &unrecognized);
         }
-        if before(deadline, session.authenticate(secure)).await? {
-            session.run().await?;
+        if !before(deadline, session.authenticate(secure)).await? {
+            return Ok(());
         }
-        Ok(())
+        match session.expires {
+            Some(expires) => tokio::time::timeout_at(expires + REFUSAL_LINGER, session.run())
+                .await
+                .unwrap_or(Ok(())),
+            None => session.run().await,
+        }
     }
 
     async fn fatal(&mut self, code: &str, message: &str) -> std::io::Result<bool> {
@@ -542,10 +593,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 .expect("checked above")
                 .verifier
                 .verify(&password);
+            let slots = &self.shared.tenancy.as_ref().expect("checked above").slots;
             match verified {
-                Ok(tenant) => {
+                Ok(verified) => {
+                    if let Some(slots) = slots {
+                        match slots.claim(&verified.tenant) {
+                            Some(slot) => self.slot = Some(slot),
+                            None => {
+                                return self
+                                    .fatal(
+                                        "53300",
+                                        "superheavy: too many connections for this tenant",
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    self.expires = verified.expires.and_then(|at| {
+                        Instant::now()
+                            .checked_add(at.duration_since(SystemTime::now()).unwrap_or_default())
+                    });
                     self.token = Some(password);
-                    self.tenant = Some(tenant);
+                    self.tenant = Some(verified.tenant);
                 }
                 Err(refusal) => {
                     return self.fatal("28P01", &format!("superheavy: {refusal}")).await;
@@ -578,7 +647,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     }
 
     async fn run(&mut self) -> std::io::Result<()> {
-        while let Some(message) = protocol::read(&mut self.stream).await? {
+        loop {
+            let read = protocol::read(&mut self.stream);
+            let message = match self.expires {
+                Some(expires) => tokio::select! {
+                    message = read => message?,
+                    () = tokio::time::sleep_until(expires) => {
+                        self.out
+                            .error("FATAL", "28000", &format!("superheavy: {}", Refusal::Expired));
+                        let _ = tokio::time::timeout(
+                            REFUSAL_LINGER,
+                            self.out.flush(&mut self.stream),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                },
+                None => read.await?,
+            };
+            let Some(message) = message else {
+                return Ok(());
+            };
             if self.skipping && !matches!(message, Frontend::Sync | Frontend::Terminate) {
                 continue;
             }
@@ -655,7 +744,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 self.out.flush(&mut self.stream).await?;
             }
         }
-        Ok(())
     }
 
     fn fail(&mut self, (code, message): Failure) {
