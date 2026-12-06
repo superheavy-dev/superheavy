@@ -210,6 +210,7 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         query_depth: 0,
         probe: None,
         day_bucket: 0,
+        guards: 0,
     };
     let bound = binder.query(query, Naming::Output);
     let columns = if binder.complete {
@@ -277,11 +278,13 @@ impl Ty {
 struct E {
     sql: String,
     ty: Ty,
+    guarded: bool,
 }
 
 impl E {
     fn refused() -> E {
         E {
+            guarded: false,
             sql: "NULL".into(),
             ty: Ty::Refused,
         }
@@ -394,6 +397,7 @@ struct Binder<'a> {
     query_depth: usize,
     probe: Option<Probe>,
     day_bucket: usize,
+    guards: usize,
 }
 
 /// IANA time zones whose offsets and daylight-saving rules have not changed since 2008, so
@@ -564,7 +568,7 @@ fn iso_temporal(text: &str, target: SqlType, fraction: usize) -> bool {
 // DuckDB: CAST from text also reads 'infinity', 'epoch', '24:00:00', 'BC', offsets and zone names,
 // which Snowflake reads differently or not at all, so only the forms iso_temporal admits for
 // literals are cast and any other value raises an error that sends the statement to Snowflake.
-fn iso_text_cast(value: &str, to: SqlType) -> String {
+fn iso_text_cast(v: &str, to: SqlType) -> String {
     let year = "(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})";
     let pattern = match to {
         SqlType::Date => format!("{year}-[0-9]{{2}}-[0-9]{{2}}"),
@@ -573,24 +577,24 @@ fn iso_text_cast(value: &str, to: SqlType) -> String {
         ),
     };
     let ty = to.duckdb().expect("DATE and NTZ map");
-    once(value, |v| {
-        format!(
-            "CASE WHEN {v}{GUARD}regexp_full_match({v}, '{pattern}') THEN coalesce(TRY_CAST({v} AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END"
-        )
-    })
+    format!(
+        "CASE WHEN {v} IS NULL THEN NULL WHEN regexp_full_match({v}, '{pattern}') THEN coalesce(TRY_CAST({v} AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END"
+    )
 }
-
-const GUARD: &str = " IS NULL THEN NULL WHEN ";
 
 // DuckDB: an expression cannot bind a value to a name, so a guard that names its input several
 // times repeats the input's SQL, and nesting one guard inside another would grow exponentially. A
 // lambda over a one-element list takes the input once, but costs a list per row and stops constant
 // folding, so it is used only when the input already holds a guard.
-fn once(value: &str, body: impl Fn(&str) -> String) -> String {
-    if value.contains(GUARD) {
-        format!("list_transform([{value}], lambda v: {})[1]", body("v"))
+fn once(input: &E, body: impl Fn(&str) -> String) -> String {
+    if input.guarded {
+        format!(
+            "list_transform([{}], lambda v: {})[1]",
+            input.sql,
+            body("v")
+        )
     } else {
-        format!("({})", body(value))
+        format!("({})", body(&input.sql))
     }
 }
 
@@ -930,16 +934,20 @@ fn group_by_all_keys(projection: &[SelectItem]) -> Option<Vec<String>> {
 
 // Snowflake: a FLOAT grouping key holding both -0.0 and 0.0 is one group, returned with the sign of a
 // row picked by scan order, which DuckDB cannot reproduce.
-fn unsigned_group_keys(items: &mut [(E, Option<Ident>)], keys: &mut [String]) {
+fn unsigned_group_keys(items: &mut [(E, Option<Ident>)], keys: &mut [String]) -> bool {
+    let mut guarded = false;
     for key in keys {
         if let Ok(n) = key.parse::<usize>()
             && let Some((e, _)) = items.get_mut(n - 1)
             && e.ty == Ty::Of(SqlType::Float)
         {
             *key = e.sql.clone();
-            e.sql = grouped_float(key);
+            e.sql = grouped_float(e);
+            e.guarded = true;
+            guarded = true;
         }
     }
+    guarded
 }
 
 fn resolved_keys(keys: &[String], items: &[(E, Option<Ident>)]) -> Vec<String> {
@@ -951,10 +959,21 @@ fn resolved_keys(keys: &[String], items: &[(E, Option<Ident>)]) -> Vec<String> {
         .collect()
 }
 
-fn grouped_float(key: &str) -> String {
-    format!(
-        "(CASE WHEN min(signbit({key})) IS NOT DISTINCT FROM max(signbit({key})) THEN {key} ELSE error('{UNANSWERABLE}: a FLOAT group holds -0.0 and 0.0') END)"
-    )
+// DuckDB: a lambda cannot hold an aggregate, so a key that holds a guard is bound once per row
+// inside one aggregate, and the group's value is read back from that aggregate.
+fn grouped_float(key: &E) -> String {
+    let mixed = format!("error('{UNANSWERABLE}: a FLOAT group holds -0.0 and 0.0')");
+    if key.guarded {
+        format!(
+            "list_transform([list(DISTINCT list_transform([{}], lambda v: {{'k': v, 'n': signbit(v)}})[1])], lambda g: CASE WHEN len(list_distinct(list_transform(g, lambda x: x.n))) > 1 THEN {mixed} ELSE g[1].k END)[1]",
+            key.sql
+        )
+    } else {
+        let key = &key.sql;
+        format!(
+            "(CASE WHEN min(signbit({key})) IS NOT DISTINCT FROM max(signbit({key})) THEN {key} ELSE {mixed} END)"
+        )
+    }
 }
 
 impl Binder<'_> {
@@ -1528,7 +1547,7 @@ impl Binder<'_> {
                         group_keys = Some(resolved_keys(&keys, &items));
                     }
                     grouping_sets = sets;
-                    unsigned_group_keys(&mut items, &mut keys);
+                    self.guards += usize::from(unsigned_group_keys(&mut items, &mut keys));
                     sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
                 }
             }
@@ -1545,7 +1564,7 @@ impl Binder<'_> {
                             }
                         }
                         group_keys = Some(resolved_keys(&keys, &items));
-                        unsigned_group_keys(&mut items, &mut keys);
+                        self.guards += usize::from(unsigned_group_keys(&mut items, &mut keys));
                         sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
                     }
                     None => {
@@ -1786,6 +1805,7 @@ impl Binder<'_> {
             format!("rank(){over} <= {last} AND count(*){over} > {last}")
         };
         Some(E {
+            guarded: false,
             sql: format!(
                 "(CASE WHEN {straddles} THEN error('{UNANSWERABLE}: ROW_NUMBER cuts through tied rows') ELSE row_number(){over} {keep} END)"
             ),
@@ -1826,7 +1846,7 @@ impl Binder<'_> {
         }
         let e = self.expr(expr);
         let ty = e.ty;
-        let grouped = grouped_float(&e.sql);
+        let grouped = grouped_float(&e);
         if let Some(position) = items
             .iter()
             .position(|(item, _)| item.sql == e.sql || item.sql == grouped)
@@ -1966,6 +1986,7 @@ impl Binder<'_> {
                         ));
                         conditions.push(format!("{} = {}", left.sql, right.sql));
                         let e = E {
+                            guarded: false,
                             sql: format!("COALESCE({}, {})", left.sql, right.sql),
                             ty: left.ty,
                         };
@@ -2510,7 +2531,11 @@ impl Binder<'_> {
             self.refuse(format!("type:{text}"));
             return E::refused();
         }
-        E { sql, ty: c.ty }
+        E {
+            sql,
+            ty: c.ty,
+            guarded: false,
+        }
     }
 
     fn unresolved(&mut self, display: &str) -> E {
@@ -2621,12 +2646,21 @@ impl Binder<'_> {
     }
 
     fn expr(&mut self, expr: &Expr) -> E {
+        let before = self.guards;
+        let mut e = self.bind(expr);
+        e.guarded |= self.guards != before;
+        self.guards += usize::from(e.guarded);
+        e
+    }
+
+    fn bind(&mut self, expr: &Expr) -> E {
         match expr {
             Expr::Identifier(ident) => self.column(std::slice::from_ref(ident)),
             Expr::CompoundIdentifier(parts) => self.column(parts),
             Expr::Nested(inner) => {
                 let e = self.expr(inner);
                 E {
+                    guarded: false,
                     sql: format!("({})", e.sql),
                     ty: e.ty,
                 }
@@ -2645,6 +2679,7 @@ impl Binder<'_> {
                     {
                         self.construct(format!("literal:{}", ty.class()));
                         E {
+                            guarded: false,
                             sql: format!(
                                 "CAST({} AS {})",
                                 string_literal(&text),
@@ -2666,6 +2701,7 @@ impl Binder<'_> {
                     (UnaryOperator::Not, Ty::Of(SqlType::Boolean) | Ty::Null) => {
                         self.construct("op:NOT");
                         E {
+                            guarded: false,
                             sql: format!("(NOT {})", e.sql),
                             ty: Ty::Of(SqlType::Boolean),
                         }
@@ -2673,6 +2709,7 @@ impl Binder<'_> {
                     (UnaryOperator::Minus, Ty::Of(SqlType::Number { .. } | SqlType::Float)) => {
                         self.construct(format!("op:neg({})", ty_class(e.ty)));
                         E {
+                            guarded: false,
                             sql: format!("(-{})", e.sql),
                             ty: e.ty,
                         }
@@ -2710,6 +2747,7 @@ impl Binder<'_> {
                 };
                 self.construct("op:IS NULL");
                 E {
+                    guarded: false,
                     sql: format!("({} IS{not} NULL)", e.sql),
                     ty: Ty::Of(SqlType::Boolean),
                 }
@@ -2730,6 +2768,7 @@ impl Binder<'_> {
                 };
                 self.construct(format!("op:{test}"));
                 E {
+                    guarded: false,
                     sql: format!("({} {test})", e.sql),
                     ty: Ty::Of(SqlType::Boolean),
                 }
@@ -2743,6 +2782,7 @@ impl Binder<'_> {
                 };
                 self.compare_check(&a, &b, &format!("IS{not} DISTINCT FROM"));
                 E {
+                    guarded: false,
                     sql: format!("({} IS{not} DISTINCT FROM {})", a.sql, b.sql),
                     ty: Ty::Of(SqlType::Boolean),
                 }
@@ -2772,6 +2812,7 @@ impl Binder<'_> {
                         }
                         let list: Vec<String> = items.into_iter().map(|i| i.sql).collect();
                         E {
+                            guarded: false,
                             sql: format!("({} {not}IN ({}))", e.sql, list.join(", ")),
                             ty: Ty::Of(SqlType::Boolean),
                         }
@@ -2781,6 +2822,7 @@ impl Binder<'_> {
                         match bound.cols.as_slice() {
                             [col] => {
                                 let item = E {
+                                    guarded: false,
                                     sql: String::new(),
                                     ty: col.ty,
                                 };
@@ -2789,6 +2831,7 @@ impl Binder<'_> {
                             _ => self.refuse("IN subquery arity"),
                         }
                         E {
+                            guarded: false,
                             sql: format!("({} {not}IN ({}))", e.sql, bound.sql),
                             ty: Ty::Of(SqlType::Boolean),
                         }
@@ -2813,6 +2856,7 @@ impl Binder<'_> {
                 self.compare_check(&e, &hi, "BETWEEN");
                 let not = if *negated { "NOT " } else { "" };
                 E {
+                    guarded: false,
                     sql: format!("({} {not}BETWEEN {} AND {})", e.sql, lo.sql, hi.sql),
                     ty: Ty::Of(SqlType::Boolean),
                 }
@@ -2861,6 +2905,7 @@ impl Binder<'_> {
                     }
                 };
                 E {
+                    guarded: false,
                     sql: format!("({} {not}{keyword} {}{escape_sql})", e.sql, p.sql),
                     ty: Ty::Of(SqlType::Boolean),
                 }
@@ -2898,7 +2943,11 @@ impl Binder<'_> {
                     ty = self.unify_or_refuse(ty, branch, "CASE");
                 }
                 self.construct(format!("op:CASE({})", ty_class(ty)));
-                E { sql, ty }
+                E {
+                    sql,
+                    ty,
+                    guarded: false,
+                }
             }
             Expr::Cast {
                 kind,
@@ -2932,6 +2981,7 @@ impl Binder<'_> {
                 let not = if *negated { "NOT " } else { "" };
                 self.construct("op:EXISTS");
                 E {
+                    guarded: false,
                     sql: format!("({not}EXISTS ({}))", bound.sql),
                     ty: Ty::Of(SqlType::Boolean),
                 }
@@ -2951,6 +3001,7 @@ impl Binder<'_> {
                 };
                 self.construct("op:scalar subquery");
                 E {
+                    guarded: false,
                     sql: format!("({})", bound.sql),
                     ty,
                 }
@@ -3054,6 +3105,7 @@ impl Binder<'_> {
                 if text.contains(['e', 'E']) {
                     self.construct("literal:FLOAT");
                     return E {
+                        guarded: false,
                         sql: format!("CAST({} AS DOUBLE)", string_literal(text)),
                         ty: Ty::Of(SqlType::Float),
                     };
@@ -3080,6 +3132,7 @@ impl Binder<'_> {
                     format!("{int}.{frac}")
                 };
                 E {
+                    guarded: false,
                     sql: format!(
                         "CAST({} AS {})",
                         string_literal(&digits),
@@ -3092,6 +3145,7 @@ impl Binder<'_> {
             | Value::DollarQuotedString(ast::DollarQuotedString { value: text, .. }) => {
                 self.construct("literal:VARCHAR");
                 E {
+                    guarded: false,
                     sql: string_literal(text),
                     ty: Ty::Of(SqlType::Varchar),
                 }
@@ -3099,11 +3153,13 @@ impl Binder<'_> {
             Value::Boolean(b) => {
                 self.construct("literal:BOOLEAN");
                 E {
+                    guarded: false,
                     sql: if *b { "TRUE" } else { "FALSE" }.into(),
                     ty: Ty::Of(SqlType::Boolean),
                 }
             }
             Value::Null => E {
+                guarded: false,
                 sql: "NULL".into(),
                 ty: Ty::Null,
             },
@@ -3184,6 +3240,7 @@ impl Binder<'_> {
                 }
                 self.construct(format!("op:{op}"));
                 E {
+                    guarded: false,
                     sql: format!("({} {op} {})", l.sql, r.sql),
                     ty: boolean,
                 }
@@ -3196,6 +3253,7 @@ impl Binder<'_> {
             | BinaryOperator::GtEq => {
                 self.compare_check(&l, &r, &op.to_string());
                 E {
+                    guarded: false,
                     sql: format!("({} {op} {})", l.sql, r.sql),
                     ty: boolean,
                 }
@@ -3208,6 +3266,7 @@ impl Binder<'_> {
                 }
                 self.construct("op:||(VARCHAR,VARCHAR)");
                 E {
+                    guarded: false,
                     sql: format!("({} || {})", l.sql, r.sql),
                     ty: Ty::Of(SqlType::Varchar),
                 }
@@ -3245,6 +3304,7 @@ impl Binder<'_> {
         if l.ty == Ty::Null || r.ty == Ty::Null {
             self.construct(key);
             return E {
+                guarded: false,
                 sql: "NULL".into(),
                 ty: Ty::Null,
             };
@@ -3276,11 +3336,16 @@ impl Binder<'_> {
                             self.refuse("nested division");
                             return E::refused();
                         }
+                        self.guards += 1;
                         exact_divide(&l.sql, a.1, &r.sql, b.1, scale, true)
                     }
                 };
                 self.construct(key);
-                E { sql, ty }
+                E {
+                    sql,
+                    ty,
+                    guarded: false,
+                }
             }
             _ if arith == Arith::Modulo => {
                 self.refuse(key);
@@ -3298,6 +3363,7 @@ impl Binder<'_> {
                     format!("({l} {op} {r})")
                 };
                 E {
+                    guarded: false,
                     sql,
                     ty: Ty::Of(SqlType::Float),
                 }
@@ -3343,6 +3409,7 @@ impl Binder<'_> {
                 };
                 self.construct(key);
                 return E {
+                    guarded: false,
                     sql: format!("CAST({} AS {})", e.sql, to.duckdb().expect("checked")),
                     ty,
                 };
@@ -3350,6 +3417,7 @@ impl Binder<'_> {
             Ty::Null | Ty::Refused => {
                 self.construct(key);
                 return E {
+                    guarded: false,
                     sql: format!("CAST(NULL AS {})", to.duckdb().expect("checked")),
                     ty: Ty::Of(to),
                 };
@@ -3387,18 +3455,21 @@ impl Binder<'_> {
             } else {
                 "error('Boolean value is not recognized')"
             };
-            once(&e.sql, |v| {
+            self.guards += 1;
+            once(&e, |v| {
                 format!(
-                    "CASE WHEN {v}{GUARD}lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END"
+                    "CASE WHEN {v} IS NULL THEN NULL WHEN lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END"
                 )
             })
         } else if from == Varchar && constant.is_none() && matches!(to, Date | TimestampNtz { .. })
         {
-            iso_text_cast(&e.sql, to)
+            self.guards += 1;
+            once(&e, |v| iso_text_cast(v, to))
         } else {
             format!("{cast}({} AS {})", e.sql, to.duckdb().expect("checked"))
         };
         E {
+            guarded: false,
             sql,
             ty: Ty::Of(to),
         }
@@ -3421,6 +3492,7 @@ impl Binder<'_> {
         };
         self.construct(key);
         E {
+            guarded: false,
             sql: unsigned_zero(format!("{}({})", name.to_ascii_lowercase(), e.sql), ty),
             ty,
         }
@@ -3719,6 +3791,7 @@ impl Binder<'_> {
             ("CURRENT_DATE", Some(now)) if bare => {
                 self.construct("fn:CURRENT_DATE()");
                 E {
+                    guarded: false,
                     sql: format!("DATE '{}'", &now[..10]),
                     ty: Ty::Of(SqlType::Date),
                 }
@@ -3726,6 +3799,7 @@ impl Binder<'_> {
             ("CURRENT_TIMESTAMP", Some(now)) if bare && self.day_bucket > 0 && !in_projection => {
                 self.construct("fn:CURRENT_TIMESTAMP() in a day bucket");
                 E {
+                    guarded: false,
                     sql: format!("TIMESTAMP '{now}'"),
                     ty: Ty::WallClock,
                 }
@@ -3777,7 +3851,13 @@ impl Binder<'_> {
         if star && name != "COUNT" {
             return None;
         }
-        let e = |sql: String, ty: Ty| Some(E { sql, ty });
+        let e = |sql: String, ty: Ty| {
+            Some(E {
+                sql,
+                ty,
+                guarded: false,
+            })
+        };
         let monday_weeks = matches!(self.session.week_start, 0 | 1);
         match (name, args.len()) {
             ("COUNT", 0) if star && !distinct => e(
@@ -3837,6 +3917,7 @@ impl Binder<'_> {
                     } else {
                         number_result(Arith::Divide, (38, scale), (18, 0))
                     };
+                    self.guards += 1;
                     e(
                         exact_divide(&sum, scale, &count, 0, result_scale, over.is_none()),
                         Ty::Of(Number {
@@ -3859,7 +3940,10 @@ impl Binder<'_> {
                 }),
             ),
             ("ABS", 1) if numeric(ty(0)) => e(format!("abs({})", sql(0)), ty(0)?),
-            ("UPPER" | "LOWER", 1) if text(ty(0)) => e(case_mapped(name, sql(0)), Ty::Of(Varchar)),
+            ("UPPER" | "LOWER", 1) if text(ty(0)) => {
+                self.guards += 1;
+                e(once(&args[0], |v| case_mapped(name, v)), Ty::Of(Varchar))
+            }
             ("LENGTH" | "LEN", 1) if text(ty(0)) => {
                 e(format!("length({})", sql(0)), Ty::Of(INTEGER))
             }
@@ -3883,11 +3967,13 @@ impl Binder<'_> {
             }
             ("TO_CHAR" | "TO_VARCHAR", 1) if temporal(ty(0)) => {
                 let pattern = strftime_pattern(part?, ty(0)? == Ty::Of(Date))?;
+                self.guards += 1;
                 e(
-                    format!(
-                        "(CASE WHEN year({v}) NOT BETWEEN 1000 AND 9999 THEN error('{UNANSWERABLE}: TO_CHAR of a year outside 1000 to 9999') ELSE strftime({v}, '{pattern}') END)",
-                        v = sql(0)
-                    ),
+                    once(&args[0], |v| {
+                        format!(
+                            "CASE WHEN year({v}) NOT BETWEEN 1000 AND 9999 THEN error('{UNANSWERABLE}: TO_CHAR of a year outside 1000 to 9999') ELSE strftime({v}, '{pattern}') END"
+                        )
+                    }),
                     Ty::Of(Varchar),
                 )
             }
@@ -3965,11 +4051,13 @@ impl Binder<'_> {
                     && string_value(raw[1]).is_some_and(|z| STABLE_TIME_ZONES.contains(&z)) =>
             {
                 let zone = string_value(raw[1])?;
-                let v = sql(2);
+                self.guards += 1;
                 e(
-                    format!(
-                        "(CASE WHEN {v} < TIMESTAMP '1970-01-01' OR {v} >= TIMESTAMP '2038-01-01' THEN error('{UNANSWERABLE}: CONVERT_TIMEZONE outside 1970 to 2037') ELSE timezone('{zone}', timezone('UTC', {v})) END)"
-                    ),
+                    once(&args[2], |v| {
+                        format!(
+                            "CASE WHEN {v} < TIMESTAMP '1970-01-01' OR {v} >= TIMESTAMP '2038-01-01' THEN error('{UNANSWERABLE}: CONVERT_TIMEZONE outside 1970 to 2037') ELSE timezone('{zone}', timezone('UTC', {v})) END"
+                        )
+                    }),
                     Ty::Of(TimestampNtz { precision: 9 }),
                 )
             }
@@ -4110,7 +4198,7 @@ fn case_mapped(name: &str, value: &str) -> String {
         "İΣ"
     };
     format!(
-        "(CASE WHEN regexp_matches({value}, '[^\\x00-\\x{{52F}}]|[{differing}]') THEN error('{UNANSWERABLE}: {name} of a character DuckDB cases differently') ELSE {}({value}) END)",
+        "CASE WHEN regexp_matches({value}, '[^\\x00-\\x{{52F}}]|[{differing}]') THEN error('{UNANSWERABLE}: {name} of a character DuckDB cases differently') ELSE {}({value}) END",
         name.to_ascii_lowercase()
     )
 }
@@ -4137,6 +4225,7 @@ fn round(args: &[E], raw: &[&Expr]) -> Option<E> {
         _ => return None,
     };
     Some(E {
+        guarded: false,
         sql: unsigned_zero(format!("{function}({}, {digits})", args[0].sql), ty),
         ty,
     })
