@@ -124,6 +124,16 @@ jobs:
           "$RUNNER_TEMP/sweep/bin/pip" install --quiet 'snowflake-connector-python[pandas]==4.1.0' pandas==2.3.3 pyarrow==26.0.1
           "$RUNNER_TEMP/sweep/bin/python" crates/translate/sweep/test_sweep.py
 
+  bench-harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m compileall -q bench/embedded-bi
+      - run: python3 bench/embedded-bi/test_bench.py
+
   collector:
     needs: [changes]
     if: needs.changes.outputs.collector == 'true'
