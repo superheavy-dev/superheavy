@@ -60,6 +60,8 @@ pub struct CommittedCopy {
     pub source_version: Option<SourceVersion>,
     pub opened_at: SourceInstant,
     pub read_at: SourceInstant,
+    /// Whether the mirror equals the source at `read_at`, as [`StagedCopy::equal_at_read`].
+    pub equal_at_read: bool,
     /// A confirmation a replaced poll record held before a change was seen. The latest poll
     /// record supplies newer ones (see [`Reading::watermark`]).
     pub confirmed_at: Option<SourceInstant>,
@@ -261,7 +263,11 @@ impl TableState {
             .into_iter()
             .chain(self.copying.as_ref().map(|c| c.begun_at))
             .min();
-        let mut equal_at = BTreeSet::from([copy.read_at]);
+        let mut equal_at: BTreeSet<_> = copy
+            .equal_at_read
+            .then_some(copy.read_at)
+            .into_iter()
+            .collect();
         equal_at.extend(
             copy.confirmed_at
                 .into_iter()
@@ -603,6 +609,7 @@ impl TableState {
             source_version: version,
             opened_at: staged.before_at,
             read_at: staged.read_at,
+            equal_at_read: staged.equal_at_read,
             confirmed_at: None,
         });
         self.changed_at = changed;
@@ -653,6 +660,7 @@ mod tests {
 
     fn staged(before: (i64, u8), read_at: i64, after: (i64, u8)) -> StagedCopy {
         StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: SourceInstant(read_at),
             before: v(before.1),
@@ -757,6 +765,29 @@ mod tests {
         assert_eq!(equal_at(&moved, Some(&record(30, Some(2)))), vec![10]);
         assert_eq!(moved.changed_at, Some(SourceInstant(20)));
         assert!(moved.needs_copy());
+    }
+
+    #[test]
+    fn an_unproven_read_is_claimed_only_through_a_later_confirming_read() {
+        let mut state = TableState::new(table(), SourceInstant(0));
+        copy(
+            &mut state,
+            &StagedCopy {
+                equal_at_read: false,
+                ..staged((9, 1), 10, (20, 1))
+            },
+        );
+        assert_eq!(equal_at(&state, None), Vec::<i64>::new());
+        assert_eq!(
+            equal_at(&state, Some(&record(10, Some(1)))),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            equal_at(&state, Some(&record(30, Some(2)))),
+            Vec::<i64>::new()
+        );
+        assert_eq!(equal_at(&state, Some(&record(30, Some(1)))), vec![30]);
+        assert!(!state.needs_copy());
     }
 
     #[test]

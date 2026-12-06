@@ -279,6 +279,7 @@ async fn install(store: &Store, table: &TableRef, snapshot: i64) {
         })
         .collect();
     let staged = StagedCopy {
+        equal_at_read: true,
         read_at: at(-20),
         before: version(),
         before_at: at(-20),

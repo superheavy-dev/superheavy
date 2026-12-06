@@ -116,6 +116,7 @@ impl SourceAdapter for Gated {
             .await
             .map_err(|e| Failed(e.to_string()))?;
         Ok(CopyOutcome::Staged(StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: SourceInstant(read),
             before: version(&b),

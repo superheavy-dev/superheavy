@@ -287,6 +287,8 @@ struct StoredCopy {
     source_version: Option<String>,
     opened_at: i64,
     read_at: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_unproven: bool,
     confirmed_at: Option<i64>,
 }
 
@@ -432,6 +434,7 @@ impl From<&TableState> for StoredState {
                 source_version: c.source_version.as_ref().map(|v| hex(v.as_bytes())),
                 opened_at: c.opened_at.0,
                 read_at: c.read_at.0,
+                read_unproven: !c.equal_at_read,
                 confirmed_at: c.confirmed_at.map(|t| t.0),
             }),
             copying: state.copying.as_ref().map(|c| StoredCopying {
@@ -490,6 +493,7 @@ impl StoredState {
                     .map(SourceVersion::new),
                 opened_at: SourceInstant(c.opened_at),
                 read_at: SourceInstant(c.read_at),
+                equal_at_read: !c.read_unproven,
                 confirmed_at: c.confirmed_at.map(SourceInstant),
             }),
         };

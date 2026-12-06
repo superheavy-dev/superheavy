@@ -275,13 +275,8 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 Err(SourceError::Snowflake(crate::Error::Statement { .. })) => false,
                 held => held.map(|()| true)?,
             };
-        if tracked {
+        if time_travel {
             from.push_str(&format!(" AT(STATEMENT => {})", literal(&statement.0)));
-        } else if time_travel {
-            from.push_str(&format!(
-                " AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))",
-                read_at.0
-            ));
         }
         if let Some(tests) = &tests {
             self.require_mapping_read(table, tests).await?;
@@ -369,6 +364,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             Copied::Outcome(CopyOutcome::Staged(StagedCopy {
                 lost_since: None,
                 read_at,
+                equal_at_read: tracked,
                 before: before_version,
                 before_at: before.at,
                 after: after_version,
@@ -464,6 +460,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             staged: StagedCopy {
                 lost_since: None,
                 read_at,
+                equal_at_read: false,
                 before: version.clone(),
                 before_at: before.at,
                 after: version,

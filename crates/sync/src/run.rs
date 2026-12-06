@@ -935,12 +935,14 @@ mod tests {
         copied: Arc<Mutex<Vec<Row>>>,
         tracking: Arc<AtomicBool>,
         fail_changes: Arc<AtomicBool>,
+        fail_held_at: Arc<AtomicBool>,
         fail_delta_unload: Arc<AtomicBool>,
         skew: Arc<AtomicU64>,
         narrow: Arc<AtomicBool>,
         corrupt_delta: Arc<AtomicBool>,
         lagged_end: Arc<Mutex<Option<LaggedEnd>>>,
         monotone_lag: Arc<AtomicBool>,
+        zero_retention: Arc<AtomicBool>,
         read_by: Arc<Mutex<HashMap<String, Vec<Row>>>>,
     }
 
@@ -1007,6 +1009,7 @@ mod tests {
             let current = match (delta, self.at(sql, if delta { "END" } else { "AT" })) {
                 (_, Some(read)) => read?,
                 (true, None) => self.rows_at_end(),
+                (false, None) if sql.contains(" AT(TIMESTAMP =>") => self.rows_at_end(),
                 (false, None) => self.current.lock().unwrap().clone(),
             };
             let base = match self.at(sql, "AT").filter(|_| delta) {
@@ -1249,9 +1252,15 @@ mod tests {
                     let tracking = feed.tracking.load(Ordering::SeqCst);
                     listed.rows[0][12] = Some(if tracking { "ON" } else { "OFF" }.into());
                     listed.rows[0][7] = Some(feed.current.lock().unwrap().len().to_string());
+                    if feed.zero_retention.load(Ordering::SeqCst) {
+                        listed.rows[0][10] = Some("0".into());
+                    }
                 }
                 listed
             } else if let (Some(feed), true) = (&knobs.feed, sql.ends_with(") AS MOVED")) {
+                if feed.fail_held_at.load(Ordering::SeqCst) {
+                    return Err("091003".into());
+                }
                 let read = feed.at(sql, "END").expect("the check reads a statement")?;
                 let at_instant = feed.rows_at_end();
                 let moved = minus(&read, &at_instant).len() + minus(&at_instant, &read).len();
@@ -2676,7 +2685,19 @@ mod tests {
         let commit = kind(&all, "commit")[0];
         let read_at = commit["read_at"].as_i64().unwrap();
         let claimed = equal_at(root, &table(), commit["snapshot"].as_i64().unwrap()).await;
-        assert!(claimed.contains(&read_at), "{claimed:?}");
+        assert!(!claimed.contains(&read_at), "{claimed:?}");
+        let reading = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+            .reading(&table())
+            .await
+            .unwrap()
+            .unwrap();
+        let state = reading.state();
+        let kept = state.copy.as_ref().unwrap().confirmed_at;
+        let capped = state
+            .copying
+            .as_ref()
+            .is_some_and(|copying| kept.is_some_and(|at| copying.begun_at <= at));
+        assert_eq!(claimed.is_empty(), capped, "{state:?}");
         let confirmed_before = kind(&all, "poll").into_iter().filter_map(|p| {
             let polled = &p["tables"][0];
             (polled["confirmed_now"] == true && polled["observed_at"].as_i64().unwrap() <= flipped)
@@ -2697,7 +2718,7 @@ mod tests {
             assert_eq!(polled["confirmed_now"], false, "{poll}");
             let confirmed_at = polled["confirmed_at"].as_i64();
             assert!(
-                confirmed_at >= Some(read_at) && confirmed_at <= Some(newest),
+                confirmed_at.map_or(capped, |at| at > read_at && at <= newest),
                 "{poll}"
             );
         }
@@ -4390,6 +4411,7 @@ mod tests {
         };
         let version = superheavy_core::SourceVersion::new(vec![1]);
         let mut copy = StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: superheavy_core::SourceInstant(1),
             before: version.clone(),
@@ -4940,6 +4962,128 @@ mod tests {
             wait_for(root, |log| confirmed_after_commit(log, 2)).await;
             assert_eq!(served_rows(root, false), expected(&latest));
             equal_only_after(root, replacement_committed_at).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_changes_error_fallback_must_not_confirm_rows_from_before_the_current_version() {
+        a_full_copy_must_not_confirm_rows_from_before_the_current_version(Unproven::ChangesFailed)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_untracked_copy_must_not_confirm_rows_from_before_the_current_version() {
+        a_full_copy_must_not_confirm_rows_from_before_the_current_version(Unproven::Untracked)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_time_travel_must_not_confirm_rows_from_before_the_current_version() {
+        a_full_copy_must_not_confirm_rows_from_before_the_current_version(Unproven::NoTimeTravel)
+            .await;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Unproven {
+        ChangesFailed,
+        Untracked,
+        NoTimeTravel,
+    }
+
+    async fn a_full_copy_must_not_confirm_rows_from_before_the_current_version(unproven: Unproven) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let knobs = Knobs {
+            feed: Some(Feed::tracked(&ROWS)),
+            ..Knobs::new()
+        };
+        let feed = knobs.feed.as_ref().unwrap();
+        feed.tracking
+            .store(unproven == Unproven::ChangesFailed, Ordering::SeqCst);
+        feed.zero_retention
+            .store(unproven == Unproven::NoTimeTravel, Ordering::SeqCst);
+        let mut latest = APPENDED.to_vec();
+        latest[0].1 = "Denver";
+        tracked_daemon(root, &knobs, async {
+            committed_locally(root, 1).await;
+            wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+        })
+        .await;
+
+        let all = events(root);
+        let base = kind(&all, "commit")[0]["read_at"].as_i64().unwrap();
+        let last_observed = kind(&all, "poll").last().unwrap()["tables"][0]["observed_at"]
+            .as_i64()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        let replacement_committed_at = now();
+        let clock_start = (replacement_committed_at - 50_000_000).max(last_observed);
+        feed.monotone_lag.store(true, Ordering::SeqCst);
+        feed.fail_held_at.store(true, Ordering::SeqCst);
+        *feed.lagged_end.lock().unwrap() =
+            Some(((clock_start / 1_000_000 + 1) * 1_000_000, APPENDED.to_vec()));
+        rewrite(&knobs, &latest);
+        tracked_daemon(root, &knobs, async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                wait_for(root, |log| kind(log, "copy").len() >= 2),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}: {:?}", events(root)));
+            *feed.lagged_end.lock().unwrap() = None;
+            committed_locally(root, 2).await;
+            let end = kind(&events(root), "commit")[1]["read_at"]
+                .as_i64()
+                .unwrap();
+            assert!(base < end && end < replacement_committed_at);
+            assert_eq!(served_rows(root, false), expected(&latest));
+            equal_only_after(root, replacement_committed_at).await;
+            wait_for(root, |log| {
+                if confirmed_after_commit(log, 2) || kind(log, "commit").len() > 2 {
+                    return true;
+                }
+                let mut commits = log
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e["event"] == "commit");
+                commits.nth(1).is_some_and(|(i, _)| {
+                    kind(&log[i + 1..], "poll")
+                        .iter()
+                        .filter(|poll| {
+                            poll["tables"][0]["observed_at"].as_i64()
+                                > Some(replacement_committed_at)
+                        })
+                        .count()
+                        >= 5
+                })
+            })
+            .await;
+            let got = served_rows(root, false);
+            if confirmed_after_commit(&events(root), 2) {
+                if got != expected(&latest) {
+                    assert!(base < end && end < replacement_committed_at);
+                }
+                assert_eq!(got, expected(&latest));
+            }
+            if got != expected(&latest) {
+                let reading = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap())
+                    .reading(&table())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let copy = reading.state().copy.as_ref().unwrap();
+                let current = reading.latest().unwrap().tables[&table()]
+                    .version
+                    .as_ref()
+                    .unwrap();
+                assert_ne!(
+                    copy.source_version.as_ref(),
+                    Some(current),
+                    "loaded {got:?}, but that source version contains {:?}",
+                    expected(&latest)
+                );
+            }
         })
         .await;
     }

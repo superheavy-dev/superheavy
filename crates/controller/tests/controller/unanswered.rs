@@ -103,6 +103,7 @@ impl SourceAdapter for Scripted {
             )
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
+            equal_at_read: true,
             lost_since: None,
             read_at: SourceInstant(at + 1),
             before: SourceVersion::new(vec![version]),

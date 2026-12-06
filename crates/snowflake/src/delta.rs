@@ -269,6 +269,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             staged: StagedCopy {
                 lost_since: None,
                 read_at,
+                equal_at_read: true,
                 before: before_version,
                 before_at: before.at,
                 after: after_version,

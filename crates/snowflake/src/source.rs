@@ -2056,11 +2056,8 @@ mod tests {
         let third = record(&after, Some(&second));
         match watermark(&state, &third).await {
             Watermark::Copied { equal_at, .. } => {
-                assert_eq!(
-                    equal_at,
-                    BTreeSet::from([staged.read_at]),
-                    "{first_check:?}"
-                )
+                assert!(!staged.equal_at_read);
+                assert_eq!(equal_at, BTreeSet::new(), "{first_check:?}")
             }
             other => panic!("{other:?}"),
         }
@@ -3902,7 +3899,8 @@ mod tests {
         let third = record(&retried, Some(&second));
         match watermark(&state, &third).await {
             Watermark::Copied { equal_at, .. } => {
-                assert_eq!(equal_at, BTreeSet::from([staged.read_at]))
+                assert!(!staged.equal_at_read);
+                assert_eq!(equal_at, BTreeSet::new())
             }
             other => panic!("{other:?}"),
         }
@@ -3958,7 +3956,8 @@ mod tests {
         state.observe(&next, Some(&second));
         match watermark(&state, &record(&next, Some(&second))).await {
             Watermark::Copied { equal_at, .. } => {
-                assert_eq!(equal_at, BTreeSet::from([staged.read_at]))
+                assert!(!staged.equal_at_read);
+                assert_eq!(equal_at, BTreeSet::new())
             }
             other => panic!("{other:?}"),
         }
@@ -5074,7 +5073,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_tracked_copy_reads_at_its_statement_and_proves_its_instant() {
+    async fn every_time_travel_copy_reads_at_its_statement_and_only_a_tracked_one_proves_its_instant()
+     {
         let t = table("M2_ADAPTER", "A");
         let name = r#""SUPERHEAVY_TEST"."M2_ADAPTER"."A""#;
         let (untracked, requests) = source(one_table_account("A", false)).await;
@@ -5086,16 +5086,22 @@ mod tests {
             panic!("{synced:?}")
         };
         assert_eq!(synced.anchor, None);
-        let at = format!(
-            "FROM {name} AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))",
-            staged.read_at.0
-        );
+        assert!(!staged.equal_at_read);
+        let at = format!("FROM {name} AT(STATEMENT => '");
         assert!(
             requests
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|sql| sql.starts_with("COPY INTO") && sql.contains(&at)),
+            "{requests:?}"
+        );
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.contains("AT(TIMESTAMP")),
             "{requests:?}"
         );
         assert!(
@@ -5118,6 +5124,16 @@ mod tests {
              AT({statement}) END({instant})) AS MOVED"
         );
         assert!(requests.lock().unwrap().contains(&moved), "{requests:?}");
+
+        let (aligned, _) = source(tracked(one_table_account("A", false))).await;
+        let synced = aligned
+            .sync_copy(&t, &ObjectPath("staging".into()), false, None)
+            .await
+            .unwrap();
+        let crate::Copied::Outcome(CopyOutcome::Staged(staged)) = &synced.copied else {
+            panic!("{synced:?}")
+        };
+        assert!(staged.equal_at_read);
 
         let (lagging, requests) = source(Account {
             moved: "1",
@@ -5159,6 +5175,13 @@ mod tests {
                 .sync_copy(&t, &ObjectPath("staging".into()), false, base.as_ref())
                 .await;
             let full_copies = asked(&requests, "COPY INTO") - copies;
+            let at_statement = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.starts_with("COPY INTO"))
+                .skip(copies)
+                .all(|sql| sql.contains(" AT(STATEMENT => '") && !sql.contains("AT(TIMESTAMP"));
             if !matches!(
                 &result,
                 Ok(crate::Synced {
@@ -5166,18 +5189,21 @@ mod tests {
                     ..
                 })
             ) || full_copies != 1
-                || result.as_ref().is_ok_and(|synced| {
-                    synced.anchor.is_some()
-                        || synced.full_because
-                            != with_base.then(|| crate::Fallback::Changes("091003".into()))
-                })
-            {
-                failures.push((with_base, result, full_copies));
+                || !at_statement || result.as_ref().is_ok_and(|synced| {
+                synced.anchor.is_some()
+                    || matches!(
+                        &synced.copied,
+                        crate::Copied::Outcome(CopyOutcome::Staged(staged)) if staged.equal_at_read
+                    )
+                    || synced.full_because
+                        != with_base.then(|| crate::Fallback::Changes("091003".into()))
+            }) {
+                failures.push((with_base, result, full_copies, at_statement));
             }
         }
         assert!(
             failures.is_empty(),
-            "(with_base, result, COPY INTO): {failures:?}"
+            "(with_base, result, COPY INTO, at its statement): {failures:?}"
         );
     }
 

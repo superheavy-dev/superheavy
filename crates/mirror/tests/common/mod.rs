@@ -295,6 +295,7 @@ pub async fn copy_of<S: ObjectStore>(
         bytes += u64::try_from(store.get(file).await.unwrap().bytes.len()).unwrap();
     }
     StagedCopy {
+        equal_at_read: true,
         lost_since: None,
         read_at: SourceInstant(1),
         before: SourceVersion::new(vec![1]),
