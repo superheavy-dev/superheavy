@@ -82,7 +82,6 @@ pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-/// Resolves on the first SIGTERM or SIGINT; a second one ends the process at once.
 pub(crate) fn shutdown_or_exit() -> std::io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
@@ -103,9 +102,6 @@ pub(crate) fn shutdown_or_exit() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-/// How the daemon stops: on `signal`, it sends no new statement through the clients
-/// `statements` tracks, abandons its work, and cancels the statements Snowflake is still running,
-/// returning within `within` of the signal.
 pub(crate) struct Stop<F> {
     pub signal: F,
     pub statements: Statements,
@@ -123,7 +119,6 @@ impl<F: Future<Output = ()>> Stop<F> {
     }
 }
 
-/// The part of the stop deadline left for the process to exit once the cancellations are done.
 pub(crate) const EXIT_MARGIN: Duration = Duration::from_secs(1);
 
 pub(crate) async fn run<S: MirrorStore>(
