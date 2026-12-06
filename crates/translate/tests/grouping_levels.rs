@@ -110,6 +110,30 @@ fn having_without_group_by_on_an_aggregating_level_stays_a_group_filter() {
         cells(&[&["4"]])
     );
     assert!(rows("select count(*) from bench having count(*) > 4").is_empty());
+    assert_eq!(
+        rows("select 1 as one from bench having 1 = 1 order by count(*)"),
+        cells(&[&["1"]])
+    );
+    assert_eq!(
+        rows("select count(*) from bench having ' OVER (' = ' OVER ('"),
+        cells(&[&["4"]])
+    );
+    assert_eq!(
+        rows(
+            "select count(*) from bench having (select min(r) from (select sum(k) over () as r from t2) w) = -1"
+        ),
+        cells(&[&["4"]])
+    );
+}
+
+#[test]
+fn a_window_on_a_nested_level_of_a_row_filter_having_is_served() {
+    assert_eq!(
+        rows(
+            "select id from bench having (select min(r) from (select sum(k) over () as r from t2) w) < 0 and k > 0"
+        ),
+        cells(&[&["1"], &["13"]])
+    );
 }
 
 #[test]
@@ -128,7 +152,7 @@ fn a_column_outside_an_aggregate_without_group_by_is_refused() {
     }
     assert!(
         refusals("select id from bench having id > 0 order by count(*)")
-            .contains(&"aggregate next to HAVING without GROUP BY".to_string())
+            .contains(&"column outside an aggregate without GROUP BY".to_string())
     );
     assert!(
         refusals("select id, sum(k) over () as s from bench having s > 1")
@@ -188,6 +212,7 @@ fn a_window_function_inside_a_window_definition_is_refused() {
         "select avg(id) over (partition by (select max(z) from (select avg(id) over (partition by id) as z from texts) t)) from bench",
         "select sum(k) over (order by (select max(r) from (select rank() over (order by id) as r from t2) x)) from bench",
         "select sum(k) over (order by sum(k) over ()) from bench",
+        "select min(k) over () as w, min(id) over (partition by w) as z from bench",
     ] {
         assert!(
             refusals(sql).contains(&"window function inside a window definition".to_string()),
@@ -195,6 +220,7 @@ fn a_window_function_inside_a_window_definition_is_refused() {
         );
     }
     rows("select max(z) from (select avg(id) over (partition by id) as z from texts) t");
+    assert!(rows("select min(k) over () as w, w as z from bench qualify z > 0").is_empty());
 }
 
 struct Rng(u64);

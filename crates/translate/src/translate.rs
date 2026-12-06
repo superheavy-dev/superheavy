@@ -386,7 +386,8 @@ struct Frame {
     clause: Option<Clause>,
     row_frames: Vec<(String, Vec<String>)>,
     aggregated: bool,
-    windowed: bool,
+    windows: usize,
+    windowed_items: BTreeSet<usize>,
     ungrouped: bool,
 }
 
@@ -879,6 +880,45 @@ impl Visitor for ItemKind {
         }
         ControlFlow::Continue(())
     }
+}
+
+#[derive(Default)]
+struct LevelAggregate {
+    depth: usize,
+}
+
+impl Visitor for LevelAggregate {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Function(f)
+                if self.depth == 0
+                    && f.over.is_none()
+                    && matches!(
+                        f.name.to_string().to_ascii_uppercase().as_str(),
+                        "COUNT" | "SUM" | "MIN" | "MAX" | "AVG"
+                    ) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+fn aggregates(expr: &Expr) -> bool {
+    expr.visit(&mut LevelAggregate::default()).is_break()
 }
 
 // Snowflake: a text, boolean or NULL literal sort key orders nothing; DuckDB rejects it as an ORDER BY
@@ -1597,19 +1637,21 @@ impl Binder<'_> {
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
+                    let windows = self.frame().windows;
                     let e = self.expr(expr);
                     let name = match expr {
                         Expr::Identifier(ident) => Some(self.fold(ident)),
                         Expr::CompoundIdentifier(parts) => parts.last().map(|p| self.fold(p)),
                         _ => None,
                     };
-                    self.push_alias(&name, &e, items.len());
+                    self.push_alias(&name, &e, items.len(), windows);
                     items.push((e, name));
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
+                    let windows = self.frame().windows;
                     let e = self.expr(expr);
                     let name = Some(self.fold(alias));
-                    self.push_alias(&name, &e, items.len());
+                    self.push_alias(&name, &e, items.len(), windows);
                     items.push((e, name));
                 }
                 SelectItem::Wildcard(options) => {
@@ -1788,11 +1830,17 @@ impl Binder<'_> {
         let mut row_filter = false;
         if let Some(having) = &select.having {
             self.frame().clause = Some(Clause::Grouped);
+            let windows = self.frame().windows;
             let e = self.expr(having);
             self.frame().clause = Some(Clause::Filter);
             self.require_boolean(&e, "HAVING");
-            row_filter = ungrouped && !self.frame().aggregated;
-            if ungrouped && e.sql.contains(" OVER (") {
+            let mut later = order
+                .into_iter()
+                .flatten()
+                .map(|item| &item.expr)
+                .chain(&select.qualify);
+            row_filter = ungrouped && !self.frame().aggregated && !later.any(aggregates);
+            if ungrouped && self.frame().windows > windows {
                 self.refuse("window function in HAVING without GROUP BY");
             }
             // Snowflake: HAVING without GROUP BY on a level with no aggregate filters rows before
@@ -1824,7 +1872,7 @@ impl Binder<'_> {
                 Some(e) => e,
                 None => {
                     let e = self.expr(qualify);
-                    if !self.frame().windowed {
+                    if self.frame().windows == 0 {
                         self.refuse("QUALIFY without a window function");
                     }
                     e
@@ -1949,7 +1997,10 @@ impl Binder<'_> {
         }
     }
 
-    fn push_alias(&mut self, name: &Option<Ident>, e: &E, index: usize) {
+    fn push_alias(&mut self, name: &Option<Ident>, e: &E, index: usize, windows: usize) {
+        if self.frame().windows > windows {
+            self.frame().windowed_items.insert(index);
+        }
         if let Some(name) = name {
             self.frame().aliases.push((name.clone(), e.clone(), index));
         }
@@ -2839,7 +2890,7 @@ impl Binder<'_> {
                             .iter()
                             .rev()
                             .find(|(alias, _, _)| alias == name)
-                            .map(|(_, e, _)| e.clone())
+                            .map(|(_, e, index)| (e.clone(), *index))
                     }
                     _ => None,
                 }
@@ -2871,12 +2922,18 @@ impl Binder<'_> {
             };
             match (found, alias) {
                 (None, None) => continue,
-                (None, Some(alias)) => {
+                (None, Some((alias, index))) => {
                     self.construct("name:select alias");
+                    if self.ctx.frames[depth].windowed_items.contains(&index) {
+                        self.ctx.frames[depth].windows += 1;
+                        if self.window_definition > 0 {
+                            self.refuse("window function inside a window definition");
+                        }
+                    }
                     return alias;
                 }
                 (Some(e), None) => return e,
-                (Some(e), Some(alias)) => {
+                (Some(e), Some((alias, _))) => {
                     if alias.sql != e.sql {
                         self.refuse(format!("name is both a column and an alias:{display}"));
                         return E::refused();
@@ -3930,7 +3987,7 @@ impl Binder<'_> {
                 self.refuse("window function inside a window definition");
             }
             if let Some(level) = level {
-                self.ctx.frames[level].windowed = true;
+                self.ctx.frames[level].windows += 1;
             }
         }
         let over = match &function.over {

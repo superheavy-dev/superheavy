@@ -191,6 +191,19 @@ rows = [
     ["5"],
 ]
 [[case]]
+name = "having-without-group-by-and-an-aggregate-only-in-order-by"
+sql = "SELECT 1 AS one FROM sales HAVING 1 = 1 ORDER BY COUNT(*)"
+expect = "recorded"
+
+[case.snowflake]
+version = "10.43.102"
+recorded_at = "2026-12-06T20:51:36Z"
+bundles = {2026_07 = "enabled", 2026_08 = "disabled"}
+columns = [["ONE", "NUMBER(1,0)"]]
+rows = [
+    ["1"],
+]
+[[case]]
 name = "having-without-group-by-next-to-a-bare-column"
 sql = "SELECT id, COUNT(*) FROM sales HAVING COUNT(*) > 1"
 expect = "live"
