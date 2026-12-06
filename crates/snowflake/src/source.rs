@@ -1288,6 +1288,7 @@ mod tests {
         iceberg_information: Result<&'static str, &'static str>,
         changes: Result<[&'static str; 4], &'static str>,
         moved: &'static str,
+        fail_moved: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
     type Containers = std::sync::Arc<std::sync::Mutex<Listing>>;
@@ -1383,6 +1384,7 @@ mod tests {
                 ),
                 changes: Ok(["0", "0", "0", "0"]),
                 moved: "0",
+                fail_moved: None,
             }
         }
     }
@@ -1539,6 +1541,13 @@ mod tests {
                 } else if sql.starts_with("SELECT (SELECT COUNT(*) FROM")
                     && sql.ends_with("AS MOVED")
                 {
+                    if account
+                        .fail_moved
+                        .as_ref()
+                        .is_some_and(|fail| fail.load(std::sync::atomic::Ordering::SeqCst))
+                    {
+                        return Err("091003".into());
+                    }
                     rows(&["MOVED"], &[&[account.moved]])
                 } else if sql.starts_with("SELECT C.REMOVED, C.INSERTED, T.N, R.N FROM") {
                     rows(&["REMOVED", "INSERTED", "N", "N"], &[&account.changes?])
@@ -5123,6 +5132,53 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(asked(&requests, "COPY INTO"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_changes_statement_error_does_not_block_the_full_copy() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let t = table("M2_ADAPTER", "A");
+        let mut failures = Vec::new();
+        for with_base in [true, false] {
+            let fail = Arc::new(AtomicBool::new(false));
+            let (source, requests) = source(Account {
+                fail_moved: Some(fail.clone()),
+                ..tracked(one_table_account("A", false))
+            })
+            .await;
+            let base = if with_base {
+                Some(base_of(&source).await)
+            } else {
+                None
+            };
+            fail.store(true, Ordering::SeqCst);
+            let copies = asked(&requests, "COPY INTO");
+            let result = source
+                .sync_copy(&t, &ObjectPath("staging".into()), false, base.as_ref())
+                .await;
+            let full_copies = asked(&requests, "COPY INTO") - copies;
+            if !matches!(
+                &result,
+                Ok(crate::Synced {
+                    copied: crate::Copied::Outcome(CopyOutcome::Staged(_)),
+                    ..
+                })
+            ) || full_copies != 1
+                || result.as_ref().is_ok_and(|synced| {
+                    synced.anchor.is_some()
+                        || synced.full_because
+                            != with_base.then(|| crate::Fallback::Changes("091003".into()))
+                })
+            {
+                failures.push((with_base, result, full_copies));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "(with_base, result, COPY INTO): {failures:?}"
+        );
     }
 
     #[tokio::test]

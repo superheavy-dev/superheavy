@@ -264,12 +264,18 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if check_case {
             self.require_case_sensitive_identifiers().await?;
         }
-        let tracked = time_travel && before.facts.table.change_tracking;
         let (read_at, statement) = server_now_statement(&self.client).await?;
         let mut from = path.map(quote).join(".");
+        let tracked = time_travel
+            && before.facts.table.change_tracking
+            && match self
+                .require_held_at(table, &from, read_at, &statement)
+                .await
+            {
+                Err(SourceError::Snowflake(crate::Error::Statement { .. })) => false,
+                held => held.map(|()| true)?,
+            };
         if tracked {
-            self.require_held_at(table, &from, read_at, &statement)
-                .await?;
             from.push_str(&format!(" AT(STATEMENT => {})", literal(&statement.0)));
         } else if time_travel {
             from.push_str(&format!(

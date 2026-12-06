@@ -160,8 +160,15 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Ok(Err(Fallback::Retention));
         }
         let name = path.map(quote).join(".");
-        self.require_held_at(table, &name, read_at, &statement)
-            .await?;
+        match self
+            .require_held_at(table, &name, read_at, &statement)
+            .await
+        {
+            Err(SourceError::Snowflake(crate::Error::Statement { code, .. })) => {
+                return Ok(Err(Fallback::Changes(code)));
+            }
+            held => held?,
+        }
         let at = |statement: &Statement| format!("STATEMENT => {}", literal(&statement.0));
         let changes = format!(
             "{name} CHANGES(INFORMATION => DEFAULT) AT({}) END({})",
