@@ -573,9 +573,19 @@ fn iso_text_cast(value: &str, to: SqlType) -> String {
         ),
     };
     let ty = to.duckdb().expect("DATE and NTZ map");
-    format!(
-        "(CASE WHEN {value} IS NULL THEN NULL WHEN regexp_full_match({value}, '{pattern}') THEN coalesce(TRY_CAST({value} AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END)"
+    once(
+        value,
+        &format!(
+            "CASE WHEN v IS NULL THEN NULL WHEN regexp_full_match(v, '{pattern}') THEN coalesce(TRY_CAST(v AS {ty}), error('{UNANSWERABLE}: {TEXT_NOT_ISO}')) ELSE error('{UNANSWERABLE}: {TEXT_NOT_ISO}') END"
+        ),
     )
+}
+
+// DuckDB has no binding for a value inside one expression, so a guard that names its input several
+// times would repeat the input's SQL and nested guards would grow exponentially; a lambda over a
+// one-element list takes the input once and names it `v` in the body.
+fn once(value: &str, body: &str) -> String {
+    format!("list_transform([{value}], lambda v: {body})[1]")
 }
 
 fn string_literal(text: &str) -> String {
@@ -3371,9 +3381,11 @@ impl Binder<'_> {
             } else {
                 "error('Boolean value is not recognized')"
             };
-            format!(
-                "(CASE WHEN {v} IS NULL THEN NULL WHEN lower(trim({v}, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim({v}, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END)",
-                v = e.sql
+            once(
+                &e.sql,
+                &format!(
+                    "CASE WHEN v IS NULL THEN NULL WHEN lower(trim(v, ' ')) IN ('true', 't', 'yes', 'y', 'on', '1') THEN TRUE WHEN lower(trim(v, ' ')) IN ('false', 'f', 'no', 'n', 'off', '0') THEN FALSE ELSE {fallback} END"
+                ),
             )
         } else if from == Varchar && constant.is_none() && matches!(to, Date | TimestampNtz { .. })
         {
