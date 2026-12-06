@@ -980,6 +980,30 @@ async fn a6_unclassified_statements_that_may_write_still_fence() {
     );
 }
 
+/// A7. A request the front door counts as more than one statement may write in any of them, so it
+/// fences every table even when the router's parser reads the text as one query. Snowflake has no
+/// tagged dollar quotes or `#` comments, so `$a$` (a session variable named A$) and `#` do not
+/// hide the statements after them from Snowflake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a7_multi_statement_requests_fence_whatever_the_parser_sees() {
+    let mut leaked = Vec::new();
+    for sql in [
+        "select 1; insert into orders values (5, 'SOUTH', 1.00)",
+        "select $a$; insert into orders values (5, 'SOUTH', 1.00); select $a$",
+        "(select $a$); insert into orders values (5, 'SOUTH', 1.00); (select $a$)",
+        "select $t$ from orders; delete from orders; select $t$",
+        "select 1 #; insert into orders values (5, 'SOUTH', 1.00)",
+    ] {
+        if mirrored(&served_elsewhere_after(sql).await) {
+            leaked.push(sql);
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "writes that left ORDERS servable: {leaked:#?}"
+    );
+}
+
 /// B1. A GRANT through the front door changes what SHOW GRANTS returns.
 #[tokio::test(flavor = "multi_thread")]
 async fn b1_show_grants_after_a_grant_is_not_the_cached_answer() {

@@ -783,6 +783,7 @@ impl Shared {
                     ));
                 }
                 let written = self.router.as_ref().and_then(|_| match &effect {
+                    _ if statement.multiple => Some(Written::Any),
                     Kind::Dml | Kind::Unknown => Some(superheavy_router::written(&sql_text)),
                     Kind::Ddl { .. } | Kind::Procedure | Kind::Commit => Some(Written::Any),
                     _ => None,
