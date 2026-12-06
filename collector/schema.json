@@ -1414,6 +1414,7 @@
               "unsupported:name",
               "unsupported:name is both a column and an alias",
               "unsupported:named window",
+              "unsupported:nested FLOAT group",
               "unsupported:nested division",
               "unsupported:numeric literal over 38 digits",
               "unsupported:object not mirrored",
