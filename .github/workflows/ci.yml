@@ -190,6 +190,34 @@ jobs:
           FILTER: ${{ matrix.filter }}
           TZ: America/Los_Angeles
 
+  repro:
+    name: repro (${{ matrix.n }})
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-${{ hashFiles('Cargo.toml') }}
+          save-if: false
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: |
+          for i in 1 2 3; do
+            cargo nextest run --locked -p superheavy-sync --lib --profile ci --no-fail-fast --retries 0 || true
+          done
+        env:
+          TZ: America/Los_Angeles
+
   test-result:
     name: test
     needs: [changes, test]

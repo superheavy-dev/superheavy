@@ -6520,9 +6520,23 @@ mod tests {
                 within,
             },
         );
-        let ran = tokio::time::timeout(Duration::from_secs(60), daemon)
-            .await
-            .expect("the daemon stops in time");
+        let ran = match tokio::time::timeout(Duration::from_secs(60), daemon).await {
+            Ok(ran) => {
+                if std::env::var_os("DIAG_ALWAYS").is_some() {
+                    for e in events(root) {
+                        eprintln!("DIAG {e}");
+                    }
+                }
+                ran
+            }
+            Err(_) => {
+                eprintln!("DIAG signalled={:?}", signalled.lock().unwrap());
+                for e in events(root) {
+                    eprintln!("DIAG {e}");
+                }
+                panic!("the daemon stops in time");
+            }
+        };
         let took = signalled
             .lock()
             .unwrap()
@@ -6669,6 +6683,11 @@ mod tests {
             mode: PutMode,
         ) -> Result<superheavy_core::ETag, StoreError> {
             if !self.reads && self.stops_here(path) {
+                eprintln!(
+                    "DIAG held put {} at {:?}",
+                    path.0,
+                    std::time::SystemTime::now()
+                );
                 if self.land_first {
                     let _ = self.store.put(path, bytes, mode).await;
                 }
@@ -6995,6 +7014,7 @@ mod tests {
                     confirmed_after_commit(log, 1) && !kind(log, "local_copy").is_empty()
                 })
                 .await;
+                eprintln!("DIAG armed at {:?}", std::time::SystemTime::now());
                 armed.store(true, Ordering::SeqCst);
             }
         };
