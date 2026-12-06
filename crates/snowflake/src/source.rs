@@ -1288,6 +1288,7 @@ mod tests {
         iceberg_information: Result<&'static str, &'static str>,
         changes: Result<[&'static str; 4], &'static str>,
         moved: &'static str,
+        same: &'static str,
         fail_moved: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
@@ -1384,6 +1385,7 @@ mod tests {
                 ),
                 changes: Ok(["0", "0", "0", "0"]),
                 moved: "0",
+                same: "true",
                 fail_moved: None,
             }
         }
@@ -1549,6 +1551,10 @@ mod tests {
                         return Err("091003".into());
                     }
                     rows(&["MOVED"], &[&[account.moved]])
+                } else if sql.starts_with("SELECT (SELECT HASH_AGG(*) FROM")
+                    && sql.ends_with("AS SAME")
+                {
+                    rows(&["SAME"], &[&[account.same]])
                 } else if sql.starts_with("SELECT C.REMOVED, C.INSERTED, T.N, R.N FROM") {
                     rows(&["REMOVED", "INSERTED", "N", "N"], &[&account.changes?])
                 } else if sql.starts_with("COPY INTO") {
@@ -5074,8 +5080,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_time_travel_copy_reads_at_its_statement_and_only_a_tracked_one_proves_its_instant()
-     {
+    async fn every_time_travel_copy_reads_at_its_statement_and_proves_its_instant() {
         let t = table("M2_ADAPTER", "A");
         let name = r#""SUPERHEAVY_TEST"."M2_ADAPTER"."A""#;
         let (untracked, requests) = source(one_table_account("A", false)).await;
@@ -5083,7 +5088,7 @@ mod tests {
             .sync_copy(&t, &ObjectPath("staging".into()), false, None)
             .await
             .unwrap();
-        let crate::Copied::Outcome(CopyOutcome::Staged(_)) = &synced.copied else {
+        let crate::Copied::Outcome(CopyOutcome::Staged(staged)) = &synced.copied else {
             panic!("{synced:?}")
         };
         assert_eq!(synced.anchor, None);
@@ -5096,12 +5101,25 @@ mod tests {
                 .any(|sql| sql.starts_with("COPY INTO") && sql.contains(&at)),
             "{requests:?}"
         );
+        let same = format!(
+            "SELECT (SELECT HASH_AGG(*) FROM {name} AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))) IS \
+             NOT DISTINCT FROM (SELECT HASH_AGG(*) FROM {name} AT(STATEMENT => '",
+            staged.read_at.0
+        );
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with(&same) && sql.ends_with("')) AS SAME")),
+            "{requests:?}"
+        );
         assert!(
             !requests
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|sql| sql.contains("AT(TIMESTAMP")),
+                .any(|sql| sql.starts_with("COPY INTO") && sql.contains("AT(TIMESTAMP")),
             "{requests:?}"
         );
         assert!(
@@ -5138,6 +5156,33 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(asked(&requests, "COPY INTO"), 0);
+
+        for account in [
+            one_table_account("A", false),
+            Account {
+                fail_moved: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    true,
+                ))),
+                ..tracked(one_table_account("A", false))
+            },
+        ] {
+            let (lagging, requests) = source(Account {
+                same: "false",
+                ..account
+            })
+            .await;
+            let refused = lagging
+                .sync_copy(&t, &ObjectPath("staging".into()), false, None)
+                .await;
+            assert!(
+                matches!(refused, Err(SourceError::ClockBehind { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(asked(&requests, "COPY INTO"), 0);
+        }
+        let (tracking, requests) = source(tracked(one_table_account("A", false))).await;
+        base_of(&tracking).await;
+        assert_eq!(asked(&requests, "SELECT (SELECT HASH_AGG(*)"), 0);
     }
 
     #[tokio::test]

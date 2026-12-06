@@ -1253,6 +1253,14 @@ mod tests {
                     listed.rows[0][7] = Some(feed.current.lock().unwrap().len().to_string());
                 }
                 listed
+            } else if let (Some(feed), true) = (&knobs.feed, sql.ends_with(") AS SAME")) {
+                let mut read = feed.at(sql, "AT").expect("the check reads a statement")?;
+                let mut at_instant = feed.rows_at_end();
+                read.sort_unstable();
+                at_instant.sort_unstable();
+                rows(&["SAME"], &[&[Some(&(read == at_instant).to_string())]])
+            } else if sql.ends_with(") AS SAME") {
+                rows(&["SAME"], &[&[Some("true")]])
             } else if let (Some(feed), true) = (&knobs.feed, sql.ends_with(") AS MOVED")) {
                 if feed.fail_held_at.load(Ordering::SeqCst) {
                     return Err("091003".into());
@@ -4997,10 +5005,13 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e}: {:?}", events(root)));
             *feed.lagged_end.lock().unwrap() = None;
+            refused_behind_the_clock(&events(root));
             committed_locally(root, 2).await;
             let end = kind(&events(root), "commit")[1]["read_at"]
                 .as_i64()
                 .unwrap();
+            assert_eq!(served_rows(root, false), expected(&latest));
+            equal_only_after(root, replacement_committed_at).await;
             wait_for(root, |log| {
                 if confirmed_after_commit(log, 2) || kind(log, "commit").len() > 2 {
                     return true;

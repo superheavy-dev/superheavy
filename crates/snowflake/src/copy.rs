@@ -275,6 +275,10 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
                 Err(SourceError::Snowflake(crate::Error::Statement { .. })) => false,
                 held => held.map(|()| true)?,
             };
+        if time_travel && !tracked {
+            self.require_same_at(table, &from, read_at, &statement)
+                .await?;
+        }
         if time_travel {
             from.push_str(&format!(" AT(STATEMENT => {})", literal(&statement.0)));
         }

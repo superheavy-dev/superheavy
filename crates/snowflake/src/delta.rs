@@ -323,6 +323,36 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
     }
 }
 
+impl<S: ObjectStore + Sync> SnowflakeSource<S> {
+    pub(crate) async fn require_same_at(
+        &self,
+        table: &TableRef,
+        name: &str,
+        read_at: SourceInstant,
+        statement: &Statement,
+    ) -> Result<(), SourceError> {
+        let same = format!(
+            "SELECT (SELECT HASH_AGG(*) FROM {name} AT(TIMESTAMP => TO_TIMESTAMP_LTZ({}, 9))) \
+             IS NOT DISTINCT FROM (SELECT HASH_AGG(*) FROM {name} AT(STATEMENT => {})) AS SAME",
+            read_at.0,
+            literal(&statement.0)
+        );
+        let rows = self.client.query(&same, &[]).await?;
+        match rows.as_slice() {
+            [row] if row.len() == 1 && row[0].as_deref() == Some("true") => Ok(()),
+            [row] if row.len() == 1 && row[0].as_deref() == Some("false") => {
+                Err(SourceError::ClockBehind {
+                    table: table.clone(),
+                    read_at: read_at.0,
+                })
+            }
+            _ => Err(SourceError::Unexpected(format!(
+                "the comparison of the copy's instant and its statement returned {rows:?}"
+            ))),
+        }
+    }
+}
+
 fn delta_counts(rows: &[Vec<Option<String>>]) -> Result<[u64; 4], String> {
     let [row] = rows else {
         return Err(format!("the delta counts returned {rows:?}"));
