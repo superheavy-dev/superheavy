@@ -42,10 +42,10 @@ At 200 concurrent viewers:
 At 10 viewers, pgwire's p95 is 28 ms, against 96 ms on Interactive XS and 244 ms on XS cold. pgwire
 ran on the load generator's host; Snowflake ran in AWS ap-northeast-2, 46 ms away for a constant
 `SELECT`.
-Queries per dollar use $3.00 a credit (Enterprise, US). Snowflake pays warehouse credits plus the
-gross cloud-services credits measured per statement, 4.5 to 15 per million queries, before the
-daily allowance that waives up to 10% of warehouse credits. pgwire pays a
-c8g.4xlarge at $0.638 an hour plus the sync daemon's warehouse at 1.15 credits an hour.
+Queries per dollar use $3.00 a credit (Enterprise, US). The Snowflake rows include warehouse
+credits and 4.5 to 15 gross cloud-services credits per million queries, before Snowflake's daily
+cloud-services adjustment. The pgwire row includes a c8g.4xlarge at $0.638 an hour and the sync
+daemon's warehouse at 1.15 credits an hour.
 
 The server and the load generator shared one Mac mini (Apple M5 Pro, 18 cores, 64 GB), where pgwire
 was CPU-bound at 16 cores; the c8g.4xlarge price assumes the same throughput on its 16 vCPUs, which
