@@ -739,6 +739,18 @@ fn string_value(expr: &Expr) -> Option<&str> {
     }
 }
 
+fn constant_text(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Nested(inner) => constant_text(inner),
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(s)
+            | Value::DollarQuotedString(ast::DollarQuotedString { value: s, .. }) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn variant_name(expr: &Expr) -> String {
     let debug = format!("{expr:?}");
     debug
@@ -2862,7 +2874,13 @@ impl Binder<'_> {
                         return E::refused();
                     }
                 };
-                self.cast(e, &data_type.to_string(), lenient, string_value(inner))
+                self.cast(
+                    e,
+                    &data_type.to_string(),
+                    lenient,
+                    string_value(inner),
+                    constant_text(inner),
+                )
             }
             Expr::Function(function) => self.function(function),
             Expr::Exists { subquery, negated } => {
@@ -3073,7 +3091,7 @@ impl Binder<'_> {
         };
         match string_value(expr) {
             Some(text) if e.ty == Ty::Of(SqlType::Varchar) && iso_temporal(text, target, 6) => {
-                self.cast(e, &target.to_string(), false, Some(text))
+                self.cast(e, &target.to_string(), false, Some(text), Some(text))
             }
             _ => e,
         }
@@ -3243,7 +3261,14 @@ impl Binder<'_> {
         }
     }
 
-    fn cast(&mut self, e: E, target: &str, lenient: bool, literal: Option<&str>) -> E {
+    fn cast(
+        &mut self,
+        e: E,
+        target: &str,
+        lenient: bool,
+        literal: Option<&str>,
+        constant: Option<&str>,
+    ) -> E {
         if e.ty == Ty::Refused {
             return E::refused();
         }
@@ -3300,7 +3325,9 @@ impl Binder<'_> {
         let fits = match from {
             Date => true,
             Varchar if matches!(to, Date | TimestampNtz { .. }) => {
-                literal.is_none_or(|text| iso_temporal(text, to, 9)) && ntz_value_fits(to, literal)
+                constant
+                    .is_none_or(|text| iso_temporal(text, to, 9) && ntz_value_fits(to, Some(text)))
+                    && ntz_value_fits(to, literal)
             }
             Varchar => ntz_value_fits(to, literal),
             _ => ntz_value_fits(to, Some("")),

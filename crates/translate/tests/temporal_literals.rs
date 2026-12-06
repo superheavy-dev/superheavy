@@ -37,6 +37,20 @@ fn spellings(text: &str, ty: &str) -> Vec<String> {
     ]
 }
 
+fn disguised_spellings(text: &str, ty: &str) -> Vec<String> {
+    let mut all = spellings(text, ty);
+    for value in [
+        format!("('{text}')"),
+        format!("(('{text}'))"),
+        format!("$${text}$$"),
+    ] {
+        all.push(format!("cast({value} as {ty})"));
+        all.push(format!("{value}::{ty}"));
+        all.push(format!("try_cast({value} as {ty})"));
+    }
+    all
+}
+
 const TIMESTAMPS: [&str; 4] = [
     "timestamp_ntz",
     "timestamp_ntz(9)",
@@ -97,7 +111,7 @@ fn loose_timestamp_literals_are_refused() {
     let (_, catalog) = inputs();
     for text in LOOSE_TIMESTAMPS {
         for ty in TIMESTAMPS {
-            for literal in spellings(text, ty) {
+            for literal in disguised_spellings(text, ty) {
                 for sql in [
                     format!("select {literal} from stamps"),
                     format!("select id from stamps where ts = {literal}"),
@@ -113,7 +127,7 @@ fn loose_timestamp_literals_are_refused() {
 fn loose_date_literals_are_refused() {
     let (_, catalog) = inputs();
     for text in LOOSE_DATES {
-        for literal in spellings(text, "date") {
+        for literal in disguised_spellings(text, "date") {
             for sql in [
                 format!("select {literal} from stamps"),
                 format!("select id from stamps where d = {literal}"),
@@ -128,7 +142,7 @@ fn loose_date_literals_are_refused() {
 fn time_literals_are_refused() {
     let (_, catalog) = inputs();
     for text in ["24:00:00", "12:00:00", "12:00:00 America/New_York"] {
-        for literal in spellings(text, "time") {
+        for literal in disguised_spellings(text, "time") {
             let sql = format!("select {literal} from stamps");
             assert!(refused(&catalog, &sql), "{sql:?}");
         }
@@ -179,6 +193,28 @@ fn iso_date_literals_are_still_served() {
         for literal in spellings(text, "date") {
             let sql = format!("select id from stamps where d = {literal} order by id");
             assert_eq!(served_ids(&db, &catalog, &sql), ids, "{sql:?}");
+        }
+    }
+}
+
+#[test]
+fn submicrosecond_digits_are_refused_in_any_literal_syntax() {
+    let (_, catalog) = inputs();
+    for ty in ["timestamp_ntz(6)", "timestamp_ntz(9)", "timestamp_ntz"] {
+        for literal in disguised_spellings("2025-01-01 00:00:00.123456001", ty) {
+            let sql = format!("select id from stamps where ts = {literal}");
+            assert!(refused(&catalog, &sql), "{sql:?}");
+        }
+    }
+}
+
+#[test]
+fn grouped_and_dollar_quoted_iso_casts_to_nanosecond_timestamps_stay_refused() {
+    let (_, catalog) = inputs();
+    for value in ["('2025-01-01')", "$$2025-01-01$$"] {
+        for ty in ["timestamp_ntz(9)", "timestamp_ntz"] {
+            let sql = format!("select cast({value} as {ty}) from stamps");
+            assert!(refused(&catalog, &sql), "{sql:?}");
         }
     }
 }
