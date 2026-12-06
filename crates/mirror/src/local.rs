@@ -140,6 +140,23 @@ pub fn local_copy(root: &Path, table_uuid: uuid::Uuid) -> Result<Option<LocalCop
     }))
 }
 
+/// Whether `copy`'s database file opens read-only and records `copy`'s snapshot and sequence
+/// number, as every copy [`build_local_copy`] installs does.
+pub fn local_copy_holds(copy: &LocalCopy) -> bool {
+    let read = || -> Result<(i64, i64), Error> {
+        let config = duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)?
+            .enable_autoload_extension(false)?;
+        let conn = duckdb::Connection::open_with_flags(&copy.path, config)?;
+        Ok(conn.query_row(
+            "SELECT snapshot_id, sequence_number FROM superheavy.snapshot",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    };
+    read().is_ok_and(|held| held == (copy.snapshot.0, copy.sequence_number))
+}
+
 fn current(dir: &Path) -> Result<Option<(i64, SnapshotId)>, Error> {
     let path = dir.join(POINTER);
     let text = match std::fs::read_to_string(&path) {
@@ -186,6 +203,7 @@ fn publish(
         return Err(Error::Superseded(snapshot));
     }
     std::fs::rename(building, &copy.path)?;
+    std::fs::File::open(dir)?.sync_all()?;
     let temp = dir.join(format!("{POINTER}.{}.tmp", uuid::Uuid::new_v4()));
     let written = (|| {
         let mut file = std::fs::File::create(&temp)?;
@@ -197,6 +215,7 @@ fn publish(
         let _ = std::fs::remove_file(&temp);
     }
     written?;
+    std::fs::File::open(dir)?.sync_all()?;
     if let Some((replaced, _)) = previous {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();

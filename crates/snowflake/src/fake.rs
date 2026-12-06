@@ -107,7 +107,10 @@ pub async fn fake_account_before(
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            tokio::spawn(serve(stream, state.clone()));
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _closed = serve(stream, state).await;
+            });
         }
     });
     let private = rsa::PrivateKey::new(&mut rand::rng(), 1024).unwrap();
@@ -134,17 +137,19 @@ pub async fn fake_account_before(
     }
 }
 
-async fn serve(stream: TcpStream, state: Arc<State>) {
+async fn serve(stream: TcpStream, state: Arc<State>) -> std::io::Result<()> {
     let mut stream = BufReader::new(stream);
     loop {
         let mut request_line = String::new();
-        if stream.read_line(&mut request_line).await.unwrap() == 0 {
-            return;
+        if stream.read_line(&mut request_line).await? == 0 {
+            return Ok(());
         }
         let mut length = 0;
         loop {
             let mut header = String::new();
-            stream.read_line(&mut header).await.unwrap();
+            if stream.read_line(&mut header).await? == 0 {
+                return Ok(());
+            }
             if header == "\r\n" {
                 break;
             }
@@ -153,18 +158,14 @@ async fn serve(stream: TcpStream, state: Arc<State>) {
             }
         }
         let mut body = vec![0; length];
-        stream.read_exact(&mut body).await.unwrap();
+        stream.read_exact(&mut body).await?;
         let (status, reply) = reply(&state, &request_line, &body).await;
         let reply = reply.to_string();
         let response = format!(
             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
             reply.len()
         );
-        stream
-            .get_mut()
-            .write_all(response.as_bytes())
-            .await
-            .unwrap();
+        stream.get_mut().write_all(response.as_bytes()).await?;
     }
 }
 
