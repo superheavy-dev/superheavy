@@ -326,7 +326,7 @@ fn enforced(
 }
 
 fn created_on_nanos(listed: &str) -> Option<i64> {
-    // Snowflake renders TZH:TZM of a UTC timestamp as "Z", not "+00:00".
+    // Snowflake: TZH:TZM renders a UTC offset as "Z", not "+00:00".
     let utc = listed
         .strip_suffix('Z')
         .or_else(|| listed.strip_suffix("+00:00"))?;
