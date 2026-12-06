@@ -438,12 +438,15 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
     /// and schema, so no spelling of the name escapes the fence. The match is made when a
     /// table is served, so a write also fences a table whose first copy appears later.
     pub fn wrote(&self, written: &Written) {
+        if matches!(written, Written::Nothing) {
+            return;
+        }
         let tolerance = self.config.longest_tolerance();
         let mut writes = self.writes.lock().expect("not poisoned");
         let now = self.clock.now();
         let any = matches!(written, Written::Any);
         let names: BTreeSet<String> = match written {
-            Written::Any => BTreeSet::new(),
+            Written::Any | Written::Nothing => BTreeSet::new(),
             Written::Named(names) => names
                 .iter()
                 .filter_map(|n| n.last())
@@ -466,6 +469,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 self.results.clear();
                 self.privileges_changed();
             }
+            Written::Nothing => {}
             Written::Named(_) => {
                 let tables: BTreeSet<String> = self
                     .view()
