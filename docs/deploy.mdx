@@ -1,0 +1,148 @@
+---
+title: "Deploy"
+---
+
+Superheavy runs as two long-lived processes: `superheavy sync run`, one per mirror, and
+one or more `superheavy front-door` processes that read the mirror. `superheavy pgwire` reads the
+same mirror when Postgres clients need it. Each stops cleanly on SIGTERM or SIGINT.
+
+The repository's [`deploy/`](https://github.com/superheavy-dev/superheavy/tree/main/deploy)
+directory has a container image, a Helm chart, a Terraform module and Prometheus and Grafana files.
+
+## Binary
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/superheavy-dev/superheavy/main/install.sh | sh
+```
+
+The script installs the latest release for macOS or Linux, arm64 or x86_64, to `~/.local/bin`
+after checking its SHA-256. Homebrew (`brew install superheavy-dev/tap/superheavy`) and Cargo
+(`cargo install --locked --git https://github.com/superheavy-dev/superheavy superheavy`) install
+the same command. Run `superheavy sync run` and `superheavy front-door` under your process
+supervisor.
+
+## Docker
+
+Tagged releases publish `ghcr.io/superheavy-dev/superheavy:<version>` for linux/amd64 and
+linux/arm64: a static binary on a distroless, non-root base, with `superheavy` as the entrypoint.
+Build your own from the repository root with:
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/superheavy:<tag> --push .
+```
+
+A front door in a container listens on a non-loopback address, so its configuration needs `[tls]`
+or `clients.trusted_proxies`. Writing the audit log to standard output hands it to the container
+runtime's log pipeline:
+
+```toml
+listen = "0.0.0.0:8085"
+snowflake = "https://myorg-myaccount.snowflakecomputing.com"
+audit_log = "/dev/stdout"
+metrics = "0.0.0.0:9090"
+
+[clients]
+allow = ["10.0.0.0/8"]
+
+[tls]
+certificate = "/etc/superheavy/tls.crt"
+private_key = "/etc/superheavy/tls.key"
+
+[mirror]
+source = "MYORG-MYACCOUNT"
+store = "s3://my-bucket/mirror"
+work_dir = "/var/lib/superheavy/worker"
+```
+
+```sh
+docker run -d --name superheavy-front-door --user "$(id -u):$(id -g)" -p 443:8085 -p 9090:9090 \
+  -v "$PWD/front-door:/etc/superheavy:ro" -v "$PWD/front-door-state:/var/lib/superheavy" \
+  -e AWS_REGION=us-east-1 \
+  ghcr.io/superheavy-dev/superheavy:<version> front-door /etc/superheavy/front-door.toml
+
+docker run -d --name superheavy-sync --user "$(id -u):$(id -g)" \
+  -v "$PWD/sync:/etc/superheavy:ro" -v "$PWD/sync-state:/var/lib/superheavy" \
+  -e HOME=/var/lib/superheavy -e AWS_REGION=us-east-1 \
+  -e SUPERHEAVY_S3_BUCKET=my-bucket -e SUPERHEAVY_S3_PREFIX=mirror \
+  -e SNOWFLAKE_STORAGE_INTEGRATION=SUPERHEAVY_MIRROR \
+  -e SNOWFLAKE_ACCOUNT -e SNOWFLAKE_USER -e SNOWFLAKE_ROLE -e SNOWFLAKE_WAREHOUSE \
+  -e SNOWFLAKE_DATABASE -e SNOWFLAKE_SCHEMA \
+  -e SNOWFLAKE_PRIVATE_KEY_PATH=/etc/superheavy/rsa_key.p8 \
+  ghcr.io/superheavy-dev/superheavy:<version> \
+  sync run --root /var/lib/superheavy/sync --plan /etc/superheavy/superheavy-plan.json
+```
+
+Both read S3 with the standard AWS credential chain: environment variables, a profile, or the
+role of the host or task. The state directories must be writable by the container's user, and sync
+refuses a private key that other users can read, so keep `rsa_key.p8` at mode 0600.
+
+## Terraform
+
+[`deploy/terraform/aws`](https://github.com/superheavy-dev/superheavy/tree/main/deploy/terraform/aws)
+creates the mirror bucket, a read-only role for the front door, a read-write role for sync, and
+the role a Snowflake storage integration assumes:
+
+```hcl
+module "superheavy" {
+  source                = "github.com/superheavy-dev/superheavy//deploy/terraform/aws"
+  eks_oidc_provider_arn = module.eks.oidc_provider_arn
+  kubernetes_namespace  = "superheavy"
+}
+```
+
+Use `eks_pod_identity_cluster_name` instead for EKS Pod Identity, or `ecs_tasks = true` for ECS
+task roles. The outputs are `bucket`, `bucket_arn`, `mirror_url`, `reader_role_arn`,
+`writer_role_arn` and `snowflake_role_arn`.
+
+The module is applied twice. The first apply creates the bucket and the front-door and sync roles.
+Then create the storage integration in Snowflake with the role ARN the second apply will create,
+`arn:aws:iam::<account>:role/<name>-snowflake-stage` (`name` defaults to `superheavy`), and the
+`mirror_url` output as its allowed location. The second apply, with `snowflake_iam_user_arn` and
+`snowflake_external_id` set from `DESC INTEGRATION`, creates the role Snowflake assumes. [`deploy/README.md`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/README.md)
+has the SQL for each step.
+
+## Kubernetes
+
+[`deploy/helm/superheavy`](https://github.com/superheavy-dev/superheavy/tree/main/deploy/helm/superheavy)
+runs the front door as a Deployment and sync as a single replica with a persistent volume:
+
+```sh
+kubectl create namespace superheavy
+kubectl -n superheavy create secret generic superheavy-snowflake-key --from-file=rsa_key.p8=<key.p8>
+helm install superheavy deploy/helm/superheavy -n superheavy -f values.yaml \
+  --set-file sync.plan=superheavy-plan.json
+```
+
+| Value | What it sets |
+| --- | --- |
+| `snowflake.url` | The account URL the front door forwards to. |
+| `mirror.source`, `mirror.bucket`, `mirror.prefix`, `mirror.region` | The mirror's location and the account it was planned for. |
+| `mirror.toleranceSeconds`, `mirror.tolerances` | Freshness tolerances, by default and by table. |
+| `frontDoor.allow` | The client networks. |
+| `frontDoor.tls.secretName` or `frontDoor.trustedProxies` | TLS on the front door, or the load balancers that terminate it. One is required. |
+| `frontDoor.serviceAccount.annotations`, `sync.serviceAccount.annotations` | IRSA annotations with the `reader_role_arn` and `writer_role_arn` outputs. |
+| `sync.env`, `sync.privateKeySecret` | Sync's `SNOWFLAKE_*` variables and the Secret holding its key under `rsa_key.p8`. |
+| `metrics.serviceMonitor.enabled` | A ServiceMonitor for the Prometheus Operator. |
+
+[`ci/eks-values.yaml`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/helm/superheavy/ci/eks-values.yaml)
+is a complete example. The chart serves metrics on port 9090 and uses `/healthz` for its probes.
+It does not run the dashboard or `superheavy pgwire`; run those from the same image with their
+own configuration.
+
+To send every query live, run the bypass in every front-door pod. Each pod keeps the switch in its
+own `work_dir`, so a pod that starts later serves from the mirror until you run it there too:
+
+```sh
+for pod in $(kubectl -n superheavy get pods -o name \
+    -l app.kubernetes.io/instance=superheavy,app.kubernetes.io/component=front-door); do
+  kubectl -n superheavy exec "$pod" -- /usr/local/bin/superheavy bypass on /etc/superheavy/front-door.toml
+done
+```
+
+## Sizing
+
+The front door caches data files and DuckDB spill in `work_dir`; put it on local NVMe where the
+machine has it. The chart requests 1 CPU and 2 GiB for the front door, with a 4 GiB limit and a
+20 GiB `emptyDir`, and 500m and 1 GiB for sync. A driver session stays on one front door: with
+more than one replica, the chart's Service keeps each client on one replica by client-IP affinity,
+and several front doors on one host share session state through `session_store`.

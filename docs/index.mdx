@@ -2,43 +2,45 @@
 title: "Introduction"
 ---
 
-Superheavy is a read layer in front of Snowflake. It keeps open Iceberg copies of the tables your
-reads touch in your own S3 bucket and answers eligible read queries from DuckDB, sending everything
-else to Snowflake.
+Superheavy is an open-source read layer in front of Snowflake. It keeps Apache Iceberg copies of the
+tables your reads touch in an S3 bucket in your cloud, answers eligible read queries from those
+copies with DuckDB, and sends every other query to Snowflake. Clients keep their Snowflake drivers,
+account name and credentials; only the host and port change.
 
-It is in early development and not usable yet.
+Superheavy is one binary, `superheavy`, with four commands:
+
+| Command | What it does |
+| --- | --- |
+| `superheavy estimate` | Reads your account's usage logs and prints what Superheavy would save a month. |
+| `superheavy sync` | Picks the tables worth mirroring, records your approval, and keeps their copies fresh. |
+| `superheavy front-door` | Speaks the Snowflake driver protocol, answers eligible statements from the mirror and forwards the rest to Snowflake. |
+| `superheavy pgwire` | Answers Postgres clients from the mirror, scoped per tenant by signed tokens. |
+
+`superheavy bypass` sends every query live from the next statement, and `superheavy telemetry`
+shows or changes whether anonymous usage data is sent.
 
 <CardGroup cols={2}>
-  <Card title="Estimate your savings" href="/estimate">
-    `superheavy estimate` reads your account's usage logs with a read-only role and prints what
-    Superheavy would save a month, as a conservative range, with every figure's formula in a CSV file.
+  <Card title="Quickstart" href="/quickstart">
+    From an estimate to a driver reading from the mirror, on one machine.
   </Card>
-  <Card title="Run a front door" href="/front-door">
-    The front door speaks the Snowflake driver protocol on its own address and forwards every request
-    to your Snowflake account unchanged.
+  <Card title="How Superheavy works" href="/how-it-works">
+    What serves from the mirror, what stays on Snowflake, and how copies stay fresh.
   </Card>
-  <Card title="Roll back to Snowflake" href="/rollback">
-    `superheavy bypass on` sends every query live from the next statement, with no client change.
-    Repointing dbt, Looker, Tableau, Power BI and the drivers takes the front door out of the path.
+  <Card title="Deploy" href="/deploy">
+    The binary, the container image, the Helm chart and the Terraform module.
   </Card>
-  <Card title="Policy-protected tables" href="/policies">
-    Superheavy serves tables under masking, projection and role-only row access policies from
-    copies that return what Snowflake returns to the session, and sends every other query live.
+  <Card title="Connect clients" href="/connect">
+    Python, JDBC, dbt, Looker, Metabase, Sigma and Hex.
   </Card>
-  <Card title="Telemetry" href="/telemetry">
-    `superheavy estimate` and `superheavy sync` send anonymous usage data: commands, flag names,
-    durations, error kinds, counts and the estimate's savings figures, never data, SQL, names or
-    credentials.
+  <Card title="Security model" href="/security">
+    Network access, credentials, the audit log, and the checks that send a query to Snowflake.
+  </Card>
+  <Card title="Monitoring" href="/monitoring">
+    The dashboard, Prometheus metrics, health checks and the audit log.
   </Card>
 </CardGroup>
 
-## Development
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
+{/* Benchmark and verification report figures go here once published. */}
 
 ## License
 

@@ -44,17 +44,40 @@
         "group": "Get started",
         "pages": [
           "index",
+          "quickstart",
           "estimate"
+        ]
+      },
+      {
+        "group": "Concepts",
+        "pages": [
+          "how-it-works",
+          "security",
+          "policies"
         ]
       },
       {
         "group": "Run",
         "pages": [
+          "deploy",
           "front-door",
-          "postgres",
+          "monitoring",
           "rollback",
-          "policies",
-          "telemetry"
+          "troubleshooting"
+        ]
+      },
+      {
+        "group": "Connect",
+        "pages": [
+          "connect",
+          "postgres"
+        ]
+      },
+      {
+        "group": "Reference",
+        "pages": [
+          "telemetry",
+          "development"
         ]
       }
     ]

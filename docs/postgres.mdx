@@ -88,6 +88,25 @@ audience = "analytics"
   tenant's rows.
 - A table without the tenant column is not read.
 
+An application backend signs one token per tenant with the key the listener verifies, and passes it
+as the password:
+
+```python
+import time
+
+import jwt
+import psycopg
+
+token = jwt.encode(
+    {"tenant_id": "acme", "iss": "https://auth.example.com/", "aud": "analytics",
+     "exp": int(time.time()) + 3600},
+    open("tenant-tokens-private.pem").read(), algorithm="RS256",
+)
+with psycopg.connect(host="pg.example.com", port=5433, dbname="sales", user="app",
+                     password=token, sslmode="verify-full") as conn:
+    rows = conn.execute("select count(*) from accounts").fetchall()
+```
+
 ## Connection limits
 
 The listener holds at most `max_connections` connections (default 100) and refuses the rest with

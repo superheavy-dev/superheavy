@@ -1,0 +1,85 @@
+---
+title: "Troubleshooting"
+---
+
+Superheavy answers a statement from the mirror or sends it to Snowflake, and it names the reason
+for every statement it sends. The dashboard and `superheavy_frontdoor_snowflake_statements_total`
+count those reasons. When a result looks wrong, turn on the bypass first:
+
+```sh
+superheavy bypass on front-door.toml
+```
+
+[Roll back to Snowflake](/rollback) covers the bypass and repointing clients.
+
+## Why statements go to Snowflake
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `unmirrored` | A table the statement reads is not in the mirror. | Approve it in the plan, or `--include` it in the next `sync plan`. |
+| `stale` | A copy is older than the table's tolerance. | Check that `sync run` is running and its `events.jsonl`, or raise `tolerance_seconds`. |
+| `no_common_instant` | The tables the statement reads have no copies equal to Snowflake at one instant. | Wait for the next copy round. |
+| `write_fence` | A write through the front door touched the table after its copy. | The next copy that includes the write clears it. |
+| `not_allowlisted:...`, `unsupported:...` | The statement uses SQL outside the allowlist, such as `not_allowlisted:fn:FLOOR`. | None; the reason shows which construct. |
+| `udf` | The statement calls a user-defined function. | None; user-defined functions run on Snowflake. |
+| `parse_error` | The statement does not parse. | None. |
+| `policy:column`, `policy_row_access`, `policy_live`, `policy_unknown` | A policy keeps the column or table on Snowflake, or its state is unknown. | See [Policy-protected tables](/policies). |
+| `session:transaction` | The session has an open transaction. | None; the mirror cannot see the transaction's writes. |
+| `session_parameter`, `session_parameter_unknown` | A session parameter has a value the mirror does not reproduce, or a value the front door has not seen Snowflake report. | None; the reason names the parameter. |
+| `describe_only`, `async_exec` | The client asked only for a description, or for asynchronous execution. | None. |
+| `snowflake_refused` | Snowflake rejected the statement's describe-only check. | The client gets Snowflake's own error. |
+| `source_clock_unknown` | Snowflake's current time is not bounded, as after a host suspend. | The next response from Snowflake bounds it again. |
+| `mirror_unreadable` | The front door could not read the mirror's store. | Check the store's credentials and network. |
+| `bypass` | The bypass is on. | `superheavy bypass off front-door.toml` |
+
+[TELEMETRY.md](https://github.com/superheavy-dev/superheavy/blob/main/TELEMETRY.md) lists every
+reason key.
+
+## Front door errors
+
+| Message | Cause |
+| --- | --- |
+| `... serves plain HTTP on a non-loopback address; add [tls] or a trusted proxy that terminates TLS` | `listen` is not loopback and the configuration has no `[tls]` or `clients.trusted_proxies`. |
+| `the Snowflake URL ... must use https unless it points at this host` | `snowflake` is `http://`. |
+| `the Snowflake URL ... must be a scheme and host with no path or query` | `snowflake` has a path or query string. |
+| `opening the audit log: ...` | `audit_log` is not writable. |
+| `reading the mirror: ...` | The front door could not read `[mirror] store` at start. |
+| `... has no [mirror] table, so this front door already sends every query live` | `superheavy bypass` was run with a configuration that has no `[mirror]`. |
+
+Unknown keys in the configuration file are refused, with the line that holds them. HTTP 503 means
+the front door's request-body memory is full and the driver retries; HTTP 408 means a request body
+stopped arriving. [Run a front door](/front-door#request-bodies) has the limits.
+
+## Sync errors
+
+| Message | Cause |
+| --- | --- |
+| `SNOWFLAKE_... is not set` | A required variable is missing. `superheavy sync --help` lists them. |
+| `... is readable by other users (mode ...); run chmod 600 on it` | The private key file is readable by group or others. |
+| `... plans account ..., but the connection is to account ...` | The plan file was made for another account. |
+| `the role lacks ... on the account, so Snowflake would hide policies from it` | The policy role is missing an `APPLY ... POLICY` privilege, so every table is blocked. See [Reading policies](/policies#reading-policies). |
+
+A table that `sync plan` lists as blocked shows why under **Blocked tables by reason**, such as an
+unsupported type or a policy.
+
+## Postgres errors
+
+`superheavy pgwire` has no Snowflake to fall back on, so it refuses what it cannot answer:
+
+| SQLSTATE | Meaning |
+| --- | --- |
+| `25006` | A write, DDL or `COPY`. |
+| `0A000` | SQL Superheavy cannot answer from the mirror. |
+| `55000` | A copy past its tolerance, a write fence, unknown policies, an unreadable mirror or an unmirrored table. |
+| `42501` | A read the tenant may not make, such as a table without the tenant column or under a row access policy. |
+| `22P02` | A bind value that does not fit its type. |
+| `53300` | The listener is at `max_connections`. |
+
+The error message names the reason, as in the table above.
+
+## Report a wrong answer
+
+Open an issue at
+[github.com/superheavy-dev/superheavy](https://github.com/superheavy-dev/superheavy/issues) with the
+query's audit records. The audit log stores statements by SHA-256, never by text, so add the SQL
+only if you choose to share it.
