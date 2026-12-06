@@ -946,24 +946,6 @@ fn group_by_all_keys(projection: &[SelectItem]) -> Option<Vec<String>> {
     (!keys.is_empty()).then_some(keys)
 }
 
-// Snowflake: a FLOAT grouping key holding both -0.0 and 0.0 is one group, returned with the sign of a
-// row picked by scan order, which DuckDB cannot reproduce.
-fn unsigned_group_keys(items: &mut [(E, Option<Ident>)], keys: &mut [String]) -> bool {
-    let mut guarded = false;
-    for key in keys {
-        if let Ok(n) = key.parse::<usize>()
-            && let Some((e, _)) = items.get_mut(n - 1)
-            && e.ty == Ty::Of(SqlType::Float)
-        {
-            *key = e.sql.clone();
-            e.sql = grouped_float(key);
-            e.guarded = true;
-            guarded = true;
-        }
-    }
-    guarded
-}
-
 fn resolved_keys(keys: &[String], items: &[(E, Option<Ident>)]) -> Vec<String> {
     keys.iter()
         .map(|k| match k.parse::<usize>() {
@@ -982,6 +964,25 @@ fn grouped_float(key: &str) -> String {
 impl Binder<'_> {
     fn refuse(&mut self, what: impl Into<String>) {
         self.unsupported.insert(what.into());
+    }
+
+    // Snowflake: a FLOAT grouping key holding both -0.0 and 0.0 is one group, returned with the sign
+    // of a row picked by scan order, which DuckDB cannot reproduce.
+    fn unsigned_group_keys(&mut self, items: &mut [(E, Option<Ident>)], keys: &mut [String]) {
+        for key in keys {
+            if let Ok(n) = key.parse::<usize>()
+                && let Some((e, _)) = items.get_mut(n - 1)
+                && e.ty == Ty::Of(SqlType::Float)
+            {
+                if e.guarded && e.sql.len() > MAX_DIVISION_OPERAND {
+                    self.refuse("nested FLOAT group");
+                }
+                *key = e.sql.clone();
+                e.sql = grouped_float(key);
+                e.guarded = true;
+                self.guards += 1;
+            }
+        }
     }
 
     fn construct(&mut self, key: impl Into<String>) {
@@ -1550,7 +1551,7 @@ impl Binder<'_> {
                         group_keys = Some(resolved_keys(&keys, &items));
                     }
                     grouping_sets = sets;
-                    self.guards += usize::from(unsigned_group_keys(&mut items, &mut keys));
+                    self.unsigned_group_keys(&mut items, &mut keys);
                     sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
                 }
             }
@@ -1567,7 +1568,7 @@ impl Binder<'_> {
                             }
                         }
                         group_keys = Some(resolved_keys(&keys, &items));
-                        self.guards += usize::from(unsigned_group_keys(&mut items, &mut keys));
+                        self.unsigned_group_keys(&mut items, &mut keys);
                         sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
                     }
                     None => {
@@ -3331,12 +3332,16 @@ impl Binder<'_> {
                         }
                     }
                     Arith::Modulo => {
+                        if guarded && l.sql.len() + r.sql.len() > MAX_DIVISION_OPERAND {
+                            self.refuse("nested division");
+                            return E::refused();
+                        }
                         self.guards += 1;
-                        once_pair(&l.sql, &r.sql, guarded, |l, r| {
-                            format!(
-                                "(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} % {r} END)"
-                            )
-                        })
+                        format!(
+                            "(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} % {r} END)",
+                            l = l.sql,
+                            r = r.sql
+                        )
                     }
                     Arith::Divide => {
                         if l.sql.len() + r.sql.len() > MAX_DIVISION_OPERAND {
@@ -3344,9 +3349,7 @@ impl Binder<'_> {
                             return E::refused();
                         }
                         self.guards += 1;
-                        once_pair(&l.sql, &r.sql, guarded, |l, r| {
-                            exact_divide(l, a.1, r, b.1, scale, true)
-                        })
+                        exact_divide(&l.sql, a.1, &r.sql, b.1, scale, true)
                     }
                 };
                 self.construct(key);
@@ -3362,17 +3365,22 @@ impl Binder<'_> {
             }
             _ => {
                 self.construct(key);
-                let double = |sql: &str| format!("CAST({sql} AS DOUBLE)");
+                if arith == Arith::Divide
+                    && guarded
+                    && l.sql.len() + r.sql.len() > MAX_DIVISION_OPERAND
+                {
+                    self.refuse("nested division");
+                    return E::refused();
+                }
+                let (l, r) = (
+                    format!("CAST({} AS DOUBLE)", l.sql),
+                    format!("CAST({} AS DOUBLE)", r.sql),
+                );
                 let sql = if arith == Arith::Divide {
                     self.guards += 1;
-                    once_pair(&l.sql, &r.sql, guarded, |l, r| {
-                        let (l, r) = (double(l), double(r));
-                        format!(
-                            "(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} / {r} END)"
-                        )
-                    })
+                    format!("(CASE WHEN {r} = 0 THEN error('Division by zero') ELSE {l} / {r} END)")
                 } else {
-                    format!("({} {op} {})", double(&l.sql), double(&r.sql))
+                    format!("({l} {op} {r})")
                 };
                 E {
                     guarded: false,

@@ -21,7 +21,7 @@ struct Chain {
     step: &'static str,
 }
 
-const CHAINS: [Chain; 11] = [
+const CHAINS: [Chain; 9] = [
     Chain {
         name: "date",
         start: "v",
@@ -56,16 +56,6 @@ const CHAINS: [Chain; 11] = [
         name: "float group",
         start: "v",
         step: "upper(@)",
-    },
-    Chain {
-        name: "float division",
-        start: "v::float",
-        step: "(1e0 / @)",
-    },
-    Chain {
-        name: "modulo",
-        start: "v::number(10, 0)",
-        step: "(5 % @)",
     },
     Chain {
         name: "mixed text",
@@ -269,18 +259,6 @@ fn deeply_nested_guards_answer_and_fail_as_one_guard_does() {
         text("mixed text", Some("0999-12-31"), Err(YEAR)),
         text("mixed boolean", Some("yes"), Ok(Some("TRUE"))),
         text("mixed boolean", Some("maybe"), Err(BOOLEAN)),
-        Case {
-            one: Ok(Some("0.5")),
-            ten: Ok(Some("2.0")),
-            ..text("float division", Some("2"), Ok(None))
-        },
-        text("float division", Some("0"), Err(DIVISION)),
-        Case {
-            one: Ok(Some("2")),
-            ten: Err(DIVISION),
-            ..text("modulo", Some("3"), Ok(None))
-        },
-        text("modulo", None, Ok(None)),
     ];
     for case in cases {
         let chain = CHAINS.iter().find(|c| c.name == case.chain).unwrap();
@@ -583,7 +561,7 @@ fn a_quotient_repeats_its_operands_so_a_guard_over_it_binds_it_once() {
 }
 
 #[test]
-fn nested_averages_and_quotients_grow_linearly_until_they_are_refused() {
+fn nested_averages_and_quotients_are_refused_once_they_pass_4_kib() {
     let (db, catalog) = inputs();
     db.execute("INSERT INTO sales_public_texts (ID, V) VALUES (1, '8')", [])
         .unwrap();
@@ -613,14 +591,18 @@ fn nested_averages_and_quotients_grow_linearly_until_they_are_refused() {
         Ok(Some("1.000000000000")),
         "average",
     );
-    let sizes: Vec<usize> = (1..=5)
-        .map(|depth| duckdb_sql(&catalog, &quotient(depth)).len())
+    let sizes: Vec<usize> = (1..=10)
+        .map_while(|depth| {
+            translate(&quotient(depth), &session(), &catalog)
+                .outcome
+                .ok()
+        })
+        .map(|c| c.unproven_sql().len())
         .collect();
-    let steps: Vec<usize> = sizes.windows(2).map(|p| p[1] - p[0]).collect();
-    assert!(steps[1..].iter().all(|s| *s == steps[1]), "{sizes:?}");
+    assert!((2..10).contains(&sizes.len()), "{sizes:?}");
     check(
-        answer(&db, &duckdb_sql(&catalog, &quotient(3))),
-        Ok(Some("1.000000000000")),
+        answer(&db, &duckdb_sql(&catalog, &quotient(2))),
+        Ok(Some("2.000000000000")),
         "quotient",
     );
 }
@@ -641,5 +623,80 @@ fn a_guarded_input_stays_inline_up_to_512_bytes() {
             let sql = duckdb_sql(&catalog, &source);
             assert_eq!(sql.contains("lambda v:"), lambda, "{source}: {sql}");
         }
+    }
+}
+
+#[test]
+fn nested_remainders_and_float_quotients_are_refused_once_their_operands_pass_4_kib() {
+    let (db, catalog) = inputs();
+    db.execute("INSERT INTO sales_public_texts (ID, V) VALUES (1, '3')", [])
+        .unwrap();
+    for (start, step, third) in [
+        ("v::number(10, 0)", "(5 % @)", "0"),
+        ("v::float", "(1e0 / @)", "0.3333333333333333"),
+    ] {
+        let chain = |depth: usize| {
+            let inner = (0..depth).fold(start.to_owned(), |sql, _| step.replace('@', &sql));
+            format!("select {inner} from texts")
+        };
+        let sizes: Vec<usize> = (1..=10)
+            .map_while(|depth| translate(&chain(depth), &session(), &catalog).outcome.ok())
+            .map(|c| c.unproven_sql().len())
+            .collect();
+        assert!((3..10).contains(&sizes.len()), "{step}: {sizes:?}");
+        assert!(sizes.iter().all(|s| *s < 3 * 4096), "{step}: {sizes:?}");
+        check(
+            answer(&db, &duckdb_sql(&catalog, &chain(3))),
+            Ok(Some(third)),
+            step,
+        );
+    }
+}
+
+#[test]
+fn a_quotient_or_remainder_checks_its_divisor_before_evaluating_a_guarded_dividend() {
+    let (db, catalog) = inputs();
+    db.execute(
+        "INSERT INTO sales_public_texts (ID, V, F) VALUES (1, 'not a date', 0)",
+        [],
+    )
+    .unwrap();
+    for (divisor, want) in [
+        ("/ f", Err(DIVISION)),
+        ("% (id - 1)", Err(DIVISION)),
+        ("/ CAST(NULL AS NUMBER(38, 0))", Ok(None)),
+        ("% CAST(NULL AS NUMBER(38, 0))", Ok(None)),
+    ] {
+        let source = format!("select year(upper(v)::date) {divisor} from texts");
+        check(answer(&db, &duckdb_sql(&catalog, &source)), want, &source);
+    }
+}
+
+#[test]
+fn float_groups_nested_through_scalar_subqueries_are_refused_once_their_key_passes_4_kib() {
+    let (db, catalog) = inputs();
+    db.execute(
+        "INSERT INTO sales_public_texts (ID, F) VALUES (1, 0), (2, 0)",
+        [],
+    )
+    .unwrap();
+    let nested = |depth: usize| {
+        let inner = (0..depth).fold("f".to_owned(), |sql, _| {
+            format!("(select max(k) from (select {sql} as k from texts group by 1) q)")
+        });
+        format!("select {inner} from texts")
+    };
+    let sizes: Vec<usize> = (1..=10)
+        .map_while(|depth| translate(&nested(depth), &session(), &catalog).outcome.ok())
+        .map(|c| c.unproven_sql().len())
+        .collect();
+    assert!((2..10).contains(&sizes.len()), "{sizes:?}");
+    assert!(sizes.iter().all(|s| *s < 5 * 4096), "{sizes:?}");
+    for depth in 1..=sizes.len() {
+        check(
+            answer(&db, &duckdb_sql(&catalog, &nested(depth))),
+            Ok(Some("0.0")),
+            "group",
+        );
     }
 }
