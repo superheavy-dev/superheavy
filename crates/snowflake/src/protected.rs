@@ -8,7 +8,7 @@ use superheavy_core::policy::{
 };
 use superheavy_core::{ObjectStore, SourceInstant, SourceVersion, TableRef};
 
-use crate::metadata::TableFacts;
+use crate::metadata::{self, TableFacts};
 use crate::source::{Observation, SnowflakeSource, SourceError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,8 +123,8 @@ fn servable(read: &ReadPolicies, facts: &TableFacts) -> Result<TableFacts, Strin
     if !facts
         .columns
         .iter()
-        .map(|c| (&c.name, &c.data_type))
-        .eq(read.columns.iter().map(|(name, ty)| (name, ty)))
+        .map(|c| (&c.name, metadata::policy_type(&c.ty)))
+        .eq(read.columns.iter().map(|(name, ty)| (name, ty.clone())))
     {
         return Err(
                 "the policies were read for other columns than the table has now; the next policy cycle reads them again"
@@ -269,7 +269,7 @@ mod plan_matches_run {
                                 created_on: 7,
                                 columns: columns
                                     .iter()
-                                    .map(|c| (Ident((*c).into()), "VARCHAR".into()))
+                                    .map(|c| (Ident((*c).into()), "BOOLEAN".into()))
                                     .collect(),
                                 excluded: excluded.iter().map(|c| Ident((*c).into())).collect(),
                                 live: live.iter().cloned().collect(),
@@ -293,7 +293,7 @@ mod plan_matches_run {
                                     .map(|c| ShowColumn {
                                         table: Ident("T".into()),
                                         name: Ident((*c).into()),
-                                        data_type: "VARCHAR".into(),
+                                        data_type: r#"{"type":"BOOLEAN","nullable":true}"#.into(),
                                         ty: ColumnType::Boolean,
                                         nullable: true,
                                     })

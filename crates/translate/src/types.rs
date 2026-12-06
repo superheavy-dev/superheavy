@@ -37,23 +37,25 @@ impl SqlType {
                 }
                 let args = text[open + 1..close]
                     .split(',')
-                    .map(|a| a.trim().parse::<u8>().ok())
+                    .map(|a| a.trim().parse::<u32>().ok())
                     .collect::<Option<Vec<_>>>()?;
                 (text[..open].trim().to_string(), args)
             }
             None => (text.clone(), Vec::new()),
         };
+        let small = |n: u32| u8::try_from(n).ok();
+        let length_ok = matches!(args.as_slice(), [] | [1..=u32::MAX]);
         let precision = |default: u8| match args.as_slice() {
             [] => Some(default),
-            [p] if *p <= 9 => Some(*p),
+            [p] if *p <= 9 => small(*p),
             _ => None,
         };
         let ty = match name.as_str() {
             "NUMBER" | "DECIMAL" | "NUMERIC" | "DEC" => {
                 let (precision, scale) = match args.as_slice() {
                     [] => (38, 0),
-                    [p] => (*p, 0),
-                    [p, s] => (*p, *s),
+                    [p] => (small(*p)?, 0),
+                    [p, s] => (small(*p)?, small(*s)?),
                     _ => return None,
                 };
                 if !(1..=38).contains(&precision) || scale > precision {
@@ -70,8 +72,12 @@ impl SqlType {
                 SqlType::Float
             }
             "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "NCHAR" | "NVARCHAR"
-            | "NVARCHAR2" | "CHAR VARYING" | "NCHAR VARYING" => SqlType::Varchar,
-            "BINARY" | "VARBINARY" => SqlType::Binary,
+            | "NVARCHAR2" | "CHAR VARYING" | "NCHAR VARYING"
+                if length_ok =>
+            {
+                SqlType::Varchar
+            }
+            "BINARY" | "VARBINARY" if length_ok => SqlType::Binary,
             "BOOLEAN" | "BOOL" if args.is_empty() => SqlType::Boolean,
             "DATE" if args.is_empty() => SqlType::Date,
             "TIME" => SqlType::Time {
@@ -231,6 +237,38 @@ mod tests {
         );
         assert_eq!(SqlType::parse("NUMBER(39,0)", TimestampMapping::Ntz), None);
         assert_eq!(SqlType::parse("NUMBER(5,6)", TimestampMapping::Ntz), None);
+        assert_eq!(SqlType::parse("NUMBER(300,0)", TimestampMapping::Ntz), None);
+    }
+
+    #[test]
+    fn default_and_maximum_string_lengths_parse() {
+        for (text, ty) in [
+            ("VARCHAR(256)", SqlType::Varchar),
+            ("VARCHAR(16777216)", SqlType::Varchar),
+            ("VARCHAR(134217728)", SqlType::Varchar),
+            ("BINARY(8388608)", SqlType::Binary),
+            ("BINARY(67108864)", SqlType::Binary),
+        ] {
+            assert_eq!(
+                SqlType::parse(text, TimestampMapping::Ntz),
+                Some(ty),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn character_and_binary_lengths_must_be_one_positive_number() {
+        for text in [
+            "VARCHAR(0)",
+            "BINARY(0)",
+            "VARCHAR(16777216,1)",
+            "BINARY(8388608,1)",
+            "STRING(0)",
+            "VARBINARY(1,1)",
+        ] {
+            assert_eq!(SqlType::parse(text, TimestampMapping::Ntz), None, "{text}");
+        }
     }
 
     #[test]

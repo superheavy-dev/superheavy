@@ -608,9 +608,15 @@ async fn the_reader_role_gets_each_table_s_excluded_columns_live_policies_and_ro
         read(&states["CUST"])
             .columns
             .iter()
-            .map(|(c, _)| c.0.as_str())
+            .map(|(c, ty)| (c.0.as_str(), ty.as_str()))
             .collect::<Vec<_>>(),
-        ["ID", "REGION", "EMAIL", "PHONE", "AMOUNT"]
+        [
+            ("ID", "NUMBER(38,0)"),
+            ("REGION", "VARCHAR(16777216)"),
+            ("EMAIL", "VARCHAR(16777216)"),
+            ("PHONE", "VARCHAR(16777216)"),
+            ("AMOUNT", "NUMBER(10,2)"),
+        ]
     );
     let row_access = read(&states["MT"]).row_access.as_ref().unwrap();
     assert!(matches!(

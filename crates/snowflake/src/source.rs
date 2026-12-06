@@ -2849,7 +2849,7 @@ mod tests {
         );
     }
 
-    const X_TYPE: &str = r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#;
+    const X_TYPE: &str = "NUMBER(38,0)";
 
     fn iceberg(mut account: Account) -> Account {
         for rows in [
@@ -3213,7 +3213,7 @@ mod tests {
         let TablePolicies::Read(read) = &mut prior.policies else {
             unreachable!();
         };
-        read.columns[0].1 = r#"{"type":"FIXED","precision":10,"scale":0,"nullable":true}"#.into();
+        read.columns[0].1 = "NUMBER(10,0)".into();
         read.created_on = 300;
         PolicyStates::new(&source.store)
             .write(&prior)
