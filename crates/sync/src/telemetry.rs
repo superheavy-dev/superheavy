@@ -30,7 +30,7 @@ fn block_reasons(blocks: &[Block]) -> BTreeSet<String> {
             Block::Policy(Policy::Unreadable(_)) => {
                 reasons.insert("policy_unreadable".into());
             }
-            Block::Policy(Policy::None) => {}
+            Block::Policy(Policy::None | Policy::Enforced(_)) => {}
             Block::Ineligible(list) => {
                 reasons.extend(list.iter().map(|reason| match reason {
                     Ineligible::Precision { .. } => "precision".into(),

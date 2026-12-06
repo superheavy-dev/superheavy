@@ -52,6 +52,11 @@ pub enum Policy {
     None,
     /// Row or column policies apply to the table; each entry names one.
     Protected(Vec<String>),
+    /// Row or column policies apply to the table, each entry naming one, and the latest read of
+    /// them shows the mirror can hold copies that keep them: without the columns a masking or
+    /// projection policy reaches and, under a row access policy, one copy per class of serve-as
+    /// roles.
+    Enforced(Vec<String>),
     /// The policies on the table could not be read, so it is treated as protected.
     Unreadable(String),
 }
@@ -391,7 +396,7 @@ fn blocks(table: &TableRef, facts: Option<&TableFacts>, lists: &Lists) -> Vec<Bl
         blocks.push(Block::Unlisted);
         return blocks;
     };
-    if facts.policy != Policy::None {
+    if !matches!(facts.policy, Policy::None | Policy::Enforced(_)) {
         blocks.push(Block::Policy(facts.policy.clone()));
     }
     if !facts.ineligible.is_empty() {
@@ -730,6 +735,37 @@ mod tests {
         assert_eq!(
             selection.tables[&t("P")].removed_credits_per_day.to_bits(),
             0.0f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn a_table_whose_policies_the_mirror_enforces_is_selected_like_an_unprotected_one() {
+        let families = [
+            family("masked", &["E"], 700.0),
+            family("plain", &["N"], 700.0),
+        ];
+        let tables = [
+            TableFacts {
+                policy: Policy::Enforced(vec![
+                    "masking policy MP".into(),
+                    "row access policy RAP".into(),
+                ]),
+                ..facts("E", GB, 0)
+            },
+            facts("N", GB, 0),
+        ];
+        let lists = Lists {
+            include: [t("E")].into(),
+            exclude: BTreeSet::new(),
+        };
+        let selection = select(&families, &tables, &lists, &model(), 7.0);
+        assert_eq!(
+            selection.tables[&t("E")].decision,
+            Decision::Selected(Selected::Included)
+        );
+        assert_eq!(
+            selection.tables[&t("E")].removed_credits_per_day.to_bits(),
+            selection.tables[&t("N")].removed_credits_per_day.to_bits()
         );
     }
 

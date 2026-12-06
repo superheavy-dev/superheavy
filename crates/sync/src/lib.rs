@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
+use superheavy_core::policy::{PolicyState, TablePolicies};
 use superheavy_core::selection::{
     CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
 };
@@ -104,7 +105,10 @@ BI tool connects with. Granting each to SNOWFLAKE_USER gives sync that role's re
 list only roles meant for this; each also needs to write to the stage. run copies the table once
 per class of these roles, under the first role of the class with no secondary roles, and
 withdraws a class's copy once the policy, its mapping tables or the classes change. Without it,
-or for any other role, such tables stay live.
+or for any other role, such tables stay live. plan and approve read the same variable and accept a
+policy-protected table only when the mirror can copy it under its policies: no policy keeps it
+live, a masking or projection policy leaves a column, and a row access policy is role-only and has
+a serve-as role. Every other protected table stays blocked.
 
 superheavy sync sends anonymous usage telemetry to tel.superheavy.dev: the command and the
 names of its flags, durations, error kinds, and counts of tables and query shapes. run also sends
@@ -264,17 +268,67 @@ async fn policy_blind_spot(client: &Client) -> Option<String> {
     }
 }
 
-async fn policy_now(
-    client: &Client,
-    account: &SourceId,
-    blind_spot: Option<&str>,
+struct PolicyCheck {
+    client: Client,
+    poller: PolicyPoller,
+    account: SourceId,
+    blind_spot: Option<String>,
+    serve_as: Vec<Ident>,
+}
+
+impl PolicyCheck {
+    async fn new(client: Client, account: SourceId) -> Self {
+        Self {
+            poller: PolicyPoller::new(client.clone(), account.clone()),
+            blind_spot: policy_blind_spot(&client).await,
+            serve_as: serve_as_roles(std::env::var("SNOWFLAKE_SERVE_AS_ROLES").ok()),
+            client,
+            account,
+        }
+    }
+
+    async fn now(&self, table: &TableRef, created_on: Option<&str>) -> Policy {
+        let read = match self.blind_spot {
+            Some(_) => Ok(Vec::new()),
+            None => live_policies(&self.client, &self.account, table).await,
+        };
+        let policy = policy_seen(self.blind_spot.as_deref(), read);
+        let Policy::Protected(names) = policy else {
+            return policy;
+        };
+        let read = self.poller.cycle(std::slice::from_ref(table)).await;
+        enforced(
+            names,
+            read.ok().and_then(|states| states.into_iter().next()),
+            table,
+            created_on,
+            &self.serve_as,
+        )
+    }
+}
+
+fn enforced(
+    names: Vec<String>,
+    read: Option<PolicyState>,
     table: &TableRef,
+    created_on: Option<&str>,
+    serve_as: &[Ident],
 ) -> Policy {
-    let read = match blind_spot {
-        Some(_) => Ok(Vec::new()),
-        None => live_policies(client, account, table).await,
-    };
-    policy_seen(blind_spot, read)
+    let created_on = created_on.and_then(created_on_nanos);
+    match read.map(|state| (state.table == *table, state.policies)) {
+        Some((true, TablePolicies::Read(read)))
+            if created_on == Some(read.created_on) && read.mirrorable(table, serve_as).is_ok() =>
+        {
+            Policy::Enforced(names)
+        }
+        _ => Policy::Protected(names),
+    }
+}
+
+fn created_on_nanos(listed: &str) -> Option<i64> {
+    let utc = listed.strip_suffix("+00:00")?;
+    let at = humantime::parse_rfc3339(&format!("{utc}Z")).ok()?;
+    i64::try_from(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()).ok()
 }
 
 fn policy_seen(
@@ -388,14 +442,18 @@ async fn plan_with(
             })
             .as_secs_f64(),
     };
-    let blind_spot = policy_blind_spot(&policy_client).await;
+    let check = PolicyCheck::new(policy_client.clone(), source.clone()).await;
     let selection = select_checked(
         &usage.families,
         facts,
         &lists,
         &model,
         f64::from(days),
-        async |table| policy_now(&policy_client, &source, blind_spot.as_deref(), table).await,
+        async |table| {
+            check
+                .now(table, listed.get(table).map(|l| l.created_on.as_str()))
+                .await
+        },
     )
     .await;
     let selected: BTreeSet<TableRef> = selection
@@ -443,6 +501,14 @@ async fn select_checked(
     mut live: impl AsyncFnMut(&TableRef) -> Policy,
 ) -> Selection {
     let mut checked = BTreeSet::new();
+    for fact in &mut facts {
+        if matches!(fact.policy, Policy::Protected(_)) {
+            if let policy @ Policy::Enforced(_) = live(&fact.table).await {
+                fact.policy = policy;
+            }
+            checked.insert(fact.table.clone());
+        }
+    }
     loop {
         let selection = select(families, &facts, lists, model, days);
         let unchecked: Vec<&TableRef> = selection
@@ -476,10 +542,14 @@ async fn approve_tables(
 ) -> Result<(), Box<dyn Error>> {
     let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
     let account = connected_account(&client).await?;
-    let blind_spot = policy_blind_spot(&policy_client).await;
-    approve(tables, path, revision, &account, async |table| {
-        policy_now(&policy_client, &account, blind_spot.as_deref(), table).await
-    })
+    let check = PolicyCheck::new(policy_client, account.clone()).await;
+    approve(
+        tables,
+        path,
+        revision,
+        &account,
+        async |table, created_on| check.now(table, Some(created_on)).await,
+    )
     .await?;
     *finished = Some(Event::SyncApprove(superheavy_telemetry::SyncApprove {
         tables: tables.len() as u64,
@@ -492,7 +562,7 @@ async fn approve(
     path: &Path,
     revision: &str,
     account: &SourceId,
-    mut live: impl AsyncFnMut(&TableRef) -> Policy,
+    mut live: impl AsyncFnMut(&TableRef, &str) -> Policy,
 ) -> Result<(), Box<dyn Error>> {
     let _lock = Lock::take(path)?;
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -522,8 +592,14 @@ async fn approve(
         .collect::<Result<Vec<_>, _>>()?;
     plan.approve(&tables, &at, revision)?;
     for name in &tables {
-        match live(&parse_table_name(&source, name)?).await {
-            Policy::None => {}
+        let created_on = plan
+            .tables
+            .iter()
+            .find(|t| &t.table == name)
+            .and_then(|t| t.created_on.as_deref())
+            .ok_or_else(|| format!("{name} has no recorded identity"))?;
+        match live(&parse_table_name(&source, name)?, created_on).await {
+            Policy::None | Policy::Enforced(_) => {}
             Policy::Protected(policies) => {
                 return Err(format!("{name} is protected by {}", policies.join(", ")).into());
             }
@@ -780,6 +856,9 @@ impl Drop for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use superheavy_core::policy::{Classification, ReadPolicies, RowAccess};
+    use superheavy_core::selection::{Block, Selected};
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
@@ -1183,12 +1262,329 @@ mod tests {
             &path,
             &revision_of(&before),
             &SourceId("acct".into()),
-            async |table: &TableRef| protected_a(table),
+            async |table: &TableRef, _: &str| protected_a(table),
         ));
         let after = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(refused.unwrap_err().to_string().contains("DB.S.MP"));
         assert_eq!(before, after);
+    }
+
+    fn read_as(table: &TableRef, policies: TablePolicies) -> PolicyState {
+        PolicyState {
+            table: table.clone(),
+            read_from: superheavy_core::SourceInstant(0),
+            read_until: superheavy_core::SourceInstant(1),
+            policies,
+        }
+    }
+
+    fn masked(row_access: Option<Classification>) -> TablePolicies {
+        TablePolicies::Read(Box::new(ReadPolicies {
+            created_on: CREATED_ON_NANOS,
+            columns: vec![
+                (Ident("ID".into()), "NUMBER(38,0)".into()),
+                (Ident("SSN".into()), "VARCHAR(11)".into()),
+            ],
+            excluded: [Ident("SSN".into())].into(),
+            live: Default::default(),
+            row_access: row_access.map(|classification| RowAccess {
+                policy: t("DB.GOV.BY_REGION"),
+                body_hash: "00".into(),
+                classification,
+            }),
+        }))
+    }
+
+    fn role_only() -> Classification {
+        Classification::RoleOnly {
+            roles: ["ANALYST".to_string()].into(),
+            database_roles: Default::default(),
+            tests_current_role: true,
+            mapping_tables: Vec::new(),
+        }
+    }
+
+    const CREATED_ON: &str = "2026-12-01T00:00:00.000000000+00:00";
+    const CREATED_ON_NANOS: i64 = 1_796_083_200_000_000_000;
+
+    const OPTION_A: [&str; 4] = [
+        "DB.S.MASKED",
+        "DB.S.FILTERED",
+        "DB.S.UNCLASSIFIED",
+        "DB.S.UNKNOWN",
+    ];
+
+    fn read_now(table: &TableRef) -> PolicyState {
+        let policies = match table_name(table).as_str() {
+            "DB.S.MASKED" => masked(None),
+            "DB.S.FILTERED" => masked(Some(role_only())),
+            "DB.S.UNCLASSIFIED" => masked(Some(Classification::Unclassifiable {
+                reason: "it calls CURRENT_USER()".into(),
+            })),
+            _ => TablePolicies::Unknown {
+                reason: "the policy role lacks APPLY JOIN POLICY".into(),
+            },
+        };
+        read_as(table, policies)
+    }
+
+    fn policy_names(table: &TableRef) -> Vec<String> {
+        match table_name(table).as_str() {
+            "DB.S.MASKED" | "DB.S.UNKNOWN" => vec!["masking policy DB.GOV.MASK_SSN".into()],
+            _ => vec![
+                "masking policy DB.GOV.MASK_SSN".into(),
+                "row access policy DB.GOV.BY_REGION".into(),
+            ],
+        }
+    }
+
+    fn option_a_plan(name: &str, serve_as: &[Ident]) -> (Selection, PathBuf) {
+        let facts: Vec<TableFacts> = OPTION_A
+            .map(|name| TableFacts {
+                table: t(name),
+                bytes: 1_000,
+                writes: 1,
+                policy: Policy::Protected(policy_names(&t(name))),
+                ineligible: Vec::new(),
+            })
+            .to_vec();
+        let lists = Lists {
+            include: OPTION_A.map(t).into(),
+            exclude: Default::default(),
+        };
+        let model = CostModel {
+            credit_price_usd: 4.0,
+            credits_per_hour: 1.0,
+            unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
+            resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
+            poll_interval_seconds: 60.0,
+        };
+        let selection = runtime().block_on(select_checked(
+            &[],
+            facts,
+            &lists,
+            &model,
+            1.0,
+            async |table: &TableRef| {
+                enforced(
+                    policy_names(table),
+                    Some(read_now(table)),
+                    table,
+                    Some(CREATED_ON),
+                    serve_as,
+                )
+            },
+        ));
+        let listed: BTreeMap<TableRef, superheavy_snowflake::ListedTable> = OPTION_A
+            .map(|name| {
+                (
+                    t(name),
+                    superheavy_snowflake::ListedTable {
+                        table: t(name),
+                        created_on: CREATED_ON.into(),
+                        rows: 10,
+                        bytes: 1_000,
+                        retention_days: 1,
+                        ineligible: Vec::new(),
+                    },
+                )
+            })
+            .into();
+        let plan = plan::build(
+            &selection,
+            &Inputs {
+                generated_at: "2026-12-06T00:00:00Z".into(),
+                source: &SourceId("acct".into()),
+                window: &superheavy_snowflake::Window {
+                    from: "f".into(),
+                    to: "t".into(),
+                    days: 1,
+                },
+                model: &model,
+                sync_warehouse: "WH",
+                lists: &lists,
+                listed: &listed,
+                siblings: &Ok(Default::default()),
+                unattributed_queries: 0,
+            },
+        );
+        let path = std::env::temp_dir().join(format!(
+            "superheavy-sync-{}-{name}.json",
+            std::process::id()
+        ));
+        write_plan(&path, &plan).unwrap();
+        (selection, path)
+    }
+
+    #[test]
+    fn tables_the_mirror_copies_under_their_policies_are_planned_and_approved() {
+        let serve_as = [Ident("BI_READER".into())];
+        let (selection, path) = option_a_plan("option-a", &serve_as);
+        let decision = |name: &str| selection.tables[&t(name)].decision.clone();
+        for name in ["DB.S.MASKED", "DB.S.FILTERED"] {
+            assert_eq!(
+                decision(name),
+                Decision::Selected(Selected::Included),
+                "{name}"
+            );
+        }
+        for name in ["DB.S.UNCLASSIFIED", "DB.S.UNKNOWN"] {
+            assert_eq!(
+                decision(name),
+                Decision::Blocked(vec![Block::Policy(Policy::Protected(policy_names(&t(
+                    name
+                ))))]),
+                "{name}"
+            );
+        }
+        let revision = revision_of(&std::fs::read(&path).unwrap());
+        let approved = runtime().block_on(approve(
+            &["DB.S.MASKED".into(), "DB.S.FILTERED".into()],
+            &path,
+            &revision,
+            &SourceId("acct".into()),
+            async |table: &TableRef, created_on: &str| {
+                enforced(
+                    policy_names(table),
+                    Some(read_now(table)),
+                    table,
+                    Some(created_on),
+                    &serve_as,
+                )
+            },
+        ));
+        let plan = read_plan(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        approved.unwrap();
+        let approved: Vec<&str> = plan
+            .tables
+            .iter()
+            .filter(|t| t.approved.is_some())
+            .map(|t| t.table.as_str())
+            .collect();
+        assert_eq!(approved, ["DB.S.FILTERED", "DB.S.MASKED"]);
+    }
+
+    #[test]
+    fn row_access_without_serve_as_roles_or_unknown_policies_stay_blocked_and_unapprovable() {
+        let (selection, path) = option_a_plan("no-serve-as", &[]);
+        let decision = |name: &str| selection.tables[&t(name)].decision.clone();
+        assert_eq!(
+            decision("DB.S.MASKED"),
+            Decision::Selected(Selected::Included)
+        );
+        for name in ["DB.S.FILTERED", "DB.S.UNCLASSIFIED", "DB.S.UNKNOWN"] {
+            assert!(matches!(decision(name), Decision::Blocked(_)), "{name}");
+        }
+        let before = std::fs::read(&path).unwrap();
+        let revision = revision_of(&before);
+        for name in ["DB.S.FILTERED", "DB.S.UNKNOWN"] {
+            let refused = runtime().block_on(approve(
+                &[name.into()],
+                &path,
+                &revision,
+                &SourceId("acct".into()),
+                async |_: &TableRef, _: &str| Policy::None,
+            ));
+            assert!(
+                refused.unwrap_err().to_string().contains("is not selected"),
+                "{name}"
+            );
+        }
+        let serve_as = [Ident("BI_READER".into())];
+        let (_, selected_path) = option_a_plan("selected-then-changed", &serve_as);
+        let selected_before = std::fs::read(&selected_path).unwrap();
+        let selected_revision = revision_of(&selected_before);
+        for (name, serve_as, unknown) in [
+            ("DB.S.FILTERED", &[][..], false),
+            ("DB.S.MASKED", &serve_as[..], true),
+        ] {
+            let refused = runtime().block_on(approve(
+                &[name.into()],
+                &selected_path,
+                &selected_revision,
+                &SourceId("acct".into()),
+                async |table: &TableRef, created_on: &str| {
+                    let read = if unknown {
+                        read_as(
+                            table,
+                            TablePolicies::Unknown {
+                                reason: "the policy role lacks APPLY JOIN POLICY".into(),
+                            },
+                        )
+                    } else {
+                        read_now(table)
+                    };
+                    enforced(
+                        policy_names(table),
+                        Some(read),
+                        table,
+                        Some(created_on),
+                        serve_as,
+                    )
+                },
+            ));
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "{name} is protected by {}",
+                    policy_names(&t(name)).join(", ")
+                )
+            );
+        }
+        let after = std::fs::read(&path).unwrap();
+        let selected_after = std::fs::read(&selected_path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&selected_path).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(selected_before, selected_after);
+    }
+
+    #[test]
+    fn only_a_read_of_the_same_table_and_incarnation_that_shows_its_policies_enforced_clears_it() {
+        let serve_as = [Ident("BI_READER".into())];
+        let names = vec!["masking policy DB.GOV.MASK_SSN".to_string()];
+        let masked_table = t("DB.S.MASKED");
+        let check = |read: Option<PolicyState>, created_on: Option<&str>| {
+            enforced(names.clone(), read, &masked_table, created_on, &serve_as)
+        };
+        assert_eq!(
+            check(Some(read_now(&masked_table)), Some(CREATED_ON)),
+            Policy::Enforced(names.clone())
+        );
+        let mut dropped_column = masked(None);
+        if let TablePolicies::Read(read) = &mut dropped_column {
+            read.columns.retain(|(name, _)| name.0 != "SSN");
+        }
+        for (read, created_on) in [
+            (None, Some(CREATED_ON)),
+            (Some(read_now(&t("DB.S.OTHER"))), Some(CREATED_ON)),
+            (
+                Some(read_as(&t("DB.S.OTHER"), masked(None))),
+                Some(CREATED_ON),
+            ),
+            (Some(read_now(&masked_table)), None),
+            (
+                Some(read_now(&masked_table)),
+                Some("2026-12-01T00:00:00.000000001+00:00"),
+            ),
+            (
+                Some(read_now(&masked_table)),
+                Some("2026-11-30T16:00:00.000000000-08:00"),
+            ),
+            (Some(read_now(&masked_table)), Some("c0")),
+            (
+                Some(read_as(&masked_table, dropped_column)),
+                Some(CREATED_ON),
+            ),
+        ] {
+            assert_eq!(
+                check(read, created_on),
+                Policy::Protected(names.clone()),
+                "{created_on:?}"
+            );
+        }
     }
 
     #[test]
@@ -1201,7 +1597,7 @@ mod tests {
                 &path,
                 &revision,
                 &SourceId("acct".into()),
-                async |table: &TableRef| protected_a(table),
+                async |table: &TableRef, _: &str| protected_a(table),
             ))
             .unwrap();
         let plan = read_plan(&path).unwrap();
@@ -1231,7 +1627,7 @@ mod tests {
             &path,
             &reviewed_revision,
             &SourceId("acct".into()),
-            async |_: &TableRef| Policy::None,
+            async |_: &TableRef, _: &str| Policy::None,
         ));
         let after = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -1249,7 +1645,7 @@ mod tests {
                 &path,
                 &revision,
                 &SourceId("acct".into()),
-                async |_: &TableRef| Policy::None,
+                async |_: &TableRef, _: &str| Policy::None,
             ))
             .unwrap();
         let plan = read_plan(&path).unwrap();
@@ -1266,7 +1662,7 @@ mod tests {
             &path,
             &revision_of(&bytes),
             &SourceId("OTHER".into()),
-            async |_: &TableRef| Policy::None,
+            async |_: &TableRef, _: &str| Policy::None,
         ));
         let after = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -1286,7 +1682,7 @@ mod tests {
             &path,
             &revision_of(&bytes),
             &SourceId("acct".into()),
-            async |_: &TableRef| Policy::None,
+            async |_: &TableRef, _: &str| Policy::None,
         ));
         let after = std::fs::read(&path).unwrap();
         let lock_kept = PathBuf::from(&lock).exists();
@@ -1335,5 +1731,391 @@ mod tests {
             Some(Command::Approve { ref tables, ref revision, .. })
                 if tables.len() == 2 && revision == "0f"
         ));
+    }
+
+    mod fail_closed {
+        use super::*;
+        use superheavy_core::policy::MappingTable;
+
+        fn read(
+            live: &[&str],
+            columns: &[&str],
+            excluded: &[&str],
+            row_access: Option<(Classification, &str)>,
+        ) -> TablePolicies {
+            TablePolicies::Read(Box::new(ReadPolicies {
+                created_on: CREATED_ON_NANOS,
+                columns: columns
+                    .iter()
+                    .map(|c| (Ident((*c).into()), "VARCHAR".into()))
+                    .collect(),
+                excluded: excluded.iter().map(|c| Ident((*c).into())).collect(),
+                live: live.iter().map(|s| s.to_string()).collect(),
+                row_access: row_access.map(|(classification, policy)| RowAccess {
+                    policy: t(policy),
+                    body_hash: "00".into(),
+                    classification,
+                }),
+            }))
+        }
+
+        fn names() -> Vec<String> {
+            vec!["masking policy DB.GOV.M".into()]
+        }
+
+        fn check(table: &str, policies: TablePolicies, serve_as: &[Ident]) -> Policy {
+            let table = t(table);
+            enforced(
+                names(),
+                Some(read_as(&table, policies)),
+                &table,
+                Some(CREATED_ON),
+                serve_as,
+            )
+        }
+
+        fn role_only_db(database_roles: &[&str], mapping: &[&str]) -> Classification {
+            Classification::RoleOnly {
+                roles: ["ANALYST".to_string()].into(),
+                database_roles: database_roles.iter().map(|r| r.to_string()).collect(),
+                tests_current_role: false,
+                mapping_tables: mapping
+                    .iter()
+                    .map(|m| MappingTable {
+                        table: t(m),
+                        created_on: CREATED_ON_NANOS,
+                        change_token: "c".into(),
+                    })
+                    .collect(),
+            }
+        }
+
+        fn bi() -> Vec<Ident> {
+            vec![Ident("BI".into())]
+        }
+
+        #[test]
+        fn every_live_kind_blocks_even_beside_a_role_only_row_access_policy() {
+            for live in [
+                "aggregation policy DB.GOV.A",
+                "join policy DB.GOV.J",
+                "row access policy DB.GOV.INACTIVE",
+                "storage lifecycle policy DB.GOV.X",
+            ] {
+                for row_access in [None, Some((role_only(), "DB.GOV.R"))] {
+                    assert_eq!(
+                        check(
+                            "DB.S.T",
+                            read(&[live], &["ID", "SSN"], &["SSN"], row_access),
+                            &bi()
+                        ),
+                        Policy::Protected(names()),
+                        "{live}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn all_columns_masked_or_no_columns_blocks() {
+            for (columns, excluded) in [
+                (&["ID", "SSN"][..], &["ID", "SSN"][..]),
+                (&["SSN"][..], &["SSN"][..]),
+                (&[][..], &[][..]),
+            ] {
+                for row_access in [None, Some((role_only(), "DB.GOV.R"))] {
+                    assert_eq!(
+                        check("DB.S.T", read(&[], columns, excluded, row_access), &bi()),
+                        Policy::Protected(names()),
+                        "{columns:?} {excluded:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn row_access_rules() {
+            let unclassifiable = Classification::Unclassifiable {
+                reason: "it calls CURRENT_USER()".into(),
+            };
+            let blocked = [
+                (unclassifiable.clone(), "DB.GOV.R", bi()),
+                (role_only(), "DB.GOV.R", vec![]),
+                (role_only_db(&["DR"], &[]), "OTHER.GOV.R", bi()),
+                (role_only_db(&["DR"], &["OTHER.MAP.T"]), "DB.GOV.R", bi()),
+                (
+                    role_only_db(&["DR"], &["DB.MAP.T", "OTHER.MAP.T"]),
+                    "DB.GOV.R",
+                    bi(),
+                ),
+            ];
+            for (classification, policy, serve_as) in blocked {
+                assert_eq!(
+                    check(
+                        "DB.S.T",
+                        read(&[], &["ID"], &[], Some((classification.clone(), policy))),
+                        &serve_as
+                    ),
+                    Policy::Protected(names()),
+                    "{classification:?} {policy} {serve_as:?}"
+                );
+            }
+            let accepted = [
+                (role_only(), "OTHER.GOV.R"),
+                (role_only_db(&[], &["OTHER.MAP.T"]), "OTHER.GOV.R"),
+                (role_only_db(&["DR"], &["DB.MAP.T"]), "DB.GOV.R"),
+            ];
+            for (classification, policy) in accepted {
+                assert_eq!(
+                    check(
+                        "DB.S.T",
+                        read(&[], &["ID"], &[], Some((classification.clone(), policy))),
+                        &bi()
+                    ),
+                    Policy::Enforced(names()),
+                    "{classification:?} {policy}"
+                );
+            }
+        }
+
+        #[test]
+        fn masking_only_needs_no_serve_as_role() {
+            assert_eq!(
+                check("DB.S.T", read(&[], &["ID", "SSN"], &["SSN"], None), &[]),
+                Policy::Enforced(names())
+            );
+        }
+
+        #[test]
+        fn unknown_missing_or_other_table_reads_block() {
+            let table = t("DB.S.T");
+            let good = read(&[], &["ID", "SSN"], &["SSN"], None);
+            let other_source = TableRef {
+                source: SourceId("other".into()),
+                path: table.path.clone(),
+            };
+            let lower = TableRef {
+                source: table.source.clone(),
+                path: vec![Ident("db".into()), Ident("s".into()), Ident("t".into())],
+            };
+            for state in [
+                None,
+                Some(read_as(
+                    &table,
+                    TablePolicies::Unknown { reason: "x".into() },
+                )),
+                Some(read_as(&other_source, good.clone())),
+                Some(read_as(&lower, good.clone())),
+                Some(read_as(&t("DB.S.T2"), good.clone())),
+            ] {
+                assert_eq!(
+                    enforced(names(), state.clone(), &table, Some(CREATED_ON), &bi()),
+                    Policy::Protected(names()),
+                    "{state:?}"
+                );
+            }
+        }
+
+        fn include_all(names: &[&str]) -> Lists {
+            Lists {
+                include: names.iter().map(|n| t(n)).collect(),
+                exclude: Default::default(),
+            }
+        }
+
+        fn model() -> CostModel {
+            CostModel {
+                credit_price_usd: 4.0,
+                credits_per_hour: 1.0,
+                unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
+                resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
+                poll_interval_seconds: 60.0,
+            }
+        }
+
+        #[test]
+        fn select_checked_never_clears_and_never_rechecks_unreadable() {
+            let p = || Policy::Protected(names());
+            let e = || Policy::Enforced(names());
+            let u = |r: &str| Policy::Unreadable(r.into());
+            let cases: Vec<(&str, Policy, Policy)> = vec![
+                ("DB.S.AU_P_LIVE_NONE", p(), Policy::None),
+                ("DB.S.AU_P_LIVE_UNREADABLE", p(), u("live")),
+                ("DB.S.AU_P_LIVE_PROTECTED", p(), p()),
+                ("DB.S.AU_U_LIVE_ENFORCED", u("logs"), e()),
+                ("DB.S.AU_U_LIVE_NONE", u("logs"), Policy::None),
+                ("DB.S.AU_N_LIVE_PROTECTED", Policy::None, p()),
+                ("DB.S.AU_N_LIVE_UNREADABLE", Policy::None, u("live")),
+                ("DB.S.AU_P_LIVE_ENFORCED", p(), e()),
+                ("DB.S.AU_N_LIVE_ENFORCED", Policy::None, e()),
+                ("DB.S.AU_N_LIVE_NONE", Policy::None, Policy::None),
+            ];
+            let all: Vec<&str> = cases.iter().map(|c| c.0).collect();
+            let facts = cases
+                .iter()
+                .map(|(name, au, _)| TableFacts {
+                    table: t(name),
+                    bytes: 1_000,
+                    writes: 1,
+                    policy: au.clone(),
+                    ineligible: Vec::new(),
+                })
+                .collect();
+            let calls = std::cell::RefCell::new(Vec::<TableRef>::new());
+            let selection = runtime().block_on(select_checked(
+                &[],
+                facts,
+                &include_all(&all),
+                &model(),
+                1.0,
+                async |table: &TableRef| {
+                    calls.borrow_mut().push(table.clone());
+                    cases
+                        .iter()
+                        .find(|c| t(c.0) == *table)
+                        .map(|c| c.2.clone())
+                        .unwrap()
+                },
+            ));
+            let calls = calls.into_inner();
+            for name in ["DB.S.AU_U_LIVE_ENFORCED", "DB.S.AU_U_LIVE_NONE"] {
+                assert!(!calls.contains(&t(name)), "{name} rechecked");
+            }
+            let mut per_table = BTreeMap::new();
+            for c in &calls {
+                *per_table.entry(c.clone()).or_insert(0) += 1;
+            }
+            assert!(per_table.values().all(|n| *n == 1), "{per_table:?}");
+            let decision = |name: &str| selection.tables[&t(name)].decision.clone();
+            for name in [
+                "DB.S.AU_P_LIVE_ENFORCED",
+                "DB.S.AU_N_LIVE_ENFORCED",
+                "DB.S.AU_N_LIVE_NONE",
+            ] {
+                assert_eq!(
+                    decision(name),
+                    Decision::Selected(Selected::Included),
+                    "{name}"
+                );
+            }
+            for (name, want) in [
+                ("DB.S.AU_P_LIVE_NONE", p()),
+                ("DB.S.AU_P_LIVE_UNREADABLE", p()),
+                ("DB.S.AU_P_LIVE_PROTECTED", p()),
+                ("DB.S.AU_U_LIVE_ENFORCED", u("logs")),
+                ("DB.S.AU_U_LIVE_NONE", u("logs")),
+                ("DB.S.AU_N_LIVE_PROTECTED", p()),
+                ("DB.S.AU_N_LIVE_UNREADABLE", u("live")),
+            ] {
+                assert_eq!(
+                    decision(name),
+                    Decision::Blocked(vec![Block::Policy(want)]),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn approve_refuses_every_regression_and_leaves_the_plan_untouched() {
+            let serve_as = [Ident("BI_READER".into())];
+            let (_, path) = option_a_plan("fail-closed", &serve_as);
+            let before = std::fs::read(&path).unwrap();
+            let revision = revision_of(&before);
+            let regressions: Vec<(&str, Policy, &str)> = vec![
+                (
+                    "DB.S.MASKED",
+                    Policy::Unreadable("cycle failed".into()),
+                    "could not be read",
+                ),
+                ("DB.S.MASKED", Policy::Protected(names()), "is protected by"),
+                (
+                    "DB.S.FILTERED",
+                    Policy::Protected(names()),
+                    "is protected by",
+                ),
+                (
+                    "DB.S.UNCLASSIFIED",
+                    Policy::Enforced(names()),
+                    "is not selected",
+                ),
+                ("DB.S.UNKNOWN", Policy::None, "is not selected"),
+            ];
+            for (bad, policy, message) in regressions {
+                let refused = runtime().block_on(approve(
+                    &["DB.S.MASKED".into(), "DB.S.FILTERED".into(), bad.into()],
+                    &path,
+                    &revision,
+                    &SourceId("acct".into()),
+                    async |table: &TableRef, _: &str| {
+                        if *table == t(bad) {
+                            policy.clone()
+                        } else {
+                            Policy::Enforced(names())
+                        }
+                    },
+                ));
+                let err = refused.unwrap_err().to_string();
+                assert!(err.contains(message), "{bad}: {err}");
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{bad}");
+            }
+            for live in [
+                read(
+                    &["aggregation policy DB.GOV.A"],
+                    &["ID", "SSN"],
+                    &["SSN"],
+                    None,
+                ),
+                read(&[], &["SSN"], &["SSN"], None),
+            ] {
+                let refused = runtime().block_on(approve(
+                    &["DB.S.MASKED".into()],
+                    &path,
+                    &revision,
+                    &SourceId("acct".into()),
+                    async |table: &TableRef, created_on: &str| {
+                        enforced(
+                            names(),
+                            Some(read_as(table, live.clone())),
+                            table,
+                            Some(created_on),
+                            &serve_as,
+                        )
+                    },
+                ));
+                assert!(refused.unwrap_err().to_string().contains("is protected by"));
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        #[test]
+        fn created_on_must_match_to_the_nanosecond_in_utc() {
+            let table = t("DB.S.T");
+            let good = || Some(read_as(&table, read(&[], &["ID", "SSN"], &["SSN"], None)));
+            assert_eq!(
+                enforced(names(), good(), &table, Some(CREATED_ON), &bi()),
+                Policy::Enforced(names())
+            );
+            for listed in [
+                "2026-12-01T00:00:00.000000000Z",
+                "2026-12-01T00:00:00.000000000+0000",
+                "2026-12-01T00:00:00.000000000 +00:00",
+                " 2026-12-01T00:00:00.000000000+00:00",
+                "2026-12-01T09:00:00.000000000+09:00",
+                "2026-11-30T23:59:59.999999999+00:00",
+                "2026-12-01T00:00:00.000000001+00:00",
+                "2026-12-01 00:00:00.000000000+00:00x",
+                "1969-12-31T23:59:59.999999999+00:00",
+                "2300-01-01T00:00:00.000000000+00:00",
+                "",
+                "+00:00",
+            ] {
+                assert_eq!(
+                    enforced(names(), good(), &table, Some(listed), &bi()),
+                    Policy::Protected(names()),
+                    "{listed:?}"
+                );
+            }
+        }
     }
 }

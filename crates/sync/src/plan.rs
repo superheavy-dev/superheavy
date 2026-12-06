@@ -352,7 +352,7 @@ fn describe_block(block: &Block) -> Vec<String> {
         Block::Policy(Policy::Unreadable(reason)) => {
             vec![format!("policies could not be read: {reason}")]
         }
-        Block::Policy(Policy::None) => vec![],
+        Block::Policy(Policy::None | Policy::Enforced(_)) => vec![],
         Block::Ineligible(reasons) => reasons.iter().map(describe_ineligible).collect(),
     }
 }
