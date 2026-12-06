@@ -113,6 +113,11 @@ async fn closed_after(mut stream: impl AsyncRead + Unpin) -> Duration {
     start.elapsed()
 }
 
+async fn settle_then_pause() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::pause();
+}
+
 fn assert_between(elapsed: Duration, from_secs: u64) {
     assert!(
         (Duration::from_secs(from_secs - 1)..Duration::from_secs(from_secs + 1)).contains(&elapsed),
@@ -221,7 +226,7 @@ async fn a_tls_handshake_that_stalls_is_closed_after_ten_seconds() {
         .write_all(&[0x16, 0x03, 0x01, 0x02, 0x00, 0x01])
         .await
         .unwrap();
-    tokio::time::pause();
+    settle_then_pause().await;
     let (silent, partial_hello) = tokio::join!(closed_after(silent), closed_after(partial_hello));
     assert_between(silent, 10);
     assert_between(partial_hello, 10);
@@ -236,7 +241,7 @@ async fn headers_dripped_one_byte_at_a_time_are_cut_off_after_thirty_seconds() {
         .write_all(b"POST /session/v1/login-request HTTP/1.1\r\nhost: front-door\r\nx-drip: ")
         .await
         .unwrap();
-    tokio::time::pause();
+    settle_then_pause().await;
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -255,7 +260,7 @@ async fn an_idle_client_connection_is_closed_after_thirty_seconds() {
     let silent = TcpStream::connect(addr).await.unwrap();
     let mut reused = TcpStream::connect(addr).await.unwrap();
     login(&mut reused).await;
-    tokio::time::pause();
+    settle_then_pause().await;
     let (silent, reused) = tokio::join!(closed_after(silent), closed_after(reused));
     assert_between(silent, 30);
     assert_between(reused, 30);
@@ -267,7 +272,7 @@ async fn a_trusted_proxy_can_reuse_a_connection_idle_longer_than_load_balancers_
     let addr = door(dir.path(), snowflake().await.addr, BEHIND_A_PROXY).await;
     let mut proxy = TcpStream::connect(addr).await.unwrap();
     login(&mut proxy).await;
-    tokio::time::pause();
+    settle_then_pause().await;
     assert!(
         tokio::time::timeout(Duration::from_secs(90), proxy.read(&mut [0; 1]))
             .await
@@ -275,7 +280,7 @@ async fn a_trusted_proxy_can_reuse_a_connection_idle_longer_than_load_balancers_
     );
     tokio::time::resume();
     login(&mut proxy).await;
-    tokio::time::pause();
+    settle_then_pause().await;
     assert_between(closed_after(proxy).await, 120);
 }
 
@@ -347,9 +352,9 @@ async fn pipeline_without_reading(addr: SocketAddr) -> Unread {
 #[tokio::test]
 async fn a_client_that_stops_reading_is_closed_after_thirty_seconds() {
     let dir = tempfile::tempdir().unwrap();
-    let addr = door(dir.path(), snowflake().await.addr, NOT_ALLOWED).await;
+    let addr = door(dir.path(), snowflake().await.addr, DIRECT).await;
     let unread = pipeline_without_reading(addr).await;
-    tokio::time::pause();
+    settle_then_pause().await;
     let stalled = Instant::now();
     let refused = unread.refused.await.unwrap();
     assert_between(refused - stalled, 30);
@@ -358,11 +363,11 @@ async fn a_client_that_stops_reading_is_closed_after_thirty_seconds() {
 #[tokio::test]
 async fn a_client_that_reads_slowly_is_not_cut_off() {
     let dir = tempfile::tempdir().unwrap();
-    let addr = door(dir.path(), snowflake().await.addr, NOT_ALLOWED).await;
+    let addr = door(dir.path(), snowflake().await.addr, DIRECT).await;
     let mut unread = pipeline_without_reading(addr).await;
     let mut buf = vec![0; 64 << 10];
     for _ in 0..4 {
-        tokio::time::pause();
+        settle_then_pause().await;
         tokio::time::sleep(Duration::from_secs(20)).await;
         tokio::time::resume();
         let mut drained = 0;
@@ -374,6 +379,49 @@ async fn a_client_that_reads_slowly_is_not_cut_off() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(unread.refused.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_client_off_the_allowlist_gets_one_refusal_and_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = door(dir.path(), snowflake().await.addr, NOT_ALLOWED).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&b"GET /x HTTP/1.1\r\nhost: front-door\r\n\r\n".repeat(3))
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answers))
+        .await
+        .expect("the connection stays open")
+        .unwrap();
+    let answers = String::from_utf8_lossy(&answers);
+    assert_eq!(answers.matches("HTTP/1.1 403").count(), 1, "{answers}");
+}
+
+#[tokio::test]
+async fn a_client_off_the_allowlist_that_trickles_a_body_is_closed_within_thirty_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = door(dir.path(), snowflake().await.addr, NOT_ALLOWED).await;
+    let (read, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+    write
+        .write_all(b"POST /session/v1/login-request HTTP/1.1\r\nhost: front-door\r\ncontent-length: 100000\r\n\r\n{")
+        .await
+        .unwrap();
+    settle_then_pause().await;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if write.write_all(b" ").await.is_err() {
+                return;
+            }
+        }
+    });
+    let elapsed = closed_after(read).await;
+    assert!(
+        elapsed < Duration::from_secs(31),
+        "closed after {elapsed:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

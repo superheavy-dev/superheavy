@@ -274,29 +274,36 @@ impl FrontDoor {
                 } else {
                     CLIENT_DEADLINE
                 };
+                let refused = shared.edge.refuses(peer.ip());
                 let stream = WriteDeadline::new(stream, deadline);
                 let mut builder = hyper::server::conn::http1::Builder::new();
                 builder
                     .timer(TokioTimer::new())
-                    .header_read_timeout(deadline);
-                let result = match &shared.edge.tls {
-                    Some(tls) => {
-                        match tokio::time::timeout(HANDSHAKE_DEADLINE, tls.accept(stream)).await {
-                            Ok(Ok(stream)) => {
-                                builder
+                    .header_read_timeout(deadline)
+                    .keep_alive(!refused);
+                let served = async {
+                    match &shared.edge.tls {
+                        Some(tls) => {
+                            if let Ok(Ok(stream)) =
+                                tokio::time::timeout(HANDSHAKE_DEADLINE, tls.accept(stream)).await
+                            {
+                                let _ = builder
                                     .serve_connection(TokioIo::new(stream), service)
-                                    .await
+                                    .await;
                             }
-                            _ => return,
+                        }
+                        None => {
+                            let _ = builder
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await;
                         }
                     }
-                    None => {
-                        builder
-                            .serve_connection(TokioIo::new(stream), service)
-                            .await
-                    }
                 };
-                drop(result);
+                if refused {
+                    let _ = tokio::time::timeout(deadline, served).await;
+                } else {
+                    served.await;
+                }
             });
         }
     }
