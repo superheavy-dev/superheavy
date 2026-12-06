@@ -212,6 +212,9 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         day_bucket: 0,
         guards: 0,
         nesting: Nesting::default(),
+        deepest: None,
+        aggregating: Vec::new(),
+        window_definition: 0,
     };
     let bound = binder.query(query, Naming::Output);
     let columns = if binder.complete {
@@ -342,6 +345,7 @@ enum Naming {
 enum Clause {
     Projection,
     Filter,
+    Grouped,
     Order,
     Other,
 }
@@ -381,6 +385,10 @@ struct Frame {
     aliases: Vec<(Ident, E, usize)>,
     clause: Option<Clause>,
     row_frames: Vec<(String, Vec<String>)>,
+    aggregated: bool,
+    windows: usize,
+    windowed_items: BTreeSet<usize>,
+    ungrouped: bool,
 }
 
 struct CteDef {
@@ -428,6 +436,9 @@ struct Binder<'a> {
     day_bucket: usize,
     guards: usize,
     nesting: Nesting,
+    deepest: Option<usize>,
+    aggregating: Vec<usize>,
+    window_definition: usize,
 }
 
 /// IANA time zones whose offsets and daylight-saving rules have not changed since 2008, so
@@ -869,6 +880,45 @@ impl Visitor for ItemKind {
         }
         ControlFlow::Continue(())
     }
+}
+
+#[derive(Default)]
+struct LevelAggregate {
+    depth: usize,
+}
+
+impl Visitor for LevelAggregate {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Function(f)
+                if self.depth == 0
+                    && f.over.is_none()
+                    && matches!(
+                        f.name.to_string().to_ascii_uppercase().as_str(),
+                        "COUNT" | "SUM" | "MIN" | "MAX" | "AVG"
+                    ) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+fn aggregates(expr: &Expr) -> bool {
+    expr.visit(&mut LevelAggregate::default()).is_break()
 }
 
 // Snowflake: a text, boolean or NULL literal sort key orders nothing; DuckDB rejects it as an ORDER BY
@@ -1587,19 +1637,21 @@ impl Binder<'_> {
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
+                    let windows = self.frame().windows;
                     let e = self.expr(expr);
                     let name = match expr {
                         Expr::Identifier(ident) => Some(self.fold(ident)),
                         Expr::CompoundIdentifier(parts) => parts.last().map(|p| self.fold(p)),
                         _ => None,
                     };
-                    self.push_alias(&name, &e, items.len());
+                    self.push_alias(&name, &e, items.len(), windows);
                     items.push((e, name));
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
+                    let windows = self.frame().windows;
                     let e = self.expr(expr);
                     let name = Some(self.fold(alias));
-                    self.push_alias(&name, &e, items.len());
+                    self.push_alias(&name, &e, items.len(), windows);
                     items.push((e, name));
                 }
                 SelectItem::Wildcard(options) => {
@@ -1666,12 +1718,14 @@ impl Binder<'_> {
             sql.push_str(&from.join(", "));
         }
 
+        let mut filter = None;
         if let Some(selection) = &select.selection {
             self.frame().clause = Some(Clause::Filter);
             let e = self.expr(selection);
             self.require_boolean(&e, "WHERE");
             self.construct("clause:WHERE");
             sql.push_str(&format!(" WHERE {}", e.sql));
+            filter = Some(e.sql);
         }
 
         self.frame().clause = Some(Clause::Filter);
@@ -1772,21 +1826,59 @@ impl Binder<'_> {
         // DuckDB: the empty grouping set yields a grand-total row over no input rows, where
         // Snowflake yields none.
         let nonempty = grouping_sets.then_some("count(*) > 0");
+        let ungrouped = matches!(&select.group_by, GroupByExpr::Expressions(e, _) if e.is_empty());
+        let mut row_filter = false;
         if let Some(having) = &select.having {
+            self.frame().clause = Some(Clause::Grouped);
+            let windows = self.frame().windows;
             let e = self.expr(having);
+            self.frame().clause = Some(Clause::Filter);
             self.require_boolean(&e, "HAVING");
-            self.construct("clause:HAVING");
-            match nonempty {
-                Some(guard) => sql.push_str(&format!(" HAVING {guard} AND ({})", e.sql)),
-                None => sql.push_str(&format!(" HAVING {}", e.sql)),
+            let mut later = order
+                .into_iter()
+                .flatten()
+                .map(|item| &item.expr)
+                .chain(&select.qualify);
+            row_filter = ungrouped && !self.frame().aggregated && !later.any(aggregates);
+            if ungrouped && self.frame().windows > windows {
+                self.refuse("window function in HAVING without GROUP BY");
+            }
+            // Snowflake: HAVING without GROUP BY on a level with no aggregate filters rows before
+            // windows are computed, as WHERE does; DuckDB makes the level one group.
+            if row_filter {
+                self.construct("clause:HAVING without GROUP BY");
+                let tail = filter
+                    .as_ref()
+                    .map_or_else(String::new, |w| format!(" WHERE {w}"));
+                debug_assert!(sql.ends_with(&tail));
+                sql.truncate(sql.len() - tail.len());
+                match &filter {
+                    Some(w) => sql.push_str(&format!(" WHERE ({w}) AND ({})", e.sql)),
+                    None => sql.push_str(&format!(" WHERE {}", e.sql)),
+                }
+            } else {
+                self.construct("clause:HAVING");
+                match nonempty {
+                    Some(guard) => sql.push_str(&format!(" HAVING {guard} AND ({})", e.sql)),
+                    None => sql.push_str(&format!(" HAVING {}", e.sql)),
+                }
             }
         } else if let Some(guard) = nonempty {
             sql.push_str(&format!(" HAVING {guard}"));
         }
         if let Some(qualify) = &select.qualify {
-            let e = self
-                .row_number_cut(qualify)
-                .unwrap_or_else(|| self.expr(qualify));
+            self.frame().clause = Some(Clause::Grouped);
+            let e = match self.row_number_cut(qualify) {
+                Some(e) => e,
+                None => {
+                    let e = self.expr(qualify);
+                    if self.frame().windows == 0 {
+                        self.refuse("QUALIFY without a window function");
+                    }
+                    e
+                }
+            };
+            self.frame().clause = Some(Clause::Filter);
             self.require_boolean(&e, "QUALIFY");
             self.construct("clause:QUALIFY");
             sql.push_str(&format!(" QUALIFY {}", e.sql));
@@ -1863,7 +1955,14 @@ impl Binder<'_> {
             }
         });
         let frame = self.ctx.frames.pop().expect("pushed above");
-        let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(e, _) if e.is_empty());
+        if ungrouped && frame.aggregated {
+            if row_filter {
+                self.refuse("aggregate next to HAVING without GROUP BY");
+            } else if frame.ungrouped {
+                self.refuse("column outside an aggregate without GROUP BY");
+            }
+        }
+        let grouped = !ungrouped;
         let row_keys: Option<Vec<String>> = match (&group_keys, frame.rels.as_slice()) {
             (Some(keys), _) => Some(keys.clone()),
             (None, [rel]) if !grouped && rel.cols.iter().any(|c| c.key) => Some(
@@ -1898,7 +1997,10 @@ impl Binder<'_> {
         }
     }
 
-    fn push_alias(&mut self, name: &Option<Ident>, e: &E, index: usize) {
+    fn push_alias(&mut self, name: &Option<Ident>, e: &E, index: usize, windows: usize) {
+        if self.frame().windows > windows {
+            self.frame().windowed_items.insert(index);
+        }
         if let Some(name) = name {
             self.frame().aliases.push((name.clone(), e.clone(), index));
         }
@@ -2683,6 +2785,7 @@ impl Binder<'_> {
     }
 
     fn use_col(&mut self, depth: usize, rel: usize, col: usize) -> E {
+        self.reached(depth);
         let rel = &self.ctx.frames[depth].rels[rel];
         let c = rel.cols[col].clone();
         let sql = format!("{}.{}", rel.sql, c.sql);
@@ -2705,6 +2808,20 @@ impl Binder<'_> {
             ty: c.ty,
             guarded: false,
             nesting: Nesting::default(),
+        }
+    }
+
+    fn reached(&mut self, depth: usize) {
+        self.deepest = Some(self.deepest.map_or(depth, |d| d.max(depth)));
+        let outside_aggregate = !self.aggregating.contains(&depth);
+        let frame = &mut self.ctx.frames[depth];
+        if outside_aggregate
+            && matches!(
+                frame.clause,
+                Some(Clause::Projection | Clause::Grouped | Clause::Order)
+            )
+        {
+            frame.ungrouped = true;
         }
     }
 
@@ -2767,12 +2884,14 @@ impl Binder<'_> {
             }
             let alias = if qualifier.is_empty() && depth == top - 1 {
                 match frame.clause {
-                    Some(Clause::Projection | Clause::Filter | Clause::Order) => frame
-                        .aliases
-                        .iter()
-                        .rev()
-                        .find(|(alias, _, _)| alias == name)
-                        .map(|(_, e, _)| e.clone()),
+                    Some(Clause::Projection | Clause::Filter | Clause::Grouped | Clause::Order) => {
+                        frame
+                            .aliases
+                            .iter()
+                            .rev()
+                            .find(|(alias, _, _)| alias == name)
+                            .map(|(_, e, index)| (e.clone(), *index))
+                    }
                     _ => None,
                 }
             } else {
@@ -2780,7 +2899,11 @@ impl Binder<'_> {
             };
             let found = match hits.as_slice() {
                 [] => None,
-                [Hit::Using(u)] => Some(frame.using[*u].e.clone()),
+                [Hit::Using(u)] => {
+                    let e = frame.using[*u].e.clone();
+                    self.reached(depth);
+                    Some(e)
+                }
                 [Hit::Col(r, c)] => Some(self.use_col(depth, *r, *c)),
                 _ => {
                     let cols: Vec<(usize, usize)> = hits
@@ -2799,12 +2922,18 @@ impl Binder<'_> {
             };
             match (found, alias) {
                 (None, None) => continue,
-                (None, Some(alias)) => {
+                (None, Some((alias, index))) => {
                     self.construct("name:select alias");
+                    if self.ctx.frames[depth].windowed_items.contains(&index) {
+                        self.ctx.frames[depth].windows += 1;
+                        if self.window_definition > 0 {
+                            self.refuse("window function inside a window definition");
+                        }
+                    }
                     return alias;
                 }
                 (Some(e), None) => return e,
-                (Some(e), Some(alias)) => {
+                (Some(e), Some((alias, _))) => {
                     if alias.sql != e.sql {
                         self.refuse(format!("name is both a column and an alias:{display}"));
                         return E::refused();
@@ -3828,9 +3957,39 @@ impl Binder<'_> {
                 Some("year" | "quarter" | "month" | "week" | "day")
             )
             && matches!(args.as_slice(), [arg] if now_chain(arg));
+        let level = self.ctx.frames.len().checked_sub(1);
+        let aggregate = function.over.is_none()
+            && matches!(
+                name.as_deref(),
+                Some("COUNT" | "SUM" | "MIN" | "MAX" | "AVG")
+            );
+        let aggregate_level = level.filter(|_| aggregate);
+        if let Some(level) = aggregate_level {
+            self.aggregating.push(level);
+        }
+        let reached = self.deepest.take();
         self.day_bucket += usize::from(day_bucket);
         let bound: Vec<E> = args.iter().map(|a| self.expr(a)).collect();
         self.day_bucket -= usize::from(day_bucket);
+        let deepest = std::mem::replace(&mut self.deepest, reached);
+        self.deepest = self.deepest.max(deepest);
+        if let Some(level) = aggregate_level {
+            self.aggregating.pop();
+            self.ctx.frames[level].aggregated = true;
+            // Snowflake: rejects an aggregate of outer columns only in a subquery, which DuckDB and
+            // the SQL standard evaluate in the outer query.
+            if deepest.is_some_and(|d| d < level) {
+                self.refuse("aggregate of outer columns only in a subquery");
+            }
+        }
+        if function.over.is_some() {
+            if self.window_definition > 0 {
+                self.refuse("window function inside a window definition");
+            }
+            if let Some(level) = level {
+                self.ctx.frames[level].windows += 1;
+            }
+        }
         let over = match &function.over {
             None => None,
             Some(WindowType::WindowSpec(spec)) => {
@@ -3896,6 +4055,7 @@ impl Binder<'_> {
         }
         let mut parts = Vec::new();
         let mut order_keys = Vec::new();
+        self.window_definition += 1;
         if !spec.partition_by.is_empty() {
             let keys: Vec<String> = spec
                 .partition_by
@@ -3929,6 +4089,7 @@ impl Binder<'_> {
                 .collect();
             parts.push(format!("ORDER BY {}", keys.join(", ")));
         }
+        self.window_definition -= 1;
         let mut ordered_rows = false;
         if let Some(frame) = &spec.window_frame {
             let units = match frame.units {
