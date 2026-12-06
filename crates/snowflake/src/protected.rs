@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use superheavy_core::policy::{
     Classification, MappingTable, PolicyState, PolicyStates, ReadPolicies,
 };
-use superheavy_core::{ObjectStore, SourceInstant, SourceVersion, TableRef};
+use superheavy_core::{Ident, ObjectStore, SourceInstant, SourceVersion, TableRef};
 
 use crate::metadata::{self, TableFacts};
 use crate::source::{Observation, SnowflakeSource, SourceError};
@@ -105,6 +105,15 @@ fn dotted(table: &TableRef) -> String {
         .map(|p| p.0.as_str())
         .collect::<Vec<_>>()
         .join(".")
+}
+
+pub(crate) fn withheld(facts: &TableFacts, copied: &TableFacts) -> BTreeSet<Ident> {
+    facts
+        .columns
+        .iter()
+        .filter(|c| !copied.columns.iter().any(|kept| kept.name == c.name))
+        .map(|c| c.name.clone())
+        .collect()
 }
 
 fn servable(read: &ReadPolicies, facts: &TableFacts) -> Result<TableFacts, String> {

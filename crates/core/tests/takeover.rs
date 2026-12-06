@@ -120,6 +120,7 @@ fn copied(first: &PollRecord) -> TableState {
     s.commit(
         &StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since: None,
             read_at: SourceInstant(110),
             before: v(1),

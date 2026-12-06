@@ -103,6 +103,7 @@ impl SourceAdapter for SkewedSource {
             .ok_or_else(missing)?;
         Ok(CopyOutcome::Staged(StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since: None,
             read_at: SourceInstant(read_at),
             before: version(&before),

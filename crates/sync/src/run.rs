@@ -582,27 +582,6 @@ fn copy_layout(
     }
 }
 
-async fn policy_excluded<S: ObjectStore + Sync>(
-    store: &S,
-    table: &TableRef,
-) -> BTreeSet<superheavy_core::Ident> {
-    let mut base = table.clone();
-    if base
-        .path
-        .last()
-        .is_some_and(|part| part.0.starts_with(superheavy_snowflake::CLASS_PART))
-    {
-        base.path.pop();
-    }
-    match PolicyStates::new(store).read(&base).await {
-        Ok(Some(state)) => match state.policies {
-            superheavy_core::policy::TablePolicies::Read(read) => read.excluded,
-            _ => BTreeSet::new(),
-        },
-        _ => BTreeSet::new(),
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 enum WriteError {
     #[error(transparent)]
@@ -671,7 +650,7 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
             root,
         };
         let held: Vec<_> = staged.columns.iter().map(|c| c.name.clone()).collect();
-        let layout = copy_layout(layout, &held, &policy_excluded(&self.store, table).await);
+        let layout = copy_layout(layout, &held, &staged.withheld);
         let delta = staged_as.as_ref().and_then(|s| s.delta.as_ref());
         let snapshot = match delta {
             Some(delta) => {
@@ -1661,6 +1640,91 @@ mod tests {
         assert_eq!(
             copy_layout(&layout, &held, &still_held).sort_by,
             layout.sort
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_state_written_after_staging_does_not_excuse_a_missing_layout_column() {
+        use superheavy_core::{CopyOutcome, SourceAdapter};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = directory_store(root).unwrap();
+        let states = PolicyStates::new(&store);
+        let mut state = policies_now(None);
+        states.write(&state).await.unwrap();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account(root.join("store"), unexpected.clone()).await;
+        let source = SnowflakeSource::new(
+            client,
+            state.table.source.clone(),
+            store.clone(),
+            external_stage(),
+        )
+        .with_policy_states(crate::policies::POLICY_MAX_AGE);
+        let outcome = source
+            .full_copy(&state.table, &ObjectPath("staging/review".into()))
+            .await
+            .unwrap();
+        let CopyOutcome::Staged(staged) = outcome else {
+            panic!("{outcome:?}")
+        };
+        source.round_staged().await;
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        assert_eq!(
+            staged
+                .columns
+                .iter()
+                .map(|c| c.name.0.as_str())
+                .collect::<Vec<_>>(),
+            ["ID", "NAME"]
+        );
+
+        let writer = MirrorWriter {
+            url: store.url(),
+            store: store.clone(),
+            catalog: FileCatalog::new(store.clone()),
+            work: root.to_path_buf(),
+            written: Arc::default(),
+            adopted: Adoptions::default(),
+            pending: Pending::default(),
+        };
+        let layout = Layout {
+            sort: vec![Ident("SSN".into())],
+            index: vec![],
+        };
+        let first = writer.write(&staged, &layout, &state.table).await;
+        assert!(
+            matches!(
+                first,
+                Err(WriteError::Mirror(superheavy_mirror::Error::UnknownColumn(
+                    _
+                )))
+            ),
+            "{first:?}"
+        );
+
+        let TablePolicies::Read(read) = &mut state.policies else {
+            unreachable!()
+        };
+        read.created_on = now();
+        read.columns
+            .push((Ident("SSN".into()), "VARCHAR(16777216)".into()));
+        read.excluded.insert(Ident("SSN".into()));
+        state.read_from.0 = read.created_on + 1;
+        state.read_until.0 = read.created_on + 2;
+        assert!(state.read_from.0 > staged.after_at.0);
+        states.write(&state).await.unwrap();
+
+        let after = writer.write(&staged, &layout, &state.table).await;
+        assert!(
+            matches!(
+                after,
+                Err(WriteError::Mirror(superheavy_mirror::Error::UnknownColumn(
+                    _
+                )))
+            ),
+            "{after:?}"
         );
     }
 
@@ -4495,6 +4559,7 @@ mod tests {
         let version = superheavy_core::SourceVersion::new(vec![1]);
         let mut copy = StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since: None,
             read_at: superheavy_core::SourceInstant(1),
             before: version.clone(),

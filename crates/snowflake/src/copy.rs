@@ -362,6 +362,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         held.keep = true;
         Ok((
             Copied::Outcome(CopyOutcome::Staged(StagedCopy {
+                withheld: crate::protected::withheld(&before.facts, &copied),
                 lost_since: None,
                 read_at,
                 equal_at_read: tracked,
@@ -458,6 +459,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         };
         Ok(Copied::Iceberg(IcebergCopy {
             staged: StagedCopy {
+                withheld: crate::protected::withheld(&before.facts, copied),
                 lost_since: None,
                 read_at,
                 equal_at_read: false,

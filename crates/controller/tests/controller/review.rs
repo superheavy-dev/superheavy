@@ -73,6 +73,7 @@ impl SourceAdapter for Script {
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since: None,
             read_at: SourceInstant(if self.stagger { 2 } else { 11 }),
             before: SourceVersion::new(vec![1]),
@@ -397,6 +398,7 @@ impl SourceAdapter for TimedScript {
             .await?;
         Ok(CopyOutcome::Staged(StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since: None,
             read_at: SourceInstant(self.tick + 1),
             before: SourceVersion::new(vec![self.tick as u8]),

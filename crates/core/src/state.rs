@@ -661,6 +661,7 @@ mod tests {
     fn staged(before: (i64, u8), read_at: i64, after: (i64, u8)) -> StagedCopy {
         StagedCopy {
             equal_at_read: true,
+            withheld: Default::default(),
             lost_since: None,
             read_at: SourceInstant(read_at),
             before: v(before.1),

@@ -68,6 +68,7 @@ fn ver(n: u64) -> SourceVersion {
 fn staged(before_at: i64, read_at: i64, before: u64, after: u64, after_at: i64) -> StagedCopy {
     StagedCopy {
         equal_at_read: true,
+        withheld: Default::default(),
         lost_since: None,
         read_at: SourceInstant(read_at),
         before: ver(before),
