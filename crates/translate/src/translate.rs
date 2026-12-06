@@ -70,6 +70,8 @@ pub const LIMIT_THROUGH_TIES: &str = "LIMIT cuts through tied rows";
 
 const LIMIT_MAX: i64 = 1 << 62;
 
+const CUT_COLUMN: &str = "__superheavy_cut_";
+
 /// Why a statement cannot be answered from the mirror.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Refusal {
@@ -123,6 +125,14 @@ pub struct Candidate {
 
 struct Cut {
     at: usize,
+    keys: String,
+    top: Option<TopCut>,
+}
+
+struct TopCut {
+    list_end: usize,
+    columns: Vec<String>,
+    names: Vec<String>,
     keys: String,
 }
 
@@ -1022,13 +1032,29 @@ impl Binder<'_> {
         let checked = match (rows, cut) {
             (Some(n), Some(cut)) if n > 0 && self.query_depth == 1 => {
                 self.construct("clause:LIMIT cut by ORDER BY");
-                let window = format!(" OVER (ORDER BY {})", cut.keys);
-                sql.insert_str(
-                    cut.at,
-                    &format!(
+                let qualify = |keys: &str| {
+                    let window = format!(" OVER (ORDER BY {keys})");
+                    format!(
                         " QUALIFY (CASE WHEN rank(){window} <= {n} AND count(*){window} > {n} THEN error('{UNANSWERABLE}: {LIMIT_THROUGH_TIES}') ELSE true END)"
-                    ),
-                );
+                    )
+                };
+                match cut
+                    .top
+                    .filter(|_| !sql.to_ascii_lowercase().contains(CUT_COLUMN))
+                {
+                    Some(top) => {
+                        let mut inner = sql;
+                        inner.insert_str(top.list_end, &format!(", {}", top.columns.join(", ")));
+                        sql = format!(
+                            "SELECT * EXCLUDE ({}) FROM ({inner} LIMIT {}){} ORDER BY {}",
+                            top.names.join(", "),
+                            n + 1,
+                            qualify(&top.keys),
+                            top.keys
+                        );
+                    }
+                    None => sql.insert_str(cut.at, &qualify(&cut.keys)),
+                }
                 true
             }
             _ => false,
@@ -1391,6 +1417,7 @@ impl Binder<'_> {
             }
         }
         let head = sql;
+        let mut group_all = false;
         let mut sql = String::new();
         if !from.is_empty() {
             sql.push_str(" FROM ");
@@ -1470,6 +1497,7 @@ impl Binder<'_> {
                             self.construct(format!("group({})", ty_class(e.ty)));
                         }
                         sql.push_str(" GROUP BY ALL");
+                        group_all = true;
                     }
                 }
             }
@@ -1495,7 +1523,9 @@ impl Binder<'_> {
         if list.is_empty() {
             self.refuse("empty projection");
         }
-        let mut sql = format!("{head}{}{sql}", list.join(", "));
+        let list = list.join(", ");
+        let list_end = head.len() + list.len();
+        let mut sql = format!("{head}{list}{sql}");
 
         // DuckDB: the empty grouping set yields a grand-total row over no input rows, where
         // Snowflake yields none.
@@ -1527,6 +1557,7 @@ impl Binder<'_> {
             let plain = select.qualify.is_none()
                 && matches!(select.distinct, None | Some(ast::Distinct::All));
             let mut cut_keys = plain.then(Vec::new);
+            let mut hidden = Vec::new();
             for item in order {
                 let (key, ty) = self.positional_or_expr(&item.expr, &items);
                 if constant_sort_key(&item.expr) {
@@ -1546,12 +1577,26 @@ impl Binder<'_> {
                 }
                 if let Some(cut_keys) = &mut cut_keys {
                     cut_keys.push(sort_key(&value, &value, &direction, item, ty));
+                    let name = format!("\"{CUT_COLUMN}{}\"", hidden.len() + 1);
+                    let key = sort_key(&name, &name, &direction, item, ty);
+                    hidden.push((format!("{value} AS {name}"), name, key));
                 }
             }
             if !keys.is_empty() {
+                let top = (!group_all).then(|| TopCut {
+                    list_end,
+                    columns: hidden.iter().map(|(c, _, _)| c.clone()).collect(),
+                    names: hidden.iter().map(|(_, n, _)| n.clone()).collect(),
+                    keys: hidden
+                        .iter()
+                        .map(|(_, _, k)| k.clone())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
                 cut = cut_keys.map(|k| Cut {
                     at: sql.len(),
                     keys: k.join(", "),
+                    top,
                 });
                 sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
             }
