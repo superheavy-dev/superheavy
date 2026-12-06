@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
-use superheavy_core::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
+use superheavy_core::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError, Suffix};
 
 fn etag(bytes: &[u8]) -> ETag {
     ETag(
@@ -38,6 +38,19 @@ impl ObjectStore for MemoryStore {
         Ok(Object {
             etag: etag(bytes),
             bytes: bytes.clone(),
+        })
+    }
+
+    async fn get_suffix(&self, path: &ObjectPath, n: u64) -> Result<Suffix, StoreError> {
+        let objects = self.objects.lock().expect("lock poisoned");
+        let bytes = objects
+            .get(path)
+            .ok_or_else(|| StoreError::NotFound(path.clone()))?;
+        let length = u64::try_from(bytes.len()).expect("an object in memory fits in u64");
+        let start = usize::try_from(length.saturating_sub(n)).expect("below the length");
+        Ok(Suffix {
+            bytes: bytes[start..].to_vec(),
+            length,
         })
     }
 
@@ -154,6 +167,30 @@ impl ObjectStore for DirectoryStore {
         .await
     }
 
+    async fn get_suffix(&self, path: &ObjectPath, n: u64) -> Result<Suffix, StoreError> {
+        let file = self.file(path)?;
+        let path = path.clone();
+        blocking(move || {
+            let mut opened = match File::open(&file) {
+                Ok(opened) => opened,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(StoreError::NotFound(path));
+                }
+                Err(e) => return Err(other(e)),
+            };
+            let length = opened.metadata().map_err(other)?.len();
+            let start = length.saturating_sub(n);
+            opened.seek(SeekFrom::Start(start)).map_err(other)?;
+            let mut bytes = Vec::with_capacity(usize::try_from(length - start).map_err(other)?);
+            opened.read_to_end(&mut bytes).map_err(other)?;
+            if u64::try_from(bytes.len()).ok() != Some(length - start) {
+                return Err(other(format!("{:?} changed while it was read", path.0)));
+            }
+            Ok(Suffix { bytes, length })
+        })
+        .await
+    }
+
     async fn put(
         &self,
         path: &ObjectPath,
@@ -233,7 +270,7 @@ impl ObjectStore for DirectoryStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     async fn conditional_writes(store: impl ObjectStore) {
@@ -281,6 +318,46 @@ mod tests {
     #[tokio::test]
     async fn memory_store_honours_conditions() {
         conditional_writes(MemoryStore::default()).await;
+    }
+
+    pub(crate) async fn suffixes(store: impl ObjectStore + Sync) {
+        let p = ObjectPath("a/f.parquet".into());
+        assert!(matches!(
+            store.get_suffix(&p, 4).await,
+            Err(StoreError::NotFound(_))
+        ));
+        store
+            .put(&p, b"0123456789".to_vec(), PutMode::Create)
+            .await
+            .unwrap();
+        for (n, bytes) in [
+            (0, &b""[..]),
+            (1, b"9"),
+            (4, b"6789"),
+            (10, b"0123456789"),
+            (64 << 10, b"0123456789"),
+            (u64::MAX, b"0123456789"),
+        ] {
+            assert_eq!(
+                store.get_suffix(&p, n).await.unwrap(),
+                Suffix {
+                    bytes: bytes.to_vec(),
+                    length: 10
+                },
+                "last {n}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_store_returns_an_object_s_last_bytes_and_its_length() {
+        suffixes(MemoryStore::default()).await;
+    }
+
+    #[tokio::test]
+    async fn directory_store_returns_an_object_s_last_bytes_and_its_length() {
+        let dir = tempfile::tempdir().unwrap();
+        suffixes(DirectoryStore::open(dir.path()).unwrap()).await;
     }
 
     #[tokio::test]

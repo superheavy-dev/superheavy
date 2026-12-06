@@ -15,7 +15,7 @@ pub use state::{
     CommitRefused, CommittedCopy, CopyInProgress, CopyOwner, Observation, PollRecord, Reading,
     Sighting, TableState, Unanswered,
 };
-pub use store::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
+pub use store::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError, Suffix};
 pub use table::{
     ColumnSpec, IcebergLocation, Ident, MirrorColumn, MirrorTable, MirrorType, SnapshotId,
     SourceId, SourceInstant, SourceType, SourceVersion, TableRef, Watermark,
