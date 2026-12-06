@@ -13,6 +13,13 @@ pub struct Object {
     pub etag: ETag,
 }
 
+/// The last bytes of an object, and the length of the whole object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suffix {
+    pub bytes: Vec<u8>,
+    pub length: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PutMode {
     /// Write only if no object exists at the path.
@@ -35,6 +42,26 @@ pub enum StoreError {
 
 pub trait ObjectStore {
     fn get(&self, path: &ObjectPath) -> impl Future<Output = Result<Object, StoreError>> + Send;
+
+    /// Returns the last `n` bytes of the object at `path`, or all of it when it is shorter,
+    /// with the object's length. A store that can read part of an object reads only those bytes;
+    /// the default reads the whole object.
+    fn get_suffix(
+        &self,
+        path: &ObjectPath,
+        n: u64,
+    ) -> impl Future<Output = Result<Suffix, StoreError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let mut bytes = self.get(path).await?.bytes;
+            let length = u64::try_from(bytes.len()).expect("an object in memory fits in u64");
+            let start = usize::try_from(length.saturating_sub(n)).expect("below the length");
+            bytes.drain(..start);
+            Ok(Suffix { bytes, length })
+        }
+    }
 
     /// Writes `bytes` at `path` if `mode` holds and returns the new entity tag.
     /// A failed condition is [`StoreError::PreconditionFailed`] and writes nothing.

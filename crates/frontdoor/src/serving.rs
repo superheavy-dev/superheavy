@@ -9,7 +9,7 @@ use arrow_array::RecordBatch;
 use futures_util::TryStreamExt;
 use superheavy_core::{
     ETag, Engine, FileCatalog, MirrorTable, Object, ObjectPath, ObjectStore, PutMode, SourceId,
-    SourceInstant, StoreError, TableRef,
+    SourceInstant, StoreError, Suffix, TableRef,
 };
 use superheavy_engine::{DuckDbEngine, Resources};
 use superheavy_router::{Config as RouterConfig, Router, SourceClock};
@@ -35,6 +35,13 @@ impl ObjectStore for MirrorStore {
         match self {
             Self::Directory(s) => s.get(path).await,
             Self::S3(s) => s.get(path).await,
+        }
+    }
+
+    async fn get_suffix(&self, path: &ObjectPath, n: u64) -> Result<Suffix, StoreError> {
+        match self {
+            Self::Directory(s) => s.get_suffix(path, n).await,
+            Self::S3(s) => s.get_suffix(path, n).await,
         }
     }
 

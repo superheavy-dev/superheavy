@@ -15,8 +15,10 @@ use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
 use futures_util::TryStreamExt;
 use object_store::CredentialProvider;
 use object_store::aws::{AmazonS3Builder, AwsCredential};
-use object_store::{ObjectStore as _, ObjectStoreExt as _, PutOptions, UpdateVersion};
-use superheavy_core::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError};
+use object_store::{
+    GetOptions, GetRange, ObjectStore as _, ObjectStoreExt as _, PutOptions, UpdateVersion,
+};
+use superheavy_core::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError, Suffix};
 use tokio::sync::Mutex;
 
 /// An S3 bucket, or a prefix in one, using S3's conditional writes.
@@ -711,6 +713,49 @@ impl ObjectStore for S3Store {
         })
     }
 
+    async fn get_suffix(&self, path: &ObjectPath, n: u64) -> Result<Suffix, StoreError> {
+        let key = self.key(path)?;
+        let missing = |e| match e {
+            object_store::Error::NotFound { .. } => StoreError::NotFound(path.clone()),
+            e => convert(e),
+        };
+        if n == 0 {
+            let meta = self.bucket.head(&key).await.map_err(missing)?;
+            return Ok(Suffix {
+                bytes: Vec::new(),
+                length: meta.size,
+            });
+        }
+        let options = GetOptions::new().with_range(Some(GetRange::Suffix(n)));
+        let result = self.bucket.get_opts(&key, options).await.map_err(missing)?;
+        let length = result.meta.size;
+        let expected = length.saturating_sub(n)..length;
+        if result.range != expected {
+            return Err(StoreError::Other(
+                format!(
+                    "{:?} returned bytes {:?} of {length}, not {expected:?}",
+                    path.0, result.range
+                )
+                .into(),
+            ));
+        }
+        let bytes = result.bytes().await.map_err(convert)?;
+        if u64::try_from(bytes.len()).ok() != Some(expected.end - expected.start) {
+            return Err(StoreError::Other(
+                format!(
+                    "{:?} returned {} bytes for {expected:?}",
+                    path.0,
+                    bytes.len()
+                )
+                .into(),
+            ));
+        }
+        Ok(Suffix {
+            bytes: bytes.to_vec(),
+            length,
+        })
+    }
+
     async fn put(
         &self,
         path: &ObjectPath,
@@ -861,6 +906,11 @@ mod tests {
             store("/Mirror_1/dev-2.v3/").url(),
             "s3://b/Mirror_1/dev-2.v3/"
         );
+    }
+
+    #[tokio::test]
+    async fn an_object_s_last_bytes_and_its_length_are_read_by_a_suffix_range() {
+        crate::local::tests::suffixes(store("mirror/dev")).await;
     }
 
     #[tokio::test]

@@ -7,8 +7,8 @@ use common::*;
 use duckdb::Connection;
 use serde_json::Value as Json;
 use superheavy_core::{
-    IcebergLocation, Ident, MirrorColumn, MirrorType, ObjectPath, ObjectStore, PutMode, SourceId,
-    TableRef,
+    ETag, IcebergLocation, Ident, MirrorColumn, MirrorType, Object, ObjectPath, ObjectStore,
+    PutMode, SourceId, StoreError, Suffix, TableRef,
 };
 use superheavy_mirror::{
     AdoptError, Destination, Layout, Resources, Verified, adopt, write_snapshot,
@@ -591,4 +591,102 @@ async fn a_data_file_a_later_snapshot_deleted_is_not_counted_or_read() {
         .await
         .unwrap();
     assert!(lake.adopt().await.is_ok());
+}
+
+#[derive(Default)]
+struct Reads {
+    whole: std::sync::Mutex<Vec<ObjectPath>>,
+    last: std::sync::Mutex<Vec<(ObjectPath, u64)>>,
+}
+
+struct Recorded {
+    store: DirectoryStore,
+    reads: Reads,
+}
+
+impl ObjectStore for Recorded {
+    async fn get(&self, path: &ObjectPath) -> Result<Object, StoreError> {
+        self.reads.whole.lock().unwrap().push(path.clone());
+        self.store.get(path).await
+    }
+
+    async fn get_suffix(&self, path: &ObjectPath, n: u64) -> Result<Suffix, StoreError> {
+        self.reads.last.lock().unwrap().push((path.clone(), n));
+        self.store.get_suffix(path, n).await
+    }
+
+    async fn put(
+        &self,
+        path: &ObjectPath,
+        bytes: Vec<u8>,
+        mode: PutMode,
+    ) -> Result<ETag, StoreError> {
+        self.store.put(path, bytes, mode).await
+    }
+
+    async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+        self.store.list(prefix).await
+    }
+
+    async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+        self.store.delete(path).await
+    }
+}
+
+#[tokio::test]
+async fn data_files_are_verified_from_their_footers_without_reading_them_whole() {
+    let lake = lake().await;
+    let recorded = Recorded {
+        store: lake.store.clone(),
+        reads: Reads::default(),
+    };
+    adopt(
+        &recorded,
+        &lake.url,
+        &lake.table_ref(),
+        &lake.uri(&lake.metadata),
+        &lake.columns,
+        u64::try_from(lake.table.rows.len()).unwrap(),
+        &Verified::default(),
+    )
+    .await
+    .unwrap();
+    let data_prefix = format!("{ROOT}/data/");
+    let whole = recorded.reads.whole.lock().unwrap().clone();
+    assert!(
+        whole.iter().all(|p| !p.0.starts_with(&data_prefix)),
+        "{whole:?}"
+    );
+    let data = lake.store.list(&ObjectPath(data_prefix)).await.unwrap();
+    assert!(!data.is_empty());
+    let mut expected = Vec::new();
+    for path in data {
+        let on_disk = std::fs::metadata(format!("{}{}", lake.url, path.0))
+            .unwrap()
+            .len();
+        expected.push((path, on_disk.min(64 * 1024)));
+    }
+    let mut last = recorded.reads.last.lock().unwrap().clone();
+    last.sort();
+    assert_eq!(last, expected);
+}
+
+#[tokio::test]
+async fn a_data_file_whose_size_is_not_the_manifest_s_is_refused() {
+    let lake = lake().await;
+    lake.rewrite(&lake.manifest().await, |entry| {
+        let Avro::Record(fields) = entry else {
+            unreachable!()
+        };
+        let file = &mut fields.iter_mut().find(|(n, _)| n == "data_file").unwrap().1;
+        let Avro::Long(size) = get(file, "file_size_in_bytes").clone() else {
+            panic!("a file size")
+        };
+        set(file, "file_size_in_bytes", Avro::Long(size + 1));
+    })
+    .await;
+    assert!(matches!(
+        lake.adopt().await,
+        Err(AdoptError::DataFile { why, .. }) if why.starts_with("holds ")
+    ));
 }
