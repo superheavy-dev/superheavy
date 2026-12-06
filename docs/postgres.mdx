@@ -79,8 +79,10 @@ audience = "analytics"
   PEM public key, or a JWKS whose `kid` selects the key).
 - A token is refused when its signature, algorithm, `exp`, `nbf`, issuer or audience does not
   verify, or when its tenant claim is not a non-empty string or an integer. It is checked again
-  before every statement and before each further batch of a suspended portal's rows, so a
-  session ends at its token's expiry.
+  before every statement and before each further batch of a suspended portal's rows. A session
+  waiting for its next message when its token expires is closed then with SQLSTATE `28000`, and
+  one still sending a result is closed a second later, so a session ends at its token's expiry
+  and frees its connection.
 - Every table a statement reads is replaced, inside the statement the engine runs, by a subquery
   that keeps only the tenant's rows. DuckDB's own parser then checks that every read of a mirrored
   table sits inside such a subquery comparing the tenant column with the tenant, or the statement
@@ -99,4 +101,16 @@ closed, so clients that open sockets and never authenticate cannot exhaust the s
 listen = "0.0.0.0:5433"
 max_connections = 500
 authentication_timeout_seconds = 10
+```
+
+With tenancy, `max_connections_per_tenant` in `[tenancy]` caps the connections one tenant holds
+at once, so one tenant cannot take every connection and lock the others out. A tenant's
+connections past the cap are refused with SQLSTATE `53300` after its token verifies; other
+tenants still connect. Unset, a tenant may hold up to `max_connections`:
+
+```toml
+max_connections = 500
+
+[tenancy]
+max_connections_per_tenant = 50
 ```

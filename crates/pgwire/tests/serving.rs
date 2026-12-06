@@ -1439,3 +1439,113 @@ async fn unauthenticated_connections_time_out_and_connections_past_the_cap_are_r
         vec![1, 3, 5]
     );
 }
+
+async fn connect_watched(
+    addr: SocketAddr,
+    password: &str,
+) -> (
+    Client,
+    tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
+) {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(addr.ip().to_string())
+        .port(addr.port())
+        .user("app")
+        .dbname("sales")
+        .password(password);
+    let (client, connection) = config.connect(NoTls).await.unwrap();
+    (client, tokio::spawn(connection))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_sessions_end_at_their_tokens_expiry_and_free_their_connections() {
+    let mirror = Mirror::standard().await;
+    let tenancy = hs256_tenancy(&mirror);
+    let addr = serve(&mirror, &format!("max_connections = 4\n{tenancy}")).await;
+    let lasting = connect(addr, Some(&tenant_token("globex"))).await.unwrap();
+    let exp = now_unix() + 1;
+    let short = token(&json!({ "tenant_id": "acme", "exp": exp }));
+    let mut idle = Vec::new();
+    for _ in 0..3 {
+        let (client, connection) = connect_watched(addr, &short).await;
+        assert_eq!(
+            ids(&client, "select id from orders order by id").await,
+            vec![1, 3, 5]
+        );
+        idle.push((client, connection));
+    }
+    let error = connect(addr, Some(&tenant_token("globex")))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "53300", "{error:?}");
+    for (_client, connection) in idle {
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(15), connection)
+            .await
+            .expect("an idle session outlived its token")
+            .unwrap();
+        assert!(
+            now_unix() > exp + 5,
+            "closed inside the 5 s leeway, at {}",
+            now_unix()
+        );
+        if let Err(error) = ended {
+            assert!(
+                error
+                    .as_db_error()
+                    .is_none_or(|e| e.code().code() == "28000"),
+                "{error:?}"
+            );
+        }
+    }
+    let arriving = connect(addr, Some(&tenant_token("globex"))).await.unwrap();
+    assert_eq!(
+        ids(&arriving, "select id from orders order by id").await,
+        vec![2, 4]
+    );
+    assert_eq!(
+        ids(&lasting, "select id from orders order by id").await,
+        vec![2, 4]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_tenant_cannot_hold_more_than_its_share_of_connections() {
+    let mirror = Mirror::standard().await;
+    let tenancy = hs256_tenancy(&mirror).replace(
+        "[tenancy.columns]",
+        "max_connections_per_tenant = 2\n[tenancy.columns]",
+    );
+    let addr = serve(&mirror, &format!("max_connections = 4\n{tenancy}")).await;
+    let first = connect(addr, Some(&tenant_token("acme"))).await.unwrap();
+    let second = connect(addr, Some(&tenant_token("acme"))).await.unwrap();
+    let error = connect(addr, Some(&tenant_token("acme")))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "53300", "{error:?}");
+    let globex = connect(addr, Some(&tenant_token("globex"))).await.unwrap();
+    assert_eq!(
+        ids(&globex, "select id from orders order by id").await,
+        vec![2, 4]
+    );
+    assert_eq!(
+        ids(&second, "select id from orders order by id").await,
+        vec![1, 3, 5]
+    );
+    drop(first);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let third = loop {
+        match connect(addr, Some(&tenant_token("acme"))).await {
+            Ok(client) => break client,
+            Err(error) if tokio::time::Instant::now() < deadline => {
+                assert_eq!(code(&error), "53300", "{error:?}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("a closed connection kept its tenant's slot: {error:?}"),
+        }
+    };
+    assert_eq!(
+        ids(&third, "select id from orders order by id").await,
+        vec![1, 3, 5]
+    );
+}

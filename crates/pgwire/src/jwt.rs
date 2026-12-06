@@ -1,3 +1,5 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Map, Value as Json};
@@ -24,6 +26,14 @@ pub enum Error {
     Read(std::path::PathBuf, std::io::Error),
     #[error("{0}: {1}")]
     Key(std::path::PathBuf, String),
+}
+
+/// A verified token: the tenant it names and the instant [`Verifier::verify`] starts refusing it
+/// as expired, or `None` when that instant is past what the system clock represents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub tenant: String,
+    pub expires: Option<SystemTime>,
 }
 
 /// Why a token was refused. The text is shown to the client.
@@ -76,7 +86,7 @@ impl Verifier {
 
     /// The tenant `token` names, when its signature, algorithm, expiry, not-before, issuer
     /// and audience all verify and its tenant claim is a non-empty string or an integer.
-    pub fn verify(&self, token: &str) -> Result<String, Refusal> {
+    pub fn verify(&self, token: &str) -> Result<Verified, Refusal> {
         let token = token.trim();
         if token.is_empty() {
             return Err(Refusal::Missing);
@@ -100,11 +110,22 @@ impl Verifier {
                 _ => Refusal::Invalid,
             })?
             .claims;
-        match claims.get(&self.claim) {
-            Some(Json::String(s)) if !s.is_empty() => Ok(s.clone()),
-            Some(Json::Number(n)) if n.is_i64() || n.is_u64() => Ok(n.to_string()),
-            _ => Err(Refusal::NoTenant),
-        }
+        let tenant = match claims.get(&self.claim) {
+            Some(Json::String(s)) if !s.is_empty() => s.clone(),
+            Some(Json::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+            _ => return Err(Refusal::NoTenant),
+        };
+        let exp = match claims.get("exp") {
+            Some(Json::Number(n)) => n
+                .as_u64()
+                .or_else(|| n.as_f64().map(|f| f.round() as u64))
+                .ok_or(Refusal::Invalid)?,
+            _ => return Err(Refusal::Invalid),
+        };
+        let expires = exp
+            .checked_add(LEEWAY_SECONDS + 1)
+            .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+        Ok(Verified { tenant, expires })
     }
 }
 
