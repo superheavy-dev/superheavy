@@ -570,6 +570,39 @@ fn complete_lines(file: &mut File, len: u64) -> std::io::Result<u64> {
     Ok(0)
 }
 
+fn copy_layout(
+    layout: &Layout,
+    held: &[superheavy_core::Ident],
+    excluded: &BTreeSet<superheavy_core::Ident>,
+) -> superheavy_mirror::Layout {
+    let kept = |ident: &&superheavy_core::Ident| !excluded.contains(*ident) || held.contains(ident);
+    superheavy_mirror::Layout {
+        sort_by: layout.sort.iter().filter(kept).cloned().collect(),
+        index_on: layout.index.iter().filter(kept).cloned().collect(),
+    }
+}
+
+async fn policy_excluded<S: ObjectStore + Sync>(
+    store: &S,
+    table: &TableRef,
+) -> BTreeSet<superheavy_core::Ident> {
+    let mut base = table.clone();
+    if base
+        .path
+        .last()
+        .is_some_and(|part| part.0.starts_with(superheavy_snowflake::CLASS_PART))
+    {
+        base.path.pop();
+    }
+    match PolicyStates::new(store).read(&base).await {
+        Ok(Some(state)) => match state.policies {
+            superheavy_core::policy::TablePolicies::Read(read) => read.excluded,
+            _ => BTreeSet::new(),
+        },
+        _ => BTreeSet::new(),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum WriteError {
     #[error(transparent)]
@@ -637,12 +670,8 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
             location: location(&self.url, &root),
             root,
         };
-        let copied =
-            |ident: &&superheavy_core::Ident| staged.columns.iter().any(|c| c.name == **ident);
-        let layout = superheavy_mirror::Layout {
-            sort_by: layout.sort.iter().filter(copied).cloned().collect(),
-            index_on: layout.index.iter().filter(copied).cloned().collect(),
-        };
+        let held: Vec<_> = staged.columns.iter().map(|c| c.name.clone()).collect();
+        let layout = copy_layout(layout, &held, &policy_excluded(&self.store, table).await);
         let delta = staged_as.as_ref().and_then(|s| s.delta.as_ref());
         let snapshot = match delta {
             Some(delta) => {
@@ -1613,26 +1642,51 @@ mod tests {
             .map(|at| takeover + at)
     }
 
+    #[test]
+    fn only_layout_columns_a_policy_keeps_out_of_the_copy_are_left_out() {
+        let ids = |names: &[&str]| names.iter().map(|n| Ident((*n).into())).collect::<Vec<_>>();
+        let layout = Layout {
+            sort: ids(&["ID", "EMAIL", "GONE"]),
+            index: ids(&["EMAIL", "ID"]),
+        };
+        let held = ids(&["ID", "NAME"]);
+        let excluded: BTreeSet<Ident> = ids(&["EMAIL", "PHONE"]).into_iter().collect();
+        let written = copy_layout(&layout, &held, &excluded);
+        assert_eq!(written.sort_by, ids(&["ID", "GONE"]));
+        assert_eq!(written.index_on, ids(&["ID"]));
+        let unprotected = copy_layout(&layout, &held, &BTreeSet::new());
+        assert_eq!(unprotected.sort_by, layout.sort);
+        assert_eq!(unprotected.index_on, layout.index);
+        let still_held: BTreeSet<Ident> = ids(&["ID"]).into_iter().collect();
+        assert_eq!(
+            copy_layout(&layout, &held, &still_held).sort_by,
+            layout.sort
+        );
+    }
+
     #[tokio::test]
-    async fn a_layout_column_the_copy_does_not_hold_is_left_out_instead_of_failing_every_copy() {
+    async fn a_layout_column_the_copy_lacks_without_a_policy_still_fails_the_copy() {
         let root = tempfile::tempdir().unwrap();
         let unexpected = Arc::new(Mutex::new(Vec::new()));
         let layout = Layout {
             sort: vec![Ident("ID".into()), Ident("SSN".into())],
-            index: vec![Ident("SSN".into())],
+            index: vec![Ident("ID".into())],
         };
         run_with_layout_until(root.path(), &unexpected, layout, |events| {
-            confirmed_after_commit(events, 1)
+            kind(events, "copy")
+                .iter()
+                .any(|e| e["result"] == "writer_failed")
         })
         .await;
         let all = events(root.path());
-        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
-        assert_eq!(kind(&all, "commit").len(), 1, "{all:#?}");
-        let failed: Vec<_> = kind(&all, "copy")
-            .into_iter()
-            .filter(|e| e["result"] != "committed")
-            .collect();
-        assert!(failed.is_empty(), "{failed:#?}");
+        assert!(kind(&all, "commit").is_empty(), "{all:#?}");
+        let failed = kind(&all, "copy");
+        assert!(
+            failed.iter().any(|e| e["error"].as_str().is_some_and(
+                |m| m.contains("layout column Ident(\"SSN\") is not a column of the copy")
+            )),
+            "{failed:#?}"
+        );
     }
 
     #[tokio::test]
