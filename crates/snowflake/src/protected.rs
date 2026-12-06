@@ -7,7 +7,7 @@ use superheavy_core::policy::{
 use superheavy_core::{Ident, ObjectStore, SourceInstant, SourceVersion, TableRef};
 
 use crate::metadata::{self, TableFacts};
-use crate::source::{Observation, SnowflakeSource, SourceError};
+use crate::source::{Observation, SnowflakeSource, SourceError, server_now};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Policies {
@@ -189,11 +189,26 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
             return Ok((at, observed));
         }
         let states = PolicyStates::new(&self.store);
+        let mut fetched_by = None;
         for (table, observation) in tables.iter().zip(&mut observed) {
             let Some(observation) = observation else {
                 continue;
             };
             let policies = match states.read(table).await {
+                Ok(Some(state)) if state.read_from > observation.at => {
+                    let clock = match fetched_by {
+                        Some(clock) => clock,
+                        None => *fetched_by.insert(server_now(&self.poll_client).await?),
+                    };
+                    if state.read_from > clock {
+                        Policies {
+                            tag: "unknown".to_string(),
+                            read: Err("the policies were read after the source clock".into()),
+                        }
+                    } else {
+                        Policies::read(Some(&state), observation.at)
+                    }
+                }
                 Ok(state) => Policies::read(state.as_ref(), observation.at),
                 Err(e) => Policies {
                     tag: "unknown".to_string(),

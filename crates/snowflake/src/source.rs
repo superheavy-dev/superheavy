@@ -3269,6 +3269,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_copy_refuses_a_stamp_ahead_of_observation_and_copy_clock() {
+        let t = table("M2_ADAPTER", "A");
+        let state = policy_state(&t, 60_000_001_000, &["X"], &[]);
+        let (source, requests) = policy_source(&[], Some(state)).await;
+        let copy = source.full_copy(&t, &ObjectPath("staging".into())).await;
+        assert!(
+            unload(&requests).is_none(),
+            "the copy unloaded data using a state read 60 seconds ahead of the fake source: {copy:?}"
+        );
+        assert!(
+            matches!(copy, Err(SourceError::Policies { .. })),
+            "{copy:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn policy_state_for_copy_is_aged_by_the_poller_stamp() {
         let t = table("M2_ADAPTER", "A");
         for max_age_seconds in [150, 630] {

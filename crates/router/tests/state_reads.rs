@@ -421,6 +421,33 @@ async fn policy_state_that_expires_during_load_is_not_served() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn policy_expires_before_a_cached_answer_is_returned() {
+    let (store, router) = mirror(Duration::ZERO).await;
+    policies_read(&store, 630, 630).await;
+    served(&query(&router).await);
+    store.0.hold_copy.store(true, Ordering::SeqCst);
+    let mut statement = std::pin::pin!(query(&router));
+    pending(statement.as_mut()).await;
+    assert!(!store.0.hold_copy.load(Ordering::SeqCst));
+    router.clock().0.store(SECOND, Ordering::SeqCst);
+    store.0.release_copy.notify_one();
+    live_because(&statement.await, "policy_unknown:SALES.PUBLIC.ORDERS");
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_expires_before_a_new_answer_is_returned() {
+    let (store, router) = mirror(Duration::ZERO).await;
+    policies_read(&store, 630, 630).await;
+    store.0.hold_engine.store(true, Ordering::SeqCst);
+    let mut statement = std::pin::pin!(query(&router));
+    pending(statement.as_mut()).await;
+    assert!(!store.0.hold_engine.load(Ordering::SeqCst));
+    router.clock().0.store(SECOND, Ordering::SeqCst);
+    store.0.release_engine.notify_one();
+    live_because(&statement.await, "policy_unknown:SALES.PUBLIC.ORDERS");
+}
+
+#[tokio::test(start_paused = true)]
 async fn policy_state_without_stamp_expires_after_legacy_limit() {
     let (store, router) = mirror(Duration::ZERO).await;
     policies_read(&store, 150, 630).await;

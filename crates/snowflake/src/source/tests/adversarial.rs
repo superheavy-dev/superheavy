@@ -253,12 +253,20 @@ async fn a_rewritten_state_with_the_same_policies_still_commits() {
 #[tokio::test]
 async fn a_policy_read_from_after_the_observation_is_accepted() {
     let t = table("M2_ADAPTER", "A");
-    let select = staged_select(
-        &["SSN"],
-        policy_state(&t, i64::MAX - 1, &["X", "SSN"], &["SSN"]),
-    )
+    let (source, requests) = super::source(super::Account {
+        more_columns_of_a: &["SSN"],
+        token_clock: |now| now - 1,
+        ..super::created_at(super::one_table_account("A", false), "0.000000100")
+    })
     .await;
-    assert_eq!(select.unwrap(), ["\"X\""]);
+    let source = source.with_policy_states();
+    PolicyStates::new(&source.store)
+        .write(&policy_state(&t, 1_002, &["X", "SSN"], &["SSN"]))
+        .await
+        .unwrap();
+    let outcome = source.full_copy(&t, &ObjectPath("staging".into())).await;
+    assert!(matches!(outcome, Ok(CopyOutcome::Staged(_))), "{outcome:?}");
+    assert_eq!(select_list(&copy_sql(&requests)), ["\"X\""]);
 }
 
 #[tokio::test]

@@ -341,6 +341,7 @@ struct Table {
     reading: Arc<Reading>,
     copy: superheavy_core::CommittedCopy,
     class_key: Option<ClassKey>,
+    policies_until: SourceInstant,
 }
 
 impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
@@ -681,6 +682,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             && encoded.columns == described.columns
         {
             self.unchanged(epoch)?;
+            self.policies_still_current(&fresh)?;
             return Ok(Served {
                 body: reply::body(&query_id, &encoded, &names),
                 query_id,
@@ -711,6 +713,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
         let encoded =
             encode(format, &described, &batches, rows).map_err(|e| format!("encode_error:{e}"))?;
         self.unchanged(epoch)?;
+        self.policies_still_current(&fresh)?;
         let body = reply::body(&query_id, &encoded, &names);
         let tags = fresh.iter().map(|t| t.table.key()).collect();
         self.results
@@ -758,6 +761,14 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             })
             .collect();
         Ok((Some(common.staleness), copies))
+    }
+
+    fn policies_still_current(&self, fresh: &[Table]) -> Result<(), String> {
+        let now = self.clock.now().ok_or("source_clock_unknown")?;
+        match fresh.iter().find(|t| now > t.policies_until) {
+            Some(t) => Err(format!("policy_unknown:{}", display(&t.table))),
+            None => Ok(()),
+        }
     }
 
     fn unchanged(&self, epoch: u64) -> Result<(), String> {
@@ -869,6 +880,13 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                 reading,
                 copy,
                 class_key,
+                policies_until: SourceInstant(
+                    state.read_from.0.saturating_add(
+                        i64::try_from(state.max_age_seconds)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(1_000_000_000),
+                    ),
+                ),
             });
         }
         Ok(fresh)
