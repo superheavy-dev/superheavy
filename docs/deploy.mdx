@@ -13,6 +13,9 @@ change that limit; keep it under your supervisor's grace period. A second signal
 The copy in flight is abandoned before it is published, so the mirror keeps serving its last
 committed copy, and the next run copies again from there.
 
+A stop does not suspend the sync warehouse, which keeps billing until its own `AUTO_SUSPEND`
+fires. Set `AUTO_SUSPEND = 60` on the sync warehouse.
+
 The repository's [`deploy/`](https://github.com/superheavy-dev/superheavy/tree/main/deploy)
 directory has a container image, a Helm chart, a Terraform module and Prometheus and Grafana files.
 

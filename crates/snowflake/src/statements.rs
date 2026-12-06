@@ -46,10 +46,10 @@ pub struct Cancelled {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cancellation {
-    /// Snowflake accepted the cancellation.
+    /// Snowflake accepted the cancellation. It also accepts one for a statement that already
+    /// ended.
     Confirmed,
-    /// Snowflake answered the cancellation with this error, as it does for a statement that
-    /// already ended.
+    /// Snowflake answered the cancellation with this error.
     Failed(String),
     /// The deadline passed before Snowflake answered, or before it returned the statement's
     /// handle.

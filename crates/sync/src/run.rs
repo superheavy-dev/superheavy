@@ -1014,7 +1014,7 @@ mod tests {
 
     #[derive(Clone)]
     struct Hold {
-        matches: fn(&str) -> bool,
+        matches: Arc<dyn Fn(&str) -> bool + Send + Sync>,
         held: Arc<Notify>,
     }
 
@@ -2925,25 +2925,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         first(root).await;
-        let store = DirectoryStore::open(&root.join("store")).unwrap();
-        let earlier = store
-            .list(&ObjectPath("_superheavy/publishes/".into()))
-            .await
-            .unwrap()
-            .iter()
-            .filter_map(|claim| {
-                claim
-                    .0
-                    .rsplit('/')
-                    .next()?
-                    .strip_suffix(".json")?
-                    .parse::<i64>()
-                    .ok()
-            })
-            .max()
-            .unwrap();
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let earlier = held_since(&catalog).await;
         let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
-        let catalog = FileCatalog::new(store);
         let stop = async {
             wait_for(root, |log| {
                 kind(log, "poll").iter().any(|p| p["held_since"] == earlier)
@@ -6293,6 +6277,12 @@ mod tests {
             assert!(stopped[0]["error"].is_null(), "{stopped:?}");
         }
 
+        fn assert_every_cancel_confirmed(&self) {
+            for event in kind(&self.events, "cancelled") {
+                assert_eq!(event["outcome"], "confirmed", "{event}");
+            }
+        }
+
         fn assert_cancelled(&self, statement: fn(&str) -> bool) {
             let cancelled = self.cancelled(statement);
             assert!(!cancelled.is_empty(), "{:#?}", self.events);
@@ -6304,10 +6294,13 @@ mod tests {
         }
     }
 
-    fn holding(knobs: &mut Knobs, matches: fn(&str) -> bool) -> Arc<Notify> {
+    fn holding(
+        knobs: &mut Knobs,
+        matches: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Arc<Notify> {
         let held = Arc::new(Notify::new());
         knobs.hold = Some(Hold {
-            matches,
+            matches: Arc::new(matches),
             held: held.clone(),
         });
         held
@@ -6415,6 +6408,356 @@ mod tests {
         .expect("the resumed daemon copies in time")
         .unwrap();
         assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+    }
+
+    async fn held_since(catalog: &FileCatalog<DirectoryStore>) -> i64 {
+        let (record, _) = catalog
+            .latest_poll(&SourceId("acct".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        record
+            .in_flight_since
+            .map_or(record.requested_at, |m| m.min(record.requested_at))
+            .0
+    }
+
+    #[derive(Clone)]
+    struct StopAt {
+        store: DirectoryStore,
+        armed: Arc<AtomicBool>,
+        seen: Arc<AtomicU64>,
+        at: u64,
+        land_first: bool,
+        under: &'static str,
+        held: Arc<Notify>,
+    }
+
+    impl StopAt {
+        fn new(root: &Path, at: u64, land_first: bool, armed: bool) -> Self {
+            StopAt {
+                store: directory_store(root).unwrap(),
+                armed: Arc::new(AtomicBool::new(armed)),
+                seen: Arc::default(),
+                at,
+                land_first,
+                under: "",
+                held: Arc::new(Notify::new()),
+            }
+        }
+
+        fn stops_here(&self, path: &ObjectPath) -> bool {
+            self.armed.load(Ordering::SeqCst)
+                && path.0.starts_with(self.under)
+                && self.seen.fetch_add(1, Ordering::SeqCst) + 1 == self.at
+        }
+    }
+
+    impl ObjectStore for StopAt {
+        async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+            self.store.get(path).await
+        }
+
+        async fn put(
+            &self,
+            path: &ObjectPath,
+            bytes: Vec<u8>,
+            mode: PutMode,
+        ) -> Result<superheavy_core::ETag, StoreError> {
+            if self.stops_here(path) {
+                if self.land_first {
+                    let _ = self.store.put(path, bytes, mode).await;
+                }
+                self.held.notify_one();
+                return std::future::pending().await;
+            }
+            self.store.put(path, bytes, mode).await
+        }
+
+        async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+            self.store.list(prefix).await
+        }
+
+        async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+            if self.stops_here(path) {
+                if self.land_first {
+                    let _ = self.store.delete(path).await;
+                }
+                self.held.notify_one();
+                return std::future::pending().await;
+            }
+            self.store.delete(path).await
+        }
+    }
+
+    impl MirrorStore for StopAt {
+        fn url(&self) -> String {
+            self.store.url()
+        }
+    }
+
+    fn stop_points() -> Vec<u64> {
+        if std::env::var_os("SUPERHEAVY_FULL_SWEEP").is_some() {
+            (1..=30).collect()
+        } else {
+            vec![1, 3, 8, 21, 30]
+        }
+    }
+
+    async fn front_door_rows(root: &Path) -> Option<Vec<(i64, Option<String>)>> {
+        use arrow_array::Array;
+        use futures_util::TryStreamExt;
+        use superheavy_core::Engine;
+        let store = directory_store(root).unwrap();
+        let (state, _) = FileCatalog::new(store.clone())
+            .load(&table())
+            .await
+            .unwrap()?;
+        let copy = state.copy?;
+        let engine = superheavy_engine::DuckDbEngine::open(
+            FileCatalog::new(store.clone()),
+            store,
+            &superheavy_engine::Resources {
+                local_dir: root.join(format!("engine-{}", uuid::Uuid::new_v4())),
+                cache_bytes: 1 << 20,
+                memory_limit_bytes: 1 << 28,
+                threads: 1,
+            },
+        )
+        .unwrap();
+        let sql = format!(
+            "SELECT CAST(ID AS BIGINT) AS ID, NAME FROM {} ORDER BY ID",
+            superheavy_engine::relation(&copy.mirror.table)
+        );
+        let batches: Vec<RecordBatch> = engine
+            .session("UTC")
+            .execute(&sql, std::slice::from_ref(&copy.mirror))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        Some(
+            batches
+                .iter()
+                .flat_map(|b| {
+                    let ids = b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array::Int64Array>()
+                        .unwrap();
+                    let names = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+                    (0..b.num_rows())
+                        .map(|i| {
+                            (
+                                ids.value(i),
+                                (!names.is_null(i)).then(|| names.value(i).to_owned()),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        )
+    }
+
+    async fn the_front_door_converges(root: &Path, knobs: Knobs, rows: &[Row]) {
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let want = expected(rows);
+        let served = async {
+            while front_door_rows(root).await.as_ref() != Some(&want) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), drive(root, client, served))
+            .await
+            .expect("the next run serves the source's rows in time")
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+    }
+
+    async fn stop_anywhere_in_the_store(delta: bool) {
+        for land_first in [false, true] {
+            for at in stop_points() {
+                eprintln!("delta={delta} land_first={land_first} at={at}");
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let store = StopAt::new(root, at, land_first, !delta);
+                let knobs = if delta {
+                    Knobs {
+                        feed: Some(Feed::tracked(&ROWS)),
+                        ..Knobs::new()
+                    }
+                } else {
+                    Knobs::new()
+                };
+                let steps = {
+                    let (knobs, armed) = (knobs.clone(), store.armed.clone());
+                    async move {
+                        if delta {
+                            committed_locally(root, 1).await;
+                            rewrite(&knobs, &APPENDED);
+                            armed.store(true, Ordering::SeqCst);
+                        }
+                    }
+                };
+                let held = store.held.clone();
+                let stopped = stop_when_held(
+                    root,
+                    store,
+                    knobs.clone(),
+                    None,
+                    held,
+                    steps,
+                    Duration::from_secs(5),
+                )
+                .await;
+                stopped.assert_prompt();
+                stopped.assert_every_cancel_confirmed();
+                let served = front_door_rows(root).await;
+                let valid = if delta {
+                    vec![Some(expected(&ROWS)), Some(expected(&APPENDED))]
+                } else {
+                    vec![None, Some(expected(&ROWS))]
+                };
+                assert!(valid.contains(&served), "{served:?}");
+                the_front_door_converges(root, knobs, if delta { &APPENDED } else { &ROWS }).await;
+            }
+        }
+    }
+
+    async fn stop_at_any_statement(delta: bool) {
+        for at in stop_points() {
+            eprintln!("delta={delta} at={at}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let armed = Arc::new(AtomicBool::new(!delta));
+            let seen = Arc::new(AtomicU64::new(0));
+            let mut knobs = if delta {
+                Knobs {
+                    feed: Some(Feed::tracked(&ROWS)),
+                    ..Knobs::new()
+                }
+            } else {
+                Knobs::new()
+            };
+            let held = holding(&mut knobs, {
+                let (armed, seen) = (armed.clone(), seen.clone());
+                move |sql: &str| {
+                    !sql.starts_with("cancel ")
+                        && armed.load(Ordering::SeqCst)
+                        && seen.fetch_add(1, Ordering::SeqCst) + 1 == at
+                }
+            });
+            let steps = {
+                let (knobs, armed) = (knobs.clone(), armed.clone());
+                async move {
+                    if delta {
+                        committed_locally(root, 1).await;
+                        rewrite(&knobs, &APPENDED);
+                        armed.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            let stopped = stop_when_held(
+                root,
+                directory_store(root).unwrap(),
+                knobs.clone(),
+                None,
+                held,
+                steps,
+                Duration::from_secs(5),
+            )
+            .await;
+            stopped.assert_prompt();
+            assert!(
+                !kind(&stopped.events, "cancelled").is_empty(),
+                "{:#?}",
+                stopped.events
+            );
+            stopped.assert_every_cancel_confirmed();
+            let served = front_door_rows(root).await;
+            let valid = if delta {
+                vec![Some(expected(&ROWS)), Some(expected(&APPENDED))]
+            } else {
+                vec![None, Some(expected(&ROWS))]
+            };
+            assert!(valid.contains(&served), "{served:?}");
+            knobs.hold = None;
+            the_front_door_converges(root, knobs, if delta { &APPENDED } else { &ROWS }).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_takeover_after_a_stop_between_the_publish_and_its_poll_record_holds_from_the_record()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = StopAt {
+            under: "_superheavy/polls/",
+            ..StopAt::new(root, 1, false, false)
+        };
+        let steps = {
+            let armed = store.armed.clone();
+            async move {
+                wait_for(root, |log| {
+                    confirmed_after_commit(log, 1) && !kind(log, "local_copy").is_empty()
+                })
+                .await;
+                armed.store(true, Ordering::SeqCst);
+            }
+        };
+        let held = store.held.clone();
+        stop_when_held(
+            root,
+            store,
+            Knobs::new(),
+            None,
+            held,
+            steps,
+            Duration::from_secs(5),
+        )
+        .await
+        .assert_prompt();
+        let catalog = FileCatalog::new(directory_store(root).unwrap());
+        let mark = held_since(&catalog).await;
+        let client = account(root.join("store"), Arc::new(Mutex::new(Vec::new()))).await;
+        let held = async {
+            wait_for(root, |log| {
+                kind(log, "poll").iter().any(|p| p["held_since"].is_i64())
+            })
+            .await;
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive(root, client, held))
+            .await
+            .unwrap()
+            .unwrap();
+        let events = events(root);
+        let polls = kind(&events, "poll");
+        let first_held = polls.iter().find(|p| p["held_since"].is_i64()).unwrap();
+        assert_eq!(first_held["held_since"], mark, "{polls:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_at_any_store_write_of_a_full_copy_serves_nothing_or_the_whole_copy_and_the_next_run_converges()
+     {
+        stop_anywhere_in_the_store(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_at_any_store_write_of_a_delta_serves_one_whole_copy_and_the_next_run_converges()
+    {
+        stop_anywhere_in_the_store(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_at_any_statement_of_a_full_copy_cancels_it_and_the_next_run_converges() {
+        stop_at_any_statement(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_at_any_statement_of_a_delta_cancels_it_and_the_next_run_converges() {
+        stop_at_any_statement(true).await;
     }
 
     async fn committed_copy(root: &Path) -> Option<superheavy_core::SnapshotId> {
@@ -6677,14 +7020,9 @@ mod tests {
                 arrivals: Some(root.join("arrivals.jsonl")),
                 ..Knobs::new()
             };
-            holding(
-                &mut knobs,
-                if hanging_cancels {
-                    |sql| full_copy(sql) || sql.starts_with("cancel ")
-                } else {
-                    full_copy
-                },
-            );
+            holding(&mut knobs, move |sql: &str| {
+                full_copy(sql) || (hanging_cancels && sql.starts_with("cancel "))
+            });
             let fake = fake_account(root.join("store"), Arc::default(), knobs).await;
             let statements = Statements::default();
             let client = fake.client.tracked_by(&statements);
