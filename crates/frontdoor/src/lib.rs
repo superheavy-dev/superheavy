@@ -275,6 +275,7 @@ impl FrontDoor {
                     CLIENT_DEADLINE
                 };
                 let refused = shared.edge.refuses(peer.ip());
+                stall::wake_writes_per_128_kib_read(&stream);
                 let stream = WriteDeadline::new(stream, deadline);
                 let mut builder = hyper::server::conn::http1::Builder::new();
                 builder

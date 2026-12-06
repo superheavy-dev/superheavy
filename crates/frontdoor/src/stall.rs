@@ -7,6 +7,13 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 
+pub(crate) fn wake_writes_per_128_kib_read(stream: &tokio::net::TcpStream) {
+    #[cfg(target_os = "linux")]
+    let _ = socket2::SockRef::from(stream).set_tcp_notsent_lowat(128 << 10);
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+}
+
 pub(crate) struct WriteDeadline<S> {
     inner: S,
     after: Duration,

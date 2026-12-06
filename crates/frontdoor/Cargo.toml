@@ -39,6 +39,9 @@ tower-service = "0.3"
 url = { version = "2", features = ["serde"] }
 uuid.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
 [dev-dependencies]
 arrow-schema = "60.2.0"
 base64.workspace = true
