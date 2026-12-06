@@ -191,31 +191,7 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
     let [Statement::Query(query)] = statements.as_slice() else {
         return refused("statement");
     };
-    let mut binder = Binder {
-        catalog,
-        session,
-        ctx: Ctx {
-            database: session.database.clone(),
-            search_path: session.search_path.clone(),
-            ..Ctx::default()
-        },
-        columns: BTreeSet::new(),
-        protected: BTreeSet::new(),
-        complete: true,
-        quiet: false,
-        unsupported: BTreeSet::new(),
-        constructs: BTreeSet::new(),
-        next: 0,
-        views: Vec::new(),
-        query_depth: 0,
-        probe: None,
-        day_bucket: 0,
-        guards: 0,
-        nesting: Nesting::default(),
-        deepest: None,
-        aggregating: Vec::new(),
-        window_definition: 0,
-    };
+    let mut binder = Binder::new(session, catalog);
     let bound = binder.query(query, Naming::Output);
     let columns = if binder.complete {
         ColumnSet::Complete(binder.columns)
@@ -258,6 +234,36 @@ pub fn translate(sql: &str, session: &Session, catalog: &dyn Catalog) -> Transla
         Err(refusals)
     };
     Translation { columns, outcome }
+}
+
+impl<'a> Binder<'a> {
+    fn new(session: &'a Session, catalog: &'a dyn Catalog) -> Binder<'a> {
+        Binder {
+            catalog,
+            session,
+            ctx: Ctx {
+                database: session.database.clone(),
+                search_path: session.search_path.clone(),
+                ..Ctx::default()
+            },
+            columns: BTreeSet::new(),
+            protected: BTreeSet::new(),
+            complete: true,
+            quiet: false,
+            unsupported: BTreeSet::new(),
+            constructs: BTreeSet::new(),
+            next: 0,
+            views: Vec::new(),
+            query_depth: 0,
+            probe: None,
+            day_bucket: 0,
+            guards: 0,
+            nesting: Nesting::default(),
+            deepest: None,
+            aggregating: Vec::new(),
+            window_definition: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1110,6 +1116,7 @@ impl Binder<'_> {
             if constant(r) {
                 if !self.null_tested(r) {
                     self.refuse("nested division");
+                    return "NULL".into();
                 }
                 format!(
                     "(CASE WHEN {} IS NULL THEN NULL ELSE {quotient} END)",
@@ -1157,6 +1164,14 @@ impl Binder<'_> {
                 return None;
             }
         }
+        if !args
+            .iter()
+            .filter(|a| constant(a))
+            .all(|a| self.null_tested(a))
+        {
+            self.refuse("nested SPLIT_PART");
+            return Some("NULL".into());
+        }
         let arg = |i: usize| {
             if bound[i] {
                 names[i]
@@ -1187,12 +1202,7 @@ impl Binder<'_> {
             .iter()
             .zip(&values)
             .filter(|(a, _)| constant(a))
-            .map(|(a, v)| {
-                if !self.null_tested(a) {
-                    self.refuse("nested SPLIT_PART");
-                }
-                format!("{v} IS NULL")
-            })
+            .map(|(_, v)| format!("{v} IS NULL"))
             .collect();
         Some(if constants.is_empty() {
             format!("({sql})")
@@ -1214,9 +1224,8 @@ impl Binder<'_> {
     }
 
     // DuckDB: an expression cannot bind a value to a name, and a lambda body stops the constant
-    // folding that drops a guard's errors behind a constant NULL operand, so a guard tests a
-    // repeating constant operand for NULL by repeating it in full. A constant that holds such a
-    // test doubles again, so the tests nest at most two deep.
+    // folding that drops a guard's errors behind a constant NULL operand, so a constant operand is
+    // tested for NULL by repeating it.
     fn null_tested(&mut self, constant: &E) -> bool {
         let null_tests = constant.nesting.null_tests.saturating_add(1);
         self.nesting.null_tests = self.nesting.null_tests.max(null_tests);
@@ -3702,8 +3711,10 @@ impl Binder<'_> {
                         };
                         if tested.is_some_and(|e| !self.null_tested(e)) {
                             self.refuse("nested division");
+                            "NULL".into()
+                        } else {
+                            exact_divide_once(&l, a.1, &r, b.1, scale, captured)
                         }
-                        exact_divide_once(&l, a.1, &r, b.1, scale, captured)
                     }
                 };
                 self.construct(key);
@@ -4451,10 +4462,10 @@ impl Binder<'_> {
                         sql(0),
                         sql(1)
                     );
-                    if constant(value) {
-                        if !self.null_tested(value) {
-                            self.refuse("nested NULLIF");
-                        }
+                    if constant(value) && !self.null_tested(value) {
+                        self.refuse("nested NULLIF");
+                        "NULL".into()
+                    } else if constant(value) {
                         format!("(CASE WHEN {} IS NULL THEN NULL ELSE {pair} END)", sql(0))
                     } else {
                         pair
@@ -4845,4 +4856,44 @@ fn exact_divide(l: &str, l_scale: u8, r: &str, r_scale: u8, scale: u8, round: bo
     format!(
         "(CASE WHEN {l} IS NULL OR {r} IS NULL THEN NULL WHEN {d} = 0 THEN error('Division by zero') ELSE {value} END)"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::MemoryCatalog;
+
+    #[test]
+    fn a_guard_over_a_constant_refused_for_its_null_tests_stops_repeating_its_operand() {
+        let chains = [
+            ("'a,b,c'", "split_part(@, ',', 1)", "nested SPLIT_PART"),
+            ("5", "nullif(@, nullif(nullif(1, 2), 3))", "nested NULLIF"),
+            ("3", "((7 % (7 % 3)) % @)", "nested division"),
+            ("3e0", "((7e0 / (7e0 / 3e0)) / @)", "nested division"),
+        ];
+        let session = Session::new(None, None);
+        let catalog = MemoryCatalog::default();
+        for (start, step, key) in chains {
+            let mut value = start.to_owned();
+            let mut sizes = Vec::new();
+            for _ in 0..14 {
+                value = step.replace('@', &value);
+                let source = format!("select {value}");
+                let statements = Parser::parse_sql(&SnowflakeDialect {}, &source).unwrap();
+                let [Statement::Query(query)] = statements.as_slice() else {
+                    panic!("{source}");
+                };
+                let mut binder = Binder::new(&session, &catalog);
+                sizes.push(binder.query(query, Naming::Output).sql.len());
+                if sizes.len() == 14 {
+                    assert!(
+                        binder.unsupported.contains(key),
+                        "{key}: {:?}",
+                        binder.unsupported
+                    );
+                }
+            }
+            assert!(sizes.iter().all(|size| *size < 8192), "{key}: {sizes:?}");
+        }
+    }
 }

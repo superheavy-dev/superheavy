@@ -1192,3 +1192,24 @@ fn guards_over_constant_operands_grow_linearly_or_are_refused_at_the_third_neste
         }
     }
 }
+
+#[test]
+fn guards_over_a_constant_nested_to_the_parser_limit_are_refused() {
+    let (_, catalog) = inputs();
+    for (depth, start, step, key) in [
+        (40, "'a,b,c'", "split_part(@, ',', 1)", "nested SPLIT_PART"),
+        (
+            40,
+            "5",
+            "nullif(@, nullif(nullif(1, 2), 3))",
+            "nested NULLIF",
+        ),
+        (20, "3e0", "((7e0 / (7e0 / 3e0)) / @)", "nested division"),
+    ] {
+        let value = (0..depth).fold(start.to_owned(), |sql, _| step.replace('@', &sql));
+        let refused = translate(&format!("select {value} from texts"), &session(), &catalog)
+            .outcome
+            .unwrap_err();
+        assert!(format!("{refused:?}").contains(key), "{refused:?}");
+    }
+}
