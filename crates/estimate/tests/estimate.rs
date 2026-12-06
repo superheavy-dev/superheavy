@@ -1809,7 +1809,9 @@ fn the_html_report_shows_net_savings_a_month_and_a_year_and_where_reads_go() {
     assert!(page.contains("Superheavy answers 71% of read spend (25% of reads) from the mirror."));
     assert!(page.contains("style=\"width: 71.4%\""));
     assert!(page.contains("The mirror takes 152 reads a month, 0.2 an hour on average"));
-    assert!(page.contains("7 successful SELECTs were answered by the result cache"));
+    assert!(page.contains(
+        "7 successful SELECTs were answered by the result cache or metadata. They use no warehouse compute and are not counted."
+    ));
     let fallbacks = &page[page.find("<section id=\"fallbacks\">").expect("fallbacks")..];
     let order: Vec<usize> = [
         "reads a view or other non-table object",
@@ -1827,6 +1829,26 @@ fn the_html_report_shows_net_savings_a_month_and_a_year_and_where_reads_go() {
             .contains("eligible and recommended")
     );
     assert!(!page.contains("Every figure and its formula"));
+}
+
+#[test]
+fn the_text_report_says_reads_without_a_warehouse_use_no_warehouse_compute() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &[]);
+    let report = text(&inputs, &plan, &e);
+    assert!(
+        report.contains(
+            "7 successful SELECTs were answered by the result cache or metadata and use no warehouse compute."
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "Reads answered by the result cache\n   use no warehouse compute and are not counted."
+        ),
+        "{report}"
+    );
 }
 
 #[test]

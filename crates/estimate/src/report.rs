@@ -634,7 +634,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
     let _ = writeln!(out, "   {:<50} {:>12}", "Total", month(total));
     let _ = writeln!(
         out,
-        "   {} successful SELECTs were answered without a warehouse (result cache or metadata) and cost nothing.\n",
+        "   {} successful SELECTs were answered by the result cache or metadata and use no warehouse compute.\n",
         inputs.workload.warehouse_free_reads
     );
     let _ = writeln!(
@@ -747,7 +747,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
         out,
         "   cost of their tables while the mirror stays within 500 GB. Reads answered by the result cache"
     );
-    let _ = writeln!(out, "   are already free and are not counted.");
+    let _ = writeln!(out, "   use no warehouse compute and are not counted.");
     for (share, credits) in &plan.shares {
         let _ = writeln!(
             out,

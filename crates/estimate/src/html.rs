@@ -222,7 +222,7 @@ pub fn html(inputs: &Inputs, plan: &Plan, estimate: &Estimate, csv: Option<&str>
     let _ = writeln!(out, "</tbody>\n</table>");
     let _ = writeln!(
         out,
-        "<p class=\"note\">{} successful SELECTs were answered by the result cache or metadata without a warehouse. They cost nothing and are not counted.</p>\n</section>",
+        "<p class=\"note\">{} successful SELECTs were answered by the result cache or metadata. They use no warehouse compute and are not counted.</p>\n</section>",
         count(inputs.workload.warehouse_free_reads as f64)
     );
 
