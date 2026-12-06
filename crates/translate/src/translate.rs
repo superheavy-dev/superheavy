@@ -470,15 +470,13 @@ fn ntz_value_fits(ty: SqlType, text: Option<&str>) -> bool {
     };
     match text {
         _ if precision < 6 => false,
-        Some(text) => {
-            let time = text.trim().split_once([' ', 'T']).map_or("", |(_, t)| t);
-            let digits = time.split_once('.').map_or("", |(_, f)| f);
+        Some(text) => text.split('.').skip(1).all(|digits| {
             digits
                 .bytes()
                 .take_while(u8::is_ascii_digit)
                 .skip(6)
                 .all(|b| b == b'0')
-        }
+        }),
         None => precision == 6,
     }
 }
@@ -808,7 +806,7 @@ fn sort_key(key: &str, value: &str, direction: &str, item: &ast::OrderByExpr, ty
     }
     let negative_first = matches!(item.options.sort, None | Some(OrderBySort::Asc));
     format!(
-        "{key}{direction}, signbit({value}) {}",
+        "{key}{direction}, ({value} = 0 AND signbit({value})) {}",
         if negative_first { "DESC" } else { "ASC" }
     )
 }
