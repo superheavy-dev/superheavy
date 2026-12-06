@@ -32,6 +32,20 @@ pub struct TableState {
     /// The instants from a cleared [`Unanswered`] change's `since` up to, not including, the
     /// read that cleared it. No confirmation inside is claimed.
     pub unclaimed: Option<(SourceInstant, SourceInstant)>,
+    /// The copy the last commit replaced, when it is a snapshot of the same Iceberg table with
+    /// the same columns. It stays servable at the instants it was claimed for, so a statement
+    /// has an instant to read at before the new copy is confirmed.
+    pub retired: Option<RetiredCopy>,
+}
+
+/// A committed copy that a later commit replaced. See [`TableState::retired`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredCopy {
+    pub copy: CommittedCopy,
+    /// No instant from here on is claimed for the copy.
+    pub until: SourceInstant,
+    /// As [`TableState::unclaimed`] was for the copy when it was replaced.
+    pub unclaimed: Option<(SourceInstant, SourceInstant)>,
 }
 
 /// Polls given up on that are the only reason a table counts as changed.
@@ -235,6 +249,28 @@ impl Reading {
     pub fn watermark(&self) -> Watermark {
         self.state.watermark(self.latest.as_ref())
     }
+
+    /// The replaced copy and the source instants at which it equals the source, when it can
+    /// still be served: no write that passed through Superheavy is newer than its read.
+    pub fn retired(&self) -> Option<(&CommittedCopy, BTreeSet<SourceInstant>)> {
+        let state = &self.state;
+        let retired = state.retired.as_ref()?;
+        let copy = &retired.copy;
+        if state.write_fence.is_some_and(|fence| copy.read_at < fence) {
+            return None;
+        }
+        let equal_at: BTreeSet<_> = copy
+            .equal_at_read
+            .then_some(copy.read_at)
+            .into_iter()
+            .chain(copy.confirmed_at)
+            .chain(self.latest.as_ref().and_then(|r| {
+                r.confirmation(copy, &state.table, Some(retired.until), retired.unclaimed)
+            }))
+            .filter(|t| *t < retired.until && claimable(retired.unclaimed, *t))
+            .collect();
+        Some((copy, equal_at))
+    }
 }
 
 impl TableState {
@@ -249,6 +285,7 @@ impl TableState {
             write_fence: None,
             unanswered: None,
             unclaimed: None,
+            retired: None,
         }
     }
 
@@ -355,6 +392,13 @@ impl TableState {
 
     fn see(&mut self, sighting: &Sighting, replaced: Option<&PollRecord>) -> bool {
         let mut changed = self.apply(sighting, replaced);
+        let retired_other = self.retired.as_ref().is_some_and(|r| {
+            sighting.at > r.copy.opened_at
+                && (r.copy.source_version.is_none() || sighting.version != r.copy.source_version)
+        });
+        if retired_other {
+            changed |= self.retire_from(sighting.at);
+        }
         let other = self.copy.as_ref().is_some_and(|copy| {
             sighting.at > copy.opened_at
                 && (copy.source_version.is_none() || sighting.version != copy.source_version)
@@ -392,6 +436,16 @@ impl TableState {
         self.changed_at = None;
         self.unanswered = None;
         true
+    }
+
+    fn retire_from(&mut self, at: SourceInstant) -> bool {
+        match &mut self.retired {
+            Some(retired) if at < retired.until => {
+                retired.until = at;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn keep(&mut self, replaced: Option<&PollRecord>) -> bool {
@@ -487,7 +541,7 @@ impl TableState {
     }
 
     fn lose_copy(&mut self, sent: SourceInstant, latest: Option<&PollRecord>) -> bool {
-        let mut changed = self.keep(latest);
+        let mut changed = self.keep(latest) | self.retire_from(sent);
         if let Some(copy) = &self.copy {
             let unknown = Sighting {
                 at: sent.max(SourceInstant(copy.opened_at.0 + 1)),
@@ -601,6 +655,20 @@ impl TableState {
             .chain((!known).then_some(staged.after_at))
             .chain(self.changed_at.filter(|c| *c > staged.before_at))
             .min();
+        let until = [Some(copying.begun_at), self.changed_at, copying.lost_since]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("a copy in progress has a begun_at");
+        self.retired = self
+            .copy
+            .take()
+            .filter(|old| old.mirror.iceberg == mirror.iceberg && old.columns == staged.columns)
+            .map(|copy| RetiredCopy {
+                copy,
+                until,
+                unclaimed: self.unclaimed,
+            });
         self.copy = Some(CommittedCopy {
             mirror,
             metadata,
@@ -617,6 +685,15 @@ impl TableState {
         self.unclaimed = None;
         self.revision += 1;
         Ok(())
+    }
+
+    /// Stops serving the table from the mirror: drops the committed copy, the copy it replaced
+    /// and any copy in progress.
+    pub fn withdraw(&mut self) {
+        self.copy = None;
+        self.retired = None;
+        self.copying = None;
+        self.revision += 1;
     }
 
     /// Records a write to the table that passed through Superheavy and returned at `at`.
@@ -730,6 +807,77 @@ mod tests {
             )]),
             None,
         )
+    }
+
+    fn retired_at(state: &TableState, latest: Option<&PollRecord>) -> Option<Vec<i64>> {
+        let reading = Reading {
+            latest: latest.cloned(),
+            state: state.clone(),
+        };
+        reading
+            .retired()
+            .map(|(_, equal_at)| equal_at.iter().map(|t| t.0).collect())
+    }
+
+    fn untracked(before: (i64, u8), read_at: i64, after: (i64, u8)) -> StagedCopy {
+        StagedCopy {
+            equal_at_read: false,
+            ..staged(before, read_at, after)
+        }
+    }
+
+    fn recopied_after_a_loss() -> (TableState, PollRecord) {
+        let mut state = committed(10, 1, 1, 12);
+        let at_20 = record(20, Some(1));
+        state.observe(&poll(20, Some(1)), None);
+        assert_eq!(equal_at(&state, Some(&at_20)), [10, 20]);
+        state.lose(SourceInstant(30), Some(&at_20));
+        copy(&mut state, &untracked((40, 1), 41, (42, 1)));
+        (state, at_20)
+    }
+
+    #[test]
+    fn a_recopy_keeps_the_replaced_copy_at_its_claims_until_the_new_one_has_its_own() {
+        let (mut state, at_20) = recopied_after_a_loss();
+        assert_eq!(equal_at(&state, Some(&at_20)), Vec::<i64>::new());
+        assert_eq!(retired_at(&state, Some(&at_20)), Some(vec![10, 20]));
+
+        let at_50 = record(50, Some(1));
+        state.observe(&poll(50, Some(1)), Some(&at_20));
+        assert_eq!(equal_at(&state, Some(&at_50)), [50]);
+        assert_eq!(retired_at(&state, Some(&at_50)), Some(vec![10, 20]));
+    }
+
+    #[test]
+    fn a_loss_or_another_version_found_later_cuts_the_replaced_copys_claims() {
+        let (mut state, at_20) = recopied_after_a_loss();
+        state.lose(SourceInstant(15), Some(&at_20));
+        assert_eq!(retired_at(&state, Some(&at_20)), Some(vec![10]));
+
+        let (mut state, at_20) = recopied_after_a_loss();
+        state.observe(&poll(14, Some(2)), Some(&at_20));
+        assert_eq!(retired_at(&state, Some(&at_20)), Some(vec![10]));
+    }
+
+    #[test]
+    fn a_withdrawal_a_write_or_other_columns_leave_no_replaced_copy_to_serve() {
+        let (mut state, at_20) = recopied_after_a_loss();
+        state.withdraw();
+        assert_eq!(retired_at(&state, Some(&at_20)), None);
+
+        let (mut state, at_20) = recopied_after_a_loss();
+        state.fence(SourceInstant(11));
+        assert_eq!(retired_at(&state, Some(&at_20)), None);
+
+        let mut state = committed(10, 1, 1, 12);
+        let mut wider = untracked((40, 1), 41, (42, 1));
+        wider.columns.push(MirrorColumn {
+            name: Ident("EXTRA".into()),
+            mirror_type: crate::MirrorType::Boolean,
+            source: None,
+        });
+        copy(&mut state, &wider);
+        assert_eq!(retired_at(&state, None), None);
     }
 
     fn equal_at(state: &TableState, latest: Option<&PollRecord>) -> Vec<i64> {

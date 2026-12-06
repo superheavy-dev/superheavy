@@ -569,6 +569,7 @@ async fn run_script(seed: u64, steps: &[Step]) -> Result<(usize, usize), String>
         episodes: Vec::new(),
     };
     let mut clears = 0;
+    let mut all_census: Vec<i64> = Vec::new();
     let mut was_changed = false;
     for (i, step) in steps.iter().enumerate() {
         let poll_at = match *step {
@@ -587,6 +588,7 @@ async fn run_script(seed: u64, steps: &[Step]) -> Result<(usize, usize), String>
                 o.reads.push((at, version));
                 if let Some(l) = lost {
                     o.census.push(l);
+                    all_census.push(l);
                 }
             }
             Step::Fail { at } | Step::Hang { at } => {
@@ -644,6 +646,29 @@ async fn run_script(seed: u64, steps: &[Step]) -> Result<(usize, usize), String>
                 s.unclaimed,
                 s.copying.as_ref().map(|c| (c.begun_at.0, c.lost_since))
             );
+        }
+        {
+            let reading = FileCatalog::new(store.healthy())
+                .reading(&table("A"))
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some((retired, at)) = reading.retired() {
+                let mut r = s.clone();
+                r.copy = Some(retired.clone());
+                let full = Oracle {
+                    reads: o.reads.clone(),
+                    census: all_census.clone(),
+                    episodes: o.episodes.clone(),
+                };
+                let at: Vec<i64> = at.into_iter().map(|t| t.0).collect();
+                if let Some(v) = violation(&full, &r, &at).filter(|v| v.starts_with("claim")) {
+                    return Err(format!(
+                        "replaced copy: seed {seed} step {i} {step:?}: {v}\nclaimed {at:?}\nsteps {:?}",
+                        &steps[..=i]
+                    ));
+                }
+            }
         }
         if let Some(v) = violation(&o, &s, &claimed) {
             return Err(format!(

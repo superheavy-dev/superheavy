@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ColumnSpec, CommittedCopy, CopyInProgress, CopyOwner, ETag, IcebergLocation, Ident,
     MirrorColumn, MirrorTable, MirrorType, ObjectPath, ObjectStore, PollRecord, PutMode, Reading,
-    Sighting, SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion, StoreError, TableRef,
-    TableState, Unanswered,
+    RetiredCopy, Sighting, SnapshotId, SourceId, SourceInstant, SourceType, SourceVersion,
+    StoreError, TableRef, TableState, Unanswered,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,6 +267,15 @@ struct StoredState {
     unanswered: Option<StoredUnanswered>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unclaimed: Option<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired: Option<StoredRetired>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRetired {
+    copy: StoredCopy,
+    until: i64,
+    unclaimed: Option<(i64, i64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -413,30 +422,7 @@ impl From<&TableState> for StoredState {
             table: StoredTable::from(&state.table),
             tracked_since: state.tracked_since.0,
             revision: state.revision,
-            copy: state.copy.as_ref().map(|c| StoredCopy {
-                iceberg: c.mirror.iceberg.0.clone(),
-                snapshot: c.mirror.snapshot.0,
-                metadata: c.metadata.0.clone(),
-                columns: c
-                    .columns
-                    .iter()
-                    .map(|col| StoredColumn {
-                        name: col.name.0.clone(),
-                        mirror_type: (&col.mirror_type).into(),
-                        source: col.source.as_ref().map(|s| StoredSpec {
-                            name: s.name.0.clone(),
-                            source_type: s.source_type.0.clone(),
-                            nullable: s.nullable,
-                        }),
-                    })
-                    .collect(),
-                rows: c.rows,
-                source_version: c.source_version.as_ref().map(|v| hex(v.as_bytes())),
-                opened_at: c.opened_at.0,
-                read_at: c.read_at.0,
-                read_unproven: !c.equal_at_read,
-                confirmed_at: c.confirmed_at.map(|t| t.0),
-            }),
+            copy: state.copy.as_ref().map(StoredCopy::from),
             copying: state.copying.as_ref().map(|c| StoredCopying {
                 begun_at: c.begun_at.0,
                 opened: c.opened.as_ref().map(StoredSighting::from),
@@ -456,6 +442,40 @@ impl From<&TableState> for StoredState {
                 poller: u.poller.clone(),
             }),
             unclaimed: state.unclaimed.map(|(from, to)| (from.0, to.0)),
+            retired: state.retired.as_ref().map(|r| StoredRetired {
+                copy: StoredCopy::from(&r.copy),
+                until: r.until.0,
+                unclaimed: r.unclaimed.map(|(from, to)| (from.0, to.0)),
+            }),
+        }
+    }
+}
+
+impl From<&CommittedCopy> for StoredCopy {
+    fn from(c: &CommittedCopy) -> Self {
+        StoredCopy {
+            iceberg: c.mirror.iceberg.0.clone(),
+            snapshot: c.mirror.snapshot.0,
+            metadata: c.metadata.0.clone(),
+            columns: c
+                .columns
+                .iter()
+                .map(|col| StoredColumn {
+                    name: col.name.0.clone(),
+                    mirror_type: (&col.mirror_type).into(),
+                    source: col.source.as_ref().map(|s| StoredSpec {
+                        name: s.name.0.clone(),
+                        source_type: s.source_type.0.clone(),
+                        nullable: s.nullable,
+                    }),
+                })
+                .collect(),
+            rows: c.rows,
+            source_version: c.source_version.as_ref().map(|v| hex(v.as_bytes())),
+            opened_at: c.opened_at.0,
+            read_at: c.read_at.0,
+            read_unproven: !c.equal_at_read,
+            confirmed_at: c.confirmed_at.map(|t| t.0),
         }
     }
 }
@@ -463,38 +483,15 @@ impl From<&TableState> for StoredState {
 impl StoredState {
     fn into_state(self) -> Result<TableState, String> {
         let table = self.table.into_table();
-        let copy = match self.copy {
+        let copy = self.copy.map(|c| c.into_copy(&table)).transpose()?;
+        let retired = match self.retired {
             None => None,
-            Some(c) => Some(CommittedCopy {
-                mirror: MirrorTable {
-                    table: table.clone(),
-                    iceberg: IcebergLocation(c.iceberg),
-                    snapshot: SnapshotId(c.snapshot),
-                },
-                metadata: ObjectPath(c.metadata),
-                columns: c
-                    .columns
-                    .into_iter()
-                    .map(|col| MirrorColumn {
-                        name: Ident(col.name),
-                        mirror_type: col.mirror_type.into(),
-                        source: col.source.map(|s| ColumnSpec {
-                            name: Ident(s.name),
-                            source_type: SourceType(s.source_type),
-                            nullable: s.nullable,
-                        }),
-                    })
-                    .collect(),
-                rows: c.rows,
-                source_version: c
-                    .source_version
-                    .map(|v| unhex(&v))
-                    .transpose()?
-                    .map(SourceVersion::new),
-                opened_at: SourceInstant(c.opened_at),
-                read_at: SourceInstant(c.read_at),
-                equal_at_read: !c.read_unproven,
-                confirmed_at: c.confirmed_at.map(SourceInstant),
+            Some(r) => Some(RetiredCopy {
+                copy: r.copy.into_copy(&table)?,
+                until: SourceInstant(r.until),
+                unclaimed: r
+                    .unclaimed
+                    .map(|(from, to)| (SourceInstant(from), SourceInstant(to))),
             }),
         };
         let copying = match self.copying {
@@ -531,6 +528,44 @@ impl StoredState {
             unclaimed: self
                 .unclaimed
                 .map(|(from, to)| (SourceInstant(from), SourceInstant(to))),
+            retired,
+        })
+    }
+}
+
+impl StoredCopy {
+    fn into_copy(self, table: &TableRef) -> Result<CommittedCopy, String> {
+        let c = self;
+        Ok(CommittedCopy {
+            mirror: MirrorTable {
+                table: table.clone(),
+                iceberg: IcebergLocation(c.iceberg),
+                snapshot: SnapshotId(c.snapshot),
+            },
+            metadata: ObjectPath(c.metadata),
+            columns: c
+                .columns
+                .into_iter()
+                .map(|col| MirrorColumn {
+                    name: Ident(col.name),
+                    mirror_type: col.mirror_type.into(),
+                    source: col.source.map(|s| ColumnSpec {
+                        name: Ident(s.name),
+                        source_type: SourceType(s.source_type),
+                        nullable: s.nullable,
+                    }),
+                })
+                .collect(),
+            rows: c.rows,
+            source_version: c
+                .source_version
+                .map(|v| unhex(&v))
+                .transpose()?
+                .map(SourceVersion::new),
+            opened_at: SourceInstant(c.opened_at),
+            read_at: SourceInstant(c.read_at),
+            equal_at_read: !c.read_unproven,
+            confirmed_at: c.confirmed_at.map(SourceInstant),
         })
     }
 }

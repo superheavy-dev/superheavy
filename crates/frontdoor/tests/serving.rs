@@ -851,6 +851,57 @@ async fn tables_are_joined_only_at_an_instant_both_are_known_to_equal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_recopy_keeps_serving_the_replaced_snapshot_until_the_new_one_shares_an_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::new();
+    let (o, r) = (table_ref("ORDERS"), table_ref("REGIONS"));
+    mirror.copy(&o, &standard_orders(), at(-60), b"o1").await;
+    mirror.copy(&r, &regions(), at(-55), b"r1").await;
+    mirror.policies(&o, &standard_orders(), &[], None).await;
+    mirror.policies(&r, &regions(), &[], None).await;
+    mirror
+        .poll(&[(&o, at(-40), b"o1"), (&r, at(-40), b"r1")])
+        .await;
+    let snowflake = Snowflake::new("json");
+    snowflake.describes(
+        JOINED,
+        json!([
+            column("ID", "fixed", Some((38, 0))),
+            column("MANAGER", "text", None)
+        ]),
+    );
+    let addr = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, addr, "").await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let before = json!([["1", "Avery"], ["2", "Jordan"], ["4", "Riley"]]);
+    let answer = client.query(JOINED).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(answer.json["data"]["rowset"], before);
+
+    let changed = orders(&[
+        (1, "WEST", 100),
+        (2, "EAST", 2025),
+        (3, "WEST", 500),
+        (4, "NORTH", 775),
+    ]);
+    mirror.copy(&o, &changed, at(-20), b"o2").await;
+    let answer = client.query(JOINED).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(answer.json["data"]["rowset"], before);
+
+    mirror
+        .poll(&[(&o, at(-5), b"o2"), (&r, at(-5), b"r1")])
+        .await;
+    let answer = client.query(JOINED).await;
+    assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
+    assert_eq!(
+        answer.json["data"]["rowset"],
+        json!([["2", "Jordan"], ["4", "Riley"]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_write_through_the_front_door_holds_its_tables_until_a_later_poll() {
     let (_dir, mirror, _snowflake, door) = setup("json").await;
     let client = Client::login(&door).await;
@@ -2988,4 +3039,204 @@ async fn inline_bind_values_are_answered_from_the_mirror_and_unsafe_ones_go_live
         Some(unsafe_requests.len() as u64),
         "{report:?}"
     );
+}
+
+async fn joined_after_a_shared_poll() -> (tempfile::TempDir, Mirror, Snowflake, Door) {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = Mirror::new();
+    let (o, r) = (table_ref("ORDERS"), table_ref("REGIONS"));
+    mirror.copy(&o, &standard_orders(), at(-60), b"o1").await;
+    mirror.copy(&r, &regions(), at(-55), b"r1").await;
+    mirror.policies(&o, &standard_orders(), &[], None).await;
+    mirror.policies(&r, &regions(), &[], None).await;
+    mirror
+        .poll(&[(&o, at(-40), b"o1"), (&r, at(-40), b"r1")])
+        .await;
+    let snowflake = Snowflake::new("json");
+    snowflake.describes(
+        JOINED,
+        json!([
+            column("ID", "fixed", Some((38, 0))),
+            column("MANAGER", "text", None)
+        ]),
+    );
+    let addr = snowflake.start().await;
+    let door = front_door(dir.path(), &mirror, addr, "").await;
+    (dir, mirror, snowflake, door)
+}
+
+fn orders_with_one_row_changed() -> Table {
+    orders(&[
+        (1, "WEST", 100),
+        (2, "EAST", 2025),
+        (3, "WEST", 500),
+        (4, "NORTH", 775),
+    ])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_through_the_front_door_after_a_recopy_never_reads_the_replaced_copy() {
+    let (_d, mirror, _s, door) = joined_after_a_shared_poll().await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let o = table_ref("ORDERS");
+    mirror
+        .copy(&o, &orders_with_one_row_changed(), at(-20), b"o2")
+        .await;
+    let answer = client.query(JOINED).await;
+    assert!(mirrored(&answer), "{:?}", answer.source);
+    let insert = client
+        .query("insert into orders values (5, 'SOUTH', 1.00)")
+        .await;
+    assert_eq!(insert.json["data"]["rowset"], json!([["snowflake"]]));
+    live_because(
+        &client.query(JOINED).await,
+        "write_fence:SALES.PUBLIC.ORDERS",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_fence_after_the_replaced_copys_read_leaves_nothing_to_serve() {
+    let (_d, mirror, _s, door) = joined_after_a_shared_poll().await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let o = table_ref("ORDERS");
+    let (mut state, token) = mirror.catalog.load(&o).await.unwrap().unwrap();
+    state.fence(at(-30));
+    mirror.catalog.commit(&state, Some(&token)).await.unwrap();
+    mirror
+        .copy(&o, &orders_with_one_row_changed(), at(-20), b"o2")
+        .await;
+    live_because(&client.query(JOINED).await, "no_common_instant");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_after_a_recopy_cuts_the_replaced_copys_claims() {
+    let (_d, mirror, _s, door) = joined_after_a_shared_poll().await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let o = table_ref("ORDERS");
+    mirror
+        .copy(&o, &orders_with_one_row_changed(), at(-20), b"o2")
+        .await;
+    let latest = mirror
+        .catalog
+        .latest_poll(&SourceId(SOURCE.into()))
+        .await
+        .unwrap()
+        .map(|(r, _)| r);
+    let (mut state, token) = mirror.catalog.load(&o).await.unwrap().unwrap();
+    state.lose(at(-50), latest.as_ref());
+    mirror.catalog.commit(&state, Some(&token)).await.unwrap();
+    live_because(&client.query(JOINED).await, "no_common_instant");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_read_of_another_version_cuts_the_replaced_copys_claims() {
+    let (_d, mirror, _s, door) = joined_after_a_shared_poll().await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let o = table_ref("ORDERS");
+    mirror
+        .copy(&o, &orders_with_one_row_changed(), at(-20), b"o2")
+        .await;
+    let latest = mirror
+        .catalog
+        .latest_poll(&SourceId(SOURCE.into()))
+        .await
+        .unwrap()
+        .map(|(r, _)| r);
+    let (mut state, token) = mirror.catalog.load(&o).await.unwrap().unwrap();
+    state.observe(
+        &superheavy_core::Poll {
+            lost_since: None,
+            table: o.clone(),
+            requested_at: at(-46),
+            observed_at: at(-45),
+            confirms: true,
+            observed: superheavy_core::Observed::Present {
+                version: SourceVersion::new(b"oX".to_vec()),
+                rows: Some(3),
+            },
+        },
+        latest.as_ref(),
+    );
+    mirror.catalog.commit(&state, Some(&token)).await.unwrap();
+    live_because(&client.query(JOINED).await, "no_common_instant");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_snapshot_missing_from_the_metadata_goes_live() {
+    let (_d, mirror, snowflake, door) = joined_after_a_shared_poll().await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let o = table_ref("ORDERS");
+    let old = mirror
+        .catalog
+        .load(&o)
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+        .copy
+        .unwrap();
+    mirror
+        .copy(&o, &orders_with_one_row_changed(), at(-20), b"o2")
+        .await;
+    let state = mirror.catalog.load(&o).await.unwrap().unwrap().0;
+    assert_eq!(
+        state.retired.as_ref().unwrap().copy.mirror.snapshot,
+        old.mirror.snapshot
+    );
+    let path = mirror
+        .root
+        .join("mirror")
+        .join("objects")
+        .join(&state.copy.unwrap().metadata.0);
+    let mut json: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    json["snapshots"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|s| s["snapshot-id"] != old.mirror.snapshot.0);
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let answer = client.query(JOINED).await;
+    live_because(&answer, "engine_error");
+    assert_eq!(answer.json["success"], json!(true));
+    assert_eq!(snowflake.ran(JOINED), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn masking_added_after_a_recopy_goes_live() {
+    let (_d, mirror, _s, door) = joined_after_a_shared_poll().await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let o = table_ref("ORDERS");
+    mirror
+        .copy(&o, &orders_with_one_row_changed(), at(-20), b"o2")
+        .await;
+    mirror
+        .policies(&o, &standard_orders(), &["AMOUNT"], None)
+        .await;
+    let answer = client.query(JOINED).await;
+    assert!(
+        answer
+            .source
+            .as_deref()
+            .unwrap()
+            .starts_with("live; reason="),
+        "{:?}",
+        answer.source
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recopy_with_other_columns_keeps_no_replaced_copy() {
+    let (_d, mirror, _s, door) = joined_after_a_shared_poll().await;
+    let client = Client::login(&door).await;
+    client.warm().await;
+    let o = table_ref("ORDERS");
+    let narrow = common::project(&orders_with_one_row_changed(), &[0, 1]);
+    mirror.copy(&o, &narrow, at(-20), b"o2").await;
+    let state = mirror.catalog.load(&o).await.unwrap().unwrap().0;
+    assert!(state.retired.is_none(), "{:?}", state.retired);
 }

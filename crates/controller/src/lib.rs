@@ -457,9 +457,7 @@ where
                 return Ok(false);
             };
             (self.withdrawing)(table, copy.mirror.snapshot);
-            state.copy = None;
-            state.copying = None;
-            state.revision += 1;
+            state.withdraw();
             match self.catalog.commit(&state, Some(&token)).await {
                 Ok(_) => return Ok(true),
                 Err(CatalogError::Conflict(_)) => {}
@@ -935,6 +933,7 @@ where
         let fired = copy.rows != *rows;
         if fired {
             state.copy = None;
+            state.retired = None;
             state.revision += 1;
         }
         Some((event, fired))
@@ -1091,9 +1090,7 @@ where
                         if let Some(copy) = &s.copy {
                             (self.withdrawing)(table, copy.mirror.snapshot);
                         }
-                        s.copy = None;
-                        s.copying = None;
-                        s.revision += 1;
+                        s.withdraw();
                         true
                     };
                     self.store_attempt(
