@@ -18,11 +18,16 @@ const WHAT: &str = "**A Snowflake cache in your own cloud.** Superheavy is an op
 /// The command that installs the Hatchmark CLI.
 pub const INSTALL: &str = "npm install -g hatchmark";
 
+/// The oldest Hatchmark CLI that prints the report.
+pub const MINIMUM: &str = "0.1.1";
+
 /// Why the PDF report could not be printed.
 #[derive(Debug)]
 pub enum Error {
     /// The hatchmark command is not on the PATH.
     Missing,
+    /// The installed Hatchmark is older than [`MINIMUM`]; holds the version it reported.
+    Outdated(String),
     /// Hatchmark ran and failed, with its own explanation.
     Failed(String),
 }
@@ -34,6 +39,11 @@ impl fmt::Display for Error {
                 f,
                 "the PDF report is printed by the Hatchmark CLI (https://hatchmark.dev), which is not \
                  installed. Install it with Node.js 22.18 or later: {INSTALL}"
+            ),
+            Error::Outdated(found) => write!(
+                f,
+                "the PDF report needs Hatchmark {MINIMUM} or later, and {found} is installed. \
+                 Update it: {INSTALL}"
             ),
             Error::Failed(why) => write!(f, "Hatchmark could not print the PDF report: {why}"),
         }
@@ -62,18 +72,39 @@ fn spawn_error(error: std::io::Error) -> Error {
     }
 }
 
-/// Checks that the hatchmark command runs, so a missing install is reported before the estimate
-/// connects to the account.
+/// Checks that the hatchmark command runs and is at least [`MINIMUM`], so a missing or outdated
+/// install is reported before the estimate connects to the account.
 pub fn check() -> Result<(), Error> {
     let output = hatchmark()
         .args(["version", "--json"])
         .output()
         .map_err(spawn_error)?;
     if output.status.success() {
-        Ok(())
+        supported(&output.stdout)
     } else {
         Err(Error::Failed(failure(&output)))
     }
+}
+
+/// Whether the output of `hatchmark version --json` names a version at least [`MINIMUM`].
+pub fn supported(version_json: &[u8]) -> Result<(), Error> {
+    let found = serde_json::from_slice::<serde_json::Value>(version_json)
+        .ok()
+        .and_then(|v| v.get("version")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| "an unknown version".to_string());
+    match (release(&found), release(MINIMUM)) {
+        (Some(found), Some(minimum)) if found >= minimum => Ok(()),
+        _ => Err(Error::Outdated(found)),
+    }
+}
+
+fn release(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version
+        .split(['-', '+'])
+        .next()?
+        .split('.')
+        .map(|part| part.parse().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
 }
 
 /// Writes PROJECT to a temporary directory and prints its report to OUT, an absolute path.
@@ -469,7 +500,7 @@ pub fn project(
     );
     block(
         &mut report,
-        "type: table\ntitle: Net savings a month\nby: [line]\nmetrics: [low_month, high_month]\nsort:\n  by: high_month\n  order: desc\n",
+        "type: table\ntitle: Net savings a month\nsubtitle: false\nby: [line]\nmetrics: [low_month, high_month]\nsort:\n  by: high_month\n  order: desc\n",
     );
     let _ = writeln!(
         report,
@@ -503,20 +534,20 @@ pub fn project(
     let _ = writeln!(report, "\n\n---\n\n## Detail");
     block(
         &mut report,
-        "type: pie\ntitle: Who answers the read spend\nby: answered_by\nmetric: spend_month\nheight: compact\n",
+        "type: pie\ntitle: Who answers the read spend\nsubtitle: Read spend a month\nby: answered_by\nmetric: spend_month\nheight: compact\n",
     );
     if !fallbacks.is_empty() {
         block(
             &mut report,
             &format!(
-                "type: bar_list\ntitle: Why the other reads stay on Snowflake\nmetric: fallback_spend\nby: reads\nlimit: {TOP}\n"
+                "type: bar_list\ntitle: Why the other reads stay on Snowflake\nsubtitle: Read spend a month\nmetric: fallback_spend\nby: reads\nlimit: {TOP}\n"
             ),
         );
     }
     if !recommended.is_empty() {
         block(
             &mut report,
-            "type: table\ntitle: Warehouses once the served reads move\nby: [warehouse, action]\nmetrics: [saved_low, saved_high]\nsort:\n  by: saved_high\n  order: desc\n",
+            "type: table\ntitle: Warehouses once the served reads move\nsubtitle: false\nby: [warehouse, action]\nmetrics: [saved_low, saved_high]\nsort:\n  by: saved_high\n  order: desc\n",
         );
     }
     files.push((format!("reports/{REPORT}.md"), report));
