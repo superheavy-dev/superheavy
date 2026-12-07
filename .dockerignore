@@ -9,6 +9,7 @@ conformance-runs
 **/*.key
 **/.env*
 deploy
+!deploy/aws/superheavy.yaml
 docs
 packaging
 Dockerfile
