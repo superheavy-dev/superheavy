@@ -2,8 +2,8 @@
 title: "How Superheavy works"
 ---
 
-Superheavy sits between your clients and Snowflake. `superheavy sync` keeps Apache Iceberg copies
-of approved tables in an object store, Superheavy answers each eligible statement from those
+Superheavy sits between your clients and Snowflake. Its sync daemon keeps Apache Iceberg copies
+of the tables worth copying in an object store, Superheavy answers each eligible statement from those
 copies with DuckDB, and every other statement goes to Snowflake unchanged.
 
 ```mermaid
@@ -13,28 +13,57 @@ flowchart LR
   FD -- "eligible reads" --> M[("Iceberg copy (S3 or a directory)")]
   FD -- "everything else" --> SF["Snowflake"]
   PG --> M
-  SYNC["superheavy sync run"] -- "copies and commits" --> M
+  SYNC["superheavy serve, [sync]"] -- "copies and commits" --> M
   SYNC -- "polls changes and policies" --> SF
 ```
 
 ## The copy
 
-`superheavy sync plan` reads the account's access logs, prices the copies each read shape needs
-against the warehouse credits those reads would stop using, and writes the tables worth copying to a plan file.
-`superheavy sync approve` records the owner's approval at a reviewed revision of that file.
-Nothing is copied until it is approved.
+Sync runs inside `superheavy serve` when `superheavy.toml` has a `[sync]` table, or on its own
+with `superheavy serve --role sync`. Every 6 hours it reads the last 7 days of access logs,
+prices the copies each read shape needs against the warehouse credits those reads would stop
+using, and picks tables in the databases and schemas `[sync]` names:
 
-`superheavy sync run` copies each approved table by unloading it through a Snowflake stage, checks
-its row count, and commits it to the copy's catalog with the Snowflake instant the copy is equal
-at. It polls every 60 seconds, or every third of the tightest approved `tolerance_seconds` when
-that is shorter, and copies a table again when Snowflake reports a change. Each copy round and each
-policy read suspends the warehouse when nothing else runs on it, so the warehouse bills no idle
-time while the round writes the copy or between policy reads.
+- It copies a table once its reads save at least twice what its copies cost.
+- It stops copying a table once its reads save less than its copies cost, but not within a day
+  of starting to copy it. A table that a policy, `exclude` or the scope now keeps out, or that
+  Snowflake no longer lists as a table because it was dropped, renamed or replaced by a view,
+  stops at once.
+- Tables in `include` are always copied while they are eligible.
+- When the copied tables would cost more than `max_usd_per_day`, the tables whose reads save the
+  least per dollar of copying go first, and new tables are not added.
 
-With `SUPERHEAVY_S3_BUCKET` and `SUPERHEAVY_S3_PREFIX` set, the copy is in S3; otherwise it is in
-`<root>/store`. Unloads go to an internal stage, and sync downloads each file into the copy, so S3
-needs no storage integration and Snowflake needs no access to the bucket. With `SNOWFLAKE_STORAGE_INTEGRATION` also set, unloads go through an external stage on
-that integration straight into the bucket. `superheavy sync --help` lists every variable.
+To stop copying a table, sync first takes its copy out of service, so Snowflake answers its
+reads, then stops polling it, and deletes its files at least an hour later. Each change is a
+`copy_add`, `copy_add_skipped`, `copy_evict`, `copy_evicted` or `copy_deleted` event in
+`<work_dir>/sync/events.jsonl` with its reason and numbers. The list of copied tables is kept at
+`state/copied.json` in the copy's store, so a sync that restarts on an empty disk picks up where
+the last one stopped. Sync refuses to overwrite that file when another sync changed it since it
+was read, so run one sync per store. `superheavy serve superheavy.toml --dry-run` prints the
+copied tables, what the next pass would change and why, and the estimated daily cost, and
+changes nothing.
+
+Sync copies each table by unloading it through a Snowflake stage, checks its row count, and
+commits it to the copy's catalog with the Snowflake instant the copy is equal at. A new table is
+served only once its first copy passes the same checks. Sync polls every 60 seconds, or every
+third of the tightest `tolerance_seconds` in `[copy]` when that is shorter, and copies a table
+again when Snowflake reports a change. Each copy round and each policy read suspends the
+warehouse when nothing else runs on it, so the warehouse bills no idle time while the round
+writes the copy or between policy reads.
+
+A table with change tracking on (`ALTER TABLE ... SET CHANGE_TRACKING = TRUE`, run by its owner)
+and a retention time of at least a day is copied in full once. After that, when rows were only
+inserted, each copy unloads just the inserted rows and commits them as an Iceberg append. A copy
+goes back to a full unload, and says why in a `full_copy` event, when the table was recreated or
+swapped, its columns, change tracking or policies changed, the committed copy is older than the
+retention time allows, any row was updated or deleted, the row counts disagree, or the last
+append did not commit.
+
+The copy is in the `store` of `[copy]`: `s3://bucket/prefix` or a directory. Unloads go to an
+internal stage, and sync downloads each file into the copy, so S3 needs no storage integration
+and Snowflake needs no access to the bucket. With `storage_integration` set under `[sync]`,
+unloads go through an external stage on that integration straight into the bucket.
+[Run Superheavy's servers](/servers#sync) lists every `[sync]` key.
 
 ### Snowflake-managed Iceberg tables
 
@@ -79,7 +108,7 @@ procedure calls and multi-statement requests always go to Snowflake.
 
 | Stays on Snowflake | Why |
 | --- | --- |
-| Tables not in the approved plan | They are not copied. |
+| Tables outside `[sync]`, or whose reads do not pay for their copies | They are not copied. |
 | SQL outside the allowlist | Its results are not proven equal to Snowflake's. The reason names the construct, such as `not_allowlisted:fn:FLOOR`. |
 | A table past its tolerance | Its copy is older than the answer may be. |
 | A table written through Superheavy | It is held live until sync commits a newer copy. |

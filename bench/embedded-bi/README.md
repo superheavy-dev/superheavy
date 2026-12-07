@@ -46,8 +46,8 @@ Both systems receive identical SQL. Two cache modes make result caching explicit
 ## Running
 
 Prerequisites: [uv](https://docs.astral.sh/uv/), a Snowflake key-pair user whose role can create a
-schema, and for `pgwire` targets a running `superheavy sync run` and a `superheavy serve` whose
-`superheavy.toml` sets `[pgwire]` with `[pgwire.tenancy]` (claim `tenant_id`, column `TENANT_ID`,
+schema, and for `pgwire` targets a running `superheavy serve` whose `superheavy.toml` sets `[sync]`
+covering the two tables and `[pgwire]` with `[pgwire.tenancy]` (claim `tenant_id`, column `TENANT_ID`,
 algorithm `RS256`) covering the two tables. See [Serve Postgres clients](../../docs/postgres.mdx).
 
 ```sh
@@ -87,7 +87,7 @@ Latency is measured by the client, from sending a statement to holding every row
 the network between the load generator and each system. Run the load generator in the same region
 as both, or report the round-trip time next to the results.
 
-`pgwire` answers only while `superheavy sync run` is running: the listener serves a table only
+`pgwire` answers only while sync is running: the listener serves a table only
 while the sync daemon has confirmed it and its policies recently, and refuses otherwise. Keep the
 daemon running for the whole matrix and count its warehouse in Superheavy's price. Refused
 statements are recorded with their reason, for example `55000:policy_unknown` or

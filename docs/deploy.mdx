@@ -2,15 +2,22 @@
 title: "Deploy"
 ---
 
-Superheavy runs as two long-lived processes: `superheavy sync run`, one per copy, and
-one or more `superheavy serve` processes that read the copy. One `superheavy serve` runs every
-server its `superheavy.toml` configures: the server for Snowflake drivers when `listen` is set,
-and the [Postgres listener](/postgres) when `[pgwire]` is set. Each process stops cleanly on
-SIGTERM or SIGINT.
+Superheavy runs as `superheavy serve` processes that all read one `superheavy.toml`. One process
+runs everything its file configures: the server for Snowflake drivers when `listen` is set, the
+[Postgres listener](/postgres) when `[pgwire]` is set, and the sync daemon that keeps the copy
+when `[sync]` is set. On one host, that is one process. In a cluster, run sync as its own single
+process with `--role sync`, so that it alone holds write access to the copy while the servers,
+started with `--role serve` or `--role pgwire` or from a file without `[sync]`, only read it.
+Run exactly one sync per copy. Each process stops cleanly on SIGTERM or SIGINT.
 
-On a stop, `superheavy sync run` sends no new statement to Snowflake, cancels the statements still
+Sync keeps its list of copied tables at `state/copied.json` in the copy's store, not on local
+disk, so its `work_dir` holds only files it can rebuild and needs no persistent volume. Before
+the first start, `superheavy serve superheavy.toml --dry-run` prints which tables sync would copy
+and stop copying and what they would cost per day, without writing anything.
+
+On a stop, sync sends no new statement to Snowflake, cancels the statements still
 running there so they stop using warehouse time, logs each one as a `cancelled` event in
-`<root>/events.jsonl`, and exits within 20 s. Set `SUPERHEAVY_STOP_WITHIN_SECONDS` (2 to 600) to
+`<work_dir>/sync/events.jsonl`, and exits within 20 s. Set `SUPERHEAVY_STOP_WITHIN_SECONDS` (2 to 600) to
 change that limit; keep it under your supervisor's grace period. A second signal exits at once.
 The copy in flight is abandoned before it is published, so Superheavy keeps serving its last
 committed copy, and the next run copies again from there.
@@ -33,8 +40,7 @@ The script installs the latest release for macOS or Linux, arm64 or x86_64, to `
 after checking its SHA-256. Homebrew (`brew install superheavy-dev/tap/superheavy`) and Cargo
 (`cargo install --locked --git https://github.com/superheavy-dev/superheavy --tag v0.1.0 superheavy`,
 which builds the release from source with Rust 1.99 or later) install
-the same command. Run `superheavy sync run` and `superheavy serve` under your process
-supervisor.
+the same command. Run `superheavy serve` under your process supervisor.
 
 ## Docker
 
@@ -88,19 +94,19 @@ docker run -d --name superheavy-server --user "$(id -u):$(id -g)" -p 443:8085 -p
 docker run -d --name superheavy-sync --user "$(id -u):$(id -g)" \
   -v "$PWD/sync:/etc/superheavy:ro" -v "$PWD/sync-state:/var/lib/superheavy" \
   -e HOME=/var/lib/superheavy -e AWS_REGION=us-east-1 \
-  -e SUPERHEAVY_S3_BUCKET=my-bucket -e SUPERHEAVY_S3_PREFIX=copy \
-  -e SNOWFLAKE_ACCOUNT -e SNOWFLAKE_USER -e SNOWFLAKE_ROLE -e SNOWFLAKE_WAREHOUSE \
-  -e SNOWFLAKE_DATABASE -e SNOWFLAKE_SCHEMA \
-  -e SNOWFLAKE_PRIVATE_KEY_PATH=/etc/superheavy/rsa_key.p8 \
   ghcr.io/superheavy-dev/superheavy:<version> \
-  sync run --root /var/lib/superheavy/sync --plan /etc/superheavy/superheavy-plan.json
+  serve /etc/superheavy/superheavy.toml --role sync
 ```
+
+The sync container's `superheavy.toml` holds the same `[copy]` table and a `[sync]` table, with
+`private_key_path = "/etc/superheavy/rsa_key.p8"`. [Run Superheavy's servers](/servers#sync)
+lists its keys.
 
 Sync unloads each table to an internal stage in Snowflake and downloads the files into your
 bucket, so Snowflake needs no access to the bucket. Run sync in the Snowflake account's region,
 where that transfer is free. To have Snowflake write straight to the bucket instead, which copies
-large tables faster, create a storage integration ([Terraform](#terraform) has the steps) and add
-`-e SNOWFLAKE_STORAGE_INTEGRATION=<name>`.
+large tables faster, create a storage integration ([Terraform](#terraform) has the steps) and set
+`storage_integration` under `[sync]`.
 
 Sync writes large files to S3 in parts. If you create the bucket yourself, add a lifecycle rule
 that aborts incomplete multipart uploads after a day, so a process stopped mid-upload leaves no
@@ -150,25 +156,29 @@ has the SQL for each step.
 ## Kubernetes
 
 [`deploy/helm/superheavy`](https://github.com/superheavy-dev/superheavy/tree/main/deploy/helm/superheavy)
-runs Superheavy's servers as a Deployment and sync as a single replica with a persistent volume:
+runs Superheavy's servers as a Deployment and sync as a single replica running
+`superheavy serve --role sync`, with no persistent volume:
 
 ```sh
 kubectl create namespace superheavy
 kubectl -n superheavy create secret generic superheavy-snowflake-key --from-file=rsa_key.p8=<key.p8>
 helm install superheavy oci://ghcr.io/superheavy-dev/charts/superheavy --version <version> \
-  -n superheavy -f values.yaml \
-  --set-file sync.plan=superheavy-plan.json
+  -n superheavy -f values.yaml
 ```
 
 | Value | What it sets |
 | --- | --- |
 | `snowflake.url` | The account URL Superheavy forwards to. |
-| `copy.source`, `copy.bucket`, `copy.prefix`, `copy.region` | The copy's location and the account it was planned for. |
+| `copy.source`, `copy.bucket`, `copy.prefix`, `copy.region` | The copy's location and the account it is made from. |
 | `copy.toleranceSeconds`, `copy.tolerances` | Freshness tolerances, by default and by table. |
 | `server.allow` | The client networks. |
 | `server.tls.secretName` or `server.trustedProxies` | TLS on the servers, or the load balancers that terminate it. One is required. |
 | `server.serviceAccount.annotations`, `sync.serviceAccount.annotations` | IRSA annotations with the `reader_role_arn` and `writer_role_arn` outputs. |
-| `sync.env`, `sync.privateKeySecret` | Sync's `SNOWFLAKE_*` variables and the Secret holding its key under `rsa_key.p8`. |
+| `sync.databases`, `sync.schemas`, `sync.include`, `sync.exclude`, `sync.protected` | What sync may copy: the keys of the same name under `[sync]`. |
+| `sync.maxUsdPerDay`, `sync.creditPrice` | The daily cap on what copies cost, and your price per credit. |
+| `sync.account`, `sync.user`, `sync.role`, `sync.warehouse`, `sync.database`, `sync.schema` | Sync's Snowflake connection and the schema of its stage. |
+| `sync.storageIntegration`, `sync.policyRole`, `sync.serveAsRoles` | Optional `[sync]` keys. |
+| `sync.privateKeySecret` | The Secret holding sync's key under `rsa_key.p8`. |
 | `metrics.serviceMonitor.enabled` | A ServiceMonitor for the Prometheus Operator. |
 | `bypass` | Send every query live to Snowflake, with no restart. |
 | `telemetry` | Send anonymous usage telemetry from the servers. |

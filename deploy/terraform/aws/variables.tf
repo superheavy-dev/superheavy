@@ -11,7 +11,7 @@ variable "bucket_name" {
 }
 
 variable "copy_prefix" {
-  description = "Key prefix the copy lives under, the same as SUPERHEAVY_S3_PREFIX and the chart's copy.prefix."
+  description = "Key prefix the copy lives under, the same as the chart's copy.prefix."
   type        = string
   default     = "copy"
 

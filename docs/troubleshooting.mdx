@@ -16,8 +16,8 @@ bypass = true
 
 | Reason | Meaning | What to do |
 | --- | --- | --- |
-| `not_copied` | A table the statement reads is not in the copy. | Approve it in the plan, or `--include` it in the next `sync plan`. |
-| `stale` | A copy is older than the table's tolerance. | Check that `sync run` is running and its `events.jsonl`, or raise `tolerance_seconds`. |
+| `not_copied` | A table the statement reads is not in the copy. | Add its database or schema to `[sync]`, remove it from `exclude`, or raise `max_usd_per_day`; `superheavy serve --dry-run` shows what sync would copy. |
+| `stale` | A copy is older than the table's tolerance. | Check that sync is running and its `events.jsonl`, or raise `tolerance_seconds`. |
 | `no_common_instant` | The tables the statement reads have no copies equal to Snowflake at one instant. | Wait for the next copy round. |
 | `write_fence` | A write through Superheavy touched the table after its copy. | The next copy that includes the write clears it. |
 | `not_allowlisted:...`, `unsupported:...` | The statement uses SQL outside the allowlist, such as `not_allowlisted:fn:FLOOR`. | None; the reason shows which construct. |
@@ -44,7 +44,9 @@ reason key.
 | `the Snowflake URL ... must be a scheme and host with no path or query` | `snowflake` has a path or query string. |
 | `opening the audit log: ...` | `audit_log` is not writable. |
 | `reading the copy: ...` | Superheavy could not read `[copy] store` at start. |
-| `nothing to serve: ...` | `superheavy.toml` sets neither `listen` nor `[pgwire]`. |
+| `nothing to run: ...` | `superheavy.toml` sets none of `listen`, `[pgwire]` and `[sync]`. |
+| `[sync] needs ...` | `[sync]` is set without `[copy]`, without `databases` or `schemas`, or without a private key. |
+| `--role sync needs [sync]`, `--dry-run needs [sync]` | The flag was given for a configuration without `[sync]`. |
 | `listen needs ...` | `listen` is set without `snowflake`, `audit_log` or `[clients]`. |
 | `... applies to the Snowflake server, which runs only when listen is set` | A key for Snowflake drivers is set without `listen`. |
 | `[pgwire] needs [copy]: ...` | Postgres clients are answered only from the copy. |
@@ -59,12 +61,13 @@ stopped arriving. [Run Superheavy's servers](/servers#request-bodies) has the li
 
 | Message | Cause |
 | --- | --- |
-| `SNOWFLAKE_... is not set` | A required variable is missing. `superheavy sync --help` lists them. |
 | `... is readable by other users (mode ...); run chmod 600 on it` | The private key file is readable by group or others. |
-| `... plans account ..., but the connection is to account ...` | The plan file was made for another account. |
+| `[copy] source is ..., but [sync] connects to account ...` | `[copy]` `source` names another account than `[sync]` `account`. |
+| `state/copied.json in the copy's store is unreadable ...` | The list of copied tables in the store is damaged; sync does not start. |
+| `... one sync daemon per store` | Another sync changed `state/copied.json` since this one read it. Run one sync per store. |
 | `the role lacks ... on the account, so Snowflake would hide policies from it` | The policy role is missing an `APPLY ... POLICY` privilege, so every table is blocked. See [Reading policies](/policies#reading-policies). |
 
-A table that `sync plan` lists as blocked shows why under **Blocked tables by reason**, such as an
+`superheavy serve --dry-run` lists each table sync would not copy with the reason, such as an
 unsupported type or a policy.
 
 ## Postgres errors

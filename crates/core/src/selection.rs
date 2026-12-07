@@ -78,7 +78,7 @@ pub struct Limits {
     /// Families are picked only while the sync credits per day of every selected table stay
     /// within this. Included tables count first, even past it.
     pub sync_credits_per_day: Option<f64>,
-    /// Tables outside the approved scope. They are never selected, like excluded ones.
+    /// Tables outside the configured scope. They are never selected, like excluded ones.
     pub outside: BTreeSet<TableRef>,
 }
 

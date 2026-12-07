@@ -32,4 +32,4 @@ groups:
           severity: warning
         annotations:
           summary: Fewer than 20% of routed statements were answered by Superheavy over the last hour.
-          description: Check the top reasons in superheavy_snowflake_statements_total; a stale or unapproved table shows up there.
+          description: Check the top reasons in superheavy_snowflake_statements_total; a stale or uncopied table shows up there.

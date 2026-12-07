@@ -53,7 +53,7 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 
 | Key | Meaning |
 | --- | --- |
-| `listen` | The address Snowflake drivers connect to. Optional when `[pgwire]` is set; `snowflake`, `audit_log` and `[clients]` are required with it. |
+| `listen` | The address Snowflake drivers connect to. Optional when `[pgwire]` or `[sync]` is set; `snowflake`, `audit_log` and `[clients]` are required with it. |
 | `snowflake` | The account URL every forwarded request goes to. |
 | `audit_log` | The audit log file, one JSON line per event. `/dev/stdout` hands it to a log pipeline. |
 | `bypass` | Optional. `true` sends every query from Snowflake drivers live to Snowflake. Reread every second and on `SIGHUP`, with no restart, once the whole file is valid; see [Roll back to Snowflake](/rollback). `false` by default. |
@@ -66,12 +66,13 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 | `tls.acme_state` | Optional. The directory for the ACME account and certificate, `acme` by default. |
 | `tls.acme_directory` | Optional. Another certificate authority's ACME directory URL, such as `https://acme-staging-v02.api.letsencrypt.org/directory` for Let's Encrypt staging. Let's Encrypt by default. |
 | `tls.certificate`, `tls.private_key` | Instead of `tls.acme`: PEM certificate chain (leaf first) and key for Superheavy's host name, re-read when they change. |
-| `copy.source` | The account the copy was planned for: the `source` value in the plan file. |
+| `copy.source` | The account the copy is made from, as `SELECT CURRENT_ORGANIZATION_NAME() \|\| '-' \|\| CURRENT_ACCOUNT_NAME()` returns it. Sync refuses to start when its connection is to another account. |
 | `copy.store` | The copy's store: a directory, or `s3://bucket/prefix`. |
 | `copy.work_dir` | Local disk for cached data files and DuckDB spill, shared by every server in the process; NVMe where the machine has it. |
 | `copy.tolerance_seconds` | Optional. How far behind Snowflake an answer may be, in seconds: at least 60, 300 by default. |
 | `copy.tolerances` | Optional. Tolerances in seconds by `DATABASE.SCHEMA.TABLE`. |
 | `ui.listen`, `ui.estimate` | Optional. The [dashboard](/monitoring#dashboard)'s address and the estimate CSV it shows. |
+| `sync` | Optional. The [sync daemon](#sync) that keeps the copy. |
 | `pgwire` | Optional. The [Postgres listener](/postgres): `listen`, `max_connections`, `authentication_timeout_seconds`, and `tls` and `tenancy` tables. Its TLS is `[pgwire.tls]`, or the certificate files of the top-level `[tls]`; with `tls.acme`, set `[pgwire.tls]`. |
 
 Plain HTTP is accepted only on a loopback address. On any other address, add a `[tls]` table, or
@@ -148,6 +149,72 @@ StateDirectory=superheavy
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=/usr/local/bin/superheavy serve /etc/superheavy/superheavy.toml
 ```
+
+## Roles
+
+`superheavy serve` runs everything its file configures. `--role` runs one part of it, so that
+each part can run in its own process with its own permissions:
+
+| Role | Runs |
+| --- | --- |
+| `all` (default) | Every server the file configures, and sync when `[sync]` is set. |
+| `serve` | Only the server for Snowflake drivers. |
+| `pgwire` | Only the Postgres listener. |
+| `sync` | Only the sync daemon. `listen`, `snowflake`, `audit_log` and `[clients]` may be left out. |
+
+In a cluster, run sync alone with `--role sync` under a role that can write the copy, and the
+servers with a role that can only read it.
+
+## Sync
+
+With a `[sync]` table, sync copies the tables in its databases and schemas whose reads save more
+than their copies cost, within a daily cap; [How Superheavy works](/how-it-works#the-copy) has the
+rules.
+
+```toml
+[sync]
+databases = ["SALES"]
+schemas = ["ANALYTICS.PUBLIC"]
+include = ["SALES.PUBLIC.REGIONS"]
+exclude = ["SALES.PII", "SALES.PUBLIC.RAW_EVENTS"]
+max_usd_per_day = 5.0
+credit_price = 3.0
+account = "myorg-myaccount"
+user = "SUPERHEAVY_SYNC"
+role = "SUPERHEAVY_SYNC"
+warehouse = "SUPERHEAVY_XS"
+database = "SALES"
+schema = "SUPERHEAVY"
+private_key_path = "/etc/superheavy/rsa_key.p8"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `databases`, `schemas` | The databases, and schemas as `DATABASE.SCHEMA`, whose tables sync may copy. One of them is required. |
+| `include` | Optional. Tables, as `DATABASE.SCHEMA.TABLE`, always copied while they are eligible, even past the daily cap. They must be inside `databases` or `schemas`. |
+| `exclude` | Optional. Tables, schemas and databases never copied. |
+| `protected` | Optional. `true` lets sync copy tables under masking, projection or row access policies when the copy can keep their [policies](/policies). `false` by default. |
+| `max_usd_per_day` | The most copies may cost per day, in US dollars. |
+| `credit_price` | Your price per Snowflake credit, in US dollars. |
+| `account`, `user`, `role`, `warehouse` | Sync's Snowflake connection. The warehouse runs the copies and is what they are priced on. |
+| `database`, `schema` | Where sync creates the stage `SYNC_STAGE` that copies unload to, when it is missing. |
+| `private_key_path` | Optional. The user's unencrypted PKCS#8 private key, readable only by its owner. `SNOWFLAKE_PRIVATE_KEY_PATH` when unset. |
+| `storage_integration` | Optional, with an `s3://` store. Copies unload straight into the bucket through an external stage on this integration instead of through the internal stage. |
+| `policy_role` | Optional. The role policies and same-creation-time tables are read in, granted to the same user; `role` when unset. It needs the `APPLY ... POLICY` privileges, so they can stay off the role that reads data. |
+| `serve_as_roles` | Optional. Roles whose sessions may read tables under a role-only row access policy from the copy; see [Policy-protected tables](/policies). |
+
+Every name is checked when `superheavy serve` starts, before it connects to Snowflake.
+`superheavy serve superheavy.toml --dry-run` prints which tables sync would copy, keep and stop
+copying and why, and the estimated sync cost per day, then exits without writing to the store or
+changing Snowflake.
+
+Sync polls Snowflake for changes every 60 seconds, lists the account for tables sharing a
+creation time every 600 seconds, and reads policies every 300 seconds. Each poll and listing runs
+metadata statements that count as cloud-services usage, so these intervals set the fixed cost of
+keeping the copy fresh. `SUPERHEAVY_POLL_EVERY_SECONDS` and `SUPERHEAVY_CENSUS_EVERY_SECONDS`
+(1 to 86400) and `SUPERHEAVY_POLICY_EVERY_SECONDS` (60 to 3600) set other whole numbers of
+seconds, and
+`SUPERHEAVY_STOP_WITHIN_SECONDS` (2 to 600, 20 by default) how long a stop may take.
 
 ## Audit log
 

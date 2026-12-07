@@ -71,7 +71,7 @@ flowchart LR
   FD -- "eligible reads" --> M[("Iceberg copy in S3")]
   FD -- "everything else" --> SF["Snowflake"]
   PG --> M
-  SYNC["superheavy sync run"] -- "copies and commits" --> M
+  SYNC["superheavy serve, [sync]"] -- "copies and commits" --> M
   SYNC -- "polls changes and policies" --> SF
 ```
 
@@ -81,8 +81,9 @@ history. Superheavy answers eligible queries on its own servers. Otherwise, incl
 error, it forwards the query to Snowflake. Snowflake keeps every table and remains the source of
 truth.
 
-- `superheavy sync` picks the tables whose copies cost less than the reads they take off
-  Snowflake, copies them into an S3 bucket as Iceberg tables, and keeps them in sync.
+- With `[sync]` in `superheavy.toml`, `superheavy serve` picks the tables whose copies cost less
+  than the reads they take off Snowflake, within a daily cap, copies them into an S3 bucket as
+  Iceberg tables, and keeps them in sync.
 - `superheavy serve` serves the Snowflake driver protocol. Clients keep their drivers,
   account name and credentials, and change the host, port and protocol.
 - Superheavy answers a statement with DuckDB only when every construct in it is on an
@@ -100,7 +101,7 @@ Superheavy sends these to Snowflake and counts the reason:
 | Stays on Snowflake | Why |
 | --- | --- |
 | Writes, DDL, procedure calls and multi-statement requests | The copy only serves reads. |
-| Tables not in the approved plan | They are not copied. |
+| Tables outside `[sync]`, or whose reads do not pay for their copies | They are not copied. |
 | SQL outside the allowlist | Its results are not tested against Snowflake's. The reason names the construct, such as `not_allowlisted:fn:FLOOR`. |
 | A table past its freshness tolerance, or written through Superheavy since its copy | Its copy is older than the answer may be. |
 | Columns under masking or projection policies, and row access policies that depend on more than the role | The copy cannot reproduce the values or rows Snowflake returns. |
@@ -142,18 +143,13 @@ The script installs the latest release for macOS 11 or later and Linux, on arm64
 
 ## Serve reads from the copy
 
-With a key-pair role from the [quickstart's setup SQL](https://superheavy.dev/docs/quickstart#3-plan-and-approve-the-copy)
-in the `SNOWFLAKE_*` variables, plan the copy, approve its tables and keep them fresh:
+With a key-pair role from the [quickstart's setup SQL](https://superheavy.dev/docs/quickstart#3-create-the-sync-role),
+name the databases sync may copy and its daily cap under `[sync]` in `superheavy.toml`, preview
+what it would copy and spend, then start the server and sync together and point a driver's host,
+port and protocol at it:
 
 ```sh
-superheavy sync plan
-superheavy sync approve --revision <revision> SALES.PUBLIC.ORDERS
-superheavy sync run --root sync
-```
-
-Then start a Superheavy server on the copy and point a driver's host, port and protocol at it:
-
-```sh
+superheavy serve superheavy.toml --dry-run
 superheavy serve superheavy.toml
 ```
 
@@ -173,7 +169,7 @@ settings.
 
 ## Telemetry
 
-`superheavy estimate`, `sync` and `serve` send anonymous usage data: commands, flag names,
+`superheavy estimate` and `superheavy serve` send anonymous usage data: commands, flag names,
 durations, error kinds, counts, the reasons statements went to Snowflake and the estimate's savings
 figures. [superheavy.dev/docs/telemetry](https://superheavy.dev/docs/telemetry) lists every field. `DO_NOT_TRACK=1`,
 `SUPERHEAVY_TELEMETRY=off` or `superheavy telemetry disable` turns it off, and it is off in CI.
