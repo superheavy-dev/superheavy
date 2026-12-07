@@ -138,7 +138,7 @@ pub enum Outcome {
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Snowflake,
-    Mirror,
+    Superheavy,
 }
 
 pub fn sha256(bytes: impl AsRef<[u8]>) -> String {
@@ -214,7 +214,7 @@ impl<'a> Event<'a> {
 #[derive(Serialize)]
 struct Record<'a> {
     time: String,
-    front_door: &'a str,
+    server: &'a str,
     #[serde(flatten)]
     event: &'a Event<'a>,
 }
@@ -235,7 +235,7 @@ impl AuditLog {
     pub fn write(&self, event: &Event<'_>) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&Record {
             time: jiff::Timestamp::now().to_string(),
-            front_door: &self.instance,
+            server: &self.instance,
             event,
         })
         .expect("audit records always serialize");

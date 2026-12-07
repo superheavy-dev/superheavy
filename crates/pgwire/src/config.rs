@@ -15,10 +15,10 @@ pub use superheavy_frontdoor::config::{Mirror, Tls};
 /// # A connection that has not authenticated this long after it opened is closed.
 /// authentication_timeout_seconds = 60
 ///
-/// # The mirror the sync daemon keeps, as the front door reads it.
-/// [mirror]
+/// # The copy the sync daemon keeps, as `superheavy serve` reads it.
+/// [copy]
 /// source = "MYORG-MYACCOUNT"
-/// store = "mirror"
+/// store = "copy"
 /// work_dir = "pgwire-worker"
 /// tolerance_seconds = 300
 ///
@@ -55,7 +55,7 @@ pub struct Config {
     pub max_connections: usize,
     #[serde(default = "authentication_timeout_seconds")]
     pub authentication_timeout_seconds: u64,
-    pub mirror: Mirror,
+    pub copy: Mirror,
     pub tls: Option<Tls>,
     pub tenancy: Option<Tenancy>,
 }
@@ -125,12 +125,9 @@ impl Config {
         }
         let base = path.parent().unwrap_or(Path::new("."));
         let resolve = |p: &mut PathBuf| *p = base.join(&*p);
-        resolve(&mut config.mirror.work_dir);
-        if !config.mirror.store.starts_with("s3://") {
-            config.mirror.store = base
-                .join(&config.mirror.store)
-                .to_string_lossy()
-                .into_owned();
+        resolve(&mut config.copy.work_dir);
+        if !config.copy.store.starts_with("s3://") {
+            config.copy.store = base.join(&config.copy.store).to_string_lossy().into_owned();
         }
         if let Some(tls) = &mut config.tls {
             resolve(&mut tls.certificate);

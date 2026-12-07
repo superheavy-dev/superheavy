@@ -603,13 +603,13 @@ fn decompressed(body: &[u8]) -> Vec<u8> {
 async fn front_door(dir: &Path, snowflake: &Snowflake) -> SocketAddr {
     let snowflake = snowflake.start().await;
     let mirror = mirror(dir).await;
-    let config = dir.join("front-door.toml");
+    let config = dir.join("superheavy.toml");
     std::fs::write(
         &config,
         format!(
             "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{snowflake}\"\naudit_log = \"audit.jsonl\"\n\
              [clients]\nallow = [\"127.0.0.1/32\"]\n\
-             [mirror]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n",
+             [copy]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n",
             mirror.display()
         ),
     )

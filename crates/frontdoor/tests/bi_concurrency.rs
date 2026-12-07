@@ -501,13 +501,13 @@ struct Door {
 }
 
 async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr) -> Door {
-    let config = dir.join("front-door.toml");
+    let config = dir.join("superheavy.toml");
     std::fs::write(
         &config,
         format!(
             "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{snowflake}\"\naudit_log = \"audit.jsonl\"\n\
              [clients]\nallow = [\"127.0.0.1/32\"]\n\
-             [mirror]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n",
+             [copy]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n",
             mirror.root.join("mirror").display()
         ),
     )
@@ -612,7 +612,7 @@ impl Viewer {
         };
         let started = Instant::now();
         let (source, answer) = self.query(&sql).await;
-        let mirrored = source.as_deref() == Some("mirror");
+        let mirrored = source.as_deref() == Some("superheavy");
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap();
         let rowset = &answer["data"]["rowset"];
         let own = &expected[self.tenant];

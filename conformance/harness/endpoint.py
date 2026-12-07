@@ -1,7 +1,7 @@
-"""Where clients connect: Snowflake itself, or a Superheavy front door in front of it.
+"""Where clients connect: Snowflake itself, or a Superheavy server in front of it.
 
 Every suite takes its host, port, protocol and trust settings from an Endpoint, so changes to how
-clients reach the front door stay in this module.
+clients reach Superheavy stay in this module.
 """
 
 import dataclasses
@@ -62,7 +62,7 @@ def account_host(account: str) -> str:
 def parse(spec: str, account: str, ca_file: str | None) -> Endpoint:
     if spec == "direct":
         if ca_file:
-            raise ValueError("--ca-file applies only to a front-door endpoint")
+            raise ValueError("--ca-file applies only to a Superheavy endpoint")
         return Endpoint("https", account_host(account), 443, None, True)
     url = urllib.parse.urlsplit(spec)
     if url.scheme != "https" or not url.hostname:

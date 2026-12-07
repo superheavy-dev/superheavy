@@ -59,31 +59,31 @@ impl Metrics {
         );
         let _ = writeln!(
             out,
-            "# HELP superheavy_frontdoor_statements_total Statements the front door routed, by where they were answered.\n\
-             # TYPE superheavy_frontdoor_statements_total counter\n\
-             superheavy_frontdoor_statements_total{{answered=\"mirror\"}} {}\n\
-             superheavy_frontdoor_statements_total{{answered=\"snowflake\"}} {}",
+            "# HELP superheavy_statements_total Statements Superheavy routed, by where they were answered.\n\
+             # TYPE superheavy_statements_total counter\n\
+             superheavy_statements_total{{answered=\"superheavy\"}} {}\n\
+             superheavy_statements_total{{answered=\"snowflake\"}} {}",
             self.served.load(Ordering::Relaxed),
             live.values().sum::<u64>()
         );
         let _ = writeln!(
             out,
-            "# HELP superheavy_frontdoor_snowflake_statements_total Routed statements sent to Snowflake, by reason.\n\
-             # TYPE superheavy_frontdoor_snowflake_statements_total counter"
+            "# HELP superheavy_snowflake_statements_total Routed statements sent to Snowflake, by reason.\n\
+             # TYPE superheavy_snowflake_statements_total counter"
         );
         for (reason, count) in &live {
             let _ = writeln!(
                 out,
-                "superheavy_frontdoor_snowflake_statements_total{{reason=\"{}\"}} {count}",
+                "superheavy_snowflake_statements_total{{reason=\"{}\"}} {count}",
                 escape(reason)
             );
         }
         if let Some(on) = bypass {
             let _ = writeln!(
                 out,
-                "# HELP superheavy_frontdoor_bypass 1 while every query is sent live to Snowflake.\n\
-                 # TYPE superheavy_frontdoor_bypass gauge\n\
-                 superheavy_frontdoor_bypass {}",
+                "# HELP superheavy_bypass 1 while every query is sent live to Snowflake.\n\
+                 # TYPE superheavy_bypass gauge\n\
+                 superheavy_bypass {}",
                 u8::from(on)
             );
         }
@@ -178,17 +178,17 @@ mod tests {
                 "# HELP superheavy_build_info The running Superheavy version.
 # TYPE superheavy_build_info gauge
 superheavy_build_info{{version=\"{version}\"}} 1
-# HELP superheavy_frontdoor_statements_total Statements the front door routed, by where they were answered.
-# TYPE superheavy_frontdoor_statements_total counter
-superheavy_frontdoor_statements_total{{answered=\"mirror\"}} 2
-superheavy_frontdoor_statements_total{{answered=\"snowflake\"}} 3
-# HELP superheavy_frontdoor_snowflake_statements_total Routed statements sent to Snowflake, by reason.
-# TYPE superheavy_frontdoor_snowflake_statements_total counter
-superheavy_frontdoor_snowflake_statements_total{{reason=\"parse_error\"}} 2
-superheavy_frontdoor_snowflake_statements_total{{reason=\"udf\"}} 1
-# HELP superheavy_frontdoor_bypass 1 while every query is sent live to Snowflake.
-# TYPE superheavy_frontdoor_bypass gauge
-superheavy_frontdoor_bypass 0
+# HELP superheavy_statements_total Statements Superheavy routed, by where they were answered.
+# TYPE superheavy_statements_total counter
+superheavy_statements_total{{answered=\"superheavy\"}} 2
+superheavy_statements_total{{answered=\"snowflake\"}} 3
+# HELP superheavy_snowflake_statements_total Routed statements sent to Snowflake, by reason.
+# TYPE superheavy_snowflake_statements_total counter
+superheavy_snowflake_statements_total{{reason=\"parse_error\"}} 2
+superheavy_snowflake_statements_total{{reason=\"udf\"}} 1
+# HELP superheavy_bypass 1 while every query is sent live to Snowflake.
+# TYPE superheavy_bypass gauge
+superheavy_bypass 0
 "
             )
         );

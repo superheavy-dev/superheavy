@@ -6,34 +6,34 @@ image:
 
 imagePullSecrets: []
 
-# The Snowflake account every request is forwarded to and the mirror is copied from.
+# The Snowflake account every request is forwarded to and the copy is made from.
 snowflake:
   # https://<org>-<account>.snowflakecomputing.com
   url: ""
 
-# The S3 location the sync daemon writes and the front door reads.
-mirror:
+# The S3 location the sync daemon writes and the servers read.
+copy:
   # The account identifier the plan was made for, as `superheavy sync plan` prints it.
   source: ""
   bucket: ""
-  prefix: mirror
+  prefix: copy
   region: us-east-1
   # How far behind Snowflake an answer may be, in seconds (at least 60).
   toleranceSeconds: 300
   # Freshness tolerances in seconds by DATABASE.SCHEMA.TABLE.
   tolerances: {}
 
-frontDoor:
-  # One replica keeps every driver session on one front door. With more, clients reach the same
+server:
+  # One replica keeps every driver session on one server. With more, clients reach the same
   # replica through the Service's client-IP affinity.
   replicaCount: 1
-  # Client networks allowed to reach Snowflake through the front door.
+  # Client networks allowed to reach Snowflake through Superheavy.
   allow: []
   # Load balancers that terminate TLS and name the client in X-Forwarded-For. Without TLS below,
   # only these peers may connect.
   trustedProxies: []
   tls:
-    # A kubernetes.io/tls Secret for the front door's host name, such as one cert-manager issues.
+    # A kubernetes.io/tls Secret for the servers' host name, such as one cert-manager issues.
     secretName: ""
   service:
     type: ClusterIP

@@ -2,15 +2,15 @@
 title: "Connect clients"
 ---
 
-The front door speaks the Snowflake driver protocol, so every client connects with its own
+Superheavy speaks the Snowflake driver protocol, so every client connects with its own
 Snowflake driver, account name, user, role, warehouse and credentials. Only the host, port and
 protocol change.
 
 ## Host name and TLS
 
-Off loopback, the front door needs a TLS certificate for its host name (`[tls]`), or a load
+Off loopback, Superheavy needs a TLS certificate for its host name (`[tls]`), or a load
 balancer that terminates TLS listed under `clients.trusted_proxies`. Drivers that are not given an
-account name take it from the host's first label, so give the front door a host name that starts
+account name take it from the host's first label, so give Superheavy a host name that starts
 with the account identifier, such as `myorg-myaccount.superheavy.example.com`.
 
 `clients.allow` must list every client network. A hosted BI tool connects from its own cloud: list
@@ -19,8 +19,8 @@ statements that go to Snowflake download from Snowflake's own storage, so client
 reach it.
 
 The conformance suites in [`conformance/`](https://github.com/superheavy-dev/superheavy/tree/main/conformance)
-run the Python, JDBC, Go, Node.js, .NET and ODBC drivers' own test suites, dbt and Metabase through a
-front door against a real account. Looker, Sigma and Hex are not in them.
+run the Python, JDBC, Go, Node.js, .NET and ODBC drivers' own test suites, dbt and Metabase through
+Superheavy against a real account. Looker, Sigma and Hex are not in them.
 
 ## Python
 
@@ -35,7 +35,7 @@ conn = snowflake.connector.connect(
 )
 ```
 
-For a front door on loopback without TLS, add `protocol="http"` and its port. SQLAlchemy's
+For a Superheavy server on loopback without TLS, add `protocol="http"` and its port. SQLAlchemy's
 `snowflake-sqlalchemy` takes the same keys through `connect_args`.
 
 ## JDBC
@@ -44,13 +44,13 @@ For a front door on loopback without TLS, add `protocol="http"` and its port. SQ
 jdbc:snowflake://myorg-myaccount.superheavy.example.com:443/?account=myorg-myaccount&warehouse=analytics_wh&db=SALES&schema=PUBLIC&role=ANALYST
 ```
 
-For a front door on loopback without TLS, add `&ssl=off` and use its port. Tools built on the JDBC
+For a Superheavy server on loopback without TLS, add `&ssl=off` and use its port. Tools built on the JDBC
 driver, such as DBeaver and DataGrip, take the same URL.
 
 ## ODBC, Go, Node.js and .NET
 
-Set the server or host to the front door's host name and the port to its port, and keep the account
-name. Remove any protocol override unless the front door runs plain HTTP on loopback.
+Set the server or host to Superheavy's host name and the port to its port, and keep the account
+name. Remove any protocol override unless Superheavy runs plain HTTP on loopback.
 
 ## dbt
 
@@ -75,27 +75,27 @@ analytics:
 ```
 
 `dbt debug` checks the connection. Models, seeds and incremental merges are writes and go to
-Snowflake; their reads of mirrored tables and `dbt test` queries can serve from the mirror.
+Snowflake; their reads of copied tables and `dbt test` queries can serve from the copy.
 
 ## Looker
 
-In **Admin > Connections**, edit the Snowflake connection: set **Host** to the front door's host
+In **Admin > Connections**, edit the Snowflake connection: set **Host** to Superheavy's host
 name and **Port** to its port, then **Test**.
 
 ## Metabase
 
-Add or edit the Snowflake database. Under **Account or hostname**, choose the hostname and enter the
-front door as `host:port`. Keep the user, role, warehouse and key or password as they are.
+Add or edit the Snowflake database. Under **Account or hostname**, choose the hostname and enter
+Superheavy's host name and port as `host:port`. Keep the user, role, warehouse and key or password as they are.
 
 ## Sigma
 
-In the Snowflake connection's **Connection credentials**, turn on **Use Custom Host** and enter the
-front door's host name as **Snowflake Custom Host**. Keep **Account** as it is.
+In the Snowflake connection's **Connection credentials**, turn on **Use Custom Host** and enter
+Superheavy's host name as **Snowflake Custom Host**. Keep **Account** as it is.
 
 ## Hex
 
-Hex's Snowflake data connection takes an account identifier and no host, so it cannot point at a
-front door. Connect from a Python cell with the connector, as in [Python](#python), with the
+Hex's Snowflake data connection takes an account identifier and no host, so it cannot point at
+Superheavy. Connect from a Python cell with the connector, as in [Python](#python), with the
 credentials in Hex secrets.
 
 ## Postgres clients

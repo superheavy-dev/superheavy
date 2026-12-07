@@ -52,7 +52,7 @@ def start_front_doors(binary, workdir, count):
             "[clients]\n"
             'allow = ["127.0.0.1/32"]\n'
         )
-        processes.append(subprocess.Popen([binary, "front-door", str(config)], stdout=subprocess.DEVNULL))
+        processes.append(subprocess.Popen([binary, "serve", str(config)], stdout=subprocess.DEVNULL))
         ports.append(port)
     for port in ports:
         for _ in range(100):
@@ -128,7 +128,7 @@ class Session:
             return e
 
     def map(self):
-        path = self.workdir / "sessions/objects/front-door/sessions" / f"{self.connection.session_id}.json"
+        path = self.workdir / "sessions/objects/server/sessions" / f"{self.connection.session_id}.json"
         return json.loads(path.read_text())
 
 
@@ -260,7 +260,7 @@ def main():
             audit = [json.loads(line) for i in range(2) for line in (workdir / f"audit-{i}.jsonl").read_text().splitlines()]
             statements = {r["request_id"] for r in audit if r["event"] == "statement"}
             results = {r["request_id"] for r in audit if r["event"] == "result"}
-            doors = {r["front_door"] for r in audit if r["event"] == "statement"}
+            doors = {r["server"] for r in audit if r["event"] == "statement"}
             print(f"audit: {len(statements)} statements, {len(results)} results, written by {len(doors)} front doors")
             if statements != results or len(doors) != 2:
                 failures += 1

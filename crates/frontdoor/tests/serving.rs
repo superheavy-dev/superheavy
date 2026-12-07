@@ -512,14 +512,14 @@ struct Door {
 }
 
 async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr, extra: &str) -> Door {
-    let config = dir.join("front-door.toml");
+    let config = dir.join("superheavy.toml");
     std::fs::write(
         &config,
         format!(
             "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{snowflake}\"\naudit_log = \"audit.jsonl\"\n\
              metrics = \"127.0.0.1:0\"\n\
              [clients]\nallow = [\"127.0.0.1/32\"]\n\
-             [mirror]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n{extra}",
+             [copy]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n{extra}",
             mirror.root.join("mirror").display()
         ),
     )
@@ -606,7 +606,7 @@ impl Client {
 }
 
 fn mirrored(answer: &Answer) -> bool {
-    answer.source.as_deref() == Some("mirror")
+    answer.source.as_deref() == Some("superheavy")
 }
 
 fn live_because(answer: &Answer, reason: &str) {
@@ -777,7 +777,7 @@ async fn a_copy_older_than_the_tolerance_goes_live() {
         strict.path(),
         &mirror,
         addr,
-        "[mirror.tolerances]\n\"SALES.PUBLIC.ORDERS\" = 120\n",
+        "[copy.tolerances]\n\"SALES.PUBLIC.ORDERS\" = 120\n",
     )
     .await;
     let client = Client::login(&door).await;
@@ -789,13 +789,13 @@ async fn a_copy_older_than_the_tolerance_goes_live() {
 async fn a_tolerance_under_a_minute_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mirror = Mirror::standard().await;
-    let config = dir.path().join("front-door.toml");
+    let config = dir.path().join("superheavy.toml");
     std::fs::write(
         &config,
         format!(
             "listen = \"127.0.0.1:0\"\nsnowflake = \"http://127.0.0.1:9\"\naudit_log = \"a.jsonl\"\n\
              [clients]\nallow = [\"127.0.0.1/32\"]\n\
-             [mirror]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"w\"\ntolerance_seconds = 59\n",
+             [copy]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"w\"\ntolerance_seconds = 59\n",
             mirror.root.join("mirror").display()
         ),
     )
@@ -1315,7 +1315,7 @@ async fn a_zero_row_limit_on_a_stale_copy_goes_live() {
         dir.path(),
         &mirror,
         addr,
-        "[mirror.tolerances]\n\"SALES.PUBLIC.ORDERS\" = 120\n",
+        "[copy.tolerances]\n\"SALES.PUBLIC.ORDERS\" = 120\n",
     )
     .await;
     let client = Client::login(&door).await;
@@ -1382,7 +1382,7 @@ async fn a_zero_row_limit_under_row_access_is_served_only_from_a_known_class() {
     mirror
         .policies(&o, &standard_orders(), &[], Some(region_policy("h2")))
         .await;
-    live_because(&client.query(probe).await, "unmirrored:SALES.PUBLIC.ORDERS");
+    live_because(&client.query(probe).await, "not_copied:SALES.PUBLIC.ORDERS");
     let mut unclassifiable = region_policy("h1");
     unclassifiable.classification = Classification::Unclassifiable {
         reason: "CURRENT_USER".into(),
@@ -1511,7 +1511,7 @@ async fn a_column_a_masking_policy_reaches_is_never_served() {
         .await;
     live_because(
         &client.query(plain).await,
-        "mirror_columns:SALES.PUBLIC.ORDERS",
+        "copy_columns:SALES.PUBLIC.ORDERS",
     );
 
     mirror
@@ -1674,7 +1674,7 @@ async fn a_row_access_policy_change_withdraws_its_class_copies_at_once() {
         .await;
     live_because(
         &client.query(ROW_ACCESS).await,
-        "unmirrored:SALES.PUBLIC.ORDERS",
+        "not_copied:SALES.PUBLIC.ORDERS",
     );
 
     let mut unclassifiable = region_policy("h1");
@@ -2557,11 +2557,11 @@ async fn the_metrics_address_answers_health_and_reports_the_bypass_and_statement
     assert!(mirrored(&client.query(BY_REGION).await));
     let (status, text) = get("/metrics").await;
     assert_eq!(status, 200);
-    assert!(has(&text, "superheavy_frontdoor_bypass 0"), "{text}");
+    assert!(has(&text, "superheavy_bypass 0"), "{text}");
     assert!(
         has(
             &text,
-            "superheavy_frontdoor_statements_total{answered=\"mirror\"} 1"
+            "superheavy_statements_total{answered=\"superheavy\"} 1"
         ),
         "{text}"
     );
@@ -2569,11 +2569,11 @@ async fn the_metrics_address_answers_health_and_reports_the_bypass_and_statement
     std::fs::write(bypass_file(&dir), b"").unwrap();
     live_because(&client.query(BY_REGION).await, "bypass");
     let text = get("/metrics").await.1;
-    assert!(has(&text, "superheavy_frontdoor_bypass 1"), "{text}");
+    assert!(has(&text, "superheavy_bypass 1"), "{text}");
     assert!(
         has(
             &text,
-            "superheavy_frontdoor_snowflake_statements_total{reason=\"bypass\"} 1"
+            "superheavy_snowflake_statements_total{reason=\"bypass\"} 1"
         ),
         "{text}"
     );
@@ -2738,7 +2738,7 @@ async fn toggling_the_bypass_under_concurrent_queries_never_mixes_answers() {
             for _ in 0..15 {
                 let a = client.query(BY_REGION).await;
                 match a.source.as_deref() {
-                    Some("mirror") => {
+                    Some("superheavy") => {
                         assert_eq!(
                             a.json["data"]["rowset"],
                             json!([["EAST", "20.25"], ["NORTH", "7.75"], ["WEST", "15.50"]])
@@ -3003,29 +3003,29 @@ async fn fallback_telemetry_carries_no_name_literal_comment_or_function_from_the
             .unwrap_or_else(|| panic!("{series} in {metrics}"))
     };
     assert_eq!(
-        count("superheavy_frontdoor_statements_total{answered=\"mirror\"}"),
+        count("superheavy_statements_total{answered=\"superheavy\"}"),
         report.served
     );
     assert_eq!(
-        count("superheavy_frontdoor_statements_total{answered=\"snowflake\"}"),
+        count("superheavy_statements_total{answered=\"snowflake\"}"),
         report.live
     );
     for (key, n) in &report.fallbacks {
         assert_eq!(
             count(&format!(
-                "superheavy_frontdoor_snowflake_statements_total{{reason=\"{key}\"}}"
+                "superheavy_snowflake_statements_total{{reason=\"{key}\"}}"
             )),
             *n
         );
     }
     assert_eq!(
-        count("superheavy_frontdoor_statements_total{answered=\"mirror\"}")
-            + count("superheavy_frontdoor_statements_total{answered=\"snowflake\"}"),
+        count("superheavy_statements_total{answered=\"superheavy\"}")
+            + count("superheavy_statements_total{answered=\"snowflake\"}"),
         statements.len() as u64 + 2
     );
-    assert_eq!(count("superheavy_frontdoor_bypass"), 0);
+    assert_eq!(count("superheavy_bypass"), 0);
     assert!(!metrics.to_ascii_lowercase().contains("zq"), "{metrics}");
-    let event = superheavy_telemetry::Event::FrontDoorStatements(report);
+    let event = superheavy_telemetry::Event::ServeStatements(report);
     assert!(superheavy_telemetry::matches_schema(&event));
     let sent = serde_json::to_string(&event).unwrap().to_ascii_lowercase();
     assert!(!sent.contains("zq"), "{sent}");

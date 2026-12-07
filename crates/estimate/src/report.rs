@@ -46,7 +46,7 @@ pub fn share_label(share: Share) -> &'static str {
         Share::NotBaseTable => "reads a view or other non-table object, or has no lineage",
         Share::Construct => "uses a construct outside the allowlist",
         Share::Unlisted => "reads a table of unknown size (shared database or dropped)",
-        Share::TooLarge => "eligible, but its tables exceed the 500 GB mirror",
+        Share::TooLarge => "eligible, but its tables exceed the 500 GB copy",
         Share::BelowRatio => "eligible, but saves less than twice its sync cost",
         Share::Served => "eligible and recommended",
     }
@@ -309,7 +309,7 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
 
     rows.push(row(
         "plan",
-        "mirrored_tables",
+        "copied_tables",
         plan.tables.len() as f64,
         "tables",
         "tables of the served families",
@@ -319,7 +319,7 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         "hot_set_gb",
         plan.hot_set_bytes as f64 / 1e9,
         "GB",
-        "TABLE_STORAGE_METRICS active bytes of the mirrored tables",
+        "TABLE_STORAGE_METRICS active bytes of the copied tables",
     ));
     rows.push(row(
         "plan",
@@ -337,7 +337,7 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         plan.daemon_cloud_services_per_day,
         "credits/day",
         format!(
-            "0 when no table is mirrored, else polls/day x ({POLL_CREDITS:e} + {POLL_CREDITS_PER_EXTRA_SCHEMA:e} x (schemas - 1) + {POLL_CREDITS_PER_TABLE:e} x tables) + censuses/day x {CENSUS_CREDITS:e} + copies/day x {COPY_METADATA_CREDITS:e}, with a poll every {POLL_INTERVAL_SECONDS} s and a census every {CENSUS_INTERVAL_SECONDS} s; estimated from one short daemon run"
+            "0 when no table is copied, else polls/day x ({POLL_CREDITS:e} + {POLL_CREDITS_PER_EXTRA_SCHEMA:e} x (schemas - 1) + {POLL_CREDITS_PER_TABLE:e} x tables) + censuses/day x {CENSUS_CREDITS:e} + copies/day x {COPY_METADATA_CREDITS:e}, with a poll every {POLL_INTERVAL_SECONDS} s and a census every {CENSUS_INTERVAL_SECONDS} s; estimated from one short daemon run"
         ),
     ));
 
@@ -761,7 +761,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
     );
     let _ = writeln!(
         out,
-        "   cost of their tables while the mirror stays within 500 GB. Reads answered by the result cache"
+        "   cost of their tables while the copy stays within 500 GB. Reads answered by the result cache"
     );
     let _ = writeln!(out, "   use no warehouse compute and are not counted.");
     for (share, credits) in &plan.shares {
@@ -803,7 +803,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
         .tier
         .map_or("no deployment needed".to_string(), |t: Tier| {
             format!(
-                "1 x {}, {:.1} GB mirror",
+                "1 x {}, {:.1} GB copy",
                 t.instance,
                 plan.hot_set_bytes as f64 / 1e9
             )
@@ -860,7 +860,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
     }
     let _ = writeln!(
         out,
-        "   Mirroring {} tables. Infrastructure uses AWS us-east-1 on-demand prices and leaves out the",
+        "   Copying {} tables. Infrastructure uses AWS us-east-1 on-demand prices and leaves out the",
         plan.tables.len()
     );
     let _ = writeln!(

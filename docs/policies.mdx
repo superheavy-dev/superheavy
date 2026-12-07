@@ -3,16 +3,16 @@ title: "Policy-protected tables"
 ---
 
 Superheavy serves a table that carries Snowflake masking, projection or row access policies only
-when the mirror returns the same values and rows Snowflake returns to the session that asked.
+when the copy returns the same values and rows Snowflake returns to the session that asked.
 Every other query on the table goes to Snowflake. This page lists what Superheavy serves, the
-grants it needs, how long a policy or privilege change takes to reach the front door, and what
+grants it needs, how long a policy or privilege change takes to reach Superheavy, and what
 stays live.
 
 ## Reading policies
 
 `superheavy sync run` reads the policies of every approved table every 5 minutes, as
 `SNOWFLAKE_USER` in `SNOWFLAKE_POLICY_ROLE` (or in `SNOWFLAKE_ROLE` when that is not set), and
-stores one policy state per table beside the mirror. The front door reads only that state.
+stores one policy state per table beside the copy. Superheavy reads only that state.
 `SUPERHEAVY_POLICY_EVERY_SECONDS` sets another interval, in whole seconds from 60 to 3600: below
 a minute each cycle would pay Snowflake's 60-second resume minimum again.
 
@@ -53,12 +53,12 @@ minimum, and the warehouse suspends before the next cycle.
 
 Each warehouse size up doubles the credits. Suspending also drops the warehouse's local cache, so
 give sync a warehouse of its own rather than one other workloads share. A longer interval also lengthens the time a policy
-change takes to reach the front door; see [detection windows](#detection-windows).
+change takes to reach Superheavy; see [detection windows](#detection-windows).
 
 ## Planning and approving protected tables
 
 `superheavy sync plan` and `superheavy sync approve` read the policies of each protected table the
-same way and accept it only when the mirror can hold a copy that keeps them: no aggregation or join
+same way and accept it only when the copy can hold a copy that keeps them: no aggregation or join
 policy, inactive row access policy or unknown policy kind is attached, the policies were read for
 the table the plan lists and exclude only columns that read saw, a masking or projection policy
 leaves at least one column,
@@ -69,8 +69,8 @@ and `approve` refuses it.
 
 ## Masking and projection policies
 
-The mirror holds the table without the columns a masking or projection policy reaches, directly
-or through a tag. The front door serves a query only when it never names one of those columns, in
+The copy holds the table without the columns a masking or projection policy reaches, directly
+or through a tag. Superheavy serves a query only when it never names one of those columns, in
 any clause, view expansion or `*`. A query that names one goes to Snowflake, including a filter,
 count or count distinct on a column under a projection policy.
 
@@ -122,7 +122,7 @@ GRANT ROLE BI_READER TO USER SUPERHEAVY_SYNC;
 ```
 
 The grant gives the sync user everything that role can read, in every database, not only the
-mirrored tables. List only roles whose read access the sync user may hold.
+copied tables. List only roles whose read access the sync user may hold.
 
 For each table, Superheavy groups the serve-as roles by the class key K: the result of every role
 test the policy body makes. Roles with equal K see the same rows and share one copy. Superheavy
@@ -136,12 +136,12 @@ copy.
 
 ### The role probe
 
-Before the front door serves a statement from a class copy, it learns the session's K by running
+Before Superheavy serves a statement from a class copy, it learns the session's K by running
 `SELECT CURRENT_ROLE(), IS_ROLE_IN_SESSION('<role>'), ...` on the user's own session. When the
 policy tests database roles, the probe adds
 `CURRENT_DATABASE(), IS_DATABASE_ROLE_IN_SESSION('<role>'), ...`, and a probe that reports a
 current database other than the table's sends the query to Snowflake. The probe needs no
-warehouse and appears in the session's query history. The front door reuses K for 5 seconds and
+warehouse and appears in the session's query history. Superheavy reuses K for 5 seconds and
 probes again after login, `USE ROLE` and `USE SECONDARY ROLES`. A K learned in one current
 database is never reused in another.
 
@@ -151,20 +151,20 @@ client ran.
 
 ## Detection windows
 
-A change made in Snowflake reaches the front door after the delays below. Until then the front
-door can serve answers from before the change. Rows already exported to your cloud's storage stay
+A change made in Snowflake reaches Superheavy after the delays below. Until then Superheavy
+can serve answers from before the change. Rows already exported to your cloud's storage stay
 there after a policy or grant changes.
 
 | Change | Window |
 | --- | --- |
 | Masking or projection policy attached, directly or by tag | Policy interval (5 min by default) plus the cycle's read time with a directory store; 5 s more with an S3 store. When a cycle fails, the table goes to Snowflake once its state is two intervals plus 30 s old (630 s by default) |
 | Row access policy attached, its body changed, a mapping table its body reads changed, or an aggregation or join policy attached | Policy interval (5 min by default) plus the cycle's read time with a directory store; 5 s more with an S3 store. When a cycle fails, the table goes to Snowflake once its state is two intervals plus 30 s old (630 s by default) |
-| `GRANT`, `REVOKE`, `USE ROLE` or `USE SECONDARY ROLES` through the front door | Immediate: every cached decision, class key and stored state is dropped, and a statement whose routing overlapped the change goes to Snowflake |
-| Privilege or role change made outside the front door, a disabled user or an expired token | Up to 5 s, the lifetime of a describe-only decision and a class key |
-| Write through the front door to a mirrored table | Immediate: the table goes to Snowflake until a copy read after the write exists |
+| `GRANT`, `REVOKE`, `USE ROLE` or `USE SECONDARY ROLES` through Superheavy | Immediate: every cached decision, class key and stored state is dropped, and a statement whose routing overlapped the change goes to Snowflake |
+| Privilege or role change made outside Superheavy, a disabled user or an expired token | Up to 5 s, the lifetime of a describe-only decision and a class key |
+| Write through Superheavy to a copied table | Immediate: the table goes to Snowflake until a copy read after the write exists |
 | Policy detached | The column or table becomes servable after the next copy that includes it |
 
-With an S3 store, the front door reuses each table's policy state and copy state for up to 5
+With an S3 store, Superheavy reuses each table's policy state and copy state for up to 5
 seconds after reading them, which adds 5 seconds to the windows that depend on stored state,
 including write fences recorded in the table state. A directory store is read for every
 statement.
@@ -193,14 +193,14 @@ Superheavy sends a query to Snowflake, which answers it under its own policies, 
   state records this age from the interval of the sync run that wrote it; a state written by an
   earlier version without it keeps 150 seconds. The age counts from the start of the cycle's
   reads, so a slow cycle or the S3 store's 5-second reuse delays when a change is seen but
-  never extends this limit. A state that claims to be read after the front door's clock, or to
+  never extends this limit. A state that claims to be read after Superheavy's clock, or to
   serve for longer than two hours plus 30 seconds (the window of the longest interval), is
-  treated as unknown, and sync does not copy from a state read after Snowflake's clock. The front
-  door checks the age again just before it returns an answer from the mirror, and sends the
+  treated as unknown, and sync does not copy from a state read after Snowflake's clock. Superheavy
+  checks the age again just before it returns an answer from the copy, and sends the
   statement to Snowflake if the state expired meanwhile or Snowflake's clock now reads earlier than
   the state's read time.
 
-Upgrade the front door before or together with `superheavy sync`. A front door from before the
+Upgrade the servers before or together with `superheavy sync`. A server from before the
 policy interval setting ages every state by a fixed 150 seconds, so with a 5-minute interval it
 sends each table to Snowflake for about half of every cycle.
 - A table fenced by a write that the copy does not include yet.

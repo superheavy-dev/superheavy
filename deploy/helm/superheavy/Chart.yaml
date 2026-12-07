@@ -1,6 +1,6 @@
 apiVersion: v2
 name: superheavy
-description: Superheavy front door and sync daemon, a read layer in front of Snowflake.
+description: Superheavy servers and sync daemon. Superheavy is an open-source read cache for Snowflake.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

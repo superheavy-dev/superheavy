@@ -509,7 +509,7 @@ async fn a_transient_table_state_error_is_retried_by_the_next_statement() {
     store.fail(Some(TABLES));
     live_because(
         &query(&router, BY_REGION).await,
-        "mirror_unreadable:SALES.PUBLIC.ORDERS",
+        "copy_unreadable:SALES.PUBLIC.ORDERS",
     );
     store.fail(None);
     served(&query(&router, BY_REGION).await);

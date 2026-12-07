@@ -57,7 +57,7 @@ const CI_VARIABLES: [&str; 12] = [
 pub enum Product {
     Estimate,
     Sync,
-    FrontDoor,
+    Serve,
 }
 
 /// One event. The fields of each are documented in crates/telemetry/schema.json.
@@ -69,7 +69,7 @@ pub enum Event {
     SyncPlan(SyncPlan),
     SyncApprove(SyncApprove),
     SyncHeartbeat(SyncHeartbeat),
-    FrontDoorStatements(FrontDoorStatements),
+    ServeStatements(ServeStatements),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -151,14 +151,14 @@ pub enum Beat {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct FrontDoorStatements {
+pub struct ServeStatements {
     pub period_s: u64,
     pub served: u64,
     pub live: u64,
     pub fallbacks: BTreeMap<&'static str, u64>,
 }
 
-/// The most fallback keys one [FrontDoorStatements] carries.
+/// The most fallback keys one [ServeStatements] carries.
 pub const TOP_FALLBACKS: usize = 32;
 
 /// The queries a running front door answered from the mirror, and why each other one went to
@@ -245,7 +245,7 @@ impl Fallbacks {
 
     /// The counts since the last report, with the [TOP_FALLBACKS] most frequent keys, and starts
     /// counting again; `None` when no query was counted.
-    pub fn report(&self) -> Option<FrontDoorStatements> {
+    pub fn report(&self) -> Option<ServeStatements> {
         let since = std::mem::replace(
             &mut *self
                 .since
@@ -265,7 +265,7 @@ impl Fallbacks {
             return None;
         }
         reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-        Some(FrontDoorStatements {
+        Some(ServeStatements {
             period_s: since.elapsed().as_secs(),
             served,
             live,
@@ -279,7 +279,7 @@ impl Fallbacks {
 pub async fn report_while<T>(
     fallbacks: &Fallbacks,
     every: Duration,
-    send: impl Fn(FrontDoorStatements),
+    send: impl Fn(ServeStatements),
     serve: impl Future<Output = T>,
 ) -> T {
     let report = || {

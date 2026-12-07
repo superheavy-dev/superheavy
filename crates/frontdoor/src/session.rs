@@ -454,7 +454,7 @@ pub struct Sessions<S> {
     store: S,
 }
 
-const PREFIX: &str = "front-door";
+const PREFIX: &str = "server";
 
 const ENTER_ATTEMPTS: usize = 3;
 

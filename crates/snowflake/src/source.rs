@@ -30,7 +30,7 @@ pub enum SourceError {
     Path(TableRef),
     #[error("unexpected Snowflake result: {0}")]
     Unexpected(String),
-    #[error("{table:?} is a {kind}, not a table, and is never mirrored")]
+    #[error("{table:?} is a {kind}, not a table, and is never copied")]
     NotATable { table: TableRef, kind: String },
     #[error("{0:?} changed during the copy in a way the copy cannot cover; copy it again")]
     ChangedDuringCopy(TableRef),
@@ -992,10 +992,10 @@ impl CreatedOnSibling {
         let name = crate::table_name(&self.table);
         if self.dropped {
             format!(
-                "{name} (dropped): this table will not mirror until the dropped table is purged"
+                "{name} (dropped): this table will not be copied until the dropped table is purged"
             )
         } else if self.refuses_every_copy {
-            format!("{name}: this table will not mirror until a write separates it from {name}")
+            format!("{name}: this table will not be copied until a write separates it from {name}")
         } else {
             format!("{name}: a copy written to during its run is refused and retried")
         }
@@ -2073,7 +2073,7 @@ mod tests {
         let (consequence, outcome, unloaded) = copy_beside_a_sibling(true, |_| "7").await;
         assert_eq!(
             consequence,
-            "SUPERHEAVY_TEST.M2_ADAPTER.B (dropped): this table will not mirror until the dropped \
+            "SUPERHEAVY_TEST.M2_ADAPTER.B (dropped): this table will not be copied until the dropped \
              table is purged"
         );
         assert!(
@@ -2088,7 +2088,7 @@ mod tests {
         let (consequence, outcome, unloaded) = copy_beside_a_sibling(false, |_| "7").await;
         assert_eq!(
             consequence,
-            "SUPERHEAVY_TEST.M2_ADAPTER.B: this table will not mirror until a write separates it \
+            "SUPERHEAVY_TEST.M2_ADAPTER.B: this table will not be copied until a write separates it \
              from SUPERHEAVY_TEST.M2_ADAPTER.B"
         );
         assert!(

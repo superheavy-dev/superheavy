@@ -13,7 +13,7 @@ fn help_lists_every_command_and_version_names_the_binary() {
     let help = superheavy(&["--help"]);
     assert!(help.status.success());
     let help = String::from_utf8_lossy(&help.stdout);
-    for command in ["estimate", "sync", "front-door", "telemetry"] {
+    for command in ["estimate", "sync", "serve", "pgwire", "bypass", "telemetry"] {
         assert!(help.contains(command), "{command} missing from:\n{help}");
     }
     let sync = String::from_utf8_lossy(&superheavy(&["sync", "--help"]).stdout).into_owned();
@@ -28,12 +28,37 @@ fn help_lists_every_command_and_version_names_the_binary() {
 }
 
 #[test]
+fn no_help_text_names_the_front_door_or_the_mirror() {
+    for args in [
+        &["--help"][..],
+        &["estimate", "--help"],
+        &["sync", "--help"],
+        &["sync", "plan", "--help"],
+        &["sync", "approve", "--help"],
+        &["sync", "run", "--help"],
+        &["serve", "--help"],
+        &["pgwire", "--help"],
+        &["bypass", "--help"],
+        &["telemetry", "--help"],
+    ] {
+        let help = superheavy(args);
+        assert!(help.status.success(), "{args:?}");
+        let help = String::from_utf8_lossy(&help.stdout).to_lowercase();
+        for term in ["front door", "front-door", "frontdoor", "mirror"] {
+            assert!(
+                !help.contains(term),
+                "{args:?} help names {term:?}:\n{help}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_usage_error_exits_2_and_a_failed_command_exits_1() {
     for args in [
         &["sync", "plan"][..],
         &["sync", "approve", "--revision", "0f"],
         &["sync", "run"],
-        &["front-door"],
         &["estimate", "--days", "0"],
         &["serve"],
     ] {
@@ -42,7 +67,7 @@ fn a_usage_error_exits_2_and_a_failed_command_exits_1() {
     }
     let dir = std::env::temp_dir().join(format!("superheavy-commands-{}", std::process::id()));
     let missing = dir.join("missing.toml");
-    let output = superheavy(&["front-door", missing.to_str().expect("utf-8 path")]);
+    let output = superheavy(&["serve", missing.to_str().expect("utf-8 path")]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("error: "));
     let plan = dir.join("plan.json");

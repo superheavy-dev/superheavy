@@ -218,7 +218,7 @@ for comparison and is not counted in the net. A negative result is printed as ne
 **Sync metadata.** The sync daemon adds cloud services of its own: a poll every 60 seconds (its
 SHOW statements for the first schema, more for each further schema, and a change-token read per
 table), a census of the account's tables every 10 minutes, and metadata reads around each copy.
-With no table mirrored it is zero; for 100 tables in one schema with no copies it is about 0.27 credits a day. The per-statement
+With no table copied it is zero; for 100 tables in one schema with no copies it is about 0.27 credits a day. The per-statement
 costs are estimated from one short daemon run on a trial account, and the census grows with the
 number of tables in the account.
 
@@ -227,13 +227,13 @@ at 9.1 to 11.9 GB a minute on two SF10 tables; the estimate uses 11 GB a minute.
 warehouse bills from its first statement until Snowflake suspends it, so a resume carries its
 whole `AUTO_SUSPEND` tail and the seconds the daemon spends on S3 and local work while the
 warehouse waits. A copy therefore bills its unload time, or its share of those fixed seconds if
-longer, at one credit an hour. The fixed seconds are shared across the tables the mirror holds,
+longer, at one credit an hour. The fixed seconds are shared across the tables the copy holds,
 which is the pattern a job writing several tables leaves: in a measured run of 196 copies over 25
 resumes, 7.8 copies shared each resume and 10.4 of the 17.9 fixed seconds a copy were the daemon's
 own work. The share is a floor, not a total: a copy that unloads for longer than its share bills
-that unload time and not the tail on top of it. A single mirrored table bills the whole tail, 70.4
+that unload time and not the tail on top of it. A single copied table bills the whole tail, 70.4
 seconds a copy, four times what eight tables pay. The low end of the net range charges the sync
-cost as if every copy paid a resume of its own, which covers a mirror whose tables are copied one
+cost as if every copy paid a resume of its own, which covers a copy whose tables are copied one
 at a time.
 
 ## Worked example
@@ -320,7 +320,7 @@ All dollar figures are per month unless marked.
    A read is eligible only if it is a successful SELECT that ran on a warehouse, reads base tables
    only, touches no table or data under a row or column policy, and uses only constructs on a
    conservative allowlist. Served reads are the eligible ones that save at least twice the sync
-   cost of their tables while the mirror stays within 500 GB. Reads answered by the result cache
+   cost of their tables while the copy stays within 500 GB. Reads answered by the result cache
    use no warehouse compute and are not counted.
    reads a view or other non-table object, or has no lineage          $172   65%
    uses a construct outside the allowlist                              $33   12%
@@ -336,7 +336,7 @@ All dollar figures are per month unless marked.
    Minus sync (0.0 credits of full copies, 3.9 times at the low end)            $0 to $0
    Minus infrastructure (no deployment needed)                                        $0
    Net                                                                          $0 to $0
-   Mirroring 0 tables. Infrastructure uses AWS us-east-1 on-demand prices and leaves out the
+   Copying 0 tables. Infrastructure uses AWS us-east-1 on-demand prices and leaves out the
    sync controller, NAT, CloudWatch and data transfer.
 
 5. Warehouses

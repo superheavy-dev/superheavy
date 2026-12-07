@@ -2,17 +2,17 @@
 title: "Serve Postgres clients"
 ---
 
-`superheavy pgwire` answers the Postgres wire protocol from the mirror the sync daemon keeps, so a
-customer-facing dashboard or an application backend reads mirrored Snowflake tables through
+`superheavy pgwire` answers the Postgres wire protocol from the copy the sync daemon keeps, so a
+customer-facing dashboard or an application backend reads copied Snowflake tables through
 `psql`, `psycopg`, `asyncpg`, SQLAlchemy, `node-postgres` or `tokio-postgres`, at the engine's
 latency and without a Snowflake warehouse. Write a configuration file:
 
 ```toml
 listen = "127.0.0.1:5433"
 
-[mirror]
+[copy]
 source = "MYORG-MYACCOUNT"
-store = "s3://my-bucket/mirror"
+store = "s3://my-bucket/copy"
 work_dir = "pgwire-worker"
 ```
 
@@ -25,8 +25,8 @@ psql "host=127.0.0.1 port=5433 user=app dbname=sales"
 
 ## What it answers
 
-Statements are read-only SELECTs over mirrored tables, in the SQL Snowflake accepts. Each one is
-answered only when the front door would answer it from the mirror: every construct is on the
+Statements are read-only SELECTs over copied tables, in the SQL Snowflake accepts. Each one is
+answered only when Superheavy would answer it from the copy: every construct is on the
 allowlist proven against Snowflake, no column it reads is under a masking or projection policy,
 and every table has a copy equal to Snowflake at one instant within the table's freshness
 tolerance. Anything else fails with an error and returns no rows; nothing is approximated.
@@ -84,7 +84,7 @@ audience = "analytics"
   one still sending a result is closed a second later, so a session ends at its token's expiry
   and frees its connection.
 - Every table a statement reads is replaced, inside the statement the engine runs, by a subquery
-  that keeps only the tenant's rows. DuckDB's own parser then checks that every read of a mirrored
+  that keeps only the tenant's rows. DuckDB's own parser then checks that every read of a copied
   table sits inside such a subquery comparing the tenant column with the tenant, or the statement
   is refused. Predicates such as `OR 1 = 1`, CTEs, subqueries, joins and unions see only the
   tenant's rows.

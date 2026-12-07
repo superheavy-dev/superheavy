@@ -6,7 +6,7 @@ This directory takes Superheavy from a laptop to a staging or production cluster
 | --- | --- |
 | [`../Dockerfile`](../Dockerfile) | A static `superheavy` binary on a distroless, non-root base, for linux/amd64 and linux/arm64. |
 | [`terraform/aws`](terraform/aws) | The bucket for the copy, a read-only role for the servers that answer queries, a read-write role for sync, and, if you use one, the role a Snowflake storage integration assumes. |
-| [`helm/superheavy`](helm/superheavy) | The front door and the sync daemon on Kubernetes. |
+| [`helm/superheavy`](helm/superheavy) | Superheavy and the sync daemon on Kubernetes. |
 | [`observability`](observability) | Prometheus scrape config and alerts, and a Grafana dashboard. |
 
 ## 1. Build or pull the image
@@ -34,7 +34,7 @@ module "superheavy" {
 Use `eks_pod_identity_cluster_name` instead for EKS Pod Identity, or `ecs_tasks = true` for ECS
 task roles. The bucket blocks public access, refuses plain HTTP, encrypts with SSE-S3, keeps
 overwritten and deleted versions for `noncurrent_version_days` (7 by default) and aborts
-incomplete uploads after a day. Lifecycle rules never expire current objects, because the mirror
+incomplete uploads after a day. Lifecycle rules never expire current objects, because the copy
 removes the files it no longer needs itself.
 
 Without a storage integration, `superheavy sync run` unloads through an internal stage and
@@ -43,15 +43,15 @@ through an external stage instead, create the integration with the `snowflake_ro
 once the role exists, so apply twice:
 
 1. Apply once, then create the integration with a role ARN of
-   `arn:aws:iam::<account>:role/superheavy-snowflake-stage` and the `mirror_url` output as its
+   `arn:aws:iam::<account>:role/superheavy-snowflake-stage` and the `copy_url` output as its
    allowed location:
 
    ```sql
-   CREATE STORAGE INTEGRATION SUPERHEAVY_MIRROR
+   CREATE STORAGE INTEGRATION SUPERHEAVY_COPY
      TYPE = EXTERNAL_STAGE STORAGE_PROVIDER = 'S3' ENABLED = TRUE
      STORAGE_AWS_ROLE_ARN = 'arn:aws:iam::<account>:role/superheavy-snowflake-stage'
-     STORAGE_ALLOWED_LOCATIONS = ('<mirror_url>');
-   DESC INTEGRATION SUPERHEAVY_MIRROR;
+     STORAGE_ALLOWED_LOCATIONS = ('<copy_url>');
+   DESC INTEGRATION SUPERHEAVY_COPY;
    ```
 
 2. Set `snowflake_iam_user_arn` and `snowflake_external_id` to `STORAGE_AWS_IAM_USER_ARN` and
@@ -72,46 +72,46 @@ helm install superheavy deploy/helm/superheavy -n superheavy -f values.yaml \
 ```
 
 [`helm/superheavy/ci/eks-values.yaml`](helm/superheavy/ci/eks-values.yaml) is a complete example.
-Put the `reader_role_arn` and `writer_role_arn` outputs on the front door's and sync's
+Put the `reader_role_arn` and `writer_role_arn` outputs on Superheavy's and sync's
 service accounts for IRSA.
 
-The front door needs TLS on its own address: set `frontDoor.tls.secretName` to a
+Superheavy needs TLS on its own address: set `server.tls.secretName` to a
 `kubernetes.io/tls` Secret for the host name drivers connect to, or terminate TLS at a load
-balancer listed under `frontDoor.trustedProxies`. `frontDoor.allow` lists the client networks.
-Drivers keep their account name and point their host and port at the front door's Service.
+balancer listed under `server.trustedProxies`. `server.allow` lists the client networks.
+Drivers keep their account name and point their host and port at Superheavy's Service.
 
-The front door writes its audit log to standard output, one JSON line per event, for the
+Superheavy writes its audit log to standard output, one JSON line per event, for the
 cluster's log pipeline, and keeps cached data files and spill on an `emptyDir` sized by
-`frontDoor.workDir.sizeLimit`. Sync keeps its state on a persistent volume and runs as exactly
+`server.workDir.sizeLimit`. Sync keeps its state on a persistent volume and runs as exactly
 one replica.
 
-To send every query live to Snowflake, run the bypass in every front-door pod. Each pod keeps the
-switch in its own `emptyDir`, so a pod that starts later serves from the mirror until you run it
+To send every query live to Snowflake, run the bypass in every server pod. Each pod keeps the
+switch in its own `emptyDir`, so a pod that starts later serves from the copy until you run it
 there too:
 
 ```sh
 for pod in $(kubectl -n superheavy get pods -o name \
-    -l app.kubernetes.io/instance=superheavy,app.kubernetes.io/component=front-door); do
-  kubectl -n superheavy exec "$pod" -- /usr/local/bin/superheavy bypass on /etc/superheavy/front-door.toml
+    -l app.kubernetes.io/instance=superheavy,app.kubernetes.io/component=server); do
+  kubectl -n superheavy exec "$pod" -- /usr/local/bin/superheavy bypass on /etc/superheavy/superheavy.toml
 done
 ```
 
 ## 5. Watch it
 
-The front door serves Prometheus metrics at `:9090/metrics` and a health check at
+Superheavy serves Prometheus metrics at `:9090/metrics` and a health check at
 `:9090/healthz`, which the chart uses for its probes. Set `metrics.serviceMonitor.enabled` for
 the Prometheus Operator, or copy [`observability/prometheus/scrape.yml`](observability/prometheus/scrape.yml)
 into a plain Prometheus. Keep the job name `superheavy`; the alerts select on it.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `superheavy_frontdoor_statements_total{answered}` | counter | Routed statements answered from the `mirror` or by `snowflake`. |
-| `superheavy_frontdoor_snowflake_statements_total{reason}` | counter | Routed statements sent to Snowflake, by reason. Reasons are a fixed list of keys that never carry names, SQL or data. |
-| `superheavy_frontdoor_bypass` | gauge | 1 while the bypass sends every query live. |
+| `superheavy_statements_total{answered}` | counter | Routed statements answered by `superheavy` or by `snowflake`. |
+| `superheavy_snowflake_statements_total{reason}` | counter | Routed statements sent to Snowflake, by reason. Reasons are a fixed list of keys that never carry names, SQL or data. |
+| `superheavy_bypass` | gauge | 1 while the bypass sends every query live. |
 | `superheavy_build_info{version}` | gauge | The running version. |
 
 Load [`observability/prometheus/rules.yml`](observability/prometheus/rules.yml) for the alerts:
-a front door down for 5 minutes, the bypass on for an hour, and less than 20% of statements served
-from the mirror for two hours. The thresholds are starting points; tune them to your traffic.
+a Superheavy server down for 5 minutes, the bypass on for an hour, and less than 20% of statements served
+from the copy for two hours. The thresholds are starting points; tune them to your traffic.
 Import [`observability/grafana/superheavy.json`](observability/grafana/superheavy.json) into
 Grafana and pick the Prometheus data source.

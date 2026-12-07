@@ -270,7 +270,7 @@ fn same_columns(fields: &Json, columns: &[MirrorColumn]) -> Result<(), String> {
         let expected = match (&column.mirror_type, &column.source) {
             (MirrorType::Json | MirrorType::OffsetMinutes { .. }, _) | (_, None) => {
                 return Err(format!(
-                    "column {:?} is not held in a type Iceberg stores as the mirror does",
+                    "column {:?} is not held in a type Iceberg stores as the copy does",
                     column.name.0
                 ));
             }

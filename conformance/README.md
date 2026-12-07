@@ -1,8 +1,8 @@
 # Client conformance
 
 Superheavy must work with Snowflake's own clients unchanged. This directory runs those clients' own
-test suites, plus dbt and Metabase, against an endpoint: Snowflake itself, or a Superheavy front
-door. Each run writes a pass, fail, error and skip summary per suite. A run through the front door is
+test suites, plus dbt and Metabase, against an endpoint: Snowflake itself, or a Superheavy
+server. Each run writes a pass, fail, error and skip summary per suite. A run through Superheavy is
 judged against the direct baseline in `baseline/`, not against zero failures, because some upstream
 tests fail or skip on any customer account.
 
@@ -23,17 +23,17 @@ dbt and Metabase read the generated tables in schema `TESTDATA`. Load them first
 
 ```sh
 conformance/run suite python-connector python-connector-4 jdbc gosnowflake nodejs dotnet odbc dbt metabase  # direct to Snowflake
-conformance/run suite jdbc --endpoint https://<account>.localtest.me:8443 --ca-file bundle.pem --compare   # through a front door
+conformance/run suite jdbc --endpoint https://<account>.localtest.me:8443 --ca-file bundle.pem --compare   # through Superheavy
 conformance/run compare conformance/baseline/jdbc.json conformance-runs/<time>/jdbc/summary.json
 conformance/run credits --since 2026-12-03T13:00:00Z                                  # metered warehouse credits
 ```
 
-`--endpoint` takes `direct` (the default) or the front door as `https://host:port`; plain HTTP and
+`--endpoint` takes `direct` (the default) or a Superheavy server as `https://host:port`; plain HTTP and
 credentials in the URL are refused.
-`--ca-file` is a PEM bundle for a front door whose certificate is not publicly trusted. Go and Java clients
+`--ca-file` is a PEM bundle for a Superheavy server whose certificate is not publicly trusted. Go and Java clients
 trust only that bundle, and result chunks come straight from cloud storage, so it must also hold
 the public roots. Drivers fall back to the host's first label for the account, so give a local
-front door a name that starts with the account and resolves to it, such as
+Superheavy server a name that starts with the account and resolves to it, such as
 `<account>.localtest.me`, and a certificate for that name. Containers
 reach a host name that resolves to loopback through Docker's host gateway under the same name, so
 TLS verification still checks it. Each suite
@@ -52,12 +52,12 @@ selected test that never reports a result. An ordinary
 test failure does not fail the run by itself; `--compare` fails it only when that test passes in the
 baseline.
 
-A front door whose certificate comes from a private test CA breaks a few upstream tests for reasons
+A Superheavy server whose certificate comes from a private test CA breaks a few upstream tests for reasons
 outside Superheavy: the CA publishes no CRL or OCSP responder, a test starts a child process that
 does not get the bundle, or a test assumes a `snowflakecomputing.com` host.
 `known-differences.json` lists them per suite, by test id, with the outcome the setup causes
 (`failed` or `error`), a regular expression for the failure text that shows the cause, and the
-reason. They apply only to a front-door run with `--ca-file`, and only until a publicly trusted
+reason. They apply only to a run through Superheavy with `--ca-file`, and only until a publicly trusted
 certificate replaces the test CA. The runner reads each listed test's failures from the suite's
 retained output (each JUnit failure or error, or each Go `file.go:line:` message and panic, the
 subtests' included) and, when every one of them matches the cause, records the matched texts in
@@ -103,7 +103,7 @@ driver's public CI.
 
 **gosnowflake** needs Docker. It builds gosnowflake v2.4.0's test binaries and runs them in
 `golang:1.27.3-bookworm` containers on the host's architecture, using key-pair (JWT)
-authentication, so direct and front-door runs share one platform; the macOS keychain tests do not
+authentication, so direct runs and runs through Superheavy share one platform; the macOS keychain tests do not
 exist there. Each container copies the checkout and binaries from read-only mounts, and reads the
 key from a read-only mount. With `--ca-file` the bundle is mounted and set as `SSL_CERT_FILE`. The
 root package runs in parallel shards, each in its own container and schema. Excluded: tests that

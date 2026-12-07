@@ -461,7 +461,7 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
                     .iter()
                     .any(|prefix| adopted.metadata.0.starts_with(prefix)) =>
             {
-                "its files are under keys the mirror writes".to_owned()
+                "its files are under keys the copy writes".to_owned()
             }
             Ok(adopted) => {
                 (self.report)(json!({

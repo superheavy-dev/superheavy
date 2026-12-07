@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use ipnet::IpNet;
 use serde::Deserialize;
 
-/// A front door's configuration, read from a TOML file.
+/// The configuration of a server `superheavy serve` runs, read from a TOML file.
 ///
 /// `@toml
 /// listen = "127.0.0.1:8085"
 /// snowflake = "https://myorg-myaccount.snowflakecomputing.com"
 /// audit_log = "audit.jsonl"
-/// # Optional: a directory shared by every front door on this host that serves the same clients.
+/// # Optional: a directory shared by every server on this host that serves the same clients.
 /// session_store = "sessions"
 /// # Optional: serve /metrics and /healthz over plain HTTP on this address.
 /// metrics = "0.0.0.0:9090"
@@ -22,19 +22,19 @@ use serde::Deserialize;
 ///
 /// # Optional on a loopback address or behind a trusted proxy that terminates TLS.
 /// [tls]
-/// certificate = "front-door.pem"
-/// private_key = "front-door.key"
+/// certificate = "superheavy.pem"
+/// private_key = "superheavy.key"
 ///
-/// # Optional: answer eligible SELECTs from the mirror the sync daemon keeps.
-/// [mirror]
+/// # Optional: answer eligible SELECTs from the copy the sync daemon keeps.
+/// [copy]
 /// source = "MYORG-MYACCOUNT"
 /// # A directory, or s3://bucket/prefix.
-/// store = "mirror"
+/// store = "copy"
 /// # Local disk for cached data files and spill, NVMe where the machine has it.
 /// work_dir = "worker"
 /// # How far behind Snowflake an answer may be, in seconds: at least 60, 300 by default.
 /// tolerance_seconds = 300
-/// [mirror.tolerances]
+/// [copy.tolerances]
 /// "SALES.PUBLIC.ORDERS" = 120
 ///
 /// # Optional: a read-only dashboard over plain HTTP, for loopback and [clients] allow.
@@ -59,12 +59,12 @@ pub struct Config {
     pub metrics: Option<SocketAddr>,
     pub clients: Clients,
     pub tls: Option<Tls>,
-    pub mirror: Option<Mirror>,
+    pub copy: Option<Mirror>,
     pub ui: Option<Ui>,
 }
 
 /// The dashboard: a page and `/api/status`, which carry counts, reason keys from a fixed list,
-/// whether the bypass is on, the mirrored tables' freshness and the estimate's savings range,
+/// whether the bypass is on, the copied tables' freshness and the estimate's savings range,
 /// and never SQL, literals, credentials or client addresses.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,9 +76,9 @@ pub struct Ui {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mirror {
-    /// The source id the sync daemon stores the mirror's tables under.
+    /// The source id the sync daemon stores the copy's tables under.
     pub source: String,
-    /// The mirror's object store: a directory, or `s3://bucket/prefix`.
+    /// The copy's object store: a directory, or `s3://bucket/prefix`.
     pub store: String,
     pub work_dir: PathBuf,
     pub tolerance_seconds: Option<u64>,
@@ -90,7 +90,7 @@ pub struct Mirror {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Clients {
-    /// Client networks allowed to reach Snowflake through this front door.
+    /// Client networks allowed to reach Snowflake through this server.
     pub allow: Vec<IpNet>,
     /// Load balancers whose X-Forwarded-For header names the client. A request from one of
     /// them must name a client outside this list in X-Forwarded-For, or it is refused; the
@@ -103,7 +103,7 @@ pub struct Clients {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tls {
-    /// PEM certificate chain for the front door's host name, leaf first.
+    /// PEM certificate chain for the server's host name, leaf first.
     pub certificate: PathBuf,
     /// PEM private key of the leaf certificate.
     pub private_key: PathBuf,
@@ -118,11 +118,11 @@ pub enum Error {
 }
 
 impl Mirror {
-    /// While this file exists, the front door sends every query live to Snowflake and records
+    /// While this file exists, the server sends every query live to Snowflake and records
     /// `bypass` as the reason. It is read before each statement, so creating or removing it
     /// takes effect from the next statement, with no restart and no client change. A file whose
-    /// presence cannot be checked counts as present. While it exists, a front door starts even
-    /// when its first read of the mirror fails.
+    /// presence cannot be checked counts as present. While it exists, a server starts even
+    /// when its first read of the copy fails.
     pub fn bypass_file(&self) -> PathBuf {
         self.work_dir.join("bypass")
     }
@@ -144,10 +144,10 @@ impl Config {
             resolve(&mut tls.certificate);
             resolve(&mut tls.private_key);
         }
-        if let Some(mirror) = &mut config.mirror {
-            resolve(&mut mirror.work_dir);
-            if !mirror.store.starts_with("s3://") {
-                mirror.store = base.join(&mirror.store).to_string_lossy().into_owned();
+        if let Some(copy) = &mut config.copy {
+            resolve(&mut copy.work_dir);
+            if !copy.store.starts_with("s3://") {
+                copy.store = base.join(&copy.store).to_string_lossy().into_owned();
             }
         }
         Ok(config)

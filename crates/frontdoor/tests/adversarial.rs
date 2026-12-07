@@ -557,13 +557,13 @@ struct Door {
 }
 
 async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr, extra: &str) -> Door {
-    let config = dir.join("front-door.toml");
+    let config = dir.join("superheavy.toml");
     std::fs::write(
         &config,
         format!(
             "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{snowflake}\"\naudit_log = \"audit.jsonl\"\n\
              [clients]\nallow = [\"127.0.0.1/32\"]\n\
-             [mirror]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n{extra}",
+             [copy]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n{extra}",
             mirror.root.join("mirror").display()
         ),
     )
@@ -649,7 +649,7 @@ impl Client {
 }
 
 fn mirrored(answer: &Answer) -> bool {
-    answer.source.as_deref() == Some("mirror")
+    answer.source.as_deref() == Some("superheavy")
 }
 
 fn live_because(answer: &Answer, reason: &str) {

@@ -135,7 +135,7 @@ impl Door {
         limited: bool,
         with_home: bool,
     ) -> Door {
-        let config = home.join("front-door.toml");
+        let config = home.join("superheavy.toml");
         std::fs::create_dir_all(home.join("store")).expect("store");
         std::fs::create_dir_all(home.join("worker")).expect("worker");
         std::fs::write(home.join("worker/bypass"), "").expect("bypass");
@@ -144,7 +144,7 @@ impl Door {
             format!(
                 "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{upstream}\"\naudit_log = \"audit.jsonl\"\n\
                  [clients]\nallow = [\"127.0.0.1/32\"]\n\
-                 [mirror]\nsource = \"ACME\"\nstore = \"store\"\nwork_dir = \"worker\"\n"
+                 [copy]\nsource = \"ACME\"\nstore = \"store\"\nwork_dir = \"worker\"\n"
             ),
         )
         .expect("config");
@@ -163,7 +163,7 @@ impl Door {
             Command::new(binary)
         };
         command
-            .arg("front-door")
+            .arg("serve")
             .arg(&config)
             .current_dir(home)
             .env_clear()
@@ -183,7 +183,7 @@ impl Door {
             .expect("listening line");
         let addr = line
             .trim()
-            .strip_prefix("front door listening on ")
+            .strip_prefix("superheavy listening on ")
             .unwrap_or_else(|| panic!("{line}"))
             .to_owned();
         let door = Door { child, addr };
@@ -260,9 +260,9 @@ fn a_stopping_front_door_reports_its_fallbacks_and_an_opt_out_sends_nothing() {
     door.stop();
     let batches = batches_after(&seen, Duration::from_secs(10));
     assert_eq!(batches.len(), 1, "{batches:?}");
-    assert_eq!(batches[0]["product"], "front_door");
+    assert_eq!(batches[0]["product"], "serve");
     let event = &batches[0]["events"][0];
-    assert_eq!(event["event"], "front_door_statements");
+    assert_eq!(event["event"], "serve_statements");
     assert_eq!((&event["served"], &event["live"]), (&json!(0), &json!(1)));
     assert_eq!(event["fallbacks"], json!({"bypass": 1}));
     assert!(

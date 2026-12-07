@@ -2,7 +2,7 @@
 
 It deselects tests that never reach the endpoint under test (they talk to a local WireMock server or
 to a mocked driver core) and tests that create databases, since the conformance account confines
-test objects to throwaway schemas. With a front-door endpoint that needs its own CA, it adds that
+test objects to throwaway schemas. With a Superheavy endpoint that needs its own CA, it adds that
 bundle to every connection's trust roots.
 """
 

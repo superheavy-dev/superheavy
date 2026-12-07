@@ -128,11 +128,11 @@ function live(overrides = {}) {
   return {
     version: "0.1.0",
     uptime_seconds: 6 * 86400 + 4 * 3600,
-    statements: { mirror: 742318, snowflake: 86774, hit_rate: 742318 / 829092 },
+    statements: { superheavy: 742318, snowflake: 86774, hit_rate: 742318 / 829092 },
     fallbacks: [
       { reason: "not_allowlisted:fn:APPROX_PERCENTILE", count: 31207 },
       { reason: "policy:column", count: 24880 },
-      { reason: "unmirrored", count: 14960 },
+      { reason: "not_copied", count: 14960 },
     ],
     bypass: false,
     savings: { net_low_usd_per_month: 2604.9, net_high_usd_per_month: 3707.2, lookback_days: 30 },
@@ -230,7 +230,7 @@ test("first sync shows the first-copy note and every table", async () => {
   const p = await loaded(
     live({
       uptime_seconds: 240,
-      statements: { mirror: 96, snowflake: 1284, hit_rate: 96 / 1380 },
+      statements: { superheavy: 96, snowflake: 1284, hit_rate: 96 / 1380 },
       fallbacks: [{ reason: "no_common_instant", count: 1031 }],
       savings: null,
       tables: [
@@ -295,7 +295,7 @@ test("bypass, no copy and an unanswered fetch each say so", async () => {
   assert.ok(!p.shown("split-bar"), "nothing measured draws no split");
   assert.equal(p.text("hit-rate"), "-");
 
-  p = await loaded(live({ statements: { mirror: 0, snowflake: 0, hit_rate: null }, fallbacks: [] }));
+  p = await loaded(live({ statements: { superheavy: 0, snowflake: 0, hit_rate: null }, fallbacks: [] }));
   assert.ok(!p.shown("split-bar"));
 
   p = await loaded(live());
@@ -329,12 +329,11 @@ test("every reason in the troubleshooting guide shows its meaning line from the 
   const meanings = documentedMeanings();
   assert.ok(meanings.size >= 20, "the guide's reason table was found");
   const reasons = [...meanings.keys()].map((key) => key.replace(/\.\.\.$/, "fn:APPROX_PERCENTILE"));
-  const shownAs = { unmirrored: "uncopied", mirror_unreadable: "copy_unreadable" };
   const p = await loaded(live({ fallbacks: reasons.map((reason, i) => ({ reason, count: 100 - i })) }));
   const rows = p.el("fallbacks").children;
   assert.equal(rows.length, reasons.length);
   [...meanings.values()].forEach((meaning, i) => {
-    assert.equal(rows[i].find("reason-key")[0].textContent, shownAs[reasons[i]] || reasons[i]);
+    assert.equal(rows[i].find("reason-key")[0].textContent, reasons[i]);
     assert.equal(rows[i].find("meaning")[0]?.textContent, meaning, reasons[i]);
   });
 });

@@ -158,7 +158,7 @@ pub(crate) async fn run<S: MirrorStore>(
         };
         if copy.mirror.iceberg != location(&url, &history(&copy.metadata)) {
             return Err(format!(
-                "{} is mirrored at {}, not under {url}; run on the store it was mirrored to",
+                "{} is copied at {}, not under {url}; run on the store it was copied to",
                 names(table).join("."),
                 copy.mirror.iceberg.0,
             )
@@ -2979,7 +2979,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("run on the store it was mirrored to"),
+                .contains("run on the store it was copied to"),
             "{error}"
         );
         assert_eq!(kind(&events(&moved), "started").len(), 1);
@@ -5913,7 +5913,7 @@ mod tests {
             let refused = kind(&events(root), "in_place")[0]["refused"].clone();
             assert_eq!(
                 refused,
-                json!("its files are under keys the mirror writes"),
+                json!("its files are under keys the copy writes"),
                 "{key}"
             );
         }

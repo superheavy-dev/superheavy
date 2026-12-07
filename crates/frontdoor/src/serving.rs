@@ -226,11 +226,11 @@ fn nanos_between(from: Instant, to: Instant) -> i64 {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("mirror store {0}: {1}")]
+    #[error("the copy's store {0}: {1}")]
     Store(String, String),
-    #[error("mirror worker: {0}")]
+    #[error("the copy's worker: {0}")]
     Worker(String),
-    #[error("mirror: {0}")]
+    #[error("copy: {0}")]
     Config(String),
 }
 

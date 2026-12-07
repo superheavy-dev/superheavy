@@ -76,7 +76,7 @@ pub enum Fallback {
     ChangeTrackingOff,
     #[error("its retention time is 0 days, so CHANGES cannot read it")]
     NoTimeTravel,
-    #[error("its policies or columns cannot be mirrored as they stand")]
+    #[error("its policies or columns cannot be copied as they stand")]
     NotServable,
     #[error(
         "it was recreated or swapped, or its columns, change tracking or policies changed since \

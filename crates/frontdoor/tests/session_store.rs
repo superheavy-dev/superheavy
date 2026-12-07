@@ -65,7 +65,7 @@ async fn unaccepted_and_settled(sessions: &Sessions<Paused>, token: &TokenHash) 
 
 #[tokio::test]
 async fn a_request_entering_while_an_unaccepted_session_is_removed_still_reaches_a_record() {
-    for prefix in ["front-door/tokens/", "front-door/sessions/"] {
+    for prefix in ["server/tokens/", "server/sessions/"] {
         let store = Arc::new(PauseBeforeDelete {
             prefix,
             ..Default::default()
@@ -98,7 +98,7 @@ async fn a_request_entering_while_an_unaccepted_session_is_removed_still_reaches
 
 #[tokio::test]
 async fn a_renewal_landing_while_an_unaccepted_session_is_removed_leaves_its_new_token_usable() {
-    for prefix in ["front-door/tokens/", "front-door/sessions/"] {
+    for prefix in ["server/tokens/", "server/sessions/"] {
         let store = Arc::new(PauseBeforeDelete {
             prefix,
             ..Default::default()
@@ -127,7 +127,7 @@ async fn a_renewal_landing_while_an_unaccepted_session_is_removed_leaves_its_new
 
 #[tokio::test]
 async fn two_refused_requests_racing_a_removal_leave_nothing_behind() {
-    for prefix in ["front-door/tokens/", "front-door/sessions/"] {
+    for prefix in ["server/tokens/", "server/sessions/"] {
         let store = Arc::new(PauseBeforeDelete {
             prefix,
             ..Default::default()
@@ -161,7 +161,7 @@ async fn two_refused_requests_racing_a_removal_leave_nothing_behind() {
         }
         let left: Vec<String> = store
             .inner
-            .list(&ObjectPath("front-door/".into()))
+            .list(&ObjectPath("server/".into()))
             .await
             .unwrap()
             .into_iter()
@@ -174,7 +174,7 @@ async fn two_refused_requests_racing_a_removal_leave_nothing_behind() {
 #[tokio::test]
 async fn a_session_closed_after_its_first_answer_was_lost_leaves_nothing_behind() {
     let store = Arc::new(PauseBeforeDelete {
-        prefix: "front-door/tokens/",
+        prefix: "server/tokens/",
         ..Default::default()
     });
     let sessions = Sessions::new(Paused(store.clone()));
@@ -214,7 +214,7 @@ async fn a_session_closed_after_its_first_answer_was_lost_leaves_nothing_behind(
     sessions.close(found.as_ref(), &token).await.unwrap();
     let left: Vec<String> = store
         .inner
-        .list(&ObjectPath("front-door/".into()))
+        .list(&ObjectPath("server/".into()))
         .await
         .unwrap()
         .into_iter()

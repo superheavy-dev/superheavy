@@ -254,7 +254,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - name: Run Snowflake's Python and JDBC drivers through a front door
+      - name: Run Snowflake's Python and JDBC drivers through Superheavy
         run: cargo nextest run -p superheavy-frontdoor --test drivers --run-ignored only --locked --profile ci
         env:
           TZ: America/Los_Angeles

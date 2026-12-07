@@ -299,7 +299,7 @@ fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
 
 async fn serve(mirror: &Mirror, extra: &str) -> SocketAddr {
     let config = format!(
-        "listen = \"127.0.0.1:0\"\n{extra}\n[mirror]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
+        "listen = \"127.0.0.1:0\"\n{extra}\n[copy]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
     );
     let path = write(&mirror.root, "pgwire.toml", &config);
     let server = Server::bind(Config::load(&path).unwrap()).await.unwrap();
@@ -943,7 +943,7 @@ async fn a_token_that_expires_ends_the_session_at_its_next_statement() {
 async fn a_public_address_needs_tls_and_tenancy() {
     let mirror = Mirror::standard().await;
     let config = format!(
-        "listen = \"0.0.0.0:0\"\n[mirror]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
+        "listen = \"0.0.0.0:0\"\n[copy]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
     );
     let path = write(&mirror.root, "public.toml", &config);
     let error = Server::bind(Config::load(&path).unwrap())
@@ -1908,7 +1908,7 @@ mod slots {
                 &format!("max_connections_per_tenant = {value}\n[tenancy.columns]"),
             );
             let config = format!(
-                "listen = \"127.0.0.1:0\"\nmax_connections = 4\n{tenancy}\n[mirror]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
+                "listen = \"127.0.0.1:0\"\nmax_connections = 4\n{tenancy}\n[copy]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
             );
             let path = write(&mirror.root, "pgwire.toml", &config);
             let loaded = Config::load(&path);

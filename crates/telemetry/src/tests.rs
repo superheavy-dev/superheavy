@@ -470,7 +470,7 @@ fn samples() -> Vec<Event> {
             uptime_s: 86_400,
             tables: 3,
         }),
-        Event::FrontDoorStatements(FrontDoorStatements {
+        Event::ServeStatements(ServeStatements {
             period_s: 86_400,
             served: 900,
             live: 100,
@@ -718,7 +718,7 @@ fn the_fixed_lists_are_the_schema_lists() {
         reasons
     );
     assert_eq!(
-        &listed(&schema["events"]["front_door_statements"]["fields"]["fallbacks"]["map"]["enum"]),
+        &listed(&schema["events"]["serve_statements"]["fields"]["fallbacks"]["map"]["enum"]),
         names::fallback_keys()
     );
 }
@@ -1166,7 +1166,7 @@ fn fallbacks_name_kinds_and_built_in_functions_never_what_the_statement_named() 
         ("unsupported:ACME secret text", "unsupported:other"),
         ("unsupported", "unsupported:other"),
         ("policy:column:ACME.SECRET.ORDERS.SSN", "policy:column"),
-        ("unmirrored:ACME.SECRET.ORDERS", "unmirrored"),
+        ("not_copied:ACME.SECRET.ORDERS", "not_copied"),
         ("stale:ACME.SECRET.ORDERS", "stale"),
         ("policy_live:ACME.SECRET.MASK_SSN", "policy_live"),
         (
@@ -1471,12 +1471,12 @@ fn a_report_carries_the_most_frequent_fallbacks_and_starts_again() {
     assert_eq!(report.live, (1..=functions.len() as u64).sum::<u64>());
     assert_eq!(report.fallbacks.len(), TOP_FALLBACKS);
     assert!(report.fallbacks.values().all(|n| *n > 8));
-    assert!(matches_schema(&Event::FrontDoorStatements(report)));
+    assert!(matches_schema(&Event::ServeStatements(report)));
     assert_eq!(fallbacks.report(), None);
-    fallbacks.live("unmirrored:ACME.SECRET.ORDERS");
+    fallbacks.live("not_copied:ACME.SECRET.ORDERS");
     let again = fallbacks.report().expect("counted");
     assert_eq!((again.served, again.live), (0, 1));
-    assert_eq!(again.fallbacks, [("unmirrored", 1)].into_iter().collect());
+    assert_eq!(again.fallbacks, [("not_copied", 1)].into_iter().collect());
 }
 
 #[test]
@@ -1485,7 +1485,7 @@ fn totals_count_since_start_with_telemetry_off_and_survive_reports() {
     assert_eq!(fallbacks.totals(), Totals::default());
     fallbacks.set_counting(false);
     fallbacks.served();
-    fallbacks.live("unmirrored:ACME.SECRET.ORDERS");
+    fallbacks.live("not_copied:ACME.SECRET.ORDERS");
     fallbacks.live("bypass");
     fallbacks.live("bypass");
     assert_eq!(fallbacks.report(), None);
@@ -1498,7 +1498,7 @@ fn totals_count_since_start_with_telemetry_off_and_survive_reports() {
         Totals {
             served: 2,
             live: 4,
-            fallbacks: vec![("bypass", 2), ("udf", 1), ("unmirrored", 1)],
+            fallbacks: vec![("bypass", 2), ("not_copied", 1), ("udf", 1)],
         }
     );
 }
@@ -1508,13 +1508,11 @@ fn front_door_counts_go_nowhere_under_any_opt_out() {
     let report = || {
         let fallbacks = Fallbacks::default();
         fallbacks.live("unsupported:function:CONVERT_TIMEZONE(VARCHAR)");
-        vec![Event::FrontDoorStatements(
-            fallbacks.report().expect("counted"),
-        )]
+        vec![Event::ServeStatements(fallbacks.report().expect("counted"))]
     };
     let start = |fixture: &Fixture| {
         let mut stderr = Vec::new();
-        Telemetry::start_in(Product::FrontDoor, None, &fixture.env(), &mut stderr)
+        Telemetry::start_in(Product::Serve, None, &fixture.env(), &mut stderr)
     };
     for (name, value) in [("SUPERHEAVY_TELEMETRY", "off"), ("DO_NOT_TRACK", "1")] {
         let fixture = Fixture::new();
@@ -1540,7 +1538,7 @@ fn front_door_counts_go_nowhere_under_any_opt_out() {
         .outgoing(&fixture.env(), &report())
         .expect("on by default");
     let batch: Value = serde_json::from_str(&body).expect("json");
-    assert_eq!(batch["product"], "front_door");
+    assert_eq!(batch["product"], "serve");
     assert_eq!(validate(&batch), Ok(()));
     fixture.run("disable");
     assert!(telemetry.outgoing(&fixture.env(), &report()).is_none());
@@ -1555,7 +1553,7 @@ async fn a_running_front_door_reports_once_a_day_and_when_it_stops() {
         fallbacks.live("unsupported:bind variable");
         tokio::time::sleep(Duration::from_secs(86_400 + 60)).await;
         tokio::time::sleep(Duration::from_secs(86_400)).await;
-        fallbacks.live("unmirrored:ACME.SECRET.ORDERS");
+        fallbacks.live("not_copied:ACME.SECRET.ORDERS");
         tokio::time::sleep(Duration::from_secs(3_600)).await;
         7
     };
@@ -1583,7 +1581,7 @@ async fn a_running_front_door_reports_once_a_day_and_when_it_stops() {
         sent,
         [
             (86_400, 1, 1, vec![("bind_var", 1)]),
-            (3_660, 0, 1, vec![("unmirrored", 1)]),
+            (3_660, 0, 1, vec![("not_copied", 1)]),
         ]
     );
 }

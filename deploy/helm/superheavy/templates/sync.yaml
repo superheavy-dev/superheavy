@@ -89,11 +89,11 @@ spec:
             - name: HOME
               value: /var/lib/superheavy
             - name: AWS_REGION
-              value: {{ .Values.mirror.region | quote }}
+              value: {{ .Values.copy.region | quote }}
             - name: SUPERHEAVY_S3_BUCKET
-              value: {{ required "mirror.bucket is required" .Values.mirror.bucket | quote }}
+              value: {{ required "copy.bucket is required" .Values.copy.bucket | quote }}
             - name: SUPERHEAVY_S3_PREFIX
-              value: {{ .Values.mirror.prefix | trimAll "/" | quote }}
+              value: {{ .Values.copy.prefix | trimAll "/" | quote }}
             - name: SNOWFLAKE_PRIVATE_KEY_PATH
               value: /etc/superheavy/snowflake/rsa_key.p8
             {{- range $name, $value := $sync.env }}

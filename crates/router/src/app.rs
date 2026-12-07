@@ -144,7 +144,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             return Err("unsupported:row limit".into());
         }
         if second.resolved() != tables {
-            return Err("mirror_changed".into());
+            return Err("copy_changed".into());
         }
         if !matches!(translation.columns, ColumnSet::Complete(_)) {
             return Err("columns_incomplete".into());

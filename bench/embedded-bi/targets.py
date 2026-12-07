@@ -113,7 +113,7 @@ def open_session(target, account, tenant: str, tag: str, cached: bool):
     return PgwireSession(target, account, tenant)
 
 
-REFUSAL = re.compile(r"from the mirror: ([a-z_]+)")
+REFUSAL = re.compile(r"from the copy: ([a-z_]+)")
 
 
 def error_code(error: Exception) -> str:

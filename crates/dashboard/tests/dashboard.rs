@@ -111,8 +111,8 @@ async fn start() -> Running {
     fallbacks.served();
     fallbacks.served();
     fallbacks.live(&format!("unsupported:function:ACME_SECRET_UDF('{SECRET}')"));
-    fallbacks.live("unmirrored:SALES.PUBLIC.SECRET_PAYROLL");
-    fallbacks.live("unmirrored:SALES.PUBLIC.SECRET_PAYROLL");
+    fallbacks.live("not_copied:SALES.PUBLIC.SECRET_PAYROLL");
+    fallbacks.live("not_copied:SALES.PUBLIC.SECRET_PAYROLL");
     let dashboard = Dashboard::new(
         fallbacks.clone(),
         Vec::new(),
@@ -280,11 +280,11 @@ async fn status_reports_counts_reasons_bypass_freshness_and_savings() {
     let status: Value = serde_json::from_str(&answer.body).unwrap();
     assert_eq!(
         status["statements"],
-        json!({ "mirror": 2, "snowflake": 3, "hit_rate": 0.4 })
+        json!({ "superheavy": 2, "snowflake": 3, "hit_rate": 0.4 })
     );
     assert_eq!(
         status["fallbacks"],
-        json!([{ "reason": "unmirrored", "count": 2 }, { "reason": "udf", "count": 1 }])
+        json!([{ "reason": "not_copied", "count": 2 }, { "reason": "udf", "count": 1 }])
     );
     assert_eq!(status["bypass"], json!(false));
     assert_eq!(
@@ -428,7 +428,7 @@ async fn an_unreadable_catalog_is_reported_without_its_error_text() {
     assert_eq!(status["tables"], Value::Null);
     assert_eq!(
         status["tables_error"],
-        json!("the mirror's catalog cannot be read")
+        json!("the copy's catalog cannot be read")
     );
     assert_eq!(status["savings"], Value::Null);
     assert_eq!(status["bypass"], json!(false));
@@ -443,7 +443,7 @@ async fn a_stalled_catalog_holds_the_status_for_at_most_five_seconds() {
     assert_eq!(started.elapsed(), Duration::from_secs(5));
     assert_eq!(
         status["tables_error"],
-        json!("reading the mirror's catalog took longer than 5 s")
+        json!("reading the copy's catalog took longer than 5 s")
     );
     let again = tokio::time::Instant::now();
     dashboard.status().await;
