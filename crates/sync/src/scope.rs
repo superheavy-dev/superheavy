@@ -2,8 +2,6 @@ use serde::{Deserialize, Serialize};
 use superheavy_core::{SourceId, TableRef};
 use superheavy_snowflake::{parse_table_name, table_name};
 
-/// The databases and schemas whose tables sync may copy and serve, chosen by the owner once.
-/// Inside it, sync picks the tables from the account's reads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
     /// Databases (`DB`) and schemas (`DB.SCHEMA`) whose tables may be copied.
