@@ -1870,17 +1870,56 @@ fn the_pdf_report_leads_with_net_savings_and_says_what_superheavy_is() {
     assert!(!fallbacks.is_empty());
     assert!(fallbacks.iter().all(|r| r[0] != "eligible and recommended"));
     assert!(report[detail..].contains("metric: fallback_spend\nby: reads\nlimit: 5\n"));
-    assert!(report.contains("title: Net savings a month\nsubtitle: false\n"));
-    assert!(report.contains("title: Who answers the read spend\nsubtitle: Read spend a month\n"));
-    assert!(
-        report.contains(
-            "title: Why the other reads stay on Snowflake\nsubtitle: Read spend a month\n"
-        )
-    );
+    let headings: Vec<(&str, &str)> = report
+        .split("```hatchmark\n")
+        .skip(1)
+        .map(|block| {
+            let block = &block[..block.find("```").expect("block end")];
+            let field = |key: &str| {
+                block
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap_or_else(|| panic!("{key} in {block}"))
+            };
+            (field("title: "), field("subtitle: "))
+        })
+        .collect();
     assert_eq!(
-        report.matches("```hatchmark\n").count(),
-        report.matches("\nsubtitle: ").count()
+        headings,
+        [
+            ("Net savings a month", "false"),
+            ("Who answers the read spend", "Read spend a month"),
+            (
+                "Why the other reads stay on Snowflake",
+                "Read spend a month"
+            ),
+            ("Warehouses once the served reads move", "false"),
+        ]
     );
+}
+
+#[test]
+fn the_pdf_report_needs_a_hatchmark_that_knows_block_subtitles() {
+    use superheavy_estimate::pdf::{Error, supported};
+    for ok in ["0.1.1", "0.1.2", "0.2.0", "1.0.0"] {
+        let json = format!(r#"{{"format_version":"1","version":"{ok}"}}"#);
+        assert!(supported(json.as_bytes()).is_ok(), "{ok}");
+    }
+    for old in ["0.1.0", "0.0.0-stage", "0.0.9"] {
+        let json = format!(r#"{{"format_version":"1","version":"{old}"}}"#);
+        let error = supported(json.as_bytes()).expect_err(old);
+        assert!(
+            matches!(&error, Error::Outdated(found) if found == old),
+            "{old}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the PDF report needs Hatchmark 0.1.1 or later, and {old} is installed. Update it: npm install -g hatchmark"
+            )
+        );
+    }
+    assert!(matches!(supported(b"not json"), Err(Error::Outdated(_))));
 }
 
 #[test]
