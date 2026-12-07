@@ -470,11 +470,6 @@ impl<S: MirrorStore> LocalCopies<'_, S> {
         let dir = self.dirs.local.join(table.key());
         let mut lines = Vec::new();
         if let Some(copy) = &committed
-            && !self
-                .withdrawn
-                .lock()
-                .expect("lock poisoned")
-                .contains(&copy.mirror.snapshot.0)
             && copy
                 .metadata
                 .0
@@ -488,6 +483,11 @@ impl<S: MirrorStore> LocalCopies<'_, S> {
                 }
             })
             .await
+            && !self
+                .withdrawn
+                .lock()
+                .expect("lock poisoned")
+                .contains(&copy.mirror.snapshot.0)
         {
             let built = self.rebuild(copy, layout, &dir).await;
             lines.push(local_copy_event(&copy.mirror, built));
@@ -2467,7 +2467,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         first(root).await;
-        let withdrawn = kind(&events(root), "local_copy")[0]["snapshot"].clone();
         let local = root.join("local").join(table().key());
         let knobs = Knobs::new();
         knobs.rows.store(4, Ordering::SeqCst);
@@ -2498,12 +2497,7 @@ mod tests {
             knobs.rows.store(3, Ordering::SeqCst);
             knobs.renamed.store(true, Ordering::SeqCst);
             knobs.token.store(8, Ordering::SeqCst);
-            wait_for(root, |log| {
-                kind(log, "local_copy")
-                    .iter()
-                    .any(|l| l["error"].is_null() && l["snapshot"] != withdrawn)
-            })
-            .await;
+            wait_for(root, |log| kind(log, "local_copy").len() == 2).await;
         };
         let daemon = run(
             root,
@@ -2542,16 +2536,9 @@ mod tests {
             .mirror
             .snapshot;
         assert_eq!(commits[1]["snapshot"], committed.0);
-        assert!(
-            locals[1..]
-                .iter()
-                .filter(|l| l["snapshot"] == withdrawn)
-                .all(|l| !l["error"].is_null()),
-            "{all:#?}"
-        );
-        let replacement = locals.last().unwrap();
-        assert!(replacement["error"].is_null(), "{all:#?}");
-        assert_eq!(replacement["snapshot"], committed.0);
+        assert_eq!(locals.len(), 2, "{all:#?}");
+        assert!(locals[1]["error"].is_null(), "{all:#?}");
+        assert_eq!(locals[1]["snapshot"], committed.0, "{all:#?}");
         assert!(!Path::new(locals[0]["path"].as_str().unwrap()).exists());
         let copies = local_copies(&local);
         assert_eq!(
