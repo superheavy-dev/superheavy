@@ -1196,6 +1196,7 @@ mod tests {
         projected_column: Option<&'static str>,
         hold: Option<Hold>,
         arrivals: Option<PathBuf>,
+        presigned: Option<String>,
     }
 
     #[derive(Clone)]
@@ -1452,6 +1453,7 @@ mod tests {
                 projected_column: None,
                 hold: None,
                 arrivals: None,
+                presigned: None,
             }
         }
     }
@@ -1791,6 +1793,17 @@ mod tests {
                 rows(&["ACCOUNT"], &[&[Some("acct")]])
             } else if sql.starts_with("CREATE STAGE IF NOT EXISTS") {
                 rows(&["status"], &[&[Some("created")]])
+            } else if let (Some(base), Some(calls)) =
+                (&knobs.presigned, sql.strip_prefix("SELECT GET_PRESIGNED_URL("))
+            {
+                let urls: Vec<String> = calls
+                    .split("GET_PRESIGNED_URL(")
+                    .map(|call| format!("{base}/{}", call.split('\'').nth(1).unwrap()))
+                    .collect();
+                let row: Vec<Option<&str>> = urls.iter().map(|url| Some(url.as_str())).collect();
+                let columns: Vec<String> = (0..urls.len()).map(|i| format!("URL{i}")).collect();
+                let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+                rows(&columns, &[&row])
             } else {
                 unexpected.lock().unwrap().push(sql.to_string());
                 return Err("000904".into());
@@ -3521,6 +3534,149 @@ mod tests {
                 .await
                 .unwrap(),
             Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_s3_mirror_fills_through_the_internal_stage() {
+        use futures_util::TryStreamExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let unloaded: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let fetched: Arc<Mutex<Vec<String>>> = Arc::default();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        tokio::spawn({
+            let (unloaded, fetched) = (unloaded.clone(), fetched.clone());
+            async move {
+                loop {
+                    let (mut stream, _) = http.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0u8; 1];
+                        stream.read_exact(&mut byte).await.unwrap();
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let key = request.split(' ').nth(1).unwrap().trim_start_matches('/');
+                    fetched.lock().unwrap().push(key.to_string());
+                    let body = unloaded.lock().unwrap().get(key).cloned();
+                    let head = match &body {
+                        Some(body) => format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        ),
+                        None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+                    };
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&body.unwrap_or_default()).await.unwrap();
+                }
+            }
+        });
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store = S3Store::with_client(bucket.clone(), "bucket", "mirror/dev").unwrap();
+        let knobs = Knobs {
+            unload_to: Some(Arc::new({
+                let unloaded = unloaded.clone();
+                move |key: &str, file: &[u8]| {
+                    unloaded
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_string(), file.to_vec());
+                }
+            })),
+            presigned: Some(base),
+            ..Knobs::new()
+        };
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let (client, requests) =
+            account_recording(PathBuf::new(), unexpected.clone(), knobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let internal = Stage {
+            kind: StageKind::Internal,
+            ..external_stage()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(
+                root,
+                approved_table(),
+                store.clone(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, internal)
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop::on(wait_for(root, |log| confirmed_after_commit(log, 1))),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        let unloads: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with("COPY INTO"))
+            .cloned()
+            .collect();
+        assert!(
+            !unloads.is_empty() && unloads.iter().all(|sql| sql.starts_with(TARGET)),
+            "{unloads:?}"
+        );
+        let unloaded_keys: Vec<String> = unloaded.lock().unwrap().keys().cloned().collect();
+        let mut fetched_keys = fetched.lock().unwrap().clone();
+        fetched_keys.sort();
+        fetched_keys.dedup();
+        let mut expected = unloaded_keys.clone();
+        expected.sort();
+        assert_eq!(fetched_keys, expected);
+        let removed = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with("REMOVE @\"D\".\"S\".\"STAGE\"/"))
+            .count();
+        assert!(removed >= unloaded_keys.len(), "{removed} removes");
+
+        let log = events(root);
+        let committed = kind(&log, "commit")[0]["snapshot"].as_i64().unwrap();
+        let state = FileCatalog::new(store.clone())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(
+            state.copy.as_ref().map(|copy| copy.mirror.snapshot.0),
+            Some(committed)
+        );
+        assert_eq!(
+            store
+                .list(&ObjectPath("_superheavy/staging/".into()))
+                .await
+                .unwrap(),
+            Vec::new()
+        );
+        let written: Vec<String> = bucket
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            written.iter().all(|key| key.starts_with("mirror/dev/"))
+                && written.iter().any(|key| key.ends_with(".parquet")),
+            "{written:?}"
         );
     }
 
