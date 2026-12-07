@@ -8,12 +8,15 @@ to your Snowflake account unchanged. Without one, it forwards everything. Write 
 file:
 
 ```toml
-listen = "127.0.0.1:8085"
+listen = "0.0.0.0:443"
 snowflake = "https://myorg-myaccount.snowflakecomputing.com"
 audit_log = "audit.jsonl"
 
 [clients]
-allow = ["127.0.0.1/32", "::1/128"]
+allow = ["10.0.0.0/8"]
+
+[tls]
+acme = ["myorg-myaccount.snowflake.example.com"]
 
 [copy]
 source = "MYORG-MYACCOUNT"
@@ -21,7 +24,8 @@ store = "s3://my-bucket/copy"
 work_dir = "worker"
 ```
 
-Start it, then point a driver's host, port and protocol at it, keeping your account name:
+Point the host name at the machine in DNS, start Superheavy, and change only the host in each
+client, keeping your account name:
 
 ```sh
 superheavy serve superheavy.toml
@@ -33,9 +37,13 @@ import snowflake.connector
 conn = snowflake.connector.connect(
     account="myorg-myaccount", user="analyst",
     authenticator="SNOWFLAKE_JWT", private_key_file="/path/to/analyst.p8",
-    host="127.0.0.1", port=8085, protocol="http",
+    host="myorg-myaccount.snowflake.example.com",
 )
 ```
+
+To try it on one machine first, listen on `127.0.0.1:8085` without `[tls]` and set the driver's
+host, port and protocol: `host="127.0.0.1", port=8085, protocol="http"`, as in the
+[quickstart](/quickstart).
 
 [Connect clients](/connect) has the settings for each driver and BI tool.
 
@@ -52,7 +60,10 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 | `metrics` | Optional. The address for Prometheus metrics at `/metrics` and a health check at `/healthz`, over plain HTTP. |
 | `clients.allow` | The client networks allowed through this server. |
 | `clients.trusted_proxies` | Optional. Load balancers whose `X-Forwarded-For` header names the client. |
-| `tls.certificate`, `tls.private_key` | PEM certificate chain (leaf first) and key for Superheavy's host name. |
+| `tls.acme` | Host names and IP addresses clients connect to. Superheavy obtains and renews a certificate for them. See [TLS](#tls). |
+| `tls.acme_state` | Optional. The directory for the ACME account and certificate, `acme` by default. |
+| `tls.acme_directory` | Optional. Another certificate authority's ACME directory URL, such as `https://acme-staging-v02.api.letsencrypt.org/directory` for Let's Encrypt staging. Let's Encrypt by default. |
+| `tls.certificate`, `tls.private_key` | Instead of `tls.acme`: PEM certificate chain (leaf first) and key for Superheavy's host name, re-read when they change. |
 | `copy.source` | The account the copy was planned for: the `source` value in the plan file. |
 | `copy.store` | The copy's store: a directory, or `s3://bucket/prefix`. |
 | `copy.work_dir` | Local disk for cached data files, DuckDB spill and the bypass switch; NVMe where the machine has it. |
@@ -60,11 +71,80 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 | `copy.tolerances` | Optional. Tolerances in seconds by `DATABASE.SCHEMA.TABLE`. |
 | `ui.listen`, `ui.estimate` | Optional. The [dashboard](/monitoring#dashboard)'s address and the estimate CSV it shows. |
 
-Plain HTTP is accepted only on a loopback address. On any other address, add a `[tls]` table with
-the certificate and key for Superheavy's host name, or list the load balancer that terminates
-TLS under `clients.trusted_proxies`. A request from a trusted proxy must name a client outside that
-list in `X-Forwarded-For`, or it is refused; the `Forwarded` header is not read. To send every
-query live, or to take Superheavy out of the path, see [Roll back to Snowflake](/rollback).
+Plain HTTP is accepted only on a loopback address. On any other address, add a `[tls]` table, or
+list the load balancer that terminates TLS under `clients.trusted_proxies`. A request from a trusted
+proxy must name a client outside that list in `X-Forwarded-For`, or it is refused; the `Forwarded`
+header is not read. To send every query live, or to take Superheavy out of the path, see [Roll back
+to Snowflake](/rollback).
+
+## TLS
+
+Snowflake drivers connect over HTTPS on port 443 unless told otherwise, so when Superheavy serves TLS
+on port 443 with a publicly trusted certificate, each client needs only its host name.
+[Connect clients](/connect#host-name-and-tls) explains which host name to choose.
+
+### Certificates from Let's Encrypt
+
+With `tls.acme`, Superheavy gets its certificate from Let's Encrypt by itself, which means you
+accept the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/). It proves
+control of each name with the TLS-ALPN-01 challenge on its own listener, so:
+
+- Port 443 on each name's address must reach Superheavy from the internet, because Let's
+  Encrypt does not publish the addresses it validates from. An address outside `clients.allow` gets
+  a TLS handshake only when it offers nothing but the ACME protocol for a name being validated, and
+  that connection carries no request. Those connections use a small pool of their own, so they
+  cannot take the connections clients need.
+  The listener can be port 443 itself or a port that a port mapping or TCP pass-through load
+  balancer forwards 443 to.
+- A host name needs a DNS record that points at Superheavy before it starts. An IP address
+  needs no DNS; Let's Encrypt issues IP certificates valid for about 160 hours, and Superheavy
+  renews them in time.
+- Wildcard names are refused: Let's Encrypt validates them only through DNS.
+- Each name is validated by the server that answers on its address. Behind one name served by
+  several Superheavy servers, use a certificate of your own or a load balancer instead.
+
+Superheavy keeps its ACME account, certificate and key in `tls.acme_state`, one directory for each
+ACME directory URL, and serves a kept certificate at start-up, so keep that directory across
+restarts: Let's Encrypt limits how many certificates it issues for the same names each week.
+Superheavy stops at start-up if it cannot write there. Until the first certificate arrives, usually
+within a minute of start-up, only the validation handshakes succeed. It renews when a third of the
+certificate's lifetime is left, and no sooner than a day after the last certificate it obtained. New
+full TLS handshakes get the renewed certificate without a restart; open connections keep theirs. A
+failed attempt is written to standard error and counted in
+`superheavy_tls_certificate_failures_total`, and retried after 2.5 to 5 minutes, doubling up to 4
+hours, or later when Let's Encrypt names a time, while the current certificate keeps serving. The
+retry time is kept in `tls.acme_state`, so a restart does not retry sooner. A certificate that
+cannot be saved is still served, and saving it is retried without ordering another; after a restart
+that lost it, the next order waits until a day after it was issued. Superheavy contacts Let's
+Encrypt only after it has recorded the attempt in `tls.acme_state`. Alert on
+`superheavy_tls_certificate_expiry_timestamp_seconds` coming within a day.
+
+### Certificate files
+
+With `tls.certificate` and `tls.private_key`, Superheavy checks the files every 30 seconds and
+serves a new certificate once both files hold a matching pair, so a certificate renewed by certbot,
+cert-manager or another tool takes effect without a restart. Replace each file whole, with a rename,
+as those tools do. A pair that does not load, or a chain that stops before an intermediate
+certificate the served chain has, is reported on standard error and in the failures counter, and the
+previous certificate stays in place.
+
+A client that names a host the certificate does not cover gets no TLS handshake. Clients that
+connect by IP address name no host.
+
+### Port 443 on Linux
+
+Binding a port below 1024 needs the `CAP_NET_BIND_SERVICE` capability. Under systemd, add it to the
+unit instead of running as root. `StateDirectory` creates `/var/lib/superheavy` for that user; set
+`acme_state = "/var/lib/superheavy/acme"` under `[tls]`, because the user cannot write to
+`/etc/superheavy`:
+
+```ini
+[Service]
+User=superheavy
+StateDirectory=superheavy
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/usr/local/bin/superheavy serve /etc/superheavy/superheavy.toml
+```
 
 ## Audit log
 

@@ -232,6 +232,84 @@ async fn a_tls_handshake_that_stalls_is_closed_after_ten_seconds() {
     assert_between(partial_hello, 10);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_outside_the_allowlist_cannot_hold_the_slots_clients_need() {
+    let dir = tempfile::tempdir().unwrap();
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(dir.path().join("door.pem"), certified.cert.pem()).unwrap();
+    std::fs::write(
+        dir.path().join("door.key"),
+        certified.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    let config = dir.path().join("door.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "listen = \"[::]:0\"\nsnowflake = \"http://{}\"\naudit_log = \"audit.jsonl\"\n\
+             session_store = \"sessions\"\n{DIRECT}\
+             [tls]\ncertificate = \"door.pem\"\nprivate_key = \"door.key\"\n",
+            snowflake().await.addr
+        ),
+    )
+    .unwrap();
+    let door = FrontDoor::bind(Config::load(&config).unwrap())
+        .await
+        .unwrap();
+    let port = door.local_addr().port();
+    tokio::spawn(door.serve());
+    let allowed = SocketAddr::from(([127, 0, 0, 1], port));
+    let refused = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certified.cert.der().clone()).unwrap();
+    let client = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    ));
+    let handshake = |addr: SocketAddr| {
+        let client = client.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                client
+                    .connect(
+                        "localhost".try_into().unwrap(),
+                        TcpStream::connect(addr).await?,
+                    )
+                    .await
+            })
+            .await
+        }
+    };
+
+    assert!(
+        matches!(handshake(refused).await, Ok(Err(_))),
+        "a peer outside the allowlist got a TLS handshake"
+    );
+    let mut idle = Vec::new();
+    for _ in 0..1100 {
+        idle.push(TcpStream::connect(refused).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let start = Instant::now();
+    let mut admitted = handshake(allowed)
+        .await
+        .expect("an allowed client waited behind peers outside the allowlist")
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    login(&mut admitted).await;
+    drop(idle);
+}
+
 #[tokio::test]
 async fn headers_dripped_one_byte_at_a_time_are_cut_off_after_thirty_seconds() {
     let dir = tempfile::tempdir().unwrap();

@@ -132,6 +132,9 @@ conn = snowflake.connector.connect(
 conn.cursor().execute("select count(*) from orders").fetchall()
 ```
 
+On a server with `[tls]` on port 443, Superheavy needs only the host changed, plus the account in Go
+connection strings, as [Connect clients](/connect) shows.
+
 Open `http://127.0.0.1:8086/`. The dashboard counts the statements answered from the copy and
 sent to Snowflake, with the reasons, and shows each copied table's freshness.
 [Troubleshooting](/troubleshooting) explains each reason.

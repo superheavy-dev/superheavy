@@ -70,7 +70,8 @@ Live queries run on your warehouses and cost Snowflake credits for as long as th
 
 ## Repoint clients at Snowflake
 
-Clients reach Superheavy through the host, port and protocol you set for it. To go back, set
+Clients reach Superheavy through the host you set for it, plus a port and protocol when
+Superheavy does not serve TLS on port 443. To go back, set
 the host to your account's own host name, `<account>.snowflakecomputing.com` or your private link
 host, set the port to 443 and the protocol to HTTPS, and keep the account name, user, role,
 warehouse and credentials as they are. Each client picks up the change on its next connection.

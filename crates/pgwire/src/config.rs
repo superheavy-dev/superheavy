@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-pub use superheavy_frontdoor::config::{Mirror, Tls};
+pub use superheavy_frontdoor::config::{CertificateFiles as Tls, Mirror};
 
 /// A Postgres listener's configuration, read from a TOML file.
 ///

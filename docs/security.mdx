@@ -36,10 +36,17 @@ lists what is served, the grants it needs and how long a change takes to reach S
 ## Network
 
 - `clients.allow` lists the client networks. Superheavy refuses requests from every other
-  address.
-- Plain HTTP is accepted only on a loopback address. Elsewhere, `[tls]` names the certificate and
-  key, or `clients.trusted_proxies` lists the load balancers that terminate TLS. Off loopback, a
-  plain-HTTP listener accepts only those proxies.
+  address. Connections from other addresses use a pool of their own, 64 connections with at most 4
+  per address or IPv6 /64, so they cannot take the connections clients need. With `[tls]`, they get
+  no TLS handshake.
+- Plain HTTP is accepted only on a loopback address. Elsewhere, `[tls]` gives Superheavy a
+  certificate, from Let's Encrypt or from files, or `clients.trusted_proxies` lists the load
+  balancers that terminate TLS. Off loopback, a plain-HTTP listener accepts only those proxies.
+- With `tls.acme`, port 443 must be reachable from the internet so Let's Encrypt can validate the
+  names. Outside `clients.allow`, only a connection that offers nothing but the ACME protocol, for
+  a name being validated, completes a TLS handshake, and it carries no request. The ACME account key
+  and the certificate's private key are written to a directory in `tls.acme_state` that only the
+  user Superheavy runs as can read.
 - The dashboard (`[ui]`) accepts loopback clients and `clients.allow`, and answers only requests
   whose `Host` is an IP address or `localhost`.
 - `metrics` serves `/metrics` and `/healthz` over plain HTTP to any peer. Neither carries names,

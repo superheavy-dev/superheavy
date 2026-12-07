@@ -1,14 +1,11 @@
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use http::Uri;
 use http::uri::{Authority, PathAndQuery, Scheme};
 use ipnet::IpNet;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::TlsAcceptor;
 
-use crate::config::{Clients, Config, Tls};
+use crate::config::{Clients, Config};
+use crate::tls::Tls;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -40,7 +37,7 @@ impl Unidentified {
 }
 
 pub struct Edge {
-    pub tls: Option<TlsAcceptor>,
+    pub tls: Option<Tls>,
     allow: Vec<IpNet>,
     trusted_proxies: Vec<IpNet>,
     proxies_only: bool,
@@ -80,7 +77,12 @@ impl Edge {
             .zip(upstream.authority().cloned())
             .ok_or_else(|| Error::UpstreamPath(url.clone()))?;
         Ok(Self {
-            tls: config.tls.as_ref().map(acceptor).transpose()?,
+            tls: config
+                .tls
+                .as_ref()
+                .map(Tls::new)
+                .transpose()
+                .map_err(Error::Tls)?,
             allow: allow.clone(),
             trusted_proxies: trusted_proxies.clone(),
             proxies_only,
@@ -147,26 +149,6 @@ impl Edge {
             .build()
             .expect("a scheme, an authority and a parsed path always form a URI")
     }
-}
-
-fn acceptor(tls: &Tls) -> Result<TlsAcceptor, Error> {
-    let error = |what: &std::path::Path, e: &dyn std::fmt::Display| {
-        Error::Tls(format!("{}: {e}", what.display()))
-    };
-    let chain = CertificateDer::pem_file_iter(&tls.certificate)
-        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
-        .map_err(|e| error(&tls.certificate, &e))?;
-    let key =
-        PrivateKeyDer::from_pem_file(&tls.private_key).map_err(|e| error(&tls.private_key, &e))?;
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| Error::Tls(e.to_string()))?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)
-    .map_err(|e| Error::Tls(e.to_string()))?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 #[cfg(test)]

@@ -3,20 +3,35 @@ title: "Connect clients"
 ---
 
 Superheavy speaks the Snowflake driver protocol, so every client connects with its own
-Snowflake driver, account name, user, role, warehouse and credentials. Only the host, port and
-protocol change.
+Snowflake driver, account name, user, role, warehouse and credentials. Snowflake drivers use HTTPS
+on port 443 by default, so when Superheavy serves TLS on port 443 the host is the only setting that
+changes, except in Go, which also needs the account named.
 
 ## Host name and TLS
 
-Off loopback, Superheavy needs a TLS certificate for its host name (`[tls]`), or a load
-balancer that terminates TLS listed under `clients.trusted_proxies`. Drivers that are not given an
-account name take it from the host's first label, so give Superheavy a host name that starts
-with the account identifier, such as `myorg-myaccount.superheavy.example.com`.
+For host-only connections, Superheavy listens on port 443 with a certificate that drivers trust by
+default. It can get one by itself: list the names clients use under `tls.acme` and it obtains a
+certificate from Let's Encrypt and renews it before it expires ([Configuration](/servers#tls)).
+A certificate of your own (`tls.certificate`) or a load balancer that terminates TLS and is listed
+under `clients.trusted_proxies` work the same way.
+
+Give Superheavy a host name whose first label is your account identifier, such as
+`myorg-myaccount.snowflake.example.com`. JDBC, ODBC 4.x and Node.js take the account from the
+host's first label when the connection does not name the account, and with key-pair authentication
+the driver signs its token with that account, so a host name without it fails to log in. The Python
+and .NET connectors always name the account. Go takes the account from the host only for Snowflake's
+own host names, so a Go connection string keeps its port and names the account ([Go](#go)). An IP
+address as the host works for connections that name the account.
+
+Let's Encrypt certificates carry no OCSP responder URL. OCSP checks are off by default in JDBC
+4.4.0, Go 2.3.0, the Python connector 4.8.0 and Node.js 3.4.0 and later. A driver with OCSP turned on
+in fail-closed mode (for example `ocspFailOpen=false` in JDBC and Go, or `ocsp_fail_open=False` in
+the Python connector) refuses the certificate. Leave OCSP off or in fail-open mode, or use CRL checks
+where the driver offers them.
 
 `clients.allow` must list every client network. A hosted BI tool connects from its own cloud: list
-its published egress addresses and use a certificate that public roots trust. Large results of
-statements that go to Snowflake download from Snowflake's own storage, so clients still need to
-reach it.
+its published egress addresses. Large results of statements that go to Snowflake download from
+Snowflake's own storage, so clients still need to reach it.
 
 The conformance suites in [`conformance/`](https://github.com/superheavy-dev/superheavy/tree/main/conformance)
 run the Python, JDBC, Go, Node.js, .NET and ODBC drivers' own test suites, dbt and Metabase through
@@ -31,30 +46,42 @@ conn = snowflake.connector.connect(
     account="myorg-myaccount", user="analyst",
     authenticator="SNOWFLAKE_JWT", private_key_file="/path/to/analyst.p8",
     warehouse="analytics_wh", database="SALES", schema="PUBLIC",
-    host="myorg-myaccount.superheavy.example.com", port=443,
+    host="myorg-myaccount.snowflake.example.com",
 )
 ```
 
-For a Superheavy server on loopback without TLS, add `protocol="http"` and its port. SQLAlchemy's
+For Superheavy on loopback without TLS, add `protocol="http"` and its `port`. SQLAlchemy's
 `snowflake-sqlalchemy` takes the same keys through `connect_args`.
 
 ## JDBC
 
 ```text
-jdbc:snowflake://myorg-myaccount.superheavy.example.com:443/?account=myorg-myaccount&warehouse=analytics_wh&db=SALES&schema=PUBLIC&role=ANALYST
+jdbc:snowflake://myorg-myaccount.snowflake.example.com/?warehouse=analytics_wh&db=SALES&schema=PUBLIC&role=ANALYST
 ```
 
 For a Superheavy server on loopback without TLS, add `&ssl=off` and use its port. Tools built on the JDBC
 driver, such as DBeaver and DataGrip, take the same URL.
 
-## ODBC, Go, Node.js and .NET
+## ODBC, Node.js and .NET
 
-Set the server or host to Superheavy's host name and the port to its port, and keep the account
-name. Remove any protocol override unless Superheavy runs plain HTTP on loopback.
+Set the server or host to Superheavy's host name and keep the account name. Remove any port or
+protocol override unless Superheavy runs plain HTTP on loopback.
+
+## Go
+
+Keep port 443 and name the account in the connection string:
+
+```text
+analyst@myorg-myaccount.snowflake.example.com:443/SALES?account=myorg-myaccount&warehouse=analytics_wh&authenticator=SNOWFLAKE_JWT
+```
+
+Without the account, the Go driver refuses the string with `account is empty`. Without a port, it
+treats the host as an account name and connects to a snowflakecomputing.com address instead. With
+`gosnowflake.Config`, set both `Account` and `Host`.
 
 ## dbt
 
-In `profiles.yml`, add `host`, `port` and `protocol` to the dbt-snowflake target:
+In `profiles.yml`, add `host` to the dbt-snowflake target:
 
 ```yaml
 analytics:
@@ -63,9 +90,7 @@ analytics:
     prod:
       type: snowflake
       account: myorg-myaccount
-      host: myorg-myaccount.superheavy.example.com
-      port: 443
-      protocol: https
+      host: myorg-myaccount.snowflake.example.com
       user: dbt
       private_key_path: /path/to/dbt.p8
       role: TRANSFORMER
@@ -79,13 +104,13 @@ Snowflake; their reads of copied tables and `dbt test` queries can serve from th
 
 ## Looker
 
-In **Admin > Connections**, edit the Snowflake connection: set **Host** to Superheavy's host
-name and **Port** to its port, then **Test**.
+In **Admin > Connections**, edit the Snowflake connection: set **Host** to Superheavy's host name,
+then **Test**. Keep **Port** at 443.
 
 ## Metabase
 
 Add or edit the Snowflake database. Under **Account or hostname**, choose the hostname and enter
-Superheavy's host name and port as `host:port`. Keep the user, role, warehouse and key or password as they are.
+Superheavy's host name. Keep the user, role, warehouse and key or password as they are.
 
 ## Sigma
 

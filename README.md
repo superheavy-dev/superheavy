@@ -158,6 +158,10 @@ superheavy serve superheavy.toml
 
 See the [quickstart](https://superheavy.dev/docs/quickstart) for the configuration file and a Python driver example.
 
+On a server with `[tls]` on port 443, Superheavy needs only the host changed in each client, plus
+the account in Go connection strings; [Connect clients](https://superheavy.dev/docs/connect) has the
+settings.
+
 ## Documentation
 
 - [Quickstart](https://superheavy.dev/docs/quickstart), [Estimate your savings](https://superheavy.dev/docs/estimate) and [How Superheavy works](https://superheavy.dev/docs/how-it-works)
