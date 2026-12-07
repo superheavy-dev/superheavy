@@ -124,7 +124,7 @@ seeing one tenant's rows and reloading with no pause. At 200 concurrent viewers:
 | Snowflake XS, warm (result cache) | 2,204 | 255 ms | 49,974 |
 | Snowflake Interactive XS, cold | 170 | 1,249 ms | 61,172 |
 
-<p align="center">
+<p>
   <i>Cold statements carry a unique predicate, so no result cache answers them. pgwire matched Snowflake value by value on all 48 checked tile queries. The server and the load generator shared one Mac mini (Apple M5 Pro, 18 cores), where pgwire was CPU-bound at 16 cores; Snowflake ran in AWS ap-northeast-2, where a constant <code>SELECT</code> took 46 ms. Medians of 3 to 4 runs of 20 s. Queries per dollar use $3.00 a credit; the pgwire row prices a c8g.4xlarge at $0.638 an hour, at a throughput not measured on that instance, plus the sync warehouse at 1.15 credits an hour.<br><a href="bench/embedded-bi/">Run it yourself</a></i>
 </p>
 
