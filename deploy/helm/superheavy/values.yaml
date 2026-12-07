@@ -62,6 +62,11 @@ server:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  ui:
+    # The read-only dashboard on port 8086 of every server pod; open it with kubectl port-forward.
+    # Each pod finds the others through a headless Service and shows the counts of all of them,
+    # so allow above must include the pod network.
+    enabled: false
 
 sync:
   enabled: true

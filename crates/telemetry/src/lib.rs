@@ -19,7 +19,7 @@ use serde_json::Value;
 
 mod names;
 
-pub use names::{FLAGS, construct, fallback, object_kind, region, source_type};
+pub use names::{FLAGS, construct, fallback, fallback_key, object_kind, region, source_type};
 
 /// Where batches go unless SUPERHEAVY_TELEMETRY_ENDPOINT names another URL.
 pub const ENDPOINT: &str = "https://tel.superheavy.dev/v1/batch";

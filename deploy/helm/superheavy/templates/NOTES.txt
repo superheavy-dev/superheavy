@@ -3,3 +3,9 @@ Point Snowflake drivers at the {{ include "superheavy.fullname" . }}-server Serv
 Metrics (inside the cluster): http://{{ include "superheavy.fullname" . }}-metrics.{{ .Release.Namespace }}:9090/metrics
 Send every query live to Snowflake, with no restart:
   helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values --set bypass=true
+{{- if .Values.server.ui.enabled }}
+
+Dashboard (counts of every server):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "superheavy.fullname" . }}-peers 8086
+  then open http://localhost:8086/
+{{- end }}

@@ -1,0 +1,19 @@
+{{- if .Values.server.ui.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "superheavy.fullname" . }}-peers
+  labels:
+    {{- include "superheavy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    {{- include "superheavy.selector" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - name: dashboard
+      port: 8086
+      targetPort: 8086
+{{- end }}

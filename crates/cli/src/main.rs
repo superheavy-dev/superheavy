@@ -250,6 +250,13 @@ fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
             let bypass = Bypass::new(config.bypass);
             let dashboard = match (&config.ui, &config.serve) {
                 (Some(ui), Some(serve)) if runs_serve => {
+                    let peers = match ui.peers_dns.as_deref() {
+                        None | Some("") => None,
+                        Some(name) => Some(
+                            name.parse::<superheavy_dashboard::Peers>()
+                                .map_err(|e| format!("[ui] peers_dns = {name:?}: {e}"))?,
+                        ),
+                    };
                     let listener = tokio::net::TcpListener::bind(ui.listen)
                         .await
                         .map_err(|e| {
@@ -265,6 +272,7 @@ fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
                         serve.clients.allow.clone(),
                         mirror,
                         ui.estimate.clone(),
+                        peers,
                     ))
                 }
                 _ => None,
@@ -334,18 +342,22 @@ fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
             if let Some(fallbacks) = &fallbacks {
                 fallbacks.set_counting(telemetry.sends());
             }
-            if let (Some((listener, allow, mirror, estimate)), Some(fallbacks)) =
+            if let (Some((listener, allow, mirror, estimate, peers)), Some(fallbacks)) =
                 (dashboard, &fallbacks)
             {
                 println!("dashboard on http://{}", listener.local_addr()?);
+                let dashboard = superheavy_dashboard::Dashboard::new(
+                    fallbacks.clone(),
+                    allow,
+                    mirror,
+                    estimate,
+                );
                 tokio::spawn(superheavy_dashboard::serve(
                     listener,
-                    Arc::new(superheavy_dashboard::Dashboard::new(
-                        fallbacks.clone(),
-                        allow,
-                        mirror,
-                        estimate,
-                    )),
+                    Arc::new(match peers {
+                        Some(peers) => dashboard.with_peers(peers),
+                        None => dashboard,
+                    }),
                 ));
             }
             if switch.is_some_and(|s| s.is_on()) {

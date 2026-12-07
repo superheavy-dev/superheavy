@@ -5,9 +5,11 @@
 //! whether the bypass is on, the mirrored tables' names and freshness, and the savings range
 //! of the estimate's CSV.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ use http::header::{
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
@@ -26,10 +28,11 @@ use superheavy_core::{
     Bypass, Catalog, FileCatalog, ObjectStore, SourceId, SourceInstant, TableRef, TableState,
     Watermark,
 };
-use superheavy_telemetry::Fallbacks;
+use superheavy_telemetry::{Fallbacks, fallback_key};
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 /// How long a connection may take from accept to the end of its one response, its request
@@ -44,6 +47,17 @@ pub const REFRESH: Duration = Duration::from_secs(10);
 
 /// The most fallback keys `/api/status` lists.
 pub const TOP_FALLBACKS: usize = 10;
+
+/// How long `/api/status` waits for the DNS answer naming the other servers and for their
+/// statuses, together. A server that answers later is left out of that answer.
+pub const PEER_DEADLINE: Duration = Duration::from_millis(800);
+
+/// The most addresses one `/api/status` asks for their status. Servers past it still count in
+/// the `servers` total, as not reporting.
+pub const MAX_PEERS: usize = 64;
+
+const MAX_PEER_BYTES: usize = 1 << 20;
+const MAX_OWN_ADDRESSES: usize = 16;
 
 const READ_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_ESTIMATE_BYTES: u64 = 4 << 20;
@@ -64,13 +78,155 @@ pub struct Mirror<S> {
     pub bypass: Bypass,
 }
 
+/// The servers whose counts `/api/status` adds to this server's: every address a DNS name
+/// resolves to, such as a Kubernetes headless Service's, each asked for `/api/status?local=1` on
+/// one port. When the name resolves to IPv4 addresses, only those are asked, so a server with an
+/// IPv4 and an IPv6 address counts once. It parses from `HOST:PORT`, where HOST is a DNS name,
+/// such as `superheavy-peers.default.svc:8086`; addresses, schemes, paths and user names are
+/// refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peers(Lookup);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Lookup {
+    Dns { host: String, port: u16 },
+    Addresses(Vec<SocketAddr>),
+}
+
+impl Peers {
+    /// Fixed addresses instead of a DNS name's.
+    pub fn addresses(addresses: Vec<SocketAddr>) -> Self {
+        Self(Lookup::Addresses(addresses))
+    }
+
+    async fn resolve(&self) -> std::io::Result<Vec<SocketAddr>> {
+        let found: Vec<SocketAddr> = match &self.0 {
+            Lookup::Dns { host, port } => tokio::net::lookup_host((host.as_str(), *port))
+                .await?
+                .collect(),
+            Lookup::Addresses(addresses) => addresses.clone(),
+        };
+        let found: Vec<SocketAddr> = found.into_iter().map(canonical).collect();
+        let v4 = found.iter().any(SocketAddr::is_ipv4);
+        let mut addresses: Vec<SocketAddr> = Vec::new();
+        for address in found {
+            if address.is_ipv4() == v4 && !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+        Ok(addresses)
+    }
+}
+
+fn canonical(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
+}
+
+fn numeric(label: &str) -> bool {
+    match label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => label.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+impl FromStr for Peers {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const FORM: &str = "write a DNS name and a port, such as superheavy-peers.default.svc:8086";
+        let (host, port) = text.rsplit_once(':').ok_or(FORM)?;
+        let port = Some(port)
+            .filter(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p != 0)
+            .ok_or(FORM)?;
+        let name = host.strip_suffix('.').unwrap_or(host);
+        let label = |label: &str| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        };
+        if name.is_empty()
+            || name.len() > 253
+            || !name.split('.').all(label)
+            || name.parse::<Ipv4Addr>().is_ok()
+            || name.rsplit('.').next().is_some_and(numeric)
+        {
+            return Err(FORM);
+        }
+        Ok(Self(Lookup::Dns {
+            host: host.to_owned(),
+            port,
+        }))
+    }
+}
+
 pub struct Dashboard<S> {
     fallbacks: Arc<Fallbacks>,
     allow: Vec<IpNet>,
     mirror: Option<Mirror<S>>,
     estimate: Option<PathBuf>,
+    peers: Option<Peers>,
+    instance: String,
+    reached_at: std::sync::Mutex<Vec<SocketAddr>>,
     started: Instant,
     cached: Mutex<Option<(Instant, Arc<Slow>)>>,
+}
+
+struct Counts {
+    instance: Option<String>,
+    uptime_seconds: u64,
+    statements: Option<(u64, u64)>,
+    fallbacks: Vec<(&'static str, u64)>,
+    bypass: Option<bool>,
+}
+
+impl Counts {
+    fn read(status: &Value) -> Option<Self> {
+        let count = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64);
+        let statements = match status.get("statements")? {
+            Value::Null => None,
+            counts => Some((count(counts, "superheavy")?, count(counts, "snowflake")?)),
+        };
+        let fallbacks = match status.get("fallbacks")? {
+            Value::Null => Vec::new(),
+            Value::Array(list) => list
+                .iter()
+                .map(|f| {
+                    Some((
+                        fallback_key(f.get("reason")?.as_str()?)?,
+                        count(f, "count")?,
+                    ))
+                })
+                .collect::<Option<_>>()?,
+            _ => return None,
+        };
+        let bypass = match status.get("bypass")? {
+            Value::Null => None,
+            on => Some(on.as_bool()?),
+        };
+        Some(Self {
+            instance: status
+                .get("instance")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            uptime_seconds: count(status, "uptime_seconds")?,
+            statements,
+            fallbacks,
+            bypass,
+        })
+    }
+}
+
+struct Asked {
+    found: Vec<SocketAddr>,
+    answers: Vec<Counts>,
 }
 
 struct Slow {
@@ -92,9 +248,25 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
             allow,
             mirror,
             estimate,
+            peers: None,
+            instance: instance(),
+            reached_at: std::sync::Mutex::new(Vec::new()),
             started: Instant::now(),
             cached: Mutex::new(None),
         }
+    }
+
+    /// The same dashboard, whose `/api/status` adds the counts of the servers at PEERS to its
+    /// own. Each peer must admit this server's address. `/api/status?local=1` still answers with
+    /// this server's counts alone, every fallback key and an `instance` id, and asks no peer.
+    /// `/api/status` asks every peer for that within [PEER_DEADLINE] and adds up the answers:
+    /// statements and fallback keys summed, the bypass on when it is on at any server, the
+    /// uptime of the longest-running server, and `servers`, how many servers answered of how
+    /// many were found (`total` is null when the name did not resolve). Tables and savings stay
+    /// this server's: every server reads the same catalog and estimate.
+    pub fn with_peers(mut self, peers: Peers) -> Self {
+        self.peers = Some(peers);
+        self
     }
 
     /// Whether a peer at IP may connect: loopback, or inside a network of ALLOW.
@@ -103,36 +275,115 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
         ip.is_loopback() || self.allow.iter().any(|net| net.contains(&ip))
     }
 
-    /// The document `/api/status` answers with. `statements` and `fallbacks` count the driver
-    /// statements Superheavy routed since start, and are null without a `[copy]` table,
-    /// when nothing is routed.
+    /// This server's status. `statements` and `fallbacks` count the driver statements
+    /// Superheavy routed since start, and are null without a `[copy]` table, when nothing is
+    /// routed.
     pub async fn status(&self) -> Value {
+        self.report(TOP_FALLBACKS).await
+    }
+
+    async fn api_status(&self, local: bool) -> Value {
+        match (&self.peers, local) {
+            (_, true) => {
+                let mut status = self.counts(usize::MAX).await;
+                status["instance"] = json!(self.instance);
+                status
+            }
+            (None, false) => self.status().await,
+            (Some(peers), false) => self.combined(peers).await,
+        }
+    }
+
+    async fn combined(&self, peers: &Peers) -> Value {
+        let (mut status, asked) =
+            tokio::join!(self.report(usize::MAX), ask(peers, self.addresses()));
+        let mut mine = Counts::read(&status).expect("a server reads its own status");
+        mine.instance = Some(self.instance.clone());
+        let mut servers = vec![mine];
+        let (found, answers) = match asked {
+            Some(asked) => (Some(asked.found), asked.answers),
+            None => (None, Vec::new()),
+        };
+        for counts in answers {
+            let Some(id) = &counts.instance else {
+                continue;
+            };
+            if *id != self.instance && !servers.iter().any(|s| s.instance.as_ref() == Some(id)) {
+                servers.push(counts);
+            }
+        }
+        let own = self.addresses();
+        let counted = servers.iter().any(|s| s.statements.is_some());
+        let (served, live) = servers
+            .iter()
+            .filter_map(|s| s.statements)
+            .fold((0u64, 0u64), |(served, live), (s, l)| {
+                (served.saturating_add(s), live.saturating_add(l))
+            });
+        let mut reasons: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for &(key, count) in servers.iter().flat_map(|s| &s.fallbacks) {
+            let sum = reasons.entry(key).or_default();
+            *sum = sum.saturating_add(count);
+        }
+        let mut reasons: Vec<(&'static str, u64)> = reasons.into_iter().collect();
+        reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        status["uptime_seconds"] = json!(servers.iter().map(|s| s.uptime_seconds).max());
+        status["statements"] = statements(counted, served, live);
+        status["fallbacks"] = fallback_list(counted, &reasons, TOP_FALLBACKS);
+        status["bypass"] = json!(
+            servers
+                .iter()
+                .filter_map(|s| s.bypass)
+                .reduce(|a, b| a || b)
+        );
+        status["servers"] = json!({
+            "reporting": servers.len(),
+            "total": found.map(|found| {
+                let others = found.iter().filter(|a| !own.contains(a)).count();
+                let unseen_self = others == found.len() && others > MAX_PEERS;
+                others + usize::from(!unseen_self)
+            }),
+        });
+        status
+    }
+
+    async fn report(&self, top: usize) -> Value {
+        let (mut status, slow) = tokio::join!(self.counts(top), self.slow());
+        status["savings"] = slow.savings.clone();
+        status["tables"] = json!(slow.tables.as_ref().ok());
+        status["tables_error"] = json!(slow.tables.as_ref().err());
+        status
+    }
+
+    async fn counts(&self, top: usize) -> Value {
         let totals = self.fallbacks.totals();
-        let routed = totals.served + totals.live;
         let bypass = self.mirror.as_ref().map(|mirror| mirror.bypass.is_on());
         let counted = self.mirror.is_some();
-        let slow = self.slow().await;
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": self.started.elapsed().as_secs(),
-            "statements": counted.then(|| json!({
-                "superheavy": totals.served,
-                "snowflake": totals.live,
-                "hit_rate": (routed > 0).then(|| totals.served as f64 / routed as f64),
-            })),
-            "fallbacks": counted.then(|| {
-                totals
-                    .fallbacks
-                    .iter()
-                    .take(TOP_FALLBACKS)
-                    .map(|(reason, count)| json!({ "reason": reason, "count": count }))
-                    .collect::<Vec<_>>()
-            }),
+            "statements": statements(counted, totals.served, totals.live),
+            "fallbacks": fallback_list(counted, &totals.fallbacks, top),
             "bypass": bypass,
-            "savings": slow.savings,
-            "tables": slow.tables.as_ref().ok(),
-            "tables_error": slow.tables.as_ref().err(),
         })
+    }
+
+    fn reached(&self, address: SocketAddr) {
+        let address = canonical(address);
+        let mut reached = self
+            .reached_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !reached.contains(&address) && reached.len() < MAX_OWN_ADDRESSES {
+            reached.push(address);
+        }
+    }
+
+    fn addresses(&self) -> Vec<SocketAddr> {
+        self.reached_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn slow(&self) -> Arc<Slow> {
@@ -156,6 +407,81 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
         *cached = Some((Instant::now(), slow.clone()));
         slow
     }
+}
+
+fn statements(counted: bool, served: u64, live: u64) -> Value {
+    let routed = served as f64 + live as f64;
+    json!(counted.then(|| json!({
+        "superheavy": served,
+        "snowflake": live,
+        "hit_rate": (routed > 0.0).then(|| served as f64 / routed),
+    })))
+}
+
+fn fallback_list(counted: bool, fallbacks: &[(&'static str, u64)], top: usize) -> Value {
+    json!(counted.then(|| {
+        fallbacks
+            .iter()
+            .take(top)
+            .map(|(reason, count)| json!({ "reason": reason, "count": count }))
+            .collect::<Vec<_>>()
+    }))
+}
+
+fn instance() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    format!("{:016x}", hasher.finish())
+}
+
+async fn ask(peers: &Peers, own: Vec<SocketAddr>) -> Option<Asked> {
+    let deadline = Instant::now() + PEER_DEADLINE;
+    let found = tokio::time::timeout_at(deadline, peers.resolve())
+        .await
+        .ok()?
+        .ok()?;
+    let mut asking = JoinSet::new();
+    for &address in found
+        .iter()
+        .filter(|address| !own.contains(address))
+        .take(MAX_PEERS)
+    {
+        asking.spawn(ask_one(address));
+    }
+    let mut answers = Vec::new();
+    while let Ok(Some(answer)) = tokio::time::timeout_at(deadline, asking.join_next()).await {
+        if let Ok(Some(counts)) = answer {
+            answers.push(counts);
+        }
+    }
+    Some(Asked { found, answers })
+}
+
+async fn ask_one(address: SocketAddr) -> Option<Counts> {
+    let stream = TcpStream::connect(address).await.ok()?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
+            .await
+            .ok()?;
+    let request = Request::get("/api/status?local=1")
+        .header(HOST, address.to_string())
+        .body(Empty::new())
+        .ok()?;
+    let exchange = async move {
+        let response = sender.send_request(request).await.ok()?;
+        drop(sender);
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        let body = Limited::new(response.into_body(), MAX_PEER_BYTES)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes();
+        Counts::read(&serde_json::from_slice(&body).ok()?)
+    };
+    tokio::join!(connection, exchange).1
 }
 
 async fn tables<S: ObjectStore + Send + Sync>(
@@ -283,6 +609,9 @@ pub async fn serve<S: ObjectStore + Send + Sync + 'static>(
         let Ok((stream, peer)) = listener.accept().await else {
             continue;
         };
+        if let Ok(address) = stream.local_addr() {
+            dashboard.reached(address);
+        }
         if !dashboard.admits(peer.ip()) {
             continue;
         }
@@ -345,11 +674,17 @@ async fn answer<S: ObjectStore + Send + Sync + 'static>(
             "text/css; charset=utf-8",
             Bytes::from_static(STYLE.as_bytes()),
         ),
-        "/api/status" => reply(
-            StatusCode::OK,
-            "application/json",
-            Bytes::from(dashboard.status().await.to_string()),
-        ),
+        "/api/status" => {
+            let local = request
+                .uri()
+                .query()
+                .is_some_and(|query| query.split('&').any(|pair| pair == "local=1"));
+            reply(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from(dashboard.api_status(local).await.to_string()),
+            )
+        }
         _ => reply(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",

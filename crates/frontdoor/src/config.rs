@@ -78,6 +78,9 @@ use serde::Deserialize;
 /// listen = "127.0.0.1:8086"
 /// # Optional: the CSV `superheavy estimate` wrote, for its savings range.
 /// estimate = "superheavy-estimate.csv"
+/// # Optional: a DNS name and port that resolve to every server's dashboard, such as a
+/// # Kubernetes headless Service's, to show the counts of all of them.
+/// peers_dns = "superheavy-peers.default.svc:8086"
 /// ```
 ///
 /// Relative paths are relative to the configuration file.
@@ -167,6 +170,11 @@ pub enum Signing {
 pub struct Ui {
     pub listen: SocketAddr,
     pub estimate: Option<PathBuf>,
+    /// `HOST:PORT`, a DNS name that resolves to every server's dashboard address, such as a
+    /// Kubernetes headless Service's, and their dashboard port. `/api/status` then adds up the
+    /// counts of every server that answers. Each server must admit the others under [clients]
+    /// allow. Empty or absent: this server's counts only.
+    pub peers_dns: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
