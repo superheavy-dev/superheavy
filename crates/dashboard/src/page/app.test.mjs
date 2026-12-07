@@ -303,6 +303,7 @@ test("bypass, no copy and an unanswered fetch each say so", async () => {
   p = await loaded(null);
   assert.ok(p.shown("no-answer"), "a first outage claims no last answer");
   assert.ok(!p.shown("unreachable"));
+  assert.ok(!p.shown("split-bar"), "a first outage draws no split");
   await p.load(live());
   assert.ok(!p.shown("no-answer"));
 });
