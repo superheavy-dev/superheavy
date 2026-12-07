@@ -4164,7 +4164,6 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
- "clap",
  "duckdb",
  "futures-util",
  "humantime",
@@ -4177,6 +4176,7 @@ dependencies = [
  "superheavy-controller",
  "superheavy-core",
  "superheavy-engine",
+ "superheavy-frontdoor",
  "superheavy-mirror",
  "superheavy-snowflake",
  "superheavy-store",

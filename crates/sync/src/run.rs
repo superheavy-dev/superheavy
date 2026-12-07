@@ -16,7 +16,7 @@ use superheavy_core::{
     Catalog, CatalogError, CommittedCopy, FileCatalog, IcebergLocation, MirrorTable, ObjectPath,
     ObjectStore, SnapshotId, StagedCopy, TableRef,
 };
-use superheavy_core::{SourceAdapter, SourceId};
+use superheavy_core::{ETag, SourceAdapter, SourceId};
 use superheavy_mirror::{
     Base, Destination, LocalCopy, Resources, Snapshot, append_snapshot, build_local_copy,
     local_copy, local_copy_holds, lock_local_copies, read_snapshot, write_snapshot,
@@ -26,7 +26,7 @@ use superheavy_snowflake::{
 };
 use superheavy_store::{DirectoryStore, S3Store};
 
-use crate::auto::{CacheState, Change, Deleting, Proposal, decide, state_path};
+use crate::auto::{CacheState, Change, Deleting, Proposal, decide};
 use crate::changes::{Pending, record_lineage};
 use crate::classes::{Adoptions, DaemonSource, Serving};
 use tokio::sync::{Notify, watch};
@@ -56,7 +56,6 @@ impl MirrorStore for S3Store {
 }
 
 struct Dirs {
-    root: PathBuf,
     lock: PathBuf,
     local: PathBuf,
     work: PathBuf,
@@ -66,7 +65,6 @@ struct Dirs {
 impl Dirs {
     fn new(root: &Path) -> Self {
         Self {
-            root: root.to_path_buf(),
             local: root.join("local"),
             work: root.join("work"),
             log: root.join("events.jsonl"),
@@ -88,7 +86,9 @@ pub(crate) fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-pub(crate) fn shutdown_or_exit() -> std::io::Result<impl Future<Output = ()>> {
+/// Resolves on SIGTERM or SIGINT, after which a second one exits the process at once. The
+/// handlers are installed before this returns, so a signal sent after it returns is never lost.
+pub fn shutdown_or_exit() -> std::io::Result<impl Future<Output = ()> + Send> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -102,7 +102,7 @@ pub(crate) fn shutdown_or_exit() -> std::io::Result<impl Future<Output = ()>> {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
             }
-            eprintln!("superheavy sync: a second signal arrived; exiting without waiting");
+            eprintln!("superheavy: a second signal arrived; exiting without waiting");
             std::process::exit(1);
         });
     })
@@ -143,7 +143,7 @@ pub(crate) async fn run<S: MirrorStore>(
     let source_id = approved
         .keys()
         .next()
-        .ok_or("the plan approves no tables; approve some with superheavy sync approve")?
+        .ok_or("no tables to copy")?
         .source
         .clone();
     run_selecting(
@@ -187,28 +187,26 @@ pub(crate) async fn run_selecting<
 ) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(root)?;
     let dirs = Dirs::new(&root.canonicalize()?);
-    let state_path = state_path(&dirs.root);
     let mut cache = CacheState::default();
+    let mut etag = None;
     let approved = match &selector {
         None => approved,
-        Some(_) => match CacheState::read(&state_path)? {
-            Some(state) => {
-                let tables = state.tables(&source_id)?;
-                cache = state;
-                tables
-                    .into_iter()
-                    .map(|(t, (_, layout))| (t, layout))
-                    .collect()
-            }
-            None => {
+        Some(_) => {
+            let (state, read) = CacheState::load(&store, &source_id).await?;
+            (cache, etag) = (state, read);
+            if etag.is_none() && !approved.is_empty() {
                 let at = SystemTime::now();
                 for (table, layout) in &approved {
                     cache.add(table, layout, at);
                 }
-                cache.write(&state_path)?;
-                approved
+                cache.save(&store, &mut etag).await?;
             }
-        },
+            cache
+                .tables(&source_id)?
+                .into_iter()
+                .map(|(t, (_, layout))| (t, layout))
+                .collect()
+        }
     };
     std::fs::create_dir_all(&dirs.local)?;
     let url = store.url();
@@ -486,7 +484,7 @@ pub(crate) async fn run_selecting<
                 controller: &controller,
                 tracked: &tracked,
                 cache: &mut cache,
-                state_path: &state_path,
+                etag: &mut etag,
                 store: &store,
                 log: &log,
                 delete_delay: selector.delete_delay,
@@ -830,6 +828,7 @@ pub(crate) fn history(metadata: &ObjectPath) -> ObjectPath {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn directory_store(root: &Path) -> std::io::Result<DirectoryStore> {
     std::fs::create_dir_all(root)?;
     DirectoryStore::open(&root.canonicalize()?.join("store"))
@@ -863,7 +862,7 @@ impl Log {
         if let Err(e) = lock_file.try_lock() {
             return Err(match e {
                 std::fs::TryLockError::WouldBlock => std::io::Error::other(format!(
-                    "another superheavy sync run holds {}; run one daemon per root",
+                    "another sync daemon holds {}; run one sync daemon per work_dir",
                     lock.display()
                 )),
                 std::fs::TryLockError::Error(e) => e,
@@ -1101,7 +1100,7 @@ struct Selection<'a, A, C, S, W, St> {
     controller: &'a Controller<A, C, S, W>,
     tracked: &'a Arc<Mutex<BTreeMap<TableRef, Layout>>>,
     cache: &'a mut CacheState,
-    state_path: &'a Path,
+    etag: &'a mut Option<ETag>,
     store: &'a St,
     log: &'a Log,
     delete_delay: Duration,
@@ -1115,14 +1114,14 @@ where
     W: SnapshotWriter,
     St: MirrorStore,
 {
-    fn persist(&self) -> bool {
-        match self.cache.write(self.state_path) {
+    async fn persist(&mut self) -> bool {
+        match self.cache.save(self.store, self.etag).await {
             Ok(()) => true,
             Err(e) => {
                 self.log.write(json!({
                     "event": "error",
                     "during": "copied_state",
-                    "error": e.to_string(),
+                    "error": e,
                 }));
                 false
             }
@@ -1202,7 +1201,7 @@ where
             }
         }
         self.cache.deleting = kept;
-        self.persist();
+        self.persist().await;
     }
 
     async fn holds_copy(&self, source: &SourceId, name: &str) -> Result<bool, String> {
@@ -1219,7 +1218,7 @@ where
         match change {
             Change::Add { table, layout, .. } => {
                 self.cache.add(&table, &layout, SystemTime::now());
-                if !self.persist() {
+                if !self.persist().await {
                     self.cache.tables.remove(&table_name(&table));
                     return;
                 }
@@ -1234,7 +1233,7 @@ where
                     return;
                 };
                 cached.evicting = true;
-                if self.persist() {
+                if self.persist().await {
                     self.evict(&table).await;
                 }
             }
@@ -1257,7 +1256,7 @@ where
                         after: after.clone(),
                     });
                 }
-                self.persist();
+                self.persist().await;
                 self.log.write(json!({
                     "event": "copy_evicted",
                     "table": table_name(table),
@@ -2905,6 +2904,23 @@ mod tests {
         assert_eq!(name, "Denver");
     }
 
+    async fn copied_state(root: &Path) -> CacheState {
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        CacheState::load(&store, &SourceId("acct".into()))
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn write_copied_state(root: &Path, state: &CacheState) {
+        let store = DirectoryStore::open(&root.join("store")).unwrap();
+        let mut etag = CacheState::load(&store, &SourceId("acct".into()))
+            .await
+            .unwrap()
+            .1;
+        state.save(&store, &mut etag).await.unwrap();
+    }
+
     fn proposal(hot: bool) -> Proposal {
         let layout = approved_table().remove(&table()).unwrap();
         Proposal {
@@ -3035,7 +3051,7 @@ mod tests {
                 .all(|t| t["table"] != name || t["confirmed_now"] == false)),
             "{all:#?}"
         );
-        let state = CacheState::read(&state_path(root)).unwrap().unwrap();
+        let state = copied_state(root).await;
         assert!(state.tables.is_empty() && state.deleting.is_empty());
     }
 
@@ -3048,7 +3064,7 @@ mod tests {
         let (t, layout) = approved_table().into_iter().next().unwrap();
         state.add(&t, &layout, SystemTime::now());
         state.tables.values_mut().for_each(|c| c.evicting = true);
-        state.write(&state_path(root)).unwrap();
+        write_copied_state(root, &state).await;
         let local = root.join("local").join(table().key());
         assert_eq!(local_copies(&local).len(), 1);
 
@@ -3094,7 +3110,7 @@ mod tests {
                 .is_none()
         );
         assert!(local_copies(&local).is_empty());
-        let state = CacheState::read(&state_path(root)).unwrap().unwrap();
+        let state = copied_state(root).await;
         assert!(state.tables.is_empty());
         assert_eq!(state.deleting.len(), 1);
     }
@@ -3260,50 +3276,42 @@ mod tests {
         policy: superheavy_snowflake::Client,
         stop: impl Future<Output = ()>,
     ) {
-        let plans = tempfile::tempdir().unwrap();
-        let plan = plans.path().join("plan.json");
-        let layout = json!({ "sort_by": ["ID"], "index_on": ["ID"] });
-        let plan_json = json!({
-            "generated_at": "2026-12-03T01:00:00Z", "source": "ACCT",
-            "window": { "from": "f", "to": "t", "days": 1 },
-            "cost_model": { "credit_price_usd": 1, "sync_warehouse": "WH", "credits_per_hour": 1,
-                            "unload_bytes_per_second": 1, "resume_minimum_seconds": 60,
-                            "poll_interval_seconds": 20, "stop_ratio": 2 },
-            "include": [], "exclude": [], "not_priced": [], "families": [],
-            "tables": [{
-                "table": "D.S.T", "created_on": "c0", "decision": "selected",
-                "not_eligible_because": [], "families": [], "removed_credits_per_day": 0,
-                "layout": layout,
-                "approved": { "at": "a", "revision": "r", "created_on": "c0",
-                              "selected_for": null, "layout": layout }
-            }]
-        });
-        std::fs::write(&plan, plan_json.to_string()).unwrap();
-        let var = move |name: &str| match name {
-            "SNOWFLAKE_DATABASE" => Some("D".to_string()),
-            "SNOWFLAKE_SCHEMA" => Some("S".to_string()),
-            "SNOWFLAKE_POLICY_ROLE" => policy_role.map(String::from),
-            _ => None,
-        };
-        let daemon = crate::daemon(
-            &plan,
-            root,
-            var,
-            || Ok((main, policy)),
-            Timing {
-                poll_every: Duration::from_millis(200),
-                poll_timeout: Duration::from_secs(2),
+        let store = root.join("store");
+        let mut settings = crate::test_settings(&format!(
+            "[copy]\nsource = \"ACCT\"\nstore = {:?}\nwork_dir = \"work\"\n\
+             [sync]\ndatabases = [\"D\"]\nmax_usd_per_day = 1.0\ncredit_price = 1.0\n\
+             account = \"a\"\nuser = \"u\"\nrole = \"r\"\nwarehouse = \"WH\"\n\
+             database = \"D\"\nschema = \"S\"\nprivate_key_path = \"k.p8\"\n{}",
+            store.to_str().unwrap(),
+            policy_role.map_or(String::new(), |role| format!("policy_role = {role:?}\n")),
+        ))
+        .unwrap();
+        settings.root = root.to_path_buf();
+        settings.every.poll = Duration::from_secs(1);
+        settings.every.census = Duration::from_secs(60);
+        settings.every.policy = Duration::from_secs(60);
+        let mut copied = CacheState::default();
+        copied.add(
+            &parse_table_name(&SourceId("ACCT".into()), "D.S.T").unwrap(),
+            &Layout {
+                sort: vec![superheavy_core::Ident("ID".into())],
+                index: vec![superheavy_core::Ident("ID".into())],
             },
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            Duration::from_secs(20),
-            || Ok(stop),
-            |_| {},
+            SystemTime::now(),
         );
+        copied
+            .save(&DirectoryStore::open(&store).unwrap(), &mut None)
+            .await
+            .unwrap();
+        let daemon = crate::daemon(&settings, || Ok((main, policy)), stop, |_| {});
         tokio::time::timeout(Duration::from_secs(20), daemon)
             .await
             .unwrap()
             .unwrap();
+    }
+
+    fn replan_read(sql: &str) -> bool {
+        sql.starts_with("select to_varchar(dateadd(second,") || sql == "SHOW WAREHOUSES LIKE 'WH'"
     }
 
     #[tokio::test]
@@ -3326,7 +3334,8 @@ mod tests {
                     .unwrap()
                     .iter()
                     .all(|sql| sql.starts_with(r#"COPY INTO @"D"."S"."SYNC_STAGE"/"#)
-                        || policy_poller(sql)),
+                        || policy_poller(sql)
+                        || replan_read(sql)),
                 "{unexpected:?}"
             );
             assert!(sent(&policy_sent, "select current_role()") > 0);
@@ -3763,7 +3772,10 @@ mod tests {
             let Err(e) = Log::open(&lock, &path) else {
                 panic!("a second log opened on a locked root");
             };
-            assert!(e.to_string().contains("one daemon per root"), "{e}");
+            assert!(
+                e.to_string().contains("one sync daemon per work_dir"),
+                "{e}"
+            );
         }
         stop.store(true, Ordering::SeqCst);
         let written = writer.join().unwrap();
@@ -9069,7 +9081,7 @@ mod tests {
             let (t, layout) = approved_table().into_iter().next().unwrap();
             cache.add(&t, &layout, SystemTime::now());
             cache.tables.values_mut().for_each(|c| c.evicting = true);
-            cache.write(&state_path(root)).unwrap();
+            write_copied_state(root, &cache).await;
             let before = events(root).len();
 
             let unexpected = Arc::new(Mutex::new(Vec::new()));

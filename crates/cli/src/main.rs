@@ -33,12 +33,9 @@ struct Cli {
 enum Command {
     #[command(about = estimate::ABOUT, long_about = estimate::LONG_ABOUT)]
     Estimate(EstimateArgs),
-    /// Plan, approve and run the copy of the Snowflake tables Superheavy serves
-    #[command(subcommand, arg_required_else_help = true, long_about = superheavy_sync::LONG_ABOUT)]
-    Sync(superheavy_sync::Command),
-    /// Run Superheavy's servers from a superheavy.toml
+    /// Run Superheavy's servers and sync from a superheavy.toml
     #[command(
-        long_about = "Run Superheavy's servers from a superheavy.toml.\n\nWith listen set, Snowflake drivers connect to the address it prints; with [pgwire] set,\nPostgres clients connect to the address it prints. Both answer from the same copy and the\nsame local cache. Set bypass = true in the file to send every Snowflake query live to\nSnowflake; the change applies within a second, or at once on SIGHUP, with no restart and\nno dropped connection."
+        long_about = "Run Superheavy's servers and sync from a superheavy.toml.\n\nWith listen set, Snowflake drivers connect to the address it prints; with [pgwire] set,\nPostgres clients connect to the address it prints. Both answer from the same copy and the\nsame local cache. With [sync] set, the sync daemon keeps the copy: it copies the tables in\nits databases and schemas whose reads save more than their copies cost, within\nmax_usd_per_day, and keeps its list of copied tables in the copy's store. Set bypass = true\nin the file to send every Snowflake query live to Snowflake; the change applies within a\nsecond, or at once on SIGHUP, with no restart and no dropped connection.\n\n--dry-run prints which tables sync would copy, keep and stop copying, and what they would\ncost per day, then exits without writing to the store or changing Snowflake."
     )]
     Serve {
         /// Superheavy's configuration file
@@ -47,6 +44,9 @@ enum Command {
         /// Which of the configured servers to run
         #[arg(long, value_enum, default_value_t = Role::All)]
         role: Role,
+        /// Print what [sync] would copy and what it would cost, then exit
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show or change whether anonymous usage telemetry is sent
     #[command(
@@ -80,12 +80,7 @@ fn main() -> ExitCode {
     let command = Cli::from_arg_matches(&matches)
         .unwrap_or_else(|e| e.exit())
         .command;
-    let mut telemetry = tracked.map(|(product, _)| match &command {
-        Command::Sync(superheavy_sync::Command::Run { root, .. }) => {
-            Telemetry::start_in_root(product, root)
-        }
-        _ => Telemetry::start(product),
-    });
+    let mut telemetry = tracked.map(|(product, _)| Telemetry::start(product));
     let mut finished = None;
     let (days, result) = match command {
         Command::Estimate(args) => {
@@ -95,16 +90,11 @@ fn main() -> ExitCode {
             finished = estimate.map(Event::Estimate);
             (days, result)
         }
-        Command::Sync(command) => {
-            let days = match &command {
-                superheavy_sync::Command::Plan { days, .. } => Some(*days),
-                _ => None,
-            };
-            let off = Telemetry::off(Product::Sync);
-            let sending = telemetry.as_ref().unwrap_or(&off);
-            (days, superheavy_sync::run(command, sending, &mut finished))
-        }
-        Command::Serve { config, role } => (None, run_server(config, role)),
+        Command::Serve {
+            config,
+            role,
+            dry_run,
+        } => (None, run_server(config, role, dry_run)),
         Command::Telemetry { action } => {
             return superheavy_telemetry::command(std::slice::from_ref(&action));
         }
@@ -143,9 +133,6 @@ fn tracked(argv: &[OsString]) -> Option<(Product, &'static str)> {
     let word = |i: usize| argv.get(i).and_then(|a| a.to_str());
     match (word(1)?, word(2)) {
         ("estimate", _) => Some((Product::Estimate, "estimate")),
-        ("sync", Some("plan")) => Some((Product::Sync, "sync_plan")),
-        ("sync", Some("approve")) => Some((Product::Sync, "sync_approve")),
-        ("sync", Some("run")) => Some((Product::Sync, "sync_run")),
         _ => None,
     }
 }
@@ -218,20 +205,43 @@ enum Role {
     Serve,
     /// Only the Postgres listener, set by [pgwire]
     Pgwire,
+    /// Only the sync daemon, set by [sync]
+    Sync,
 }
 
-fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
+fn run_server(path: PathBuf, role: Role, dry_run: bool) -> Result<(), Box<dyn Error>> {
     let config = Config::load(&path)?;
-    let runs_serve = role != Role::Pgwire && config.serve.is_some();
+    let sync = superheavy_sync::Settings::of(&config, |name| std::env::var(name))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if dry_run {
+        let Some(sync) = sync else {
+            return Err(format!("{}: --dry-run needs [sync]", path.display()).into());
+        };
+        if !matches!(role, Role::All | Role::Sync) {
+            return Err("--dry-run previews [sync]; leave out --role or pass --role sync".into());
+        }
+        let preview = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the Tokio runtime starts")
+            .block_on(superheavy_sync::dry_run(&sync))?;
+        print!("{preview}");
+        return Ok(());
+    }
+    let runs_serve = matches!(role, Role::All | Role::Serve) && config.serve.is_some();
     let pgwire = match role {
-        Role::Serve => None,
-        _ => superheavy_pgwire::config::Config::of(&config),
+        Role::All | Role::Pgwire => superheavy_pgwire::config::Config::of(&config),
+        Role::Serve | Role::Sync => None,
     };
+    let sync = sync.filter(|_| matches!(role, Role::All | Role::Sync));
     if role == Role::Serve && !runs_serve {
         return Err(format!("{}: --role serve needs listen", path.display()).into());
     }
     if role == Role::Pgwire && pgwire.is_none() {
         return Err(format!("{}: --role pgwire needs [pgwire]", path.display()).into());
+    }
+    if role == Role::Sync && sync.is_none() {
+        return Err(format!("{}: --role sync needs [sync]", path.display()).into());
     }
     let root = config.copy.as_ref().map(|m| m.work_dir.clone());
     tokio::runtime::Builder::new_multi_thread()
@@ -239,7 +249,7 @@ fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
         .build()
         .expect("the Tokio runtime starts")
         .block_on(async {
-            let mut stop = std::pin::pin!(shutdown()?);
+            let mut stop = std::pin::pin!(superheavy_sync::shutdown_or_exit()?);
             let mut hangup = signal(SignalKind::hangup())?;
             let reader = match &config.copy {
                 Some(mirror) if runs_serve || pgwire.is_some() => {
@@ -363,6 +373,26 @@ fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
             if switch.is_some_and(|s| s.is_on()) {
                 let _ = writeln!(std::io::stdout(), "{}", bypass_line(true));
             }
+            let sync_telemetry = match (&sync, &root) {
+                (Some(_), Some(root)) if config.telemetry => {
+                    std::fs::create_dir_all(root)?;
+                    Telemetry::start_in_root(Product::Sync, root)
+                }
+                _ => Telemetry::off(Product::Sync),
+            };
+            let (stopping, stopped) = tokio::sync::watch::channel(false);
+            let syncing = async {
+                let Some(sync) = &sync else {
+                    return std::future::pending().await;
+                };
+                println!("sync keeping the copy in {}", sync.store());
+                let mut stopped = stopped.clone();
+                let stop = async move {
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
+                };
+                superheavy_sync::run(sync, &sync_telemetry, stop).await
+            };
+            let mut syncing = std::pin::pin!(syncing);
             let serve = async {
                 let front_door = async {
                     match front_door {
@@ -382,19 +412,29 @@ fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
                     () = stop => {}
                 }
             };
-            match &fallbacks {
-                Some(fallbacks) => {
-                    superheavy_telemetry::report_while(
-                        fallbacks,
-                        SERVE_REPORT_EVERY,
-                        |statements| telemetry.send(&[Event::ServeStatements(statements)]),
-                        serve,
-                    )
-                    .await;
+            let serving = async {
+                match &fallbacks {
+                    Some(fallbacks) => {
+                        superheavy_telemetry::report_while(
+                            fallbacks,
+                            SERVE_REPORT_EVERY,
+                            |statements| telemetry.send(&[Event::ServeStatements(statements)]),
+                            serve,
+                        )
+                        .await;
+                    }
+                    None => serve.await,
                 }
-                None => serve.await,
+            };
+            tokio::select! {
+                () = serving => {}
+                synced = &mut syncing => return synced,
             }
-            Ok(())
+            stopping.send_replace(true);
+            match &sync {
+                Some(_) => syncing.await,
+                None => Ok(()),
+            }
         })
 }
 
@@ -404,19 +444,6 @@ fn bypass_line(on: bool) -> &'static str {
     } else {
         "bypass off: Superheavy answers eligible queries from the copy"
     }
-}
-
-/// Resolves on SIGTERM or SIGINT. The handlers are installed before this returns, so a signal
-/// sent after it returns is never lost.
-fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    Ok(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    })
 }
 
 #[cfg(test)]
@@ -442,22 +469,11 @@ mod tests {
     #[test]
     fn the_flags_sent_are_the_options_given_never_their_values() {
         assert_eq!(
-            flags("superheavy sync plan --days 3 --include DB.S.ROOT"),
-            ["days", "include"]
-        );
-        assert_eq!(
-            flags("superheavy sync plan --credit-price 1 --days 366 --plan --root"),
-            ["credit_price", "days", "root", "plan"]
-        );
-        assert_eq!(
             flags("superheavy estimate -c prod --yes --days 7 --json"),
             ["connection", "days", "json", "yes"]
         );
-        assert_eq!(
-            flags("superheavy sync approve --revision 0f --plan p.json DB.S.T"),
-            ["revision", "plan"]
-        );
         assert!(flags("superheavy serve superheavy.toml").is_empty());
+        assert!(flags("superheavy serve --role sync --dry-run superheavy.toml").is_empty());
     }
 
     #[test]
@@ -504,52 +520,18 @@ mod tests {
     }
 
     #[test]
-    fn sync_takes_plan_approve_and_run() {
-        let Ok(Command::Sync(superheavy_sync::Command::Plan {
-            credit_price_usd,
-            days,
-            include,
-            exclude,
-            plan,
-            ..
-        })) = parse(
-            "superheavy sync plan --credit-price 3 --include DB.S.A --include DB.S.B --exclude DB.S.C",
-        )
-        else {
-            panic!("sync plan did not parse");
-        };
-        assert_eq!(credit_price_usd, 3.0);
-        assert_eq!(days, 7);
-        assert_eq!(include, ["DB.S.A", "DB.S.B"]);
-        assert_eq!(exclude, ["DB.S.C"]);
-        assert_eq!(plan, PathBuf::from("superheavy-plan.json"));
-
-        let Ok(Command::Sync(superheavy_sync::Command::Approve {
-            revision,
-            plan,
-            tables,
-        })) = parse("superheavy sync approve --revision 0f --plan p.json DB.S.A DB.S.B")
-        else {
-            panic!("sync approve did not parse");
-        };
-        assert_eq!(revision, "0f");
-        assert_eq!(plan, PathBuf::from("p.json"));
-        assert_eq!(tables, ["DB.S.A", "DB.S.B"]);
-
-        let Ok(Command::Sync(superheavy_sync::Command::Run { root, plan })) =
-            parse("superheavy sync run --root mirror")
-        else {
-            panic!("sync run did not parse");
-        };
-        assert_eq!(root, PathBuf::from("mirror"));
-        assert_eq!(plan, PathBuf::from("superheavy-plan.json"));
-    }
-
-    #[test]
     fn serve_takes_one_configuration_file() {
         assert!(matches!(
             parse("superheavy serve superheavy.toml"),
-            Ok(Command::Serve { config, role: Role::All }) if config.as_os_str() == "superheavy.toml"
+            Ok(Command::Serve { config, role: Role::All, dry_run: false }) if config.as_os_str() == "superheavy.toml"
+        ));
+        assert!(matches!(
+            parse("superheavy serve superheavy.toml --dry-run"),
+            Ok(Command::Serve {
+                role: Role::All,
+                dry_run: true,
+                ..
+            })
         ));
         assert!(parse("superheavy serve").is_err());
         assert!(parse("superheavy serve a.toml b.toml").is_err());
@@ -561,6 +543,7 @@ mod tests {
             ("all", Role::All),
             ("serve", Role::Serve),
             ("pgwire", Role::Pgwire),
+            ("sync", Role::Sync),
         ] {
             assert!(
                 matches!(
@@ -571,14 +554,14 @@ mod tests {
             );
         }
         assert_eq!(
-            parse("superheavy serve --role sync superheavy.toml").err(),
+            parse("superheavy serve --role copy superheavy.toml").err(),
             Some(ErrorKind::InvalidValue)
         );
     }
 
     #[test]
     fn the_old_binary_names_and_bare_commands_are_not_commands() {
-        for line in ["superheavy", "superheavy sync"] {
+        for line in ["superheavy"] {
             assert_eq!(
                 parse(line).err(),
                 Some(ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand),
@@ -588,6 +571,10 @@ mod tests {
         for line in [
             "superheavy plan --credit-price 3",
             "superheavy run --root mirror",
+            "superheavy sync",
+            "superheavy sync plan --credit-price 3",
+            "superheavy sync approve --revision 0f",
+            "superheavy sync run --root sync",
             "superheavy sync mirror DB.S.T",
             "superheavy front-door superheavy.toml",
             "superheavy pgwire pgwire.toml",

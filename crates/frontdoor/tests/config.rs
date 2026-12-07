@@ -43,8 +43,8 @@ fn a_postgres_listener_alone_needs_no_snowflake_keys() {
 #[test]
 fn every_configuration_mistake_is_refused_with_its_reason() {
     for (text, reason) in [
-        (String::new(), "nothing to serve"),
-        (COPY.to_owned(), "nothing to serve"),
+        (String::new(), "nothing to run"),
+        (COPY.to_owned(), "nothing to run"),
         (
             format!("listen = \"127.0.0.1:0\"\naudit_log = \"a\"\n{CLIENTS}"),
             "listen needs snowflake",
@@ -153,4 +153,71 @@ fn an_acme_certificate_serves_only_snowflake_drivers() {
             .certificate
             .ends_with("pg.pem")
     );
+}
+
+const SYNC: &str = "[sync]\ndatabases = [\"SALES\"]\nmax_usd_per_day = 5.0\ncredit_price = 3.0\naccount = \"acme\"\nuser = \"SYNC\"\nrole = \"SYNC\"\nwarehouse = \"WH\"\ndatabase = \"SUPERHEAVY\"\nschema = \"SYNC\"\n";
+
+#[test]
+fn a_sync_section_alone_needs_only_the_copy() {
+    let config = load(&format!("{COPY}{SYNC}private_key_path = \"keys/k.p8\"\n")).unwrap();
+    assert!(config.serve.is_none() && config.pgwire.is_none());
+    let sync = config.sync.unwrap();
+    assert_eq!(sync.databases, ["SALES"]);
+    assert!(sync.schemas.is_empty() && sync.include.is_empty() && sync.exclude.is_empty());
+    assert!(!sync.protected);
+    assert_eq!((sync.max_usd_per_day, sync.credit_price), (5.0, 3.0));
+    let key = sync.private_key_path.unwrap();
+    assert!(key.is_absolute() && key.ends_with("keys/k.p8"), "{key:?}");
+    assert!(sync.storage_integration.is_none() && sync.policy_role.is_none());
+}
+
+#[test]
+fn every_sync_mistake_is_refused_with_its_reason() {
+    for (text, reason) in [
+        (SYNC.to_owned(), "[sync] needs [copy]"),
+        (
+            format!("{COPY}{}", SYNC.replace("databases = [\"SALES\"]\n", "")),
+            "[sync] needs databases or schemas",
+        ),
+        (
+            format!(
+                "{COPY}{}",
+                SYNC.replace("max_usd_per_day = 5.0", "max_usd_per_day = -1.0")
+            ),
+            "[sync] max_usd_per_day must be a positive number",
+        ),
+        (
+            format!(
+                "{COPY}{}",
+                SYNC.replace("credit_price = 3.0", "credit_price = nan")
+            ),
+            "[sync] credit_price must be a positive number",
+        ),
+        (
+            format!("{COPY}{}", SYNC.replace("credit_price = 3.0\n", "")),
+            "missing field `credit_price`",
+        ),
+        (
+            format!("{COPY}{}", SYNC.replace("schema = \"SYNC\"\n", "")),
+            "missing field `schema`",
+        ),
+        (
+            format!(
+                "{COPY}{}",
+                SYNC.replace("warehouse = \"WH\"", "warehouse = \" \"")
+            ),
+            "[sync] warehouse is empty",
+        ),
+        (
+            format!("{COPY}{SYNC}storage_integration = \"S3_INT\"\n"),
+            "storage_integration needs an s3:// store",
+        ),
+        (
+            format!("{COPY}{SYNC}plan = \"superheavy-plan.json\"\n"),
+            "unknown field `plan`",
+        ),
+    ] {
+        let error = load(&text).unwrap_err();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
 }

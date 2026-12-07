@@ -141,7 +141,7 @@ pub struct SyncHeartbeat {
     pub tables: u64,
 }
 
-/// Why a running `sync run` sends a heartbeat.
+/// Why a running sync daemon sends a heartbeat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Beat {
@@ -539,7 +539,7 @@ impl Telemetry {
         Self::start_in(product, None, &process_env, &mut std::io::stderr())
     }
 
-    /// [Telemetry::start] for a process that keeps its state in ROOT, such as `sync run`. The
+    /// [Telemetry::start] for a process that keeps its state in ROOT, such as the sync daemon. The
     /// install id and whether the notice was shown are kept in ROOT/telemetry.toml, so that a
     /// container whose home directory does not persist keeps one install id. `enabled = false`
     /// in that file or in the user's settings file turns it off. Nothing is written while ROOT

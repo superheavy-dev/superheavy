@@ -1,8 +1,7 @@
-use serde::{Deserialize, Serialize};
 use superheavy_core::{SourceId, TableRef};
 use superheavy_snowflake::{parse_table_name, table_name};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Scope {
     /// Databases (`DB`) and schemas (`DB.SCHEMA`) whose tables may be copied.
     pub include: Vec<String>,
@@ -13,14 +12,6 @@ pub struct Scope {
     pub protected: bool,
     /// The most the owner lets sync spend on copies per day, in US dollars.
     pub max_usd_per_day: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approved: Option<ScopeApproval>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScopeApproval {
-    pub at: String,
-    pub revision: String,
 }
 
 pub(crate) fn container(source: &SourceId, name: &str) -> Result<String, String> {
@@ -55,7 +46,6 @@ impl Scope {
             exclude: parse(exclude)?,
             protected,
             max_usd_per_day,
-            approved: None,
         })
     }
 
@@ -71,13 +61,6 @@ impl Scope {
         under(&self.include) && !under(&self.exclude)
     }
 
-    pub fn same_bounds(&self, other: &Scope) -> bool {
-        self.include == other.include
-            && self.exclude == other.exclude
-            && self.protected == other.protected
-            && self.max_usd_per_day == other.max_usd_per_day
-    }
-
     pub fn describe(&self) -> String {
         format!(
             "{}{}; protected tables {}; at most USD {:.2}/day of sync",
@@ -88,7 +71,7 @@ impl Scope {
                 format!(", excluding {}", self.exclude.join(", "))
             },
             if self.protected {
-                "allowed where the copy keeps their policies"
+                "copied where the copy keeps their policies"
             } else {
                 "not copied"
             },

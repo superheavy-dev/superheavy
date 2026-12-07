@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use superheavy_controller::Layout;
 use superheavy_core::selection::{Decision, Ratio, Selection};
-use superheavy_core::{Ident, SourceId, TableRef};
+use superheavy_core::{
+    ETag, Ident, ObjectPath, ObjectStore, PutMode, SourceId, StoreError, TableRef,
+};
 use superheavy_snowflake::{parse_table_name, table_name};
 
 pub(crate) const KEEP_RATIO: f64 = 1.0;
 pub(crate) const DISK_MARGIN: f64 = 0.8;
+pub(crate) const STATE: &str = "state/copied.json";
+const UNLISTED: &str =
+    "not listed by SHOW TABLES for this role: dropped, renamed or no longer a table";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Numbers {
@@ -70,6 +74,7 @@ impl Proposal {
         add: &Selection,
         keep: &Selection,
         pins: &BTreeSet<TableRef>,
+        copied: &BTreeSet<TableRef>,
         bytes: &BTreeMap<TableRef, u64>,
         describe: impl Fn(&superheavy_core::selection::Block) -> Vec<String>,
     ) -> Self {
@@ -82,6 +87,12 @@ impl Proposal {
                 }
                 _ => None,
             })
+            .chain(
+                copied
+                    .iter()
+                    .filter(|t| !keep.tables.contains_key(*t))
+                    .map(|t| (t.clone(), vec![UNLISTED.to_string()])),
+            )
             .collect();
         let numbers = keep
             .tables
@@ -264,7 +275,7 @@ pub(crate) fn decide(
     }
     changes.extend(added.into_iter().map(|(table, layout)| Change::Add {
         reason: if proposal.pins.contains(&table) {
-            "pinned with --include"
+            "pinned by include in [sync]"
         } else {
             "its reads pay at least twice its copies"
         },
@@ -275,21 +286,15 @@ pub(crate) fn decide(
 }
 
 pub(crate) fn preview(
-    root: &Path,
     source: &SourceId,
+    state: &CacheState,
     proposal: &Proposal,
     dwell: Duration,
 ) -> Result<String, String> {
     use std::fmt::Write as _;
-    let state = CacheState::read(&state_path(root))?.unwrap_or_default();
     let copied = state.tables(source)?;
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "\nCopied tables in {} ({}):",
-        root.display(),
-        copied.len()
-    );
+    let _ = writeln!(out, "Copied tables ({}):", copied.len());
     for (table, cached) in &state.tables {
         let _ = writeln!(
             out,
@@ -302,24 +307,46 @@ pub(crate) fn preview(
             }
         );
     }
-    let since = copied
+    let since: BTreeMap<TableRef, SystemTime> = copied
         .iter()
         .filter(|(t, _)| !state.tables[&table_name(t)].evicting)
         .map(|(t, (at, _))| (t.clone(), *at))
         .collect();
     let changes = decide(&since, proposal, SystemTime::now(), dwell, None);
-    let _ = writeln!(out, "Next re-plan, from these reads:");
+    let _ = writeln!(
+        out,
+        "Changes from the reads between {} and {}:",
+        proposal.window.0, proposal.window.1
+    );
     if changes.is_empty() {
         let _ = writeln!(out, "  no change");
     }
+    let mut after: BTreeSet<TableRef> = since.into_keys().collect();
     for change in &changes {
         let (verb, table, reason) = match change {
-            Change::Add { table, reason, .. } => ("copy", table, (*reason).to_string()),
-            Change::Evict { table, reason } => ("stop copying", table, reason.clone()),
+            Change::Add { table, reason, .. } => {
+                after.insert(table.clone());
+                ("copy", table, (*reason).to_string())
+            }
+            Change::Evict { table, reason } => {
+                after.remove(table);
+                ("stop copying", table, reason.clone())
+            }
             Change::Skip { table, reason } => ("not copy", table, reason.clone()),
         };
         let _ = writeln!(out, "  {verb} {}: {reason}", table_name(table));
     }
+    let usd = after
+        .iter()
+        .filter_map(|t| proposal.numbers.get(t))
+        .map(|n| n.sync_credits_per_day * proposal.credit_price_usd)
+        .fold(0.0, |total, usd| total + usd);
+    let _ = writeln!(
+        out,
+        "Estimated sync cost: USD {usd:.2}/day for {} copied tables, within the cap of USD {:.2}/day unless pinned tables pass it",
+        after.len(),
+        proposal.max_usd_per_day
+    );
     Ok(out)
 }
 
@@ -346,40 +373,52 @@ pub(crate) struct Deleting {
     pub after: String,
 }
 
-pub(crate) fn state_path(root: &Path) -> PathBuf {
-    root.join("copied.json")
-}
-
-pub(crate) fn copied_tables(root: &Path, source: &SourceId) -> Result<BTreeSet<TableRef>, String> {
-    let path = state_path(root);
-    match CacheState::read(&path).map_err(|e| format!("{}: {e}", path.display()))? {
-        Some(state) => Ok(state.tables(source)?.into_keys().collect()),
-        None => Ok(BTreeSet::new()),
-    }
+fn state_path() -> ObjectPath {
+    ObjectPath(STATE.into())
 }
 
 impl CacheState {
-    pub fn read(path: &Path) -> Result<Option<Self>, String> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+    /// The state in the copy's store and its entity tag, or an empty state and no tag when
+    /// the store holds none yet.
+    pub async fn load<S: ObjectStore + Sync>(
+        store: &S,
+        source: &SourceId,
+    ) -> Result<(Self, Option<ETag>), String> {
+        let object = match store.get(&state_path()).await {
+            Ok(object) => object,
+            Err(StoreError::NotFound(_)) => return Ok((Self::default(), None)),
+            Err(e) => return Err(format!("reading {STATE} from the copy's store: {e}")),
+        };
+        let state: Self = serde_json::from_slice(&object.bytes)
+            .map_err(|e| format!("{STATE} in the copy's store is unreadable: {e}"))?;
+        state
+            .tables(source)
+            .map_err(|e| format!("{STATE} in the copy's store is unreadable: {e}"))?;
+        Ok((state, Some(object.etag)))
     }
 
-    pub fn write(&self, path: &Path) -> std::io::Result<()> {
-        let mut temporary = path.as_os_str().to_owned();
-        temporary.push(".tmp");
-        let file = std::fs::File::create(&temporary)?;
-        serde_json::to_writer_pretty(&file, self).expect("cache states always serialize");
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)?;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::File::open(parent)?.sync_all()?;
+    /// Writes the state over the one read or last written with `etag`, and refuses when
+    /// another writer changed it since.
+    pub async fn save<S: ObjectStore + Sync>(
+        &self,
+        store: &S,
+        etag: &mut Option<ETag>,
+    ) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).expect("cache states always serialize");
+        let mode = match etag {
+            Some(etag) => PutMode::Update(etag.clone()),
+            None => PutMode::Create,
+        };
+        match store.put(&state_path(), bytes, mode).await {
+            Ok(written) => {
+                *etag = Some(written);
+                Ok(())
+            }
+            Err(StoreError::PreconditionFailed(_)) => Err(format!(
+                "{STATE} changed in the copy's store since this sync daemon read it: run one sync daemon per store"
+            )),
+            Err(e) => Err(format!("writing {STATE} to the copy's store: {e}")),
         }
-        Ok(())
     }
 
     pub fn tables(
@@ -556,26 +595,89 @@ mod tests {
         assert_eq!(summary(&changes), ["+A", "+B"]);
     }
 
-    #[test]
-    fn the_state_file_round_trips_tables_with_their_layouts_and_add_times() {
-        let dir = std::env::temp_dir().join(format!("superheavy-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = state_path(&dir);
+    fn acct() -> SourceId {
+        SourceId("acct".into())
+    }
+
+    #[tokio::test]
+    async fn the_state_round_trips_through_the_store_and_refuses_a_second_writer() {
+        let store = superheavy_store::MemoryStore::default();
+        let (empty, tag) = CacheState::load(&store, &acct()).await.unwrap();
+        assert_eq!((empty, tag), (CacheState::default(), None));
         let mut state = CacheState::default();
         let layout = Layout {
             sort: vec![Ident("ID".into())],
             index: vec![],
         };
         state.add(&t("A"), &layout, at(5));
-        state.write(&path).unwrap();
-        let read = CacheState::read(&path).unwrap().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let mut ours = None;
+        state.save(&store, &mut ours).await.unwrap();
+        let (read, mut theirs) = CacheState::load(&store, &acct()).await.unwrap();
         assert_eq!(read, state);
+        assert_eq!(theirs, ours);
         assert_eq!(
-            read.tables(&SourceId("acct".into())).unwrap(),
+            read.tables(&acct()).unwrap(),
             BTreeMap::from([(t("A"), (at(5), layout))])
         );
-        assert_eq!(CacheState::read(&path).unwrap(), None);
+        assert!(store.get(&ObjectPath(STATE.into())).await.is_ok());
+
+        state.tables.clear();
+        state.save(&store, &mut theirs).await.unwrap();
+        let refused = state.save(&store, &mut ours).await.unwrap_err();
+        assert!(refused.contains("one sync daemon per store"), "{refused}");
+        let mut fresh = None;
+        let refused = state.save(&store, &mut fresh).await.unwrap_err();
+        assert!(refused.contains("one sync daemon per store"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_state_fails_naming_it() {
+        let store = superheavy_store::MemoryStore::default();
+        for bytes in [
+            &b"{not json"[..],
+            br#"{"tables":{"DB.S.A":{"added_at":"yesterday","sort_by":[],"index_on":[]}}}"#,
+        ] {
+            store
+                .put(
+                    &ObjectPath(STATE.into()),
+                    bytes.to_vec(),
+                    PutMode::Overwrite,
+                )
+                .await
+                .unwrap();
+            let error = CacheState::load(&store, &acct()).await.unwrap_err();
+            assert!(
+                error.starts_with("state/copied.json in the copy's store is unreadable"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copied_table_snowflake_no_longer_lists_is_evicted_and_does_not_hold_back_adds() {
+        let empty = Selection {
+            tables: BTreeMap::new(),
+            families: Vec::new(),
+        };
+        let mut p = P::new(10.0).hot("A", 1.0, 3.0);
+        let listed = Proposal::from_selections(
+            ("f".into(), "t".into()),
+            4.0,
+            10.0,
+            &empty,
+            &empty,
+            &BTreeSet::from([t("GONE")]),
+            &BTreeSet::from([t("GONE"), t("VIEW")]),
+            &BTreeMap::new(),
+            |_| Vec::new(),
+        );
+        assert_eq!(listed.blocked.len(), 2, "{listed:?}");
+        p.0.blocked = listed.blocked;
+        p.0.pins = listed.pins;
+        assert_eq!(
+            run(&[("GONE", 99), ("VIEW", 99)], p, 100),
+            ["-GONE", "-VIEW", "+A"]
+        );
     }
 
     #[test]
