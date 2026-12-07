@@ -1,6 +1,6 @@
 [package]
 name = "superheavy-deploy"
-description = "superheavy deploy: run sync and a front door in your own cloud account, reached through a tunnel."
+description = "superheavy deploy: run sync and Superheavy's server in your own cloud account, reached through a tunnel."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2,14 +2,14 @@
 title: "Try it in your cloud"
 ---
 
-`superheavy deploy aws` runs sync and a front door in your own AWS account, in the region of
+`superheavy deploy aws` runs sync and Superheavy's server in your own AWS account, in the region of
 your Snowflake account, with the mirror in a bucket you own. It takes about 10 minutes before
 the first copy starts; the first copy then moves about 2.5 GB of table bytes a minute (measured
 on c8gd.large with an X-Small warehouse, limited by the VM's network). It costs about $3 a day
 while it runs (c8gd.large, its disk and one public IPv4 address, at us-east-1 prices), plus the
 Snowflake warehouse time of each copy. `superheavy deploy destroy` removes all of it.
 
-Nothing listens on a public port. You reach the front door through an encrypted Session Manager
+Nothing listens on a public port. You reach Superheavy through an encrypted Session Manager
 tunnel to this machine, so hosted BI tools that connect from their own cloud cannot use this
 deployment; desktop tools, notebooks and drivers on your machine can.
 
@@ -48,7 +48,7 @@ It asks before each change:
    create deletes the stack, so nothing is left in AWS; the stack gives up after 15 minutes.
 5. It watches the VM boot, then each table's first copy into your bucket, and names the step that
    fails if one does.
-6. It runs `select count(*)` on one approved table through the front door and says whether the
+6. It runs `select count(*)` on one approved table through Superheavy and says whether the
    mirror in your bucket answered it.
 
 If a Snowflake network policy applies to the account or the user, deploy prints the VM's IP
@@ -65,14 +65,14 @@ to the first.
 | AWS | A VPC with one public subnet, a security group with no inbound rule, one Elastic IP address |
 | AWS | One VM (c8gd.large, Amazon Linux 2023 arm64, IMDSv2 only) running `superheavy sync run` and `superheavy front-door` under systemd, both on loopback |
 | AWS | The mirror bucket: Block Public Access, SSE-S3 encryption, TLS-only bucket policy |
-| AWS | Sync's role (read and write under `mirror/` in the bucket, the key parameter, Session Manager) and the front door's role (read under `mirror/`) |
+| AWS | Sync's role (read and write under `mirror/` in the bucket, the key parameter, Session Manager) and the server's role (read under `mirror/`) |
 | AWS | The SecureString parameter holding sync's private key |
 | Snowflake | The user, role, warehouse (X-Small, `AUTO_SUSPEND = 60`) and database, with the stage schema `SYNC` |
 
 Every AWS resource carries the tag `superheavy:deployment=trial`. The VM installs the release
 of the same version as your `superheavy` command and checks its SHA-256.
 
-The two roles keep a front-door bug from writing to the mirror, but one VM is one trust boundary:
+The two roles keep a bug in the server from writing to the mirror, but one VM is one trust boundary:
 any process on it can read its credentials and the key parameter. Run the processes on separate
 hosts, as in [Deploy](/deploy), when that matters.
 
@@ -108,7 +108,7 @@ tables it copies; without them Snowflake hides the policies and sync blocks ever
 superheavy deploy tunnel
 ```
 
-The tunnel forwards the front door to `127.0.0.1:8085` and its dashboard to
+The tunnel forwards Superheavy to `127.0.0.1:8085` and its dashboard to
 `http://127.0.0.1:8086/` on your machine until you press Ctrl-C. Keep each driver's account,
 user and sign-in, and change its host, port and protocol:
 
@@ -120,7 +120,7 @@ conn = snowflake.connector.connect(
 ```
 
 The traffic is plain HTTP only between the driver and the tunnel on your machine; the tunnel
-itself and the front door's connection to Snowflake are encrypted. [Connect clients](/connect)
+itself and Superheavy's connection to Snowflake are encrypted. [Connect clients](/connect)
 covers JDBC, ODBC and BI tools.
 
 ## Remove it

@@ -1,6 +1,3 @@
-//! The AWS calls of a deployment: the stack, the key parameter, the mirror bucket, Run Command on
-//! the VM, and the tag sweep.
-
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -12,9 +9,6 @@ use aws_sdk_ssm::types::{CommandInvocationStatus, ParameterType, Tag as Paramete
 
 use crate::names::{Deployment, TAG};
 
-/// Every AWS region Snowflake runs in, where `deploy tunnel` and `deploy destroy` look for a
-/// deployment when the profile's own region has none.
-/// <https://docs.snowflake.com/en/user-guide/intro-regions>
 const SNOWFLAKE_REGIONS: [&str; 21] = [
     "us-east-1",
     "us-east-2",
@@ -111,8 +105,6 @@ impl Aws {
         }
     }
 
-    /// The deployment's stack in the profile's region, else in the first region Snowflake runs in
-    /// that has it.
     pub async fn find(deployment: &Deployment) -> Result<Option<(Self, Stack)>, Error> {
         let home = Self::new(config(None).await);
         if let Some(stack) = home.stack(deployment).await? {
@@ -199,8 +191,6 @@ impl Aws {
         Ok(())
     }
 
-    /// Waits until the stack is no longer in progress, calling EVENT with each new stack event,
-    /// oldest first. Returns the settled stack, or `None` once it is deleted.
     pub async fn settle(
         &self,
         deployment: &Deployment,
@@ -313,8 +303,6 @@ impl Aws {
         Ok(())
     }
 
-    /// Deletes every object in BUCKET and returns how many there were; a bucket that is already
-    /// gone has none.
     pub async fn empty_bucket(&self, bucket: &str) -> Result<usize, Error> {
         let mut deleted = 0;
         loop {
@@ -363,7 +351,6 @@ impl Aws {
         }
     }
 
-    /// Whether the VM's SSM agent is connected.
     pub async fn online(&self, instance: &str) -> bool {
         let filter = aws_sdk_ssm::types::InstanceInformationStringFilter::builder()
             .key("InstanceIds")
@@ -383,8 +370,6 @@ impl Aws {
             })
     }
 
-    /// Runs SCRIPT as root on INSTANCE through Run Command and returns its standard output, or
-    /// its output and error when it fails.
     pub async fn run(&self, instance: &str, script: &str) -> Result<String, Error> {
         let sent = self
             .ssm
@@ -436,8 +421,6 @@ impl Aws {
         }
     }
 
-    /// Opens an SSM session forwarding LOCAL on this machine to REMOTE on the VM's loopback, as
-    /// the arguments `session-manager-plugin` takes.
     pub async fn port_forward(
         &self,
         instance: &str,
@@ -478,8 +461,6 @@ impl Aws {
         ])
     }
 
-    /// Removes what still carries the deployment's tag after its stack is gone: the mirror bucket
-    /// and the key parameter. Returns the ARNs of anything else still tagged.
     pub async fn sweep(&self, deployment: &Deployment) -> Result<Vec<String>, Error> {
         let mut left = Vec::new();
         let mut token = None;
@@ -522,7 +503,6 @@ impl Aws {
     }
 }
 
-/// Arm64 instance types with local NVMe for the front door's cache, in order of preference.
 pub const INSTANCE_TYPES: [&str; 5] = [
     "c8gd.large",
     "c7gd.large",
@@ -531,8 +511,6 @@ pub const INSTANCE_TYPES: [&str; 5] = [
     "c6gd.large",
 ];
 
-/// Calls the EC2 query API with PARAMS and returns the response body, success or error. The
-/// deploy makes a few EC2 calls only, so it signs them itself rather than linking the EC2 SDK.
 async fn ec2(config: &SdkConfig, params: &[(&str, String)]) -> Result<String, Error> {
     use aws_credential_types::provider::ProvideCredentials;
     use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
@@ -564,7 +542,6 @@ async fn ec2(config: &SdkConfig, params: &[(&str, String)]) -> Result<String, Er
     Ok(request.send().await?.text().await?)
 }
 
-/// The first of INSTANCE_TYPES the region offers, and the first availability zone that offers it.
 pub async fn placement(config: &SdkConfig) -> Result<(String, String), Error> {
     let mut params = vec![
         ("Action", "DescribeInstanceTypeOfferings".to_string()),
@@ -599,8 +576,6 @@ pub async fn placement(config: &SdkConfig) -> Result<(String, String), Error> {
         })
 }
 
-/// Whether the EC2 resource ARN names is gone, though the tagging index can list it for a while
-/// after: a terminated instance, or an ID EC2 no longer knows.
 async fn ec2_gone(config: &SdkConfig, arn: &str) -> bool {
     let Some((kind, id)) = arn.rsplit_once(':').and_then(|(_, r)| r.split_once('/')) else {
         return false;

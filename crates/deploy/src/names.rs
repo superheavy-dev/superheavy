@@ -1,6 +1,3 @@
-//! Names of everything one deployment creates, derived from its name so that `deploy tunnel` and
-//! `deploy destroy` find them from any machine.
-
 pub const TAG: &str = "superheavy:deployment";
 pub const SCHEMA: &str = "SYNC";
 pub const FRONT_DOOR_PORT: u16 = 8085;
@@ -58,8 +55,6 @@ impl std::str::FromStr for Deployment {
     }
 }
 
-/// The AWS region of a Snowflake region as `CURRENT_REGION()` reports it, such as
-/// `AWS_US_EAST_1` for `us-east-1`; `None` for accounts on another cloud.
 pub fn aws_region(snowflake_region: &str) -> Option<String> {
     let region = snowflake_region
         .rsplit('.')

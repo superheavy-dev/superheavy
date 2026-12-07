@@ -1,5 +1,3 @@
-//! What a deployment creates in Snowflake, as the SQL an admin runs or reads.
-
 use base64::Engine;
 use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 use rsa::{PrivateKey, PublicKey};
@@ -8,7 +6,6 @@ use crate::names::{Deployment, SCHEMA};
 
 pub const COMMENT: &str = "created by superheavy deploy";
 
-/// A new key pair for the sync user: the unencrypted PKCS#8 PEM sync signs in with.
 pub fn new_private_key() -> Result<String, String> {
     let key = PrivateKey::new(&mut rand::rng(), 2048).map_err(|e| e.to_string())?;
     Ok(key
@@ -17,8 +14,6 @@ pub fn new_private_key() -> Result<String, String> {
         .to_string())
 }
 
-/// The public half of PEM in the form Snowflake's `RSA_PUBLIC_KEY` takes: base64 DER with no
-/// header lines.
 pub fn public_key(pem: &str) -> Result<String, String> {
     use rsa::pkcs8::DecodePrivateKey;
     let key = PrivateKey::from_pkcs8_pem(pem).map_err(|e| e.to_string())?;
@@ -28,8 +23,6 @@ pub fn public_key(pem: &str) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(der.as_bytes()))
 }
 
-/// The statements that create the sync user, its role, warehouse and stage schema. Each one can
-/// run again: a rerun after an admin ran some of them, or all, changes nothing but the key.
 pub fn setup(deployment: &Deployment, public_key: &str) -> Vec<String> {
     let name = deployment.snowflake();
     let warehouse = deployment.warehouse();
@@ -59,7 +52,6 @@ pub fn setup(deployment: &Deployment, public_key: &str) -> Vec<String> {
     ]
 }
 
-/// The grants that let sync read exactly TABLES, each named `DATABASE.SCHEMA.TABLE`.
 pub fn table_grants(deployment: &Deployment, tables: &[String]) -> Vec<String> {
     let role = deployment.snowflake();
     let mut statements = Vec::new();
@@ -81,17 +73,12 @@ pub fn table_grants(deployment: &Deployment, tables: &[String]) -> Vec<String> {
     statements
 }
 
-/// The query that names the schemas, as `DATABASE.SCHEMA`, holding the tables read in the last 7
-/// days: the ones `sync plan` picks from.
 pub const LOGGED_SCHEMAS: &str = "select distinct split_part(f.value:\"objectName\"::string, '.', 1), \
      split_part(f.value:\"objectName\"::string, '.', 2) \
      from snowflake.account_usage.access_history, lateral flatten(base_objects_accessed) f \
      where query_start_time > dateadd(day, -7, current_timestamp()) \
      and f.value:\"objectDomain\"::string = 'Table'";
 
-/// The statements that let sync's role see, but not read, every table in SCOPE, a list of
-/// `DATABASE.SCHEMA` names, or with REVOKE take that back. `sync plan` considers only the tables
-/// its role lists with SHOW TABLES, and REFERENCES shows a table's structure without its data.
 pub fn scope(deployment: &Deployment, schemas: &[String], revoke: bool) -> Vec<String> {
     let role = deployment.snowflake();
     let (verb, to) = if revoke {
@@ -120,7 +107,6 @@ pub fn scope(deployment: &Deployment, schemas: &[String], revoke: bool) -> Vec<S
     }
 }
 
-/// The statements that remove what [`setup`] created.
 pub fn teardown(deployment: &Deployment) -> Vec<String> {
     let name = deployment.snowflake();
     vec![
@@ -131,12 +117,10 @@ pub fn teardown(deployment: &Deployment) -> Vec<String> {
     ]
 }
 
-/// STATEMENTS as one block to paste into a worksheet.
 pub fn block(statements: &[String]) -> String {
     statements.iter().map(|s| format!("{s};\n")).collect()
 }
 
-/// NAME as Snowflake stores it, written so that SQL resolves it to exactly that name.
 pub fn ident(name: &str) -> String {
     let plain = name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
         && name

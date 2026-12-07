@@ -1,6 +1,3 @@
-//! `superheavy deploy`: run sync and a front door in your own cloud account, next to your
-//! Snowflake account, and reach the front door through a tunnel.
-
 mod aws;
 mod names;
 mod sql;
@@ -29,18 +26,18 @@ const PLAN_KEY: &str = "mirror/control/superheavy-plan.json";
 const QUERY_TAG: &str = "superheavy-deploy";
 const DAYS_PER_MONTH: f64 = 30.4;
 
-pub const LONG_ABOUT: &str = "Run sync and a front door in your own cloud account, next to your \
+pub const LONG_ABOUT: &str = "Run sync and Superheavy's server in your own cloud account, next to your \
 Snowflake account.
 
 deploy aws signs in with the same Snowflake connection as superheavy estimate and with your \
 default AWS profile, shows the AWS account and region, creates a Snowflake service user for sync, \
 asks you to approve the tables to mirror, and creates one CloudFormation stack: the mirror bucket, \
-two roles and one VM with no inbound port. deploy tunnel forwards the front door to this machine, \
+two roles and one VM with no inbound port. deploy tunnel forwards Superheavy's server to this machine, \
 and deploy destroy removes everything deploy aws created.";
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Run sync and a front door in your AWS account, in your Snowflake account's region
+    /// Run sync and Superheavy's server in your AWS account, in your Snowflake account's region
     Aws {
         /// Named connection from ~/.snowflake/connections.toml; its role runs the setup SQL
         #[arg(short, long)]
@@ -52,7 +49,7 @@ pub enum Command {
         #[arg(long, default_value = "trial")]
         name: Deployment,
     },
-    /// Forward the front door and its dashboard to this machine
+    /// Forward Superheavy's server and its dashboard to this machine
     Tunnel {
         /// Name of the deployment
         #[arg(long, default_value = "trial")]
@@ -96,7 +93,6 @@ pub fn run(command: Command) -> Result<(), Box<dyn StdError>> {
 
 struct Snowflake {
     client: Client,
-    /// The account in organization-account form, lowercase.
     account: String,
     role: String,
     region: String,
@@ -295,8 +291,6 @@ fn usd(value: f64) -> String {
     }
 }
 
-/// Runs `superheavy sync` with ARGS as the deployment's sync user, so the plan and its approval
-/// are the ones `sync run` on the VM reads.
 fn sync(args: &[&str], env: &[(&str, String)]) -> Result<(), Error> {
     let out = std::process::Command::new(std::env::current_exe()?)
         .arg("sync")
@@ -598,8 +592,6 @@ async fn deploy(
     Ok(())
 }
 
-/// Waits for the stack's ACTION (CREATE or DELETE) to settle behind a spinner that counts the
-/// resources done, and returns the settled stack and every failed resource with its reason.
 async fn watch(
     aws: &Aws,
     deployment: &Deployment,
@@ -723,8 +715,6 @@ fn choose(schemas: &[String], tables: &[Planned]) -> Result<Option<Vec<String>>,
     }
 }
 
-/// The schemas the access logs of the last 7 days read tables from that still exist in a
-/// standard database, as SQL names.
 async fn logged_schemas(client: &Client, deployment: &Deployment) -> Result<Vec<String>, Error> {
     let names = |rows: superheavy_snowflake::Rows, keys: &[&str]| -> Vec<Vec<String>> {
         let at: Vec<Option<usize>> = keys
@@ -838,7 +828,7 @@ async fn boot(aws: &Aws, instance: &str, reused: bool) -> Result<(), Error> {
         aws.run(instance, "systemctl restart superheavy-sync")
             .await?;
     }
-    spinner.stop("The VM runs sync and the front door");
+    spinner.stop("The VM runs sync and Superheavy's server");
     Ok(())
 }
 
@@ -953,8 +943,6 @@ fn free_port() -> Result<u16, Error> {
         .port())
 }
 
-/// A signed login token for USER of ACCOUNT, in the form Snowflake's key-pair authentication
-/// takes: <https://docs.snowflake.com/en/user-guide/key-pair-auth#generate-a-jwt-token>
 fn login_token(account: &str, user: &str, pem: &str) -> Result<String, Error> {
     let fingerprint = KeyPair::from_pkcs8_pem(pem)?.fingerprint().to_string();
     let now = std::time::SystemTime::now()
@@ -974,8 +962,6 @@ fn login_token(account: &str, user: &str, pem: &str) -> Result<String, Error> {
     )?)
 }
 
-/// A session through the front door that speaks the protocol Snowflake's drivers use, the one
-/// the front door answers from the mirror.
 struct Driver {
     http: reqwest::Client,
     base: String,
@@ -1014,7 +1000,7 @@ impl Driver {
             .filter(|_| answer["success"] == true)
             .ok_or_else(|| {
                 format!(
-                    "signing in through the front door failed: {}",
+                    "signing in through Superheavy's server failed: {}",
                     answer["message"].as_str().unwrap_or("no message")
                 )
             })?
@@ -1022,8 +1008,6 @@ impl Driver {
         Ok(Self { http, base, token })
     }
 
-    /// Runs SQL and returns where the front door says it was answered, and the first value of
-    /// the first row when the result is JSON.
     async fn query(&self, sql: &str) -> Result<(String, Option<String>), Error> {
         let response = self
             .http
@@ -1067,7 +1051,7 @@ async fn verify(
 ) -> Result<(), Error> {
     let table = chosen.first().ok_or("no table was approved")?;
     let spinner = cliclack::spinner();
-    spinner.start("Running one statement through the front door");
+    spinner.start("Running one statement through Superheavy's server");
     let port = free_port()?;
     let _tunnel = Tunnel::open(aws, instance, &[(FRONT_DOOR_PORT, port)]).await?;
     let driver = Driver::login(port, account, deployment, pem).await?;
@@ -1109,7 +1093,7 @@ async fn tunnel(deployment: &Deployment) -> Result<(), Error> {
     )
     .await?;
     println!(
-        "Front door: 127.0.0.1:{FRONT_DOOR_PORT} on this machine, plain HTTP through an encrypted tunnel
+        "Superheavy: 127.0.0.1:{FRONT_DOOR_PORT} on this machine, plain HTTP through an encrypted tunnel
 Dashboard:  http://127.0.0.1:{DASHBOARD_PORT}/
 
 Keep your driver's account, user and sign-in; change host, port and protocol:
@@ -1142,7 +1126,7 @@ async fn destroy(connection: Option<&str>, deployment: &Deployment) -> Result<()
     let summary = match &found {
         Some((aws, _)) => format!(
             "This removes the stack {} in AWS account {} ({}): the VM, the mirror bucket and its \
-             roles. Clients pointed at its front door stop working; repoint them at Snowflake \
+             roles. Clients pointed at its server stop working; repoint them at Snowflake \
              first (https://superheavy.dev/docs/rollback).",
             deployment.stack(),
             caller.account,
