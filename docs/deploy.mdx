@@ -65,6 +65,16 @@ store = "s3://my-bucket/copy"
 work_dir = "/var/lib/superheavy/worker"
 ```
 
+With `tls.acme` instead of certificate files, Superheavy obtains its own certificate. Publish
+port 443 to the container, and keep `acme_state` on the state volume so a restarted container serves the
+certificate it already has:
+
+```toml
+[tls]
+acme = ["myorg-myaccount.snowflake.example.com"]
+acme_state = "/var/lib/superheavy/acme"
+```
+
 ```sh
 docker run -d --name superheavy-server --user "$(id -u):$(id -g)" -p 443:8085 -p 9090:9090 \
   -v "$PWD/server:/etc/superheavy:ro" -v "$PWD/server-state:/var/lib/superheavy" \

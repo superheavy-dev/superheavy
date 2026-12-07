@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +25,9 @@ const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 pub struct Metrics {
     served: AtomicU64,
     live: Mutex<BTreeMap<&'static str, u64>>,
+    tls: AtomicBool,
+    certificate_expiry: AtomicI64,
+    certificate_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -39,6 +42,19 @@ impl Metrics {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(superheavy_telemetry::fallback(reason))
             .or_default() += 1;
+    }
+
+    pub(crate) fn serves_tls(&self) {
+        self.tls.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn certificate_expires(&self, unix_seconds: i64) {
+        self.certificate_expiry
+            .store(unix_seconds, Ordering::Relaxed);
+    }
+
+    pub(crate) fn certificate_failed(&self) {
+        self.certificate_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The counts in the Prometheus text exposition format 0.0.4, with whether the bypass is on
@@ -85,6 +101,24 @@ impl Metrics {
                  # TYPE superheavy_bypass gauge\n\
                  superheavy_bypass {}",
                 u8::from(on)
+            );
+        }
+        if self.tls.load(Ordering::Relaxed) {
+            let expiry = self.certificate_expiry.load(Ordering::Relaxed);
+            if expiry != 0 {
+                let _ = writeln!(
+                    out,
+                    "# HELP superheavy_tls_certificate_expiry_timestamp_seconds When the served TLS certificate expires.\n\
+                     # TYPE superheavy_tls_certificate_expiry_timestamp_seconds gauge\n\
+                     superheavy_tls_certificate_expiry_timestamp_seconds {expiry}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "# HELP superheavy_tls_certificate_failures_total Failed attempts to obtain, renew or reload the TLS certificate.\n\
+                 # TYPE superheavy_tls_certificate_failures_total counter\n\
+                 superheavy_tls_certificate_failures_total {}",
+                self.certificate_failures.load(Ordering::Relaxed)
             );
         }
         out

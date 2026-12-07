@@ -20,10 +20,14 @@ use serde::Deserialize;
 /// # Optional: load balancers whose X-Forwarded-For header names the client.
 /// trusted_proxies = []
 ///
-/// # Optional on a loopback address or behind a trusted proxy that terminates TLS.
+/// # Optional on a loopback address or behind a trusted proxy that terminates TLS. Either a
+/// # certificate Superheavy obtains and renews from Let's Encrypt for the names clients use,
+/// # which needs the listener on port 443 reachable from the internet:
 /// [tls]
-/// certificate = "superheavy.pem"
-/// private_key = "superheavy.key"
+/// acme = ["myorg-myaccount.snowflake.example.com"]
+/// # or certificate files, re-read when they change:
+/// # certificate = "superheavy.pem"
+/// # private_key = "superheavy.key"
 ///
 /// # Optional: answer eligible SELECTs from the copy the sync daemon keeps.
 /// [copy]
@@ -100,13 +104,137 @@ pub struct Clients {
     pub trusted_proxies: Vec<IpNet>,
 }
 
+/// Where the TLS certificate comes from: files it re-reads when they change, or an
+/// ACME certificate authority it obtains and renews a certificate from by itself.
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "RawTls")]
+pub enum Tls {
+    Files(CertificateFiles),
+    Acme(Acme),
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Tls {
-    /// PEM certificate chain for the server's host name, leaf first.
+pub struct CertificateFiles {
+    /// PEM certificate chain for the host name, leaf first.
     pub certificate: PathBuf,
     /// PEM private key of the leaf certificate.
     pub private_key: PathBuf,
+}
+
+/// An ACME certificate for the names and IP addresses clients connect to, validated with
+/// TLS-ALPN-01 on the listener itself, which must therefore be reachable on port 443
+/// from the certificate authority.
+#[derive(Debug, Clone)]
+pub struct Acme {
+    pub identifiers: Vec<AcmeIdentifier>,
+    /// The directory for the ACME account, certificate and key.
+    pub state: PathBuf,
+    /// The certificate authority's ACME directory URL; Let's Encrypt unless set.
+    pub directory: url::Url,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AcmeIdentifier {
+    Dns(String),
+    Ip(std::net::IpAddr),
+}
+
+impl std::fmt::Display for AcmeIdentifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dns(name) => f.write_str(name),
+            Self::Ip(ip) => write!(f, "{ip}"),
+        }
+    }
+}
+
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTls {
+    certificate: Option<PathBuf>,
+    private_key: Option<PathBuf>,
+    acme: Option<Vec<String>>,
+    acme_state: Option<PathBuf>,
+    acme_directory: Option<url::Url>,
+}
+
+impl TryFrom<RawTls> for Tls {
+    type Error = String;
+
+    fn try_from(raw: RawTls) -> Result<Self, String> {
+        match raw {
+            RawTls {
+                certificate: Some(certificate),
+                private_key: Some(private_key),
+                acme: None,
+                acme_state: None,
+                acme_directory: None,
+            } => Ok(Self::Files(CertificateFiles {
+                certificate,
+                private_key,
+            })),
+            RawTls {
+                certificate: None,
+                private_key: None,
+                acme: Some(names),
+                acme_state,
+                acme_directory,
+            } => {
+                if names.is_empty() {
+                    return Err("tls.acme needs at least one host name or IP address".into());
+                }
+                let mut identifiers = names
+                    .iter()
+                    .map(|name| identifier(name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                identifiers.sort();
+                identifiers.dedup();
+                let directory = match acme_directory {
+                    Some(url) if url.scheme() == "https" => url,
+                    Some(url) => return Err(format!("tls.acme_directory {url} is not https")),
+                    None => LETS_ENCRYPT.parse().expect("a valid URL"),
+                };
+                Ok(Self::Acme(Acme {
+                    identifiers,
+                    state: acme_state.unwrap_or_else(|| PathBuf::from("acme")),
+                    directory,
+                }))
+            }
+            _ => Err(
+                "tls takes either certificate and private_key, or acme with optional acme_state and acme_directory"
+                    .into(),
+            ),
+        }
+    }
+}
+
+fn identifier(name: &str) -> Result<AcmeIdentifier, String> {
+    if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+        return Ok(AcmeIdentifier::Ip(ip));
+    }
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    let valid = !name.is_empty()
+        && name.len() <= 253
+        && name.contains('.')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if valid {
+        Ok(AcmeIdentifier::Dns(name))
+    } else {
+        Err(format!(
+            "tls.acme: {name:?} is neither an IP address nor a host name; Let's Encrypt validates wildcards only through DNS"
+        ))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -140,9 +268,13 @@ impl Config {
         if let Some(ui) = &mut config.ui {
             ui.estimate.as_mut().map(resolve);
         }
-        if let Some(tls) = &mut config.tls {
-            resolve(&mut tls.certificate);
-            resolve(&mut tls.private_key);
+        match &mut config.tls {
+            Some(Tls::Files(files)) => {
+                resolve(&mut files.certificate);
+                resolve(&mut files.private_key);
+            }
+            Some(Tls::Acme(acme)) => resolve(&mut acme.state),
+            None => {}
         }
         if let Some(copy) = &mut config.copy {
             resolve(&mut copy.work_dir);
@@ -151,5 +283,64 @@ impl Config {
             }
         }
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tls(table: &str) -> Result<Tls, String> {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            tls: Tls,
+        }
+        toml::from_str::<Wrapper>(&format!("[tls]\n{table}"))
+            .map(|w| w.tls)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn acme_names_and_ip_addresses_parse_with_lets_encrypt_by_default() {
+        let Ok(Tls::Acme(acme)) = tls(
+            r#"acme = ["MyOrg-MyAccount.Snowflake.Example.com.", "203.0.113.7", "2001:db8::1"]"#,
+        ) else {
+            panic!("an ACME table");
+        };
+        assert_eq!(
+            acme.identifiers,
+            vec![
+                AcmeIdentifier::Dns("myorg-myaccount.snowflake.example.com".into()),
+                AcmeIdentifier::Ip("203.0.113.7".parse().unwrap()),
+                AcmeIdentifier::Ip("2001:db8::1".parse().unwrap()),
+            ]
+        );
+        assert_eq!(acme.state, PathBuf::from("acme"));
+        assert_eq!(
+            acme.directory.as_str(),
+            "https://acme-v02.api.letsencrypt.org/directory"
+        );
+    }
+
+    #[test]
+    fn tls_takes_files_or_acme_but_not_both_or_neither() {
+        assert!(matches!(
+            tls("certificate = \"a.pem\"\nprivate_key = \"a.key\""),
+            Ok(Tls::Files(_))
+        ));
+        for table in [
+            "",
+            "certificate = \"a.pem\"",
+            "acme = [\"a.example.com\"]\ncertificate = \"a.pem\"\nprivate_key = \"a.key\"",
+            "certificate = \"a.pem\"\nprivate_key = \"a.key\"\nacme_state = \"s\"",
+            "acme = []",
+            "acme = [\"*.example.com\"]",
+            "acme = [\"localhost\"]",
+            "acme = [\"-a.example.com\"]",
+            "acme = [\"a.example.com\"]\nacme_directory = \"http://ca.example/directory\"",
+            "acme = [\"a.example.com\"]\nunknown = 1",
+        ] {
+            assert!(tls(table).is_err(), "{table:?} parsed");
+        }
     }
 }

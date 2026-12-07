@@ -258,3 +258,12 @@ jobs:
         run: cargo nextest run -p superheavy-frontdoor --test drivers --run-ignored only --locked --profile ci
         env:
           TZ: America/Los_Angeles
+      - name: Check the Go driver connection strings the docs give
+        working-directory: crates/frontdoor/tests/drivers/go
+        run: go test ./...
+      - name: Install Pebble, Let's Encrypt's test ACME server
+        run: GOBIN="$RUNNER_TEMP/pebble" go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
+      - name: Obtain and renew a certificate from Pebble over TLS-ALPN-01
+        run: cargo nextest run -p superheavy-frontdoor --lib --run-ignored only --locked --profile ci -E 'test(/^tls::/)'
+        env:
+          PEBBLE: ${{ runner.temp }}/pebble/pebble

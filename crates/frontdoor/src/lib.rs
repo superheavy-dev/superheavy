@@ -12,6 +12,7 @@ pub mod session;
 mod stall;
 pub mod statement;
 pub mod store;
+mod tls;
 
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -80,6 +81,12 @@ const CLIENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 const PROXY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 const MAX_CONNECTIONS: usize = 1024;
+
+const MAX_REFUSED: usize = 64;
+
+const REFUSED_PER_CLIENT: usize = 4;
+
+const REFUSED_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -188,6 +195,10 @@ impl FrontDoor {
             }
             None => None,
         };
+        let metrics = Arc::<metrics::Metrics>::default();
+        if let Some(tls) = &edge.tls {
+            tls.maintain(metrics.clone());
+        }
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_platform_verifier(rustls::crypto::aws_lc_rs::default_provider())
             .map_err(Error::Client)?
@@ -208,7 +219,7 @@ impl FrontDoor {
                 router,
                 bypass,
                 fallbacks: Arc::default(),
-                metrics: Arc::default(),
+                metrics,
             }),
         })
     }
@@ -245,16 +256,31 @@ impl FrontDoor {
             ));
         }
         let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        let refusals = Budget::new(MAX_REFUSED, REFUSED_PER_CLIENT);
         loop {
-            let slot = connections
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("the connection semaphore is never closed");
             let (stream, peer) = accept(&self.listener).await;
             let shared = self.shared.clone();
+            let refused = shared.edge.refuses(peer.ip());
+            let slot: Box<dyn Send> = if refused {
+                match refusals.take(holder(peer.ip()), 1) {
+                    Some(hold) => Box::new(hold),
+                    None => continue,
+                }
+            } else {
+                Box::new(
+                    connections
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("the connection semaphore is never closed"),
+                )
+            };
             tokio::spawn(async move {
                 let _slot = slot;
+                if refused && let Some(tls) = &shared.edge.tls {
+                    let _ = tokio::time::timeout(REFUSED_DEADLINE, tls.validate(stream)).await;
+                    return;
+                }
                 let service = hyper::service::service_fn(|request| {
                     let shared = shared.clone();
                     let handled =
@@ -274,7 +300,6 @@ impl FrontDoor {
                 } else {
                     CLIENT_DEADLINE
                 };
-                let refused = shared.edge.refuses(peer.ip());
                 stall::wake_writes_per_128_kib_read(&stream);
                 let stream = WriteDeadline::new(stream, deadline);
                 let mut builder = hyper::server::conn::http1::Builder::new();
@@ -285,7 +310,7 @@ impl FrontDoor {
                 let served = async {
                     match &shared.edge.tls {
                         Some(tls) => {
-                            if let Ok(Ok(stream)) =
+                            if let Ok(Some(stream)) =
                                 tokio::time::timeout(HANDSHAKE_DEADLINE, tls.accept(stream)).await
                             {
                                 let _ = builder
