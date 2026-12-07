@@ -2,10 +2,9 @@
 title: "Introduction"
 ---
 
-Superheavy is an open-source read layer in front of Snowflake. It keeps Apache Iceberg copies of the
-tables your reads touch in an S3 bucket in your cloud, answers eligible read queries from those
-copies with DuckDB, and sends every other query to Snowflake. Clients keep their Snowflake drivers,
-account name and credentials, and change the host, port and protocol.
+Superheavy is an open-source read cache for Snowflake. It copies the tables your tools read most into
+object storage in your cloud and answers eligible queries there with DuckDB. Clients keep their
+Snowflake drivers, account name and credentials, and change the host, port and protocol.
 
 Superheavy is one binary, `superheavy`, with four commands:
 

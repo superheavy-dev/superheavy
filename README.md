@@ -6,10 +6,10 @@
   </picture>
 </p>
 
-<h3 align="center">Open-source read layer for Snowflake.</h3>
+<h3 align="center">A Snowflake cache in your own cloud.</h3>
 
 <p align="center">
-  Superheavy answers Snowflake reads from Apache Iceberg copies in your cloud and sends every other statement to Snowflake.
+  Superheavy is an open-source read cache for Snowflake. It copies the tables your tools read most into object storage in your cloud and answers eligible queries there with DuckDB.
   <br>
   <br>
   <a href="https://superheavy.dev/docs/quickstart">Quickstart</a>
@@ -30,8 +30,8 @@
 
 ## Estimate your savings
 
-Superheavy has an estimate command. It reads 30 days of your account's usage views and prints, in
-the terminal, what moving the eligible reads would save a month:
+Superheavy provides an estimate command that reads your query history with read-only access, works
+out which queries it could answer, and prints the net saving after its own running cost:
 
 ```sh
 uvx superheavy estimate
@@ -75,17 +75,21 @@ flowchart LR
   SYNC -- "polls changes and policies" --> SF
 ```
 
-- **Copies in your cloud.** `superheavy sync` picks the tables whose copies cost less than the
-  reads they take off Snowflake, copies them into an S3 bucket in your cloud as Iceberg tables,
-  and keeps them fresh.
-- **Same drivers.** `superheavy front-door` serves the Snowflake driver protocol. Clients keep
-  their drivers, account name and credentials, and change the host, port and protocol.
-- **Tested SQL only.** The front door answers a statement from the mirror with DuckDB only when
-  every construct in it is on an allowlist tested against Snowflake, every table it reads has a
-  copy equal to Snowflake within the table's freshness tolerance, and its policies and session
-  state are known.
-- **Postgres clients.** `superheavy pgwire` answers them from the same mirror, scoped per tenant
-  by signed tokens.
+Superheavy keeps a copy of the tables those tools read most, stored as Iceberg in object storage in
+your cloud and kept in sync with Snowflake. Superheavy picks the tables to copy from your query
+history. Superheavy answers eligible queries on its own servers. Otherwise, including on an engine
+error, it forwards the query to Snowflake. Snowflake keeps every table and remains the source of
+truth.
+
+- `superheavy sync` picks the tables whose copies cost less than the reads they take off
+  Snowflake, copies them into an S3 bucket as Iceberg tables, and keeps them in sync.
+- `superheavy front-door` serves the Snowflake driver protocol. Clients keep their drivers,
+  account name and credentials, and change the host, port and protocol.
+- The front door answers a statement with DuckDB only when every construct in it is on an
+  allowlist tested against Snowflake, every table it reads has a copy equal to Snowflake within
+  the table's freshness tolerance, and its policies and session state are known.
+- `superheavy pgwire` answers Postgres clients from the same copies, scoped per tenant by signed
+  tokens.
 
 See [How Superheavy works](https://superheavy.dev/docs/how-it-works) for the full rules.
 
