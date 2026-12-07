@@ -719,13 +719,13 @@ where
     /// after every other table had its turn. Whatever the round did, it then calls
     /// [`SourceAdapter::tidy`].
     pub async fn copy(&self) -> Result<(), ControllerError> {
+        let _copying = self.copier.lock().await;
         let copied = self.copy_round().await;
         self.adapter.tidy().await;
         copied
     }
 
     async fn copy_round(&self) -> Result<(), ControllerError> {
-        let _copying = self.copier.lock().await;
         if !self.holds_epoch().await? {
             return Ok(());
         }

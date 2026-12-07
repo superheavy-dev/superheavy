@@ -3662,7 +3662,7 @@ mod tests {
         let sent = requests.lock().unwrap().clone();
         let prefixes: Vec<&str> = unloads
             .iter()
-            .map(|sql| sql[TARGET.len()..].split('/').next().unwrap())
+            .map(|sql| sql[TARGET.len()..].split('/').nth(1).unwrap())
             .collect();
         let at = |wanted: &str| -> Vec<usize> {
             sent.iter()
@@ -3673,15 +3673,15 @@ mod tests {
         };
         let unload_at = |prefix: &str| {
             sent.iter()
-                .position(|sql| sql.starts_with(&format!("{TARGET}{prefix}/")))
+                .position(|sql| sql.starts_with(&format!("{TARGET}superheavy/{prefix}/")))
                 .unwrap()
         };
-        let remove = |prefix: &str| format!("REMOVE @\"D\".\"S\".\"STAGE\"/{prefix}/");
+        let remove = |prefix: &str| format!("REMOVE @\"D\".\"S\".\"STAGE\"/superheavy/{prefix}/");
         let signed_last = |prefix: &str| {
             sent.iter()
                 .rposition(|sql| {
                     sql.starts_with("SELECT GET_PRESIGNED_URL(")
-                        && sql.contains(&format!("'{prefix}/"))
+                        && sql.contains(&format!("'superheavy/{prefix}/"))
                 })
                 .unwrap()
         };
@@ -3825,12 +3825,14 @@ mod tests {
             .find_map(|sql| sql.strip_prefix(TARGET))
             .unwrap()
             .split('/')
-            .next()
+            .nth(1)
             .unwrap();
         let removes: Vec<usize> = sent
             .iter()
             .enumerate()
-            .filter(|(_, sql)| **sql == format!("REMOVE @\"D\".\"S\".\"STAGE\"/{prefix}/"))
+            .filter(|(_, sql)| {
+                **sql == format!("REMOVE @\"D\".\"S\".\"STAGE\"/superheavy/{prefix}/")
+            })
             .map(|(i, _)| i)
             .collect();
         let signed_last = sent

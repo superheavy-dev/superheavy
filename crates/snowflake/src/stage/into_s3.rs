@@ -227,7 +227,9 @@ async fn a_failed_sibling_download_aborts_the_uploads_already_running() {
                     while !request.ends_with(b"\r\n\r\n") {
                         request.push(stream.read_u8().await.unwrap());
                     }
-                    if String::from_utf8_lossy(&request).starts_with("GET /u/large.parquet ") {
+                    if String::from_utf8_lossy(&request)
+                        .starts_with("GET /superheavy/u/large.parquet ")
+                    {
                         stream
                             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9437184\r\n\r\n")
                             .await

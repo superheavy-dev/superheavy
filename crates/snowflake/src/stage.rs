@@ -7,6 +7,7 @@ use crate::source::{SourceError, literal, quote};
 use crate::{Client, Rows};
 
 const PARALLEL_DOWNLOADS: usize = 4;
+const UNLOADS: &str = "superheavy";
 
 pub(crate) const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
 
@@ -89,7 +90,7 @@ impl Stage {
 
     pub(crate) fn target(&self, prefix: &str, staging: &ObjectPath) -> Result<String, SourceError> {
         Ok(match &self.kind {
-            StageKind::Internal => format!("@{}/{prefix}/", self.qualified()),
+            StageKind::Internal => format!("@{}/{UNLOADS}/{prefix}/", self.qualified()),
             StageKind::External { .. } => {
                 let staging = staging.0.trim_matches('/');
                 let plain = !staging.is_empty()
@@ -265,7 +266,7 @@ impl Stage {
                 &format!(
                     "SELECT GET_PRESIGNED_URL(@{}, {})",
                     self.qualified(),
-                    literal(&format!("{prefix}/{}", file.name))
+                    literal(&format!("{UNLOADS}/{prefix}/{}", file.name))
                 ),
                 &[],
             )
@@ -292,7 +293,7 @@ impl Stage {
             return Ok(());
         }
         let listed = client
-            .query_rows(&format!("LIST @{}", self.qualified()), &[])
+            .query_rows(&format!("LIST @{}/{UNLOADS}/", self.qualified()), &[])
             .await?;
         let index = |name: &str| {
             listed
@@ -309,9 +310,12 @@ impl Stage {
         let mut newest = std::collections::BTreeMap::<String, u64>::new();
         for row in &listed.rows {
             let cell = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
-            let Some(prefix) = cell(name).split('/').nth(1).map(str::to_string) else {
+            let name = cell(name);
+            let mut segments = name.split('/').skip(1);
+            let (Some(UNLOADS), Some(prefix)) = (segments.next(), segments.next()) else {
                 continue;
             };
+            let prefix = prefix.to_string();
             let owned = uuid::Uuid::try_parse(&prefix).is_ok_and(|id| {
                 id.get_version() == Some(uuid::Version::Random) && id.to_string() == prefix
             });
@@ -338,7 +342,10 @@ impl Stage {
     pub(crate) async fn clear(&self, client: &Client, prefix: &str) -> Result<(), SourceError> {
         if let StageKind::Internal = self.kind {
             client
-                .query(&format!("REMOVE @{}/{prefix}/", self.qualified()), &[])
+                .query(
+                    &format!("REMOVE @{}/{UNLOADS}/{prefix}/", self.qualified()),
+                    &[],
+                )
                 .await?;
         }
         Ok(())
@@ -895,39 +902,47 @@ mod tests {
         let listed = [
             (OLD, "Sat, 5 Dec 2026 00:00:00 GMT"),
             (
-                "x/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/data_1.parquet",
+                "x/superheavy/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/data_1.parquet",
                 "Sat, 5 Dec 2026 01:00:00 GMT",
             ),
             (
-                "x/5d2e9a40-1c7b-4f88-b3a6-0e9c4d7f2a51/data_0.parquet",
+                "x/superheavy/5d2e9a40-1c7b-4f88-b3a6-0e9c4d7f2a51/data_0.parquet",
                 "Sat, 5 Dec 2026 00:00:00 GMT",
             ),
             (
-                "x/5d2e9a40-1c7b-4f88-b3a6-0e9c4d7f2a51/data_1.parquet",
+                "x/superheavy/5d2e9a40-1c7b-4f88-b3a6-0e9c4d7f2a51/data_1.parquet",
                 "Mon, 7 Dec 2026 00:00:00 GMT",
             ),
             (
-                "x/c3a1f7e2-8d4b-4e6a-9f0c-2b5d7e9a1c34/data_0.parquet",
+                "x/superheavy/c3a1f7e2-8d4b-4e6a-9f0c-2b5d7e9a1c34/data_0.parquet",
                 "Mon, 7 Dec 2026 00:00:00 GMT",
+            ),
+            (
+                "x/superheavy/seed-data/seed.csv",
+                "Sat, 15 Jun 2019 00:00:00 GMT",
+            ),
+            (
+                "x/9ef4cb5e-1da5-4d70-9ff2-691755206041/seed.csv",
+                "Sat, 15 Jun 2019 00:00:00 GMT",
             ),
             ("x/seed-data/seed.csv", "Sat, 15 Jun 2019 00:00:00 GMT"),
             (
-                "x/6ba7b810-9dad-11d1-80b4-00c04fd430c8/data_0.parquet",
+                "x/superheavy/6ba7b810-9dad-11d1-80b4-00c04fd430c8/data_0.parquet",
                 "Sat, 5 Dec 2026 00:00:00 GMT",
             ),
             (
-                "x/0B6F8C55-7A63-4C41-9A5E-3F1D2B8E4C10/data_0.parquet",
+                "x/superheavy/0B6F8C55-7A63-4C41-9A5E-3F1D2B8E4C10/data_0.parquet",
                 "Sat, 5 Dec 2026 00:00:00 GMT",
             ),
             (
-                "x/0b6f8c557a634c419a5e3f1d2b8e4c10/data_0.parquet",
+                "x/superheavy/0b6f8c557a634c419a5e3f1d2b8e4c10/data_0.parquet",
                 "Sat, 5 Dec 2026 00:00:00 GMT",
             ),
             ("x/not plain/data_0.parquet", "Sat, 5 Dec 2026 00:00:00 GMT"),
         ];
-        const OLD: &str = "x/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/data_0.parquet";
+        const OLD: &str = "x/superheavy/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/data_0.parquet";
         let (client, requests) = crate::fake::fake_account(move |sql| {
-            if sql == "LIST @\"D\".\"S\".\"X\"" {
+            if sql == "LIST @\"D\".\"S\".\"X\"/superheavy/" {
                 Ok(Rows {
                     columns: ["name", "size", "md5", "last_modified"]
                         .map(String::from)
@@ -966,7 +981,7 @@ mod tests {
             .collect();
         assert_eq!(
             removed,
-            ["REMOVE @\"D\".\"S\".\"X\"/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/"]
+            ["REMOVE @\"D\".\"S\".\"X\"/superheavy/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/"]
         );
     }
 
