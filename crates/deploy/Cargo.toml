@@ -1,0 +1,36 @@
+[package]
+name = "superheavy-deploy"
+description = "superheavy deploy: run sync and a front door in your own cloud account, reached through a tunnel."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-config = { version = "1.13", features = ["credentials-login"] }
+aws-credential-types = "1.3"
+aws-sdk-cloudformation = { version = "1.144.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-resourcegroupstagging = { version = "1.124.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-ssm = { version = "1.140.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-sts = { version = "1.130.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sigv4 = "1.6.6"
+base64.workspace = true
+clap.workspace = true
+cliclack = "0.5.7"
+console = "0.16.6"
+jsonwebtoken.workspace = true
+rand = "0.10"
+reqwest.workspace = true
+rsa.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+superheavy-estimate.workspace = true
+superheavy-snowflake.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

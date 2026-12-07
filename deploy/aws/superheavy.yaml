@@ -1,0 +1,328 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Superheavy in your cloud: one VM running sync and the front door under systemd, the mirror
+  bucket, and two roles. Nothing listens on a public port; reach the front door through an SSM
+  port forward (superheavy deploy tunnel).
+
+Parameters:
+  DeploymentName:
+    Type: String
+    Default: trial
+    AllowedPattern: "^[a-z][a-z0-9-]{0,19}$"
+    Description: Lowercase name of the deployment; resource names start with superheavy-<name>.
+  SnowflakeAccount:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9_-]+$"
+    Description: Snowflake account identifier in organization-account form, such as myorg-myaccount.
+  SnowflakeUser:
+    Type: String
+    Description: The service user sync signs in as with a key pair.
+  SnowflakeRole:
+    Type: String
+  SnowflakeWarehouse:
+    Type: String
+  SnowflakeDatabase:
+    Type: String
+    Description: Database holding the schema of the stage sync unloads through.
+  SnowflakeSchema:
+    Type: String
+  BinaryUrl:
+    Type: String
+    AllowedPattern: "^https://.+"
+    Description: HTTPS URL of the superheavy-aarch64-unknown-linux-musl.tar.gz release archive.
+  BinarySha256:
+    Type: String
+    AllowedPattern: "^[0-9a-f]{64}$"
+    Description: SHA-256 of that archive, from the .sha256 file next to it.
+  InstanceType:
+    Type: String
+    Default: c8gd.large
+    Description: An arm64 instance type with local NVMe for the front door's cache.
+  AvailabilityZone:
+    Type: String
+    Default: ""
+    Description: Availability zone of the VM, one that offers the instance type; empty for the region's first.
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+Conditions:
+  FirstZone: !Equals [!Ref AvailabilityZone, ""]
+
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.80.0.0/24
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Sub "superheavy-${DeploymentName}" }]
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Network
+      InternetGatewayId: !Ref Gateway
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.80.0.0/24
+      AvailabilityZone: !If [FirstZone, !Select [0, !GetAZs ""], !Ref AvailabilityZone]
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Network
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref Routes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Gateway
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref Routes
+  NoInbound:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Superheavy VM, outbound only
+      VpcId: !Ref Network
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "Snowflake, S3, SSM and the release download" }
+
+  Mirror:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+  MirrorPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Mirror
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt Mirror.Arn, !Sub "${Mirror.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  SyncRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "superheavy-${DeploymentName}-sync-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: mirror-read-write
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub "${Mirror.Arn}/mirror/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Mirror.Arn
+                Condition: { StringLike: { s3:prefix: ["mirror/*", "mirror"] } }
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/superheavy/${DeploymentName}/snowflake-key"
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/superheavy-${DeploymentName}-reader-${AWS::Region}"
+  ReaderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "superheavy-${DeploymentName}-reader-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !GetAtt SyncRole.Arn }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: mirror-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${Mirror.Arn}/mirror/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Mirror.Arn
+                Condition: { StringLike: { s3:prefix: ["mirror/*", "mirror"] } }
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref SyncRole]
+
+  Address:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+  AddressAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt Address.AllocationId
+      InstanceId: !Ref Vm
+  Vm:
+    Type: AWS::EC2::Instance
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref Profile
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref NoInbound]
+      MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 1, HttpEndpoint: enabled }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      Tags: [{ Key: Name, Value: !Sub "superheavy-${DeploymentName}" }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          step() { echo "superheavy-boot: $1"; }
+
+          step "mounting local NVMe"
+          state=/var/lib/superheavy
+          mkdir -p $state
+          nvme=$(ls /dev/disk/by-id/nvme-Amazon_EC2_NVMe_Instance_Storage_* 2>/dev/null | head -n 1 || true)
+          if [ -n "$nvme" ]; then
+            mkfs.xfs -f "$nvme" >/dev/null
+            mkdir -p $state/work
+            mount -o noatime "$nvme" $state/work
+          fi
+
+          step "installing superheavy"
+          cd "$(mktemp -d)"
+          for attempt in $(seq 60); do
+            curl -fsSL --proto '=https' --max-time 120 -o superheavy.tar.gz '${BinaryUrl}' && break
+            [ "$attempt" -lt 60 ] || exit 1
+            sleep 5
+          done
+          echo "${BinarySha256}  superheavy.tar.gz" | sha256sum -c -
+          tar -xzf superheavy.tar.gz superheavy
+          install -m 0755 superheavy /usr/local/bin/superheavy
+          /usr/local/bin/superheavy --version
+
+          step "writing the configuration"
+          id superheavy >/dev/null 2>&1 || useradd --system --home-dir $state --shell /sbin/nologin superheavy
+          mkdir -p $state/sync $state/front-door $state/work /etc/superheavy $state/.aws
+          account='${SnowflakeAccount}'
+          host=$(echo "$account" | tr '[:upper:]_' '[:lower:]-')
+          cat > $state/.aws/config <<EOF
+          [default]
+          region = ${AWS::Region}
+          [profile reader]
+          region = ${AWS::Region}
+          role_arn = ${ReaderRole.Arn}
+          credential_source = Ec2InstanceMetadata
+          EOF
+          cat > /etc/superheavy/sync.env <<EOF
+          HOME=$state
+          AWS_REGION=${AWS::Region}
+          SNOWFLAKE_ACCOUNT=$account
+          SNOWFLAKE_USER=${SnowflakeUser}
+          SNOWFLAKE_ROLE=${SnowflakeRole}
+          SNOWFLAKE_WAREHOUSE=${SnowflakeWarehouse}
+          SNOWFLAKE_DATABASE=${SnowflakeDatabase}
+          SNOWFLAKE_SCHEMA=${SnowflakeSchema}
+          SNOWFLAKE_PRIVATE_KEY_PATH=/run/superheavy-sync/rsa_key.p8
+          SUPERHEAVY_S3_BUCKET=${Mirror}
+          SUPERHEAVY_S3_PREFIX=mirror
+          EOF
+          cat > /etc/superheavy/front-door.toml <<EOF
+          listen = "127.0.0.1:8085"
+          snowflake = "https://$host.snowflakecomputing.com"
+          audit_log = "$state/front-door/audit.jsonl"
+
+          [clients]
+          allow = ["127.0.0.1/32", "::1/128"]
+
+          [mirror]
+          source = "${!account^^}"
+          store = "s3://${Mirror}/mirror"
+          work_dir = "$state/work"
+
+          [ui]
+          listen = "127.0.0.1:8086"
+          EOF
+          chown -R superheavy:superheavy $state
+
+          cat > /etc/systemd/system/superheavy-sync.service <<EOF
+          [Unit]
+          Description=Superheavy sync
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=superheavy
+          EnvironmentFile=/etc/superheavy/sync.env
+          RuntimeDirectory=superheavy-sync
+          RuntimeDirectoryMode=0700
+          UMask=0077
+          ExecStartPre=/bin/sh -c 'aws ssm get-parameter --name /superheavy/${DeploymentName}/snowflake-key --with-decryption --query Parameter.Value --output text | grep -vx "" > /run/superheavy-sync/rsa_key.p8'
+          ExecStartPre=/usr/bin/aws s3 cp --only-show-errors s3://${Mirror}/mirror/control/superheavy-plan.json $state/superheavy-plan.json
+          ExecStart=/usr/local/bin/superheavy sync run --root $state/sync --plan $state/superheavy-plan.json
+          Restart=always
+          RestartSec=15
+          TimeoutStopSec=60
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          cat > /etc/systemd/system/superheavy-front-door.service <<EOF
+          [Unit]
+          Description=Superheavy front door
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=superheavy
+          Environment=HOME=$state AWS_PROFILE=reader AWS_SDK_LOAD_CONFIG=1
+          ExecStart=/usr/local/bin/superheavy front-door /etc/superheavy/front-door.toml
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          step "starting sync and the front door"
+          systemctl daemon-reload
+          systemctl enable --now superheavy-front-door.service superheavy-sync.service
+          step "done"
+
+Outputs:
+  Bucket:
+    Value: !Ref Mirror
+  Instance:
+    Value: !Ref Vm
+  Address:
+    Description: The VM's public IPv4 address, which Snowflake sees for sync and every forwarded login.
+    Value: !Ref Address

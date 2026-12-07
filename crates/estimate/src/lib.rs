@@ -30,6 +30,9 @@ pub const HOURS_PER_MONTH: f64 = 730.0;
 /// (https://www.snowflake.com/en/pricing-options/, accessed 2026-12-03).
 pub const LIST_CREDIT_PRICE_USD: f64 = 3.0;
 
+/// The command the estimate offers as the next step: deploying into the user's own cloud.
+pub const NEXT_STEP: &str = "superheavy deploy aws";
+
 /// Sync runs full copies on a dedicated X-Small warehouse, which bills one credit an hour.
 pub const SYNC_CREDITS_PER_HOUR: f64 = 1.0;
 /// Unload throughput of one copy in table bytes a minute, measured on TPCH SF10 through a

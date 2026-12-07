@@ -1,0 +1,163 @@
+---
+title: "Try it in your cloud"
+---
+
+`superheavy deploy aws` runs sync and a front door in your own AWS account, in the region of
+your Snowflake account, with the mirror in a bucket you own. It takes about 10 minutes before
+the first copy starts; the first copy then moves about 2.5 GB of table bytes a minute (measured
+on c8gd.large with an X-Small warehouse, limited by the VM's network). It costs about $3 a day
+while it runs (c8gd.large, its disk and one public IPv4 address, at us-east-1 prices), plus the
+Snowflake warehouse time of each copy. `superheavy deploy destroy` removes all of it.
+
+Nothing listens on a public port. You reach the front door through an encrypted Session Manager
+tunnel to this machine, so hosted BI tools that connect from their own cloud cannot use this
+deployment; desktop tools, notebooks and drivers on your machine can.
+
+## Before you start
+
+- The Snowflake connection `superheavy estimate` used. Its role runs the setup SQL below, so use
+  a connection whose role is `ACCOUNTADMIN`, or forward the SQL to an admin when deploy prints it.
+- An AWS profile that can create the stack: the default profile, or `AWS_PROFILE`. `aws login`,
+  IAM Identity Center and access keys all work. If an admin grants your access, the policy in
+  [`deploy/aws/deployer-policy.json`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/aws/deployer-policy.json)
+  covers everything deploy, tunnel and destroy do, scoped to names that start with `superheavy-`.
+- The [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
+  for the tunnel.
+
+## Deploy
+
+```sh
+superheavy deploy aws
+```
+
+It asks before each change:
+
+1. It shows the AWS account, the identity it signs in as and the region, and asks to continue.
+   The region is your Snowflake account's, so copies move inside one region and Snowflake bills
+   no data transfer for them.
+2. It creates a key pair and the Snowflake user, role, warehouse and database named
+   `SUPERHEAVY_TRIAL` (`SUPERHEAVY_TRIAL_XS` for the warehouse). The private key goes straight
+   into an AWS Systems Manager SecureString parameter, `/superheavy/trial/snowflake-key`, and
+   never touches your disk outside a temporary file deleted when the command ends.
+3. It proposes a scope: the schemas your access logs of the last 7 days read tables from. Sync's
+   role gets `REFERENCES` on the tables in it, which shows their structure but not their data, so
+   that `superheavy sync plan`, run as the new user, can pick from them. It lists the tables that
+   pay for themselves, with what each saves a month. Approve the scope and its tables, edit the
+   tables, or quit. Sync's role then gets `SELECT` on the approved tables only.
+4. It creates one CloudFormation stack, `superheavy-trial`, and prints its events. A failed
+   create deletes the stack, so nothing is left in AWS; the stack gives up after 15 minutes.
+5. It watches the VM boot, then each table's first copy into your bucket, and names the step that
+   fails if one does.
+6. It runs `select count(*)` on one approved table through the front door and says whether the
+   mirror in your bucket answered it.
+
+If a Snowflake network policy applies to the account or the user, deploy prints the VM's IP
+address and the SQL that allows it, and waits for you before it goes on.
+
+Run `superheavy deploy aws` again after a failure: it reuses what the first run created, plans
+and approves again, and restarts sync with the new plan. `--name` runs a second deployment next
+to the first.
+
+## What it creates
+
+| Where | What |
+| --- | --- |
+| AWS | A VPC with one public subnet, a security group with no inbound rule, one Elastic IP address |
+| AWS | One VM (c8gd.large, Amazon Linux 2023 arm64, IMDSv2 only) running `superheavy sync run` and `superheavy front-door` under systemd, both on loopback |
+| AWS | The mirror bucket: Block Public Access, SSE-S3 encryption, TLS-only bucket policy |
+| AWS | Sync's role (read and write under `mirror/` in the bucket, the key parameter, Session Manager) and the front door's role (read under `mirror/`) |
+| AWS | The SecureString parameter holding sync's private key |
+| Snowflake | The user, role, warehouse (X-Small, `AUTO_SUSPEND = 60`) and database, with the stage schema `SYNC` |
+
+Every AWS resource carries the tag `superheavy:deployment=trial`. The VM installs the release
+of the same version as your `superheavy` command and checks its SHA-256.
+
+The two roles keep a front-door bug from writing to the mirror, but one VM is one trust boundary:
+any process on it can read its credentials and the key parameter. Run the processes on separate
+hosts, as in [Deploy](/deploy), when that matters.
+
+## Setup SQL
+
+This is what deploy runs with your connection's role, and prints for an admin when that role
+cannot run it. `<public key>` is the key deploy generated.
+
+```sql
+create role if not exists SUPERHEAVY_TRIAL comment = 'created by superheavy deploy';
+create warehouse if not exists SUPERHEAVY_TRIAL_XS warehouse_size = xsmall auto_suspend = 60 initially_suspended = true comment = 'created by superheavy deploy';
+create user if not exists SUPERHEAVY_TRIAL type = service default_role = SUPERHEAVY_TRIAL default_warehouse = SUPERHEAVY_TRIAL_XS comment = 'created by superheavy deploy';
+alter user SUPERHEAVY_TRIAL set rsa_public_key = '<public key>';
+grant role SUPERHEAVY_TRIAL to user SUPERHEAVY_TRIAL;
+grant database role snowflake.usage_viewer to role SUPERHEAVY_TRIAL;
+grant database role snowflake.governance_viewer to role SUPERHEAVY_TRIAL;
+grant apply masking policy, apply row access policy, apply aggregation policy, apply projection policy, apply join policy on account to role SUPERHEAVY_TRIAL;
+grant usage, operate on warehouse SUPERHEAVY_TRIAL_XS to role SUPERHEAVY_TRIAL;
+create database if not exists SUPERHEAVY_TRIAL comment = 'created by superheavy deploy';
+create schema if not exists SUPERHEAVY_TRIAL.SYNC;
+grant usage on database SUPERHEAVY_TRIAL to role SUPERHEAVY_TRIAL;
+grant usage, create stage on schema SUPERHEAVY_TRIAL.SYNC to role SUPERHEAVY_TRIAL;
+```
+
+For each schema in the scope, deploy grants `USAGE` on its database and on the schema and
+`REFERENCES` on all its tables. After you approve the tables, it grants `SELECT` on each one. The `APPLY ... POLICY` privileges let sync read the policies on the
+tables it copies; without them Snowflake hides the policies and sync blocks every table
+([Quickstart](/quickstart#3-plan-and-approve-the-mirror)).
+
+## Connect
+
+```sh
+superheavy deploy tunnel
+```
+
+The tunnel forwards the front door to `127.0.0.1:8085` and its dashboard to
+`http://127.0.0.1:8086/` on your machine until you press Ctrl-C. Keep each driver's account,
+user and sign-in, and change its host, port and protocol:
+
+```python
+conn = snowflake.connector.connect(
+    account="myorg-myaccount", user="alice", authenticator="externalbrowser",
+    host="127.0.0.1", port=8085, protocol="http",
+)
+```
+
+The traffic is plain HTTP only between the driver and the tunnel on your machine; the tunnel
+itself and the front door's connection to Snowflake are encrypted. [Connect clients](/connect)
+covers JDBC, ODBC and BI tools.
+
+## Remove it
+
+```sh
+superheavy deploy destroy
+```
+
+Type the deployment name to confirm. Destroy turns the bypass on and stops sync, empties and
+deletes the bucket (it holds only a copy of Snowflake data), deletes the stack and the key
+parameter, removes anything else still tagged `superheavy:deployment=trial`, and drops the
+Snowflake user, role, warehouse and database. It finds the deployment by its name in your AWS
+account, so it works from any machine. When your connection's role cannot drop the Snowflake
+objects, it prints the SQL for an admin.
+
+## Use the template on its own
+
+[`deploy/aws/superheavy.yaml`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/aws/superheavy.yaml)
+is the template deploy creates, readable and usable without the CLI. Create the Snowflake objects
+with the SQL above and store the private key yourself:
+
+```sh
+aws ssm put-parameter --type SecureString --name /superheavy/trial/snowflake-key \
+  --value file://superheavy_trial.p8
+aws cloudformation create-stack --stack-name superheavy-trial --capabilities CAPABILITY_NAMED_IAM \
+  --template-body file://superheavy.yaml --parameters \
+  ParameterKey=SnowflakeAccount,ParameterValue=myorg-myaccount \
+  ParameterKey=SnowflakeUser,ParameterValue=SUPERHEAVY_TRIAL \
+  ParameterKey=SnowflakeRole,ParameterValue=SUPERHEAVY_TRIAL \
+  ParameterKey=SnowflakeWarehouse,ParameterValue=SUPERHEAVY_TRIAL_XS \
+  ParameterKey=SnowflakeDatabase,ParameterValue=SUPERHEAVY_TRIAL \
+  ParameterKey=SnowflakeSchema,ParameterValue=SYNC \
+  ParameterKey=BinaryUrl,ParameterValue=<release archive URL> \
+  ParameterKey=BinarySha256,ParameterValue=<its SHA-256>
+```
+
+`BinaryUrl` is the `superheavy-aarch64-unknown-linux-musl.tar.gz` asset of a
+[release](https://github.com/superheavy-dev/superheavy/releases), and `BinarySha256` the
+contents of its `.sha256` file. Sync starts once the approved plan file from
+`superheavy sync approve` is at `mirror/control/superheavy-plan.json` in the stack's bucket.

@@ -31,6 +31,9 @@ enum Command {
     /// Plan, approve and run the mirror of the Snowflake tables Superheavy serves
     #[command(subcommand, arg_required_else_help = true, long_about = superheavy_sync::LONG_ABOUT)]
     Sync(superheavy_sync::Command),
+    /// Run sync and a front door in your own cloud, reached through a tunnel
+    #[command(subcommand, arg_required_else_help = true, long_about = superheavy_deploy::LONG_ABOUT)]
+    Deploy(superheavy_deploy::Command),
     /// Forward Snowflake driver traffic to the account in a configuration file
     #[command(
         long_about = "Forward Snowflake driver traffic to the account in a configuration file.\n\nPoint a driver's host and port at the address it prints."
@@ -116,6 +119,7 @@ fn main() -> ExitCode {
             let sending = telemetry.as_ref().unwrap_or(&off);
             (days, superheavy_sync::run(command, sending, &mut finished))
         }
+        Command::Deploy(command) => (None, superheavy_deploy::run(command)),
         Command::FrontDoor { config } => (None, front_door(config)),
         Command::Pgwire { config } => (None, pgwire(config)),
         Command::Bypass { action, config } => (None, bypass(&action, &config)),

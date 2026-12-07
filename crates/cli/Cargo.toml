@@ -12,6 +12,7 @@ publish.workspace = true
 clap.workspace = true
 superheavy-core.workspace = true
 superheavy-dashboard.workspace = true
+superheavy-deploy.workspace = true
 superheavy-estimate.workspace = true
 superheavy-frontdoor.workspace = true
 superheavy-pgwire.workspace = true

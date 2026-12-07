@@ -25,6 +25,7 @@ sha2 = "0.11.3"
 sqlparser = { version = "0.64.0", features = ["visitor"] }
 superheavy-controller = { path = "crates/controller" }
 superheavy-dashboard = { path = "crates/dashboard" }
+superheavy-deploy = { path = "crates/deploy" }
 superheavy-engine = { path = "crates/engine" }
 superheavy-estimate = { path = "crates/estimate" }
 superheavy-frontdoor = { path = "crates/frontdoor" }
