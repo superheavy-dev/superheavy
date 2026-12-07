@@ -7,7 +7,9 @@ use arrow_schema::{DataType, Field, Schema};
 use common::*;
 use duckdb::{AccessMode, Config, Connection};
 use superheavy_core::{Ident, MirrorColumn, MirrorType};
-use superheavy_mirror::{Error, Layout, Resources, build_local_copy, local_copy, write_snapshot};
+use superheavy_mirror::{
+    Error, Layout, Resources, build_local_copy, local_copy, local_copy_holds, write_snapshot,
+};
 use superheavy_store::DirectoryStore;
 
 fn layout(sort_by: &[&str], index_on: &[&str]) -> Layout {
@@ -262,6 +264,40 @@ async fn an_empty_snapshot_builds_an_empty_table() {
         )
         .unwrap();
     assert_eq!(usize::try_from(columns).unwrap(), snapshot.columns.len());
+}
+
+#[tokio::test]
+async fn a_copy_missing_its_last_page_is_not_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = DirectoryStore::open(&root.join("store")).unwrap();
+    let table = eligible(&table("TYPE_MATRIX"));
+    let copy = stage(&store, &table, 1).await;
+    let dest = destination(&root.join("store"), &table.name);
+    let layout = layout(&["ID"], &["ID"]);
+    let snapshot = write_snapshot(&store, &copy, &layout, &dest, &root, None, resources())
+        .await
+        .unwrap();
+    let built = build_local_copy(
+        &store,
+        &snapshot,
+        &layout,
+        &root.join("local"),
+        &root,
+        resources(),
+        async { || true },
+    )
+    .await
+    .unwrap();
+    assert!(local_copy_holds(&built));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&built.path)
+        .unwrap();
+    let len = file.metadata().unwrap().len();
+    file.set_len(len - 4096).unwrap();
+    drop(file);
+    assert!(!local_copy_holds(&built));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

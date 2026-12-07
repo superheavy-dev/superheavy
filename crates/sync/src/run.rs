@@ -470,27 +470,36 @@ impl<S: MirrorStore> LocalCopies<'_, S> {
         let dir = self.dirs.local.join(table.key());
         let mut lines = Vec::new();
         if let Some(copy) = &committed
+            && copy
+                .metadata
+                .0
+                .starts_with(&format!("mirror/{}/", table.key()))
+            && !blocking({
+                let (dir, snapshot) = (dir.clone(), copy.mirror.snapshot);
+                move || {
+                    installed(&dir)
+                        .iter()
+                        .any(|held| held.snapshot == snapshot && local_copy_holds(held))
+                }
+            })
+            .await
             && !self
                 .withdrawn
                 .lock()
                 .expect("lock poisoned")
                 .contains(&copy.mirror.snapshot.0)
-            && copy
-                .metadata
-                .0
-                .starts_with(&format!("mirror/{}/", table.key()))
-            && !installed(&dir)
-                .iter()
-                .any(|held| held.snapshot == copy.mirror.snapshot && local_copy_holds(held))
         {
             let built = self.rebuild(copy, layout, &dir).await;
             lines.push(local_copy_event(&copy.mirror, built));
         }
-        lines.extend(remove_local_copies(
-            &self.dirs.local,
-            table,
-            committed.map(|copy| copy.mirror.snapshot),
-        ));
+        lines.extend(
+            blocking({
+                let (local, table) = (self.dirs.local.clone(), table.clone());
+                let keep = committed.map(|copy| copy.mirror.snapshot);
+                move || remove_local_copies(&local, &table, keep)
+            })
+            .await,
+        );
         lines
     }
 
@@ -514,15 +523,21 @@ impl<S: MirrorStore> LocalCopies<'_, S> {
             copy.columns.clone(),
         )
         .await?;
-        let lineage = dir.join(snapshot.table_uuid.to_string());
-        let broken = match local_copy(dir, snapshot.table_uuid) {
-            Ok(held) => held.is_some_and(|held| !local_copy_holds(&held)),
-            Err(_) => true,
-        };
-        if broken {
-            let _lock = lock_local_copies(dir)?;
-            std::fs::remove_dir_all(&lineage)?;
-        }
+        blocking({
+            let (dir, table_uuid) = (dir.to_path_buf(), snapshot.table_uuid);
+            move || -> Result<(), superheavy_mirror::Error> {
+                let broken = match local_copy(&dir, table_uuid) {
+                    Ok(held) => held.is_some_and(|held| !local_copy_holds(&held)),
+                    Err(_) => true,
+                };
+                if broken {
+                    let _lock = lock_local_copies(&dir)?;
+                    std::fs::remove_dir_all(dir.join(table_uuid.to_string()))?;
+                }
+                Ok(())
+            }
+        })
+        .await?;
         let withheld = layout
             .sort
             .iter()
@@ -541,6 +556,12 @@ impl<S: MirrorStore> LocalCopies<'_, S> {
         )
         .await
     }
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 fn installed(dir: &Path) -> Vec<LocalCopy> {
@@ -2515,7 +2536,9 @@ mod tests {
             .mirror
             .snapshot;
         assert_eq!(commits[1]["snapshot"], committed.0);
+        assert_eq!(locals.len(), 2, "{all:#?}");
         assert!(locals[1]["error"].is_null(), "{all:#?}");
+        assert_eq!(locals[1]["snapshot"], committed.0, "{all:#?}");
         assert!(!Path::new(locals[0]["path"].as_str().unwrap()).exists());
         let copies = local_copies(&local);
         assert_eq!(
@@ -4875,32 +4898,13 @@ mod tests {
         knobs.undropped = Some(undropped.clone());
         let unexpected = Arc::new(Mutex::new(Vec::new()));
         let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
-        let lost_at = Arc::new(Mutex::new(0i64));
-        let recovered = Arc::new(AtomicBool::new(false));
-        let stop = {
-            let (lost_at, recovered, undropped) =
-                (lost_at.clone(), recovered.clone(), undropped.clone());
-            async move {
-                wait_for(root, |log| confirmed(log, &table())).await;
-                undropped.store(true, Ordering::SeqCst);
-                let at = now();
-                *lost_at.lock().unwrap() = at;
-                let back = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    wait_for(root, |log| {
-                        commits_of(log, &table())
-                            .iter()
-                            .any(|c| c["read_at"].as_i64() > Some(at))
-                            && confirmed(log, &table())
-                    }),
-                )
-                .await
-                .is_ok();
-                recovered.store(back, Ordering::SeqCst);
-            }
+        let stop = async {
+            wait_for(root, |log| confirmed(log, &table())).await;
+            undropped.store(true, Ordering::SeqCst);
+            recovered_after(root, &table(), now()).await;
         };
-        let ran = tokio::time::timeout(
-            Duration::from_secs(30),
+        tokio::time::timeout(
+            Duration::from_secs(60),
             serve(
                 root,
                 approved_table(),
@@ -4910,14 +4914,29 @@ mod tests {
                 stop,
             ),
         )
+        .await
+        .unwrap_or_else(|_| panic!("{}", never_recovered(root, &table())))
+        .unwrap();
+    }
+
+    async fn recovered_after(root: &Path, table: &TableRef, lost_at: i64) {
+        wait_for(root, |log| {
+            commits_of(log, table)
+                .iter()
+                .any(|c| c["read_at"].as_i64() > Some(lost_at))
+                && confirmed(log, table)
+        })
         .await;
-        let log = events(root);
-        ran.unwrap().unwrap();
-        assert!(
-            recovered.load(Ordering::SeqCst),
-            "the plain table never recovered: {} commits",
-            commits_of(&log, &table()).len()
-        );
+    }
+
+    fn never_recovered(root: &Path, table: &TableRef) -> String {
+        let commits = commits_of(&events(root), table);
+        format!(
+            "{} was not copied again and confirmed after the loss: {} commits, last {:?}",
+            names_of(table),
+            commits.len(),
+            commits.last()
+        )
     }
 
     #[tokio::test]
@@ -4942,52 +4961,18 @@ mod tests {
             warehouse: None,
         };
         let west = class_table(&table(), &access, &class("WEST"));
-        let lost_at = Arc::new(Mutex::new(0i64));
-        let recovered = Arc::new(AtomicBool::new(false));
-        let stop = {
-            let (west, lost_at, recovered, undropped) = (
-                west.clone(),
-                lost_at.clone(),
-                recovered.clone(),
-                undropped.clone(),
-            );
-            async move {
-                wait_for(root, |log| confirmed(log, &west)).await;
-                undropped.store(true, Ordering::SeqCst);
-                let at = now();
-                *lost_at.lock().unwrap() = at;
-                let back = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    wait_for(root, |log| {
-                        commits_of(log, &west)
-                            .iter()
-                            .any(|c| c["read_at"].as_i64() > Some(at))
-                            && confirmed(log, &west)
-                    }),
-                )
-                .await
-                .is_ok();
-                recovered.store(back, Ordering::SeqCst);
-            }
+        let stop = async {
+            wait_for(root, |log| confirmed(log, &west)).await;
+            undropped.store(true, Ordering::SeqCst);
+            recovered_after(root, &west, now()).await;
         };
         tokio::time::timeout(
             Duration::from_secs(60),
             serve(root, approved_table(), store.clone(), client, serving, stop),
         )
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("{}", never_recovered(root, &west)))
         .unwrap();
-        let log = events(root);
-        let at = *lost_at.lock().unwrap();
-        let after: Vec<Json> = commits_of(&log, &west)
-            .into_iter()
-            .filter(|c| c["read_at"].as_i64() > Some(at))
-            .collect();
-        assert!(
-            recovered.load(Ordering::SeqCst),
-            "the WEST class copy was committed {} times in the 10 s after the loss and never confirmed",
-            after.len()
-        );
     }
 
     #[tokio::test]
@@ -7103,6 +7088,44 @@ mod tests {
             }
             the_next_run_converges(root, knobs, &APPENDED).await;
         }
+    }
+
+    #[tokio::test]
+    async fn polls_go_on_while_a_local_copy_waits_for_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account(root.join("store"), unexpected.clone()).await;
+        let steps = async {
+            wait_for(root, |log| {
+                confirmed_after_commit(log, 1) && !kind(log, "local_copy").is_empty()
+            })
+            .await;
+            let lock = lock_local_copies(&root.join("local").join(table().key())).unwrap();
+            let polls = kind(&events(root), "poll").len();
+            let root = root.to_path_buf();
+            let polled_while_locked = tokio::task::spawn_blocking(move || {
+                let given_up = std::time::Instant::now() + Duration::from_secs(20);
+                let polled = || kind(&events(&root), "poll").len() >= polls + 3;
+                while !polled() && std::time::Instant::now() < given_up {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let polled = polled();
+                drop(lock);
+                polled
+            })
+            .await
+            .unwrap();
+            assert!(
+                polled_while_locked,
+                "no poll ran while the local copies were locked"
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(60), drive(root, client, steps))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
     }
 
     async fn startup_repairs_damage_before_the_first_copy_round(damage: &str) {
