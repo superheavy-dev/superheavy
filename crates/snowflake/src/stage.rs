@@ -1,7 +1,10 @@
+use futures_util::StreamExt as _;
 use superheavy_core::{Ident, ObjectPath, ObjectStore, PutMode};
 
 use crate::source::{SourceError, literal, quote};
 use crate::{Client, Rows};
+
+const PARALLEL_DOWNLOADS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {
@@ -44,24 +47,41 @@ async fn download<S: ObjectStore + Sync>(
     store: &S,
     downloads: &[Download],
 ) -> Result<(), SourceError> {
-    for file in downloads {
-        let response = http
-            .get(&file.url)
-            .send()
-            .await
-            .map_err(crate::Error::from)?;
-        if !response.status().is_success() {
-            return Err(SourceError::Unexpected(format!(
-                "downloading {} returned HTTP {}",
-                file.name,
-                response.status()
-            )));
-        }
-        let bytes = response.bytes().await.map_err(crate::Error::from)?;
-        store
-            .put(&file.path, bytes.to_vec(), PutMode::Overwrite)
-            .await?;
+    let mut pending = downloads.iter();
+    let mut running = futures_util::stream::FuturesUnordered::new();
+    for file in pending.by_ref().take(PARALLEL_DOWNLOADS) {
+        running.push(fetch(http, store, file));
     }
+    while let Some(fetched) = running.next().await {
+        fetched?;
+        if let Some(file) = pending.next() {
+            running.push(fetch(http, store, file));
+        }
+    }
+    Ok(())
+}
+
+async fn fetch<S: ObjectStore + Sync>(
+    http: &reqwest::Client,
+    store: &S,
+    file: &Download,
+) -> Result<(), SourceError> {
+    let response = http
+        .get(&file.url)
+        .send()
+        .await
+        .map_err(crate::Error::from)?;
+    if !response.status().is_success() {
+        return Err(SourceError::Unexpected(format!(
+            "downloading {} returned HTTP {}",
+            file.name,
+            response.status()
+        )));
+    }
+    let bytes = response.bytes().await.map_err(crate::Error::from)?;
+    store
+        .put(&file.path, Vec::from(bytes), PutMode::Overwrite)
+        .await?;
     Ok(())
 }
 

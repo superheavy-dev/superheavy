@@ -4080,6 +4080,7 @@ dependencies = [
  "base64",
  "bytes",
  "duckdb",
+ "futures-util",
  "jsonwebtoken",
  "parquet",
  "rand",
