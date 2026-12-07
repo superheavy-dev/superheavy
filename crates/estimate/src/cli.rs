@@ -829,6 +829,7 @@ mod tests {
         "q4.pdf",
     ];
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_rerun_within_24_hours_computes_without_signing_in() {
         let dir = tempfile::tempdir().unwrap();
@@ -854,6 +855,18 @@ mod tests {
         assert!(reused.csv.contains("2.6"), "{}", reused.csv);
     }
 
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn every_run_reads_the_account_off_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut account = fake("2026-12-07T02:00:00Z");
+        let first = run_at(dir.path(), PRICED, "2026-12-07T02:00:00Z", &mut account).await;
+        let second = run_at(dir.path(), PRICED, "2026-12-07T02:01:00Z", &mut account).await;
+        assert_eq!(account.collects, 2);
+        assert_eq!((first.csv, first.pdf), (second.csv, second.pdf));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     #[tokio::test]
     async fn a_connection_without_a_user_never_reuses_or_keeps_inputs() {
         let dir = tempfile::tempdir().unwrap();
@@ -870,6 +883,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn inputs_older_than_24_hours_are_read_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -879,6 +893,7 @@ mod tests {
         assert_eq!(account.collects, 2);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn other_days_read_the_account_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -902,6 +917,7 @@ mod tests {
         assert_eq!(account.collects, 2);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn refresh_reads_the_account_again_and_keeps_the_new_inputs() {
         let dir = tempfile::tempdir().unwrap();
@@ -927,6 +943,7 @@ mod tests {
         assert_eq!(account.collects, 2);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_corrupt_file_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -945,6 +962,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_price_that_serves_other_reads_reads_everything_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -974,6 +992,7 @@ mod tests {
         assert_eq!(rerun.pdf, fresh.pdf);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn kept_inputs_always_come_from_one_collection() {
         let dir = tempfile::tempdir().unwrap();

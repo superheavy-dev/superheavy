@@ -400,6 +400,7 @@ pub(crate) mod tests {
         text.parse().unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn inputs_come_back_for_the_same_key_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -496,6 +497,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn inputs_expire_after_24_hours() {
         let dir = tempfile::tempdir().unwrap();
@@ -507,6 +509,7 @@ pub(crate) mod tests {
         assert!(load(dir.path(), &key, at("2026-12-06T02:41:59Z")).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_corrupt_or_older_file_reads_as_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -595,6 +598,7 @@ pub(crate) mod tests {
         assert!(load(&real, &key, now).is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_file_holds_no_secret_or_statement() {
         let dir = tempfile::tempdir().unwrap();
@@ -608,6 +612,17 @@ pub(crate) mod tests {
         assert!(!text.contains("pat-secret-value"));
         assert!(!text.to_ascii_lowercase().contains("select"));
         assert!(text.contains("\"authenticator\":\"programmatic_access_token\""));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn nothing_is_kept_off_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Key::new(&settings(), 30).unwrap();
+        let now = at("2026-12-07T02:42:00Z");
+        assert!(save(dir.path(), &key, &sample(now)).is_err());
+        assert_eq!(load(dir.path(), &key, now), None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
