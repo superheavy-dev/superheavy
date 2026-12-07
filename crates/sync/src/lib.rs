@@ -165,13 +165,13 @@ pub enum Command {
         /// Mirror this table whenever it is eligible, even when it does not pay for itself
         #[arg(long, value_name = "TABLE")]
         include: Vec<String>,
-        /// Never mirror this table, or any table in this database or schema
+        /// Never copy this table, or any table in this database or schema
         #[arg(long, value_name = "TABLE|SCHEMA")]
         exclude: Vec<String>,
         /// Let sync pick tables in this database or schema from the reads; replaces the scope
         #[arg(long = "scope", value_name = "DATABASE|SCHEMA")]
         scope: Vec<String>,
-        /// Let the scope hold policy-protected tables the mirror can copy under their policies
+        /// Let the scope hold policy-protected tables when the copy can keep their policies
         #[arg(long, requires = "scope")]
         protected: bool,
         /// The most sync may spend on copies per day in the scope, in US dollars

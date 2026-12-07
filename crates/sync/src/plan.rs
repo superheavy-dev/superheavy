@@ -686,7 +686,7 @@ impl Plan {
             ),
             Some(scope) if scope.approved.is_none() => writeln!(
                 out,
-                "\nNothing is mirrored until the scope is approved: superheavy sync approve --revision <revision>"
+                "\nNothing is copied until the scope is approved: superheavy sync approve --revision <revision>"
             ),
             Some(_) => {
                 let waiting: Vec<&str> = selected
@@ -699,7 +699,7 @@ impl Plan {
                 } else {
                     writeln!(
                         out,
-                        "\nSelected since the scope was approved, and mirrored once it is approved again: {}",
+                        "\nSelected since the scope was approved, and copied once it is approved again: {}",
                         waiting.join(", ")
                     )
                 }
@@ -1307,7 +1307,7 @@ mod tests {
         scoped.scope = Some(Scope::new(&source(), &["DB.S".into()], &[], false, 2.5).unwrap());
         let before = scoped.summary(&[]);
         assert!(before.contains("Scope: DB.S; protected tables not copied; at most USD 2.50/day of sync. Not approved."), "{before}");
-        assert!(before.contains("Nothing is mirrored until the scope is approved: superheavy sync approve --revision <revision>"));
+        assert!(before.contains("Nothing is copied until the scope is approved: superheavy sync approve --revision <revision>"));
 
         let selected: Vec<String> = scoped
             .tables
@@ -1319,7 +1319,7 @@ mod tests {
         assert_eq!(scoped.approve_scope("t1", "r1").unwrap(), selected);
         let after = scoped.summary(&[]);
         assert!(after.contains("Approved t1."), "{after}");
-        assert!(!after.contains("Nothing is mirrored"));
+        assert!(!after.contains("Nothing is copied"));
         assert_eq!(scoped.approved().unwrap().len(), selected.len());
     }
 }

@@ -9,7 +9,7 @@ pub struct Scope {
     /// Databases and schemas inside `include` whose tables are never copied.
     pub exclude: Vec<String>,
     /// Whether tables under masking, projection or row access policies may be copied when the
-    /// mirror can keep their policies.
+    /// copy can keep their policies.
     pub protected: bool,
     /// The most the owner lets sync spend on copies per day, in US dollars.
     pub max_usd_per_day: f64,
@@ -88,7 +88,7 @@ impl Scope {
                 format!(", excluding {}", self.exclude.join(", "))
             },
             if self.protected {
-                "allowed where the mirror keeps their policies"
+                "allowed where the copy keeps their policies"
             } else {
                 "not copied"
             },
