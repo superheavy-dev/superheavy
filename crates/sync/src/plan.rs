@@ -358,7 +358,7 @@ fn not_priced(model: &CostModel, unattributed_queries: u64) -> Vec<String> {
     ]
 }
 
-fn describe_block(block: &Block) -> Vec<String> {
+pub(crate) fn describe_block(block: &Block) -> Vec<String> {
     match block {
         Block::Excluded => vec!["on the exclude list".into()],
         Block::OutsideScope => vec!["outside the scope".into()],

@@ -16,13 +16,17 @@ use superheavy_core::{
     Catalog, CatalogError, CommittedCopy, FileCatalog, IcebergLocation, MirrorTable, ObjectPath,
     ObjectStore, SnapshotId, StagedCopy, TableRef,
 };
+use superheavy_core::{SourceAdapter, SourceId};
 use superheavy_mirror::{
     Base, Destination, LocalCopy, Resources, Snapshot, append_snapshot, build_local_copy,
     local_copy, local_copy_holds, lock_local_copies, read_snapshot, write_snapshot,
 };
-use superheavy_snowflake::{Cancellation, Cancelled, SnowflakeSource, SourceError, Statements};
+use superheavy_snowflake::{
+    Cancellation, Cancelled, SnowflakeSource, SourceError, Statements, parse_table_name, table_name,
+};
 use superheavy_store::{DirectoryStore, S3Store};
 
+use crate::auto::{CacheState, Change, Deleting, Proposal, decide, state_path};
 use crate::changes::{Pending, record_lineage};
 use crate::classes::{Adoptions, DaemonSource, Serving};
 use tokio::sync::{Notify, watch};
@@ -52,6 +56,7 @@ impl MirrorStore for S3Store {
 }
 
 struct Dirs {
+    root: PathBuf,
     lock: PathBuf,
     local: PathBuf,
     work: PathBuf,
@@ -61,6 +66,7 @@ struct Dirs {
 impl Dirs {
     fn new(root: &Path) -> Self {
         Self {
+            root: root.to_path_buf(),
             local: root.join("local"),
             work: root.join("work"),
             log: root.join("events.jsonl"),
@@ -121,6 +127,10 @@ impl<F: Future<Output = ()>> Stop<F> {
 
 pub(crate) const EXIT_MARGIN: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+type NoReplan = fn() -> std::future::Ready<Result<Proposal, String>>;
+
+#[cfg(test)]
 pub(crate) async fn run<S: MirrorStore>(
     root: &Path,
     approved: BTreeMap<TableRef, Layout>,
@@ -136,8 +146,68 @@ pub(crate) async fn run<S: MirrorStore>(
         .ok_or("the plan approves no tables; approve some with superheavy sync approve")?
         .source
         .clone();
+    run_selecting(
+        root,
+        source_id,
+        approved,
+        store,
+        source,
+        serving,
+        timing,
+        stop,
+        None::<Selector<NoReplan>>,
+    )
+    .await
+}
+
+/// Picks the cached tables inside an approved scope: every \`every\` it calls \`replan\` and
+/// adds and evicts tables as [\`decide\`] says.
+pub(crate) struct Selector<R> {
+    pub every: Duration,
+    pub dwell: Duration,
+    pub replan: R,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one outside dependency that tests replace"
+)]
+pub(crate) async fn run_selecting<S: MirrorStore, R: AsyncFnMut() -> Result<Proposal, String>>(
+    root: &Path,
+    source_id: SourceId,
+    approved: BTreeMap<TableRef, Layout>,
+    store: S,
+    source: impl FnOnce(S) -> SnowflakeSource<S>,
+    serving: Serving,
+    timing: Timing,
+    stop: Stop<impl Future<Output = ()>>,
+    selector: Option<Selector<R>>,
+) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(root)?;
     let dirs = Dirs::new(&root.canonicalize()?);
+    let state_path = state_path(&dirs.root);
+    let mut cache = CacheState::default();
+    let approved = match &selector {
+        None => approved,
+        Some(_) => match CacheState::read(&state_path)? {
+            Some(state) => {
+                let tables = state.tables(&source_id)?;
+                cache = state;
+                tables
+                    .into_iter()
+                    .map(|(t, (_, layout))| (t, layout))
+                    .collect()
+            }
+            None => {
+                let at = SystemTime::now();
+                for (table, layout) in &approved {
+                    cache.add(table, layout, at);
+                }
+                cache.write(&state_path)?;
+                approved
+            }
+        },
+    };
     std::fs::create_dir_all(&dirs.local)?;
     let url = store.url();
     let (log, truncated) = Log::open(&dirs.lock, &dirs.log)?;
@@ -179,6 +249,8 @@ pub(crate) async fn run<S: MirrorStore>(
     .serving_in_place(url.clone(), adopted.clone())
     .syncing_changes(pending.clone());
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
+    let tracked: Arc<Mutex<BTreeMap<TableRef, Layout>>> = Arc::new(Mutex::new(approved.clone()));
+    let snapshot = || tracked.lock().expect("lock poisoned").clone();
     let resumed_from = catalog
         .latest_poll(&source_id)
         .await?
@@ -203,11 +275,10 @@ pub(crate) async fn run<S: MirrorStore>(
         adopted: adopted.clone(),
         pending: pending.clone(),
     };
-    let layouts = approved.clone();
     let mut config = Config::new(ELIGIBILITY_RULES.into());
     config.poll_timeout = timing.poll_timeout;
     let controller = Controller::start(
-        source_id,
+        source_id.clone(),
         config,
         approved,
         &source,
@@ -294,13 +365,15 @@ pub(crate) async fn run<S: MirrorStore>(
     };
     let copying = async {
         let mut stopped = stopped.clone();
-        for table in &tables {
-            for line in local_copies.converge(table, &layouts[table]).await {
+        for (table, layout) in &snapshot() {
+            for line in local_copies.converge(table, layout).await {
                 log.write(line);
             }
         }
         loop {
             let next = Instant::now() + timing.poll_every;
+            let layouts = snapshot();
+            let tables: Vec<TableRef> = layouts.keys().cloned().collect();
             source.copy_round_starts().await;
             let refreshed = Box::pin(source.refresh(&tables)).await;
             controller.derive(refreshed.derived.clone());
@@ -343,8 +416,12 @@ pub(crate) async fn run<S: MirrorStore>(
                 .await;
                 log.write(local_copy_event(&snapshot.mirror, built));
             }
+            let tracked_now = snapshot();
             for (table, base) in tables.iter().map(|t| (t, t)).chain(&refreshed.derived) {
-                for line in local_copies.converge(table, &layouts[base]).await {
+                let Some(layout) = tracked_now.get(base) else {
+                    continue;
+                };
+                for line in local_copies.converge(table, layout).await {
                     log.write(line);
                 }
             }
@@ -356,6 +433,7 @@ pub(crate) async fn run<S: MirrorStore>(
     let census = async {
         loop {
             let next = Instant::now() + source.snowflake().sibling_check_interval();
+            let tables: Vec<TableRef> = snapshot().into_keys().collect();
             log.write(match source.snowflake().check_siblings(&tables).await {
                 Ok(()) => json!({ "event": "census" }),
                 Err(e) => {
@@ -379,6 +457,7 @@ pub(crate) async fn run<S: MirrorStore>(
         };
         loop {
             let next = Instant::now() + poller.every();
+            let tables: Vec<TableRef> = snapshot().into_keys().collect();
             log.write(crate::policies::poll(poller, &policy_states, &tables).await);
             source.policies_read().await;
             tokio::time::sleep_until(next).await;
@@ -386,7 +465,52 @@ pub(crate) async fn run<S: MirrorStore>(
     };
     let census = async { tokio::join!(census, policies).0 };
 
-    let mut work = Box::pin(async { tokio::join!(polling, copying).0 });
+    let selecting = async {
+        let Some(mut selector) = selector else {
+            return;
+        };
+        let mut stopped = stopped.clone();
+        loop {
+            let next = Instant::now() + selector.every;
+            let mut selection = Selection {
+                controller: &controller,
+                tracked: &tracked,
+                cache: &mut cache,
+                state_path: &state_path,
+                store: &store,
+                log: &log,
+                every: selector.every,
+            };
+            selection.resume(&source_id).await;
+            match (selector.replan)().await {
+                Err(e) => log.write(json!({ "event": "error", "during": "replan", "error": e })),
+                Ok(proposal) => {
+                    let cached = selection.cached(&source_id);
+                    let changes = decide(
+                        &cached,
+                        &proposal,
+                        SystemTime::now(),
+                        selector.dwell,
+                        free_bytes(&dirs.local),
+                    );
+                    log.write(json!({
+                        "event": "replan",
+                        "window": { "from": proposal.window.0, "to": proposal.window.1 },
+                        "cached": cached.keys().map(table_name).collect::<Vec<_>>(),
+                        "changes": changes.len(),
+                    }));
+                    for change in changes {
+                        selection.apply(change, &proposal).await;
+                    }
+                }
+            }
+            if rest(&mut stopped, next).await {
+                return;
+            }
+        }
+    };
+
+    let mut work = Box::pin(async { tokio::join!(polling, copying, selecting).0 });
     let mut census = Box::pin(census);
     let Stop {
         signal,
@@ -961,6 +1085,176 @@ impl<S: MirrorStore> SnapshotWriter for MirrorWriter<S> {
             .insert(snapshot.mirror.snapshot.0, (snapshot, layout));
         Ok(written)
     }
+}
+
+struct Selection<'a, A, C, S, W, St> {
+    controller: &'a Controller<A, C, S, W>,
+    tracked: &'a Arc<Mutex<BTreeMap<TableRef, Layout>>>,
+    cache: &'a mut CacheState,
+    state_path: &'a Path,
+    store: &'a St,
+    log: &'a Log,
+    every: Duration,
+}
+
+impl<A, C, S, W, St> Selection<'_, A, C, S, W, St>
+where
+    A: SourceAdapter,
+    C: Catalog + Sync,
+    S: ObjectStore,
+    W: SnapshotWriter,
+    St: MirrorStore,
+{
+    fn persist(&self) -> bool {
+        match self.cache.write(self.state_path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.log.write(json!({
+                    "event": "error",
+                    "during": "cache_state",
+                    "error": e.to_string(),
+                }));
+                false
+            }
+        }
+    }
+
+    fn cached(&self, source: &SourceId) -> BTreeMap<TableRef, SystemTime> {
+        match self.cache.tables(source) {
+            Ok(tables) => tables
+                .into_iter()
+                .filter(|(t, _)| !self.cache.tables[&table_name(t)].evicting)
+                .map(|(t, (at, _))| (t, at))
+                .collect(),
+            Err(e) => {
+                self.log
+                    .write(json!({ "event": "error", "during": "cache_state", "error": e }));
+                BTreeMap::new()
+            }
+        }
+    }
+
+    async fn resume(&mut self, source: &SourceId) {
+        let evicting: Vec<TableRef> = self
+            .cache
+            .tables
+            .iter()
+            .filter(|(_, c)| c.evicting)
+            .filter_map(|(name, _)| parse_table_name(source, name).ok())
+            .collect();
+        for table in evicting {
+            self.evict(&table).await;
+        }
+        let now = SystemTime::now();
+        let tracked: BTreeSet<String> = self
+            .tracked
+            .lock()
+            .expect("lock poisoned")
+            .keys()
+            .map(table_name)
+            .collect();
+        let mut kept = Vec::new();
+        for deleting in std::mem::take(&mut self.cache.deleting) {
+            let due = humantime::parse_rfc3339(&deleting.after).is_ok_and(|after| after <= now);
+            if !due || tracked.contains(&deleting.table) {
+                kept.push(deleting);
+                continue;
+            }
+            match delete_prefix(self.store, &deleting.prefix).await {
+                Ok(objects) => self.log.write(json!({
+                    "event": "cache_deleted",
+                    "table": deleting.table,
+                    "objects": objects,
+                })),
+                Err(e) => {
+                    self.log.write(json!({
+                        "event": "error",
+                        "during": "cache_delete",
+                        "table": deleting.table,
+                        "error": e,
+                    }));
+                    kept.push(deleting);
+                }
+            }
+        }
+        self.cache.deleting = kept;
+        self.persist();
+    }
+
+    async fn apply(&mut self, change: Change, proposal: &Proposal) {
+        self.log.write(change.event(proposal));
+        match change {
+            Change::Add { table, layout, .. } => {
+                self.cache.add(&table, &layout, SystemTime::now());
+                if !self.persist() {
+                    self.cache.tables.remove(&table_name(&table));
+                    return;
+                }
+                self.tracked
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert(table.clone(), layout.clone());
+                self.controller.track(table, layout);
+            }
+            Change::Evict { table, .. } => {
+                let Some(cached) = self.cache.tables.get_mut(&table_name(&table)) else {
+                    return;
+                };
+                cached.evicting = true;
+                if self.persist() {
+                    self.evict(&table).await;
+                }
+            }
+            Change::Skip { .. } => {}
+        }
+    }
+
+    async fn evict(&mut self, table: &TableRef) {
+        match self.controller.untrack(table).await {
+            Ok(withdrawn) => {
+                self.tracked.lock().expect("lock poisoned").remove(table);
+                self.cache.tables.remove(&table_name(table));
+                let after =
+                    humantime::format_rfc3339_seconds(SystemTime::now() + self.every).to_string();
+                for gone in std::iter::once(table).chain(withdrawn.iter().filter(|w| *w != table)) {
+                    self.cache.deleting.push(Deleting {
+                        table: table_name(gone),
+                        prefix: format!("mirror/{}/", gone.key()),
+                        after: after.clone(),
+                    });
+                }
+                self.persist();
+                self.log.write(json!({
+                    "event": "cache_evicted",
+                    "table": table_name(table),
+                    "withdrawn": withdrawn.iter().map(table_name).collect::<Vec<_>>(),
+                    "delete_after": after,
+                }));
+            }
+            Err(e) => self.log.write(json!({
+                "event": "error",
+                "during": "cache_evict",
+                "table": table_name(table),
+                "error": e.to_string(),
+            })),
+        }
+    }
+}
+
+async fn delete_prefix<St: ObjectStore>(store: &St, prefix: &str) -> Result<usize, String> {
+    let objects = store
+        .list(&ObjectPath(prefix.to_string()))
+        .await
+        .map_err(|e| e.to_string())?;
+    for object in &objects {
+        store.delete(object).await.map_err(|e| e.to_string())?;
+    }
+    Ok(objects.len())
+}
+
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(dir).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 #[cfg(test)]
@@ -2550,6 +2844,137 @@ mod tests {
             .query_row("SELECT NAME FROM T WHERE ID = 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(name, "Denver");
+    }
+
+    fn proposal(hot: bool) -> Proposal {
+        let layout = approved_table().remove(&table()).unwrap();
+        Proposal {
+            window: ("from".into(), "to".into()),
+            credit_price_usd: 4.0,
+            max_usd_per_day: 1.0,
+            add: if hot {
+                BTreeMap::from([(table(), layout)])
+            } else {
+                BTreeMap::new()
+            },
+            keep: if hot {
+                BTreeSet::from([table()])
+            } else {
+                BTreeSet::new()
+            },
+            blocked: BTreeMap::new(),
+            pins: BTreeSet::new(),
+            numbers: BTreeMap::new(),
+        }
+    }
+
+    async fn mirror_objects(root: &Path) -> usize {
+        DirectoryStore::open(&root.join("store"))
+            .unwrap()
+            .list(&ObjectPath(format!("mirror/{}/", table().key())))
+            .await
+            .unwrap()
+            .len()
+    }
+
+    #[tokio::test]
+    async fn a_table_that_turns_hot_is_copied_and_served_then_withdrawn_before_its_files_go_when_it_turns_cold()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let local = root.join("local").join(table().key());
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account(root.join("store"), unexpected.clone()).await;
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let hot = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stop = async {
+            wait_for(root, |log| {
+                confirmed_after_commit(log, 1) && !kind(log, "local_copy").is_empty()
+            })
+            .await;
+            assert!(
+                catalog
+                    .load(&table())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .copy
+                    .is_some()
+            );
+            assert_eq!(local_copies(&local).len(), 1);
+            assert!(mirror_objects(root).await > 0);
+            hot.store(false, Ordering::SeqCst);
+            wait_for(root, |log| !kind(log, "cache_evicted").is_empty()).await;
+            assert!(
+                catalog
+                    .load(&table())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .copy
+                    .is_none()
+            );
+            assert!(local_copies(&local).is_empty());
+            wait_for(root, |log| !kind(log, "cache_deleted").is_empty()).await;
+            assert_eq!(mirror_objects(root).await, 0);
+            let replans = kind(&events(root), "replan").len();
+            wait_for(root, |log| kind(log, "replan").len() >= replans + 3).await;
+        };
+        let daemon = run_selecting(
+            root,
+            SourceId("acct".into()),
+            BTreeMap::new(),
+            directory_store(root).unwrap(),
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Serving::default(),
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(60),
+            },
+            Stop::on(stop),
+            Some(Selector {
+                every: Duration::from_millis(300),
+                dwell: Duration::ZERO,
+                replan: async || Ok(proposal(hot.load(Ordering::SeqCst))),
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(60), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unexpected.lock().unwrap().is_empty());
+        let all = events(root);
+        let at = |name: &str| all.iter().position(|e| e["event"] == name).unwrap();
+        let evicting = at("cache_evict");
+        assert!(at("cache_add") < at("commit"));
+        assert!(evicting < at("cache_evicted"));
+        assert!(at("cache_evicted") < at("cache_deleted"));
+        assert!(
+            all[at("cache_evicted")..]
+                .iter()
+                .all(|e| e["event"] != "commit" && e["event"] != "local_copy"),
+            "{all:#?}"
+        );
+        let name = serde_json::json!(names(&table()));
+        assert!(
+            all[at("cache_evicted")..]
+                .iter()
+                .filter(|e| e["event"] == "poll")
+                .all(|e| e["tables"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|t| t["table"] != name)),
+            "{all:#?}"
+        );
+        let state = CacheState::read(&state_path(root)).unwrap().unwrap();
+        assert!(state.tables.is_empty() && state.deleting.is_empty());
     }
 
     #[tokio::test]

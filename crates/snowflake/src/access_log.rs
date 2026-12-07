@@ -75,10 +75,15 @@ impl Policies {
     }
 }
 
-/// Reads the reads and writes of the DAYS before the logs' newest entries.
-pub async fn read_usage(client: &Client, source: &SourceId, days: u32) -> Result<UsageLog, Error> {
+/// Reads the reads and writes of the SECONDS before the logs' newest entries. The window's
+/// `days` counts the whole days in it.
+pub async fn read_usage(
+    client: &Client,
+    source: &SourceId,
+    seconds: u64,
+) -> Result<UsageLog, Error> {
     let window_sql = format!(
-        "select to_varchar(dateadd(day, -(?::int), w.t), {TIMESTAMP}), to_varchar(w.t, {TIMESTAMP}) \
+        "select to_varchar(dateadd(second, -(?::int), w.t), {TIMESTAMP}), to_varchar(w.t, {TIMESTAMP}) \
          from (select coalesce(least( \
              (select max(query_start_time) from snowflake.account_usage.access_history \
               where query_start_time > dateadd(day, -2, current_timestamp())), \
@@ -86,12 +91,12 @@ pub async fn read_usage(client: &Client, source: &SourceId, days: u32) -> Result
               where start_time > dateadd(day, -2, current_timestamp()))), \
              current_timestamp()) as t) w"
     );
-    let rows = client.query(&window_sql, &[&days.to_string()]).await?;
+    let rows = client.query(&window_sql, &[&seconds.to_string()]).await?;
     let [from, to] = first_row(&rows, &window_sql)?;
     let window = Window {
         from: text(from, "window start")?,
         to: text(to, "window end")?,
-        days,
+        days: u32::try_from(seconds / 86_400).unwrap_or(u32::MAX),
     };
     let bounds = [window.from.as_str(), window.to.as_str()];
 

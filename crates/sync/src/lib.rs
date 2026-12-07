@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -11,15 +11,16 @@ use superheavy_core::selection::{
 };
 use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, PolicyPoller, SnowflakeSource, SourceError, Stage, StageKind,
-    Statements, connected_account, created_on_siblings, list_tables, live_policies,
-    missing_policy_privileges, parse_table_name, read_policies, read_usage, table_name,
-    warehouse_credits_per_hour,
+    Client, Connection, KeyPair, ListedTable, PolicyPoller, SnowflakeSource, SourceError, Stage,
+    StageKind, Statements, UsageLog, connected_account, created_on_siblings, list_tables,
+    live_policies, missing_policy_privileges, parse_table_name, read_policies, read_usage,
+    table_name, warehouse_credits_per_hour,
 };
 use superheavy_store::S3Store;
 
 #[cfg(test)]
 mod adversarial;
+mod auto;
 mod changes;
 mod classes;
 mod plan;
@@ -150,6 +151,8 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const RESUME_MINIMUM_SECONDS: f64 = 60.0;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
+const REPLAN_EVERY_SECONDS: u64 = 6 * 60 * 60;
+const CACHE_DWELL_SECONDS: u64 = 24 * 60 * 60;
 
 /// The subcommands of `superheavy sync`.
 #[derive(clap::Subcommand, Debug)]
@@ -490,79 +493,29 @@ async fn plan_with(
         }
     }
 
-    let usage = read_usage(&client, &source, days).await?;
-    let read: BTreeSet<TableRef> = usage
-        .families
-        .iter()
-        .flat_map(|f| f.tables.iter().cloned())
-        .chain(lists.include.iter().cloned())
-        .collect();
-    let in_scope = |table: &TableRef| scope.as_ref().is_none_or(|s| s.contains(table));
-    let limits = Limits {
-        stop_ratio: STOP_RATIO,
-        sync_credits_per_day: scope.as_ref().map(|s| s.max_usd_per_day / credit_price_usd),
-        outside: read.iter().filter(|t| !in_scope(t)).cloned().collect(),
-    };
-    let wanted: BTreeSet<TableRef> = read
-        .into_iter()
-        .filter(|t| !usage.other_objects.contains_key(t) && in_scope(t))
-        .collect();
-    let listed = list_tables(&client, &wanted).await?;
-    let policies = read_policies(&client).await;
-    let credits_per_hour = warehouse_credits_per_hour(&client, &warehouse).await?;
-
-    let facts: Vec<TableFacts> = listed
-        .values()
-        .map(|l| TableFacts {
-            table: l.table.clone(),
-            bytes: l.bytes,
-            writes: usage.writes.get(&l.table).copied().unwrap_or(0),
-            policy: match &policies {
-                Ok(policies) => policies.of(&l.table),
-                Err(e) => Policy::Unreadable(e.to_string()),
-            },
-            ineligible: l.ineligible.clone(),
-        })
-        .chain(usage.other_objects.iter().map(|(table, kind)| TableFacts {
-            table: table.clone(),
-            bytes: 0,
-            writes: 0,
-            policy: Policy::None,
-            ineligible: vec![Ineligible::UnsupportedObject {
-                kind: kind.to_lowercase(),
-            }],
-        }))
-        .collect();
-    let model = CostModel {
+    let poll_interval = previous.as_ref().map_or(every.poll, |previous| {
+        previous.poll_every_ignoring_refused(every.poll)
+    });
+    let reading = read_planning(
+        &client,
+        &warehouse,
+        &source,
         credit_price_usd,
-        credits_per_hour,
-        unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
-        resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
-        poll_interval_seconds: previous
-            .as_ref()
-            .map_or(every.poll, |previous| {
-                previous.poll_every_ignoring_refused(every.poll)
-            })
-            .as_secs_f64(),
-    };
-    let check = PolicyCheck::new(policy_client.clone(), source.clone()).await;
-    let protected_allowed = scope.as_ref().is_none_or(|s| s.protected);
-    let selection = select_checked(
-        &usage.families,
-        facts,
+        u64::from(days) * 86_400,
         &lists,
-        &model,
-        f64::from(days),
-        &limits,
-        async |table| match check
-            .now(table, listed.get(table).map(|l| l.created_on.as_str()))
-            .await
-        {
-            Policy::Enforced(names) if !protected_allowed => Policy::Protected(names),
-            policy => policy,
-        },
+        scope.as_ref(),
+        poll_interval,
     )
-    .await;
+    .await?;
+    let check = PolicyCheck::new(policy_client.clone(), source.clone()).await;
+    let selection =
+        select_reading(&reading, &lists, scope.as_ref(), &check, STOP_RATIO, true).await;
+    let Reading {
+        usage,
+        listed,
+        model,
+        ..
+    } = reading;
     let selected: BTreeSet<TableRef> = selection
         .tables
         .iter()
@@ -598,6 +551,122 @@ async fn plan_with(
     print!("{}", plan.summary(&dropped));
     println!("Wrote {} at revision {revision}", path.display());
     Ok(())
+}
+
+struct Reading {
+    usage: UsageLog,
+    listed: BTreeMap<TableRef, ListedTable>,
+    facts: Vec<TableFacts>,
+    model: CostModel,
+    outside: BTreeSet<TableRef>,
+    window_days: f64,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one input of the planning read that plan and run share"
+)]
+async fn read_planning(
+    client: &Client,
+    warehouse: &str,
+    source: &SourceId,
+    credit_price_usd: f64,
+    seconds: u64,
+    lists: &Lists,
+    scope: Option<&Scope>,
+    poll_interval: Duration,
+) -> Result<Reading, Box<dyn Error>> {
+    let usage = read_usage(client, source, seconds).await?;
+    let read: BTreeSet<TableRef> = usage
+        .families
+        .iter()
+        .flat_map(|f| f.tables.iter().cloned())
+        .chain(lists.include.iter().cloned())
+        .collect();
+    let in_scope = |table: &TableRef| scope.is_none_or(|s| s.contains(table));
+    let outside = read.iter().filter(|t| !in_scope(t)).cloned().collect();
+    let wanted: BTreeSet<TableRef> = read
+        .into_iter()
+        .filter(|t| !usage.other_objects.contains_key(t) && in_scope(t))
+        .collect();
+    let listed = list_tables(client, &wanted).await?;
+    let policies = read_policies(client).await;
+    let credits_per_hour = warehouse_credits_per_hour(client, warehouse).await?;
+
+    let facts: Vec<TableFacts> = listed
+        .values()
+        .map(|l| TableFacts {
+            table: l.table.clone(),
+            bytes: l.bytes,
+            writes: usage.writes.get(&l.table).copied().unwrap_or(0),
+            policy: match &policies {
+                Ok(policies) => policies.of(&l.table),
+                Err(e) => Policy::Unreadable(e.to_string()),
+            },
+            ineligible: l.ineligible.clone(),
+        })
+        .chain(usage.other_objects.iter().map(|(table, kind)| TableFacts {
+            table: table.clone(),
+            bytes: 0,
+            writes: 0,
+            policy: Policy::None,
+            ineligible: vec![Ineligible::UnsupportedObject {
+                kind: kind.to_lowercase(),
+            }],
+        }))
+        .collect();
+    let model = CostModel {
+        credit_price_usd,
+        credits_per_hour,
+        unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
+        resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
+        poll_interval_seconds: poll_interval.as_secs_f64(),
+    };
+    Ok(Reading {
+        usage,
+        listed,
+        facts,
+        model,
+        outside,
+        window_days: seconds as f64 / 86_400.0,
+    })
+}
+
+async fn select_reading(
+    reading: &Reading,
+    lists: &Lists,
+    scope: Option<&Scope>,
+    check: &PolicyCheck,
+    stop_ratio: f64,
+    budgeted: bool,
+) -> Selection {
+    let limits = Limits {
+        stop_ratio,
+        sync_credits_per_day: scope
+            .filter(|_| budgeted)
+            .map(|s| s.max_usd_per_day / reading.model.credit_price_usd),
+        outside: reading.outside.clone(),
+    };
+    let protected_allowed = scope.is_none_or(|s| s.protected);
+    select_checked(
+        &reading.usage.families,
+        reading.facts.clone(),
+        lists,
+        &reading.model,
+        reading.window_days,
+        &limits,
+        async |table| match check
+            .now(
+                table,
+                reading.listed.get(table).map(|l| l.created_on.as_str()),
+            )
+            .await
+        {
+            Policy::Enforced(names) if !protected_allowed => Policy::Protected(names),
+            policy => policy,
+        },
+    )
+    .await
 }
 
 async fn select_checked(
@@ -787,6 +856,8 @@ async fn daemon<S: Future<Output = ()>>(
 ) -> Result<(), Box<dyn Error>> {
     let plan = read_plan(path)?;
     let approved = plan.approved()?;
+    let scope = plan.scope.clone().filter(|s| s.approved.is_some());
+    let selecting = selecting(&var)?;
     let timing = run::Timing {
         poll_every: plan.poll_every(timing.poll_every)?,
         ..timing
@@ -819,6 +890,30 @@ async fn daemon<S: Future<Output = ()>>(
         kind,
     };
     client.query(&stage.create_statement(), &[]).await?;
+    let replanner = match scope {
+        Some(scope) => Some(Replanner {
+            client: client.clone(),
+            policy_client: policy_client.clone(),
+            warehouse: required("SNOWFLAKE_WAREHOUSE")?,
+            lists: plan.lists(&account)?,
+            source: account.clone(),
+            credit_price_usd: plan.cost_model.credit_price_usd,
+            scope,
+            window: selecting.window,
+            poll_interval: timing.poll_every,
+        }),
+        None if approved.is_empty() => {
+            return Err(
+                "the plan approves no tables; approve some with superheavy sync approve".into(),
+            );
+        }
+        None => None,
+    };
+    let selector = replanner.map(|replanner| run::Selector {
+        every: selecting.every,
+        dwell: selecting.dwell,
+        replan: async move || replanner.propose().await.map_err(|e| e.to_string()),
+    });
     let poller = PolicyPoller::new(policy_client.clone(), account.clone(), policy_every);
     let census_client = var("SNOWFLAKE_POLICY_ROLE").map(|_| policy_client);
     let serving = classes::Serving {
@@ -833,24 +928,120 @@ async fn daemon<S: Future<Output = ()>>(
         within: stop_within,
     };
     let tables = approved.len() as u64;
+    let source_id = account.clone();
     let mirror = async move {
         match s3 {
             Some((store, _)) => {
                 let source = |store| {
                     daemon_source(store, client, census_client, account, stage, census_every)
                 };
-                run::run(root, approved, store, source, serving, timing, stop).await
+                run::run_selecting(
+                    root, source_id, approved, store, source, serving, timing, stop, selector,
+                )
+                .await
             }
             None => {
                 let store = run::directory_store(root)?;
                 let source = |store| {
                     daemon_source(store, client, census_client, account, stage, census_every)
                 };
-                run::run(root, approved, store, source, serving, timing, stop).await
+                run::run_selecting(
+                    root, source_id, approved, store, source, serving, timing, stop, selector,
+                )
+                .await
             }
         }
     };
     telemetry::with_heartbeats(tables, HEARTBEAT_EVERY, heartbeat, Box::pin(mirror)).await
+}
+
+struct Replanner {
+    client: Client,
+    policy_client: Client,
+    warehouse: String,
+    source: SourceId,
+    credit_price_usd: f64,
+    lists: Lists,
+    scope: Scope,
+    window: Duration,
+    poll_interval: Duration,
+}
+
+impl Replanner {
+    async fn propose(&self) -> Result<auto::Proposal, Box<dyn Error>> {
+        let reading = read_planning(
+            &self.client,
+            &self.warehouse,
+            &self.source,
+            self.credit_price_usd,
+            self.window.as_secs(),
+            &self.lists,
+            Some(&self.scope),
+            self.poll_interval,
+        )
+        .await?;
+        let check = PolicyCheck::new(self.policy_client.clone(), self.source.clone()).await;
+        let scope = Some(&self.scope);
+        let add = select_reading(&reading, &self.lists, scope, &check, STOP_RATIO, true).await;
+        let keep = select_reading(
+            &reading,
+            &self.lists,
+            scope,
+            &check,
+            auto::KEEP_RATIO,
+            false,
+        )
+        .await;
+        let bytes = reading
+            .listed
+            .iter()
+            .map(|(table, listed)| (table.clone(), listed.bytes))
+            .collect();
+        Ok(auto::Proposal::from_selections(
+            (
+                reading.usage.window.from.clone(),
+                reading.usage.window.to.clone(),
+            ),
+            self.credit_price_usd,
+            self.scope.max_usd_per_day,
+            &add,
+            &keep,
+            &self.lists.include,
+            &bytes,
+            plan::describe_block,
+        ))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Selecting {
+    every: Duration,
+    dwell: Duration,
+    window: Duration,
+}
+
+fn selecting(var: &impl Fn(&str) -> Option<String>) -> Result<Selecting, String> {
+    let env = |name: &str| var(name).ok_or(std::env::VarError::NotPresent);
+    let within = |name: &str, default: u64, range: std::ops::RangeInclusive<u64>| {
+        whole_seconds(&env, name, default, range)
+    };
+    Ok(Selecting {
+        every: within(
+            "SUPERHEAVY_REPLAN_EVERY_SECONDS",
+            REPLAN_EVERY_SECONDS,
+            60..=7 * LONGEST_INTERVAL_SECONDS,
+        )?,
+        dwell: within(
+            "SUPERHEAVY_CACHE_DWELL_SECONDS",
+            CACHE_DWELL_SECONDS,
+            0..=30 * LONGEST_INTERVAL_SECONDS,
+        )?,
+        window: within(
+            "SUPERHEAVY_REPLAN_WINDOW_SECONDS",
+            u64::from(DEFAULT_DAYS) * LONGEST_INTERVAL_SECONDS,
+            3_600..=30 * LONGEST_INTERVAL_SECONDS,
+        )?,
+    })
 }
 
 fn serve_as_roles(list: Option<String>) -> Vec<Ident> {
@@ -1131,7 +1322,7 @@ mod tests {
         let (client, _) = superheavy_snowflake::fake::fake_account(|sql| {
             let rows: Vec<Vec<&str>> = if sql.starts_with("select current_organization_name()") {
                 vec![vec!["acct"]]
-            } else if sql.starts_with("select to_varchar(dateadd(day,") {
+            } else if sql.starts_with("select to_varchar(dateadd(second,") {
                 vec![vec!["2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"]]
             } else if sql.starts_with("show warehouses like") {
                 vec![vec!["X-Small"]]
