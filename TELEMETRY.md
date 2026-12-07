@@ -8,7 +8,7 @@ Snowflake, so that work goes where it saves the most. It never sends your data, 
 of anything in your account, or your credentials.
 
 Telemetry is on by default. This page lists every field that can be sent. The list is the schema
-in [collector/schema.json](collector/schema.json): the CLI drops any batch that does not match
+in [crates/telemetry/schema.json](crates/telemetry/schema.json): the CLI drops any batch that does not match
 it before sending, and the collector rejects any batch that does not match it.
 
 ## Turn it off
@@ -74,7 +74,7 @@ nor written, and nothing is sent, not even a record that telemetry is off.
 
 ## What the collector keeps
 
-The collector is the Cloudflare Worker in [collector/](collector/). It reads the country from the
+The collector is the Cloudflare Worker. It reads the country from the
 request's IP address and drops the address. It keeps each accepted batch, with the country and the
 time it arrived, for 13 months, and the numbers in it in Workers Analytics Engine, which keeps them
 for 3 months.
@@ -114,7 +114,7 @@ One per command run, when it ends.
 | `days` | integer (optional) | The --days value, a whole number of days. |
 | `duration_ms` | integer | Wall time of the command in milliseconds. |
 | `exit` | one of `ok`, `usage_error`, `failed`, `interrupted` | How the command ended. |
-| `error_kind` | one of a fixed list of error kinds (see `collector/schema.json`), optional | The kind of error from a fixed list, such as http_timeout, statement:002003 (a Snowflake error code), response:503 (response:other when a response has no HTTP status) or io_permission_denied. Never the error message. |
+| `error_kind` | one of a fixed list of error kinds (see `crates/telemetry/schema.json`), optional | The kind of error from a fixed list, such as http_timeout, statement:002003 (a Snowflake error code), response:503 (response:other when a response has no HTTP status) or io_permission_denied. Never the error message. |
 
 ### `estimate`
 
@@ -129,7 +129,7 @@ One per estimate that finishes, with where its time went and what it found.
 | `tables` | integer | Number of tables those reads touch. |
 | `warehouses` | integer | Number of warehouses that metered compute. |
 | `share_pct` | map from `policy`, `not_base_table`, `construct`, `unlisted`, `too_large`, `below_ratio`, `served` to number | Percent of read credits in each eligibility class. |
-| `constructs` | map from a fixed list of construct names (see `collector/schema.json`) to integer | For the 20 SQL constructs outside the allowlist that cost the most credits, the number of query shapes that use each. A construct is a kind (such as window function or QUALIFY) or a built-in Snowflake function name, both from the fixed list; any other function name, such as a user-defined function, is sent as function other, and any other construct as other. |
+| `constructs` | map from a fixed list of construct names (see `crates/telemetry/schema.json`) to integer | For the 20 SQL constructs outside the allowlist that cost the most credits, the number of query shapes that use each. A construct is a kind (such as window function or QUALIFY) or a built-in Snowflake function name, both from the fixed list; any other function name, such as a user-defined function, is sent as function other, and any other construct as other. |
 | `hot_set_bytes` | integer | Bytes of the tables Superheavy would mirror. |
 | `spend_usd_per_month` | number | The account's Snowflake spend in US dollars a month, as the estimate computed it. |
 | `net_low_usd_per_month` | number | Low end of the estimated net saving, in US dollars a month. |
@@ -186,7 +186,7 @@ that time. The reasons show which SQL Superheavy should learn to serve next.
 | `period_s` | integer | Seconds the counts cover. |
 | `served` | integer | Queries answered from the mirror. |
 | `live` | integer | Queries sent to Snowflake. |
-| `fallbacks` | map from a fixed list of reasons (see `collector/schema.json`) to integer | For the 32 most frequent reasons a query went to Snowflake, the number of queries sent for each. A reason is a kind from the fixed list, such as `bind_var`, `session:transaction`, `unsupported:clause:QUALIFY` or `not_allowlisted:fn:FLOOR`, with built-in Snowflake function names and SQL clauses from the fixed list. Any other function name, such as a user-defined function, is sent as `udf`, a statement that does not parse as `parse_error`, and any other reason as `other`. Table, column, policy and parameter names, literals and error text are never part of a reason. |
+| `fallbacks` | map from a fixed list of reasons (see `crates/telemetry/schema.json`) to integer | For the 32 most frequent reasons a query went to Snowflake, the number of queries sent for each. A reason is a kind from the fixed list, such as `bind_var`, `session:transaction`, `unsupported:clause:QUALIFY` or `not_allowlisted:fn:FLOOR`, with built-in Snowflake function names and SQL clauses from the fixed list. Any other function name, such as a user-defined function, is sent as `udf`, a statement that does not parse as `parse_error`, and any other reason as `other`. Table, column, policy and parameter names, literals and error text are never part of a reason. |
 
 ## Never sent
 
