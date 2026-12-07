@@ -8,6 +8,8 @@ use crate::{Error, Layout, Resources, Snapshot};
 
 const POINTER: &str = "current";
 const LOCK: &str = "lock";
+// DuckDB: a database file opens with three 4 KiB headers ahead of its first block.
+const HEADERS: u64 = 3 * 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalCopy {
@@ -151,8 +153,8 @@ pub fn local_copy(root: &Path, table_uuid: uuid::Uuid) -> Result<Option<LocalCop
 }
 
 /// Whether `copy`'s database file opens read-only, records `copy`'s snapshot and sequence
-/// number, and is as long as the blocks DuckDB records for it, as every copy
-/// [`build_local_copy`] installs does.
+/// number, and is as long as DuckDB's file headers plus the blocks it records for it, as every
+/// copy [`build_local_copy`] installs does.
 pub fn local_copy_holds(copy: &LocalCopy) -> bool {
     let read = || -> Result<(i64, i64), Error> {
         let config = duckdb::Config::default()
@@ -171,7 +173,8 @@ pub fn local_copy_holds(copy: &LocalCopy) -> bool {
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )?;
         let len = std::fs::metadata(&copy.path)?.len();
-        if len < u64::try_from(block_size * blocks).unwrap_or(u64::MAX) {
+        let recorded = u64::try_from(block_size * blocks).unwrap_or(u64::MAX);
+        if len < HEADERS.saturating_add(recorded) {
             return Err(Error::Io(std::io::Error::from(
                 std::io::ErrorKind::UnexpectedEof,
             )));
