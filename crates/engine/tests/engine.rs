@@ -139,11 +139,15 @@ impl Mirror {
     }
 
     fn worker(&self, cache_bytes: u64) -> Worker {
+        self.worker_in("worker", cache_bytes)
+    }
+
+    fn worker_in(&self, dir: &str, cache_bytes: u64) -> Worker {
         DuckDbEngine::open(
             FileCatalog::new(self.store.clone()),
             self.store.clone(),
             &Resources {
-                local_dir: self.root.join("worker"),
+                local_dir: self.root.join(dir),
                 cache_bytes,
                 memory_limit_bytes: 1 << 30,
                 threads: 2,
@@ -238,7 +242,7 @@ async fn a_pin_reads_its_own_snapshot_after_a_newer_commit() {
     );
     let new = mirror.commit(&full).await;
     assert_ne!(old.pin.snapshot, new.pin.snapshot);
-    let fresh = mirror.worker(1 << 30);
+    let fresh = mirror.worker_in("fresh", 1 << 30);
     for worker in [&worker, &fresh] {
         assert_eq!(
             rows(worker, &half, &old.pin).await,
@@ -249,6 +253,25 @@ async fn a_pin_reads_its_own_snapshot_after_a_newer_commit() {
             by_id(expected_rows(&full))
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_worker_on_a_held_directory_is_refused_until_the_first_is_dropped() {
+    let mirror = Mirror::new();
+    let first = mirror.worker(1 << 30);
+    let refused = DuckDbEngine::open(
+        FileCatalog::new(mirror.store.clone()),
+        mirror.store.clone(),
+        &Resources {
+            local_dir: mirror.root.join("worker"),
+            cache_bytes: 1 << 30,
+            memory_limit_bytes: 1 << 30,
+            threads: 2,
+        },
+    );
+    assert!(matches!(refused, Err(Error::InUse(_))));
+    drop(first);
+    mirror.worker(1 << 30);
 }
 
 #[tokio::test(flavor = "multi_thread")]

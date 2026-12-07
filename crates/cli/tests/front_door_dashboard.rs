@@ -110,7 +110,7 @@ fn status_after_one_query(home: &Path, mirror: bool) -> (Value, Vec<String>) {
     if mirror {
         std::fs::create_dir_all(home.join("store")).expect("store");
         std::fs::create_dir_all(home.join("worker")).expect("worker");
-        std::fs::write(home.join("worker/bypass"), "").expect("bypass");
+        config.insert_str(0, "bypass = true\n");
         config.push_str("[copy]\nsource = \"ACME\"\nstore = \"store\"\nwork_dir = \"worker\"\n");
     }
     std::fs::write(home.join("superheavy.toml"), config).expect("config");

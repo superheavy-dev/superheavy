@@ -4,10 +4,10 @@ title: "Troubleshooting"
 
 Superheavy answers a statement from the copy or sends it to Snowflake, and it names the reason
 for every statement it sends. The dashboard and `superheavy_snowflake_statements_total`
-count those reasons. When a result looks wrong, turn on the bypass first:
+count those reasons. When a result looks wrong, turn on the bypass first, in `superheavy.toml`:
 
-```sh
-superheavy bypass on superheavy.toml
+```toml
+bypass = true
 ```
 
 [Roll back to Snowflake](/rollback) covers the bypass and repointing clients.
@@ -30,7 +30,7 @@ superheavy bypass on superheavy.toml
 | `snowflake_refused` | Snowflake rejected the statement's describe-only check. | The client gets Snowflake's own error. |
 | `source_clock_unknown` | Snowflake's current time is not bounded, as after a host suspend. | The next response from Snowflake bounds it again. |
 | `copy_unreadable` | Superheavy could not read the copy's store. | Check the store's credentials and network. |
-| `bypass` | The bypass is on. | `superheavy bypass off superheavy.toml` |
+| `bypass` | The bypass is on. | Set `bypass = false` in `superheavy.toml`. |
 
 [TELEMETRY.md](https://github.com/superheavy-dev/superheavy/blob/main/TELEMETRY.md) lists every
 reason key.
@@ -44,7 +44,12 @@ reason key.
 | `the Snowflake URL ... must be a scheme and host with no path or query` | `snowflake` has a path or query string. |
 | `opening the audit log: ...` | `audit_log` is not writable. |
 | `reading the copy: ...` | Superheavy could not read `[copy] store` at start. |
-| `... has no [copy] table, so this server already sends every query live` | `superheavy bypass` was run with a configuration that has no `[copy]`. |
+| `nothing to serve: ...` | `superheavy.toml` sets neither `listen` nor `[pgwire]`. |
+| `listen needs ...` | `listen` is set without `snowflake`, `audit_log` or `[clients]`. |
+| `... applies to the Snowflake server, which runs only when listen is set` | A key for Snowflake drivers is set without `listen`. |
+| `[pgwire] needs [copy]: ...` | Postgres clients are answered only from the copy. |
+| `bypass unchanged: ...` | `superheavy.toml` is not a valid configuration after a change, for example empty, half-written, or with `bypass` under a table; the bypass stays as it was. |
+| `... is used by another Superheavy process; give each process its own work_dir` | Two processes share a `work_dir`. |
 
 Unknown keys in the configuration file are refused, with the line that holds them. HTTP 503 means
 Superheavy's request-body memory is full and the driver retries; HTTP 408 means a request body
@@ -64,7 +69,7 @@ unsupported type or a policy.
 
 ## Postgres errors
 
-`superheavy pgwire` has no Snowflake to fall back on, so it refuses what it cannot answer:
+The Postgres listener has no Snowflake to fall back on, so it refuses what it cannot answer:
 
 | SQLSTATE | Meaning |
 | --- | --- |

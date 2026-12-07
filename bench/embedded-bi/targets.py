@@ -20,7 +20,7 @@ class Snowflake:
 
 @dataclasses.dataclass(frozen=True)
 class Pgwire:
-    """A `superheavy pgwire` listener, signed in with a per-tenant JWT as the password."""
+    """A `superheavy serve` Postgres listener (`[pgwire]`), signed in with a per-tenant JWT as the password."""
 
     host: str
     port: int

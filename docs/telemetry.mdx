@@ -7,5 +7,6 @@ commands, flag names, durations, error kinds, counts, the reasons statements wen
 the estimate's savings figures, never data, SQL, names or credentials.
 [TELEMETRY.md](https://github.com/superheavy-dev/superheavy/blob/main/TELEMETRY.md) lists every
 field. `DO_NOT_TRACK=1`, `SUPERHEAVY_TELEMETRY=off` or `superheavy telemetry disable` turns it
-off, and it is off in CI. `superheavy telemetry status` says whether it is on and why, and
+off, and it is off in CI. For `superheavy serve`, `telemetry = false` in `superheavy.toml` also
+turns it off; `telemetry = true`, the default, sends only when none of the others turn it off. `superheavy telemetry status` says whether it is on and why, and
 `superheavy telemetry show` prints the last batches the collector accepted.

@@ -2,26 +2,44 @@
 title: "Serve Postgres clients"
 ---
 
-`superheavy pgwire` answers the Postgres wire protocol from the copy the sync daemon keeps, so a
-customer-facing dashboard or an application backend reads copied Snowflake tables through
-`psql`, `psycopg`, `asyncpg`, SQLAlchemy, `node-postgres` or `tokio-postgres`, at the engine's
-latency and without a Snowflake warehouse. Write a configuration file:
+With a `[pgwire]` section in `superheavy.toml`, `superheavy serve` also answers the Postgres
+wire protocol from the copy the sync daemon keeps, so a customer-facing dashboard or an
+application backend reads copied Snowflake tables through `psql`, `psycopg`, `asyncpg`,
+SQLAlchemy, `node-postgres` or `tokio-postgres`, at the engine's latency and without a Snowflake
+warehouse. Add the section next to `[copy]`:
 
 ```toml
-listen = "127.0.0.1:5433"
-
 [copy]
 source = "MYORG-MYACCOUNT"
 store = "s3://my-bucket/copy"
-work_dir = "pgwire-worker"
+work_dir = "/var/lib/superheavy/worker"
+
+[pgwire]
+listen = "127.0.0.1:5433"
 ```
 
-Start it and connect, naming the Snowflake database as the Postgres database:
+Start Superheavy and connect, naming the Snowflake database as the Postgres database:
 
 ```sh
-superheavy pgwire pgwire.toml
+superheavy serve superheavy.toml
 psql "host=127.0.0.1 port=5433 user=app dbname=sales"
 ```
+
+When the file also sets `listen` for Snowflake drivers, one process runs both servers. They read
+the same copy through one local cache in `work_dir` and share one memory limit, so a table cached
+for one is cached for the other. Without a top-level `listen`, the process runs only the Postgres
+listener and `snowflake`, `audit_log` and `[clients]` are not needed. To run one server per
+process, for example to scale them separately in Kubernetes, start each with
+`superheavy serve --role serve` or `superheavy serve --role pgwire`. Each process needs its own
+`work_dir`, such as a separate pod or volume: a process refuses to start on a `work_dir` another
+process holds, since each one removes files in it that it did not cache.
+
+With `bypass = true`, a process running both servers starts even when it cannot read the copy.
+The Postgres listener then refuses statements and reads the copy again every few seconds.
+
+The [bypass](/rollback) applies to Snowflake drivers only. Postgres clients have no Snowflake
+session to send a query to, so they keep getting answers from the copy, or errors, while it is
+on.
 
 ## What it answers
 
@@ -54,16 +72,18 @@ the original statement with each placeholder replaced, so no value can change wh
 
 ## Tenant isolation
 
-Off loopback, the listener requires `[tls]` and `[tenancy]`. With tenancy, every connection sends a
-signed JWT as its password, and every statement reads only the rows whose tenant column equals the
-token's tenant claim:
+Off loopback, the listener requires TLS and `[pgwire.tenancy]`. It uses the certificate files of
+the top-level `[tls]` unless `[pgwire.tls]` names another certificate. A `tls.acme` certificate
+serves only Snowflake drivers, so with `tls.acme` set `[pgwire.tls]`. With tenancy, every connection sends a signed JWT
+as its password, and every statement reads only the rows whose tenant column equals the token's
+tenant claim:
 
 ```toml
-[tls]
+[pgwire.tls]
 certificate = "pgwire.pem"
 private_key = "pgwire.key"
 
-[tenancy]
+[pgwire.tenancy]
 claim = "tenant_id"
 column = "TENANT_ID"
 algorithm = "RS256"
@@ -71,7 +91,7 @@ key = "tenant-tokens.pem"
 issuer = "https://auth.example.com/"
 audience = "analytics"
 
-[tenancy.columns]
+[pgwire.tenancy.columns]
 "SALES.PUBLIC.ACCOUNTS" = "ACCOUNT_ID"
 ```
 
@@ -117,20 +137,22 @@ within `authentication_timeout_seconds` (default 60, Postgres's `authentication_
 closed, so clients that open sockets and never authenticate cannot exhaust the server:
 
 ```toml
+[pgwire]
 listen = "0.0.0.0:5433"
 max_connections = 500
 authentication_timeout_seconds = 10
 ```
 
-With tenancy, `max_connections_per_tenant` in `[tenancy]` caps the connections one tenant holds
+With tenancy, `max_connections_per_tenant` in `[pgwire.tenancy]` caps the connections one tenant holds
 at once, so one tenant cannot take every connection and lock the others out. A tenant's
 connections past the cap are refused with SQLSTATE `53300` after its token verifies; other
 tenants still connect. The cap must be below `max_connections`, or the configuration is refused.
 Unset, a tenant may hold up to `max_connections`:
 
 ```toml
+[pgwire]
 max_connections = 500
 
-[tenancy]
+[pgwire.tenancy]
 max_connections_per_tenant = 50
 ```

@@ -3,8 +3,8 @@ title: "Security model"
 ---
 
 Superheavy fails closed: when Superheavy cannot prove that the copy returns what Snowflake
-would return to the session, the statement goes to Snowflake. `superheavy pgwire` has no Snowflake
-behind it, so it refuses the statement instead. This page lists what each part can reach, the
+would return to the session, the statement goes to Snowflake. The Postgres listener has no
+Snowflake behind it, so it refuses the statement instead. This page lists what each part can reach, the
 credentials it holds, and the checks behind each answer.
 
 ## Credentials
@@ -14,7 +14,7 @@ credentials it holds, and the checks behind each answer.
 | `superheavy estimate` | The connection from `connections.toml` or `SNOWFLAKE_*` variables | Your account's host and, unless telemetry is off, `tel.superheavy.dev` |
 | `superheavy sync` | A key pair for one Snowflake user; write access to the copy | Snowflake, the copy's store and, unless telemetry is off, `tel.superheavy.dev` |
 | `superheavy serve` | No Snowflake credentials; read access to the copy | Snowflake on each client's own session, the copy's store and, with `[copy]` and unless telemetry is off, `tel.superheavy.dev` |
-| `superheavy pgwire` | The key that verifies tenant tokens; read access to the copy | The copy's store |
+| `superheavy serve` with `[pgwire]` | The key that verifies tenant tokens; read access to the copy | The copy's store |
 
 Superheavy forwards each driver's login to Snowflake and runs every Snowflake request on the
 token Snowflake issued to that client. It never stores bearer tokens: the session map finds a
@@ -51,7 +51,8 @@ lists what is served, the grants it needs and how long a change takes to reach S
   whose `Host` is an IP address or `localhost`.
 - `metrics` serves `/metrics` and `/healthz` over plain HTTP to any peer. Neither carries names,
   SQL, data or credentials; bind it to an address only your monitoring reaches.
-- `superheavy pgwire` requires `[tls]` and `[tenancy]` off loopback.
+- The Postgres listener requires TLS (`[pgwire.tls]`, or the certificate files of the top-level
+  `[tls]`) and `[pgwire.tenancy]` off loopback.
 
 ## Audit log
 
@@ -67,7 +68,6 @@ when its record cannot be written.
 | A copy is older than the table's tolerance, or the tables a statement reads have no common instant | The statement goes to Snowflake. |
 | Snowflake's current time cannot be bounded from its responses, for example after the host was suspended | Statements go to Snowflake until a response bounds it again. |
 | A write through Superheavy touches a copied table | The table goes to Snowflake until sync commits a newer copy. |
-| The bypass file's presence cannot be checked | The bypass counts as on. |
 | An audit record cannot be written | The request is not forwarded. |
 | The plan's account differs from the connection's account | `sync run` stops. |
 | A table is not approved in the plan | It is not copied. |
@@ -75,7 +75,7 @@ when its record cannot be written.
 
 ## Tenant isolation for Postgres clients
 
-With `[tenancy]`, each pgwire connection sends a signed JWT as its password. Every table a
+With `[pgwire.tenancy]`, each Postgres connection sends a signed JWT as its password. Every table a
 statement reads is replaced by a subquery that keeps only the token's tenant, and DuckDB's own
 parser checks that every read of a copied table sits inside such a subquery before the statement
 runs. [Serve Postgres clients](/postgres#tenant-isolation) has the configuration.

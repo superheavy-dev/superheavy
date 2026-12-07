@@ -14,8 +14,8 @@ use superheavy_core::{
     SourceInstant, SourceVersion, TableRef, TableState,
 };
 use superheavy_mirror::{Destination, Layout, write_snapshot};
-use superheavy_pgwire::Server;
 use superheavy_pgwire::config::Config;
+use superheavy_pgwire::{FirstRead, Server};
 use superheavy_store::DirectoryStore;
 use superheavy_testdata::{Column, ColumnType, Table, Value};
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
@@ -297,11 +297,20 @@ fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
     path
 }
 
+/// A `superheavy.toml` with only a Postgres listener on LISTEN, whose `[pgwire]` section holds
+/// EXTRA, written with `[tls]` and `[tenancy]` for brevity.
+fn superheavy_toml(listen: &str, extra: &str) -> String {
+    let extra = extra
+        .replace("[tls]", "[pgwire.tls]")
+        .replace("[tenancy", "[pgwire.tenancy");
+    format!(
+        "[copy]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n[pgwire]\nlisten = \"{listen}\"\n{extra}\n"
+    )
+}
+
 async fn serve(mirror: &Mirror, extra: &str) -> SocketAddr {
-    let config = format!(
-        "listen = \"127.0.0.1:0\"\n{extra}\n[copy]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
-    );
-    let path = write(&mirror.root, "pgwire.toml", &config);
+    let config = superheavy_toml("127.0.0.1:0", extra);
+    let path = write(&mirror.root, "superheavy.toml", &config);
     let server = Server::bind(Config::load(&path).unwrap()).await.unwrap();
     let addr = server.local_addr();
     tokio::spawn(server.serve());
@@ -942,15 +951,16 @@ async fn a_token_that_expires_ends_the_session_at_its_next_statement() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_public_address_needs_tls_and_tenancy() {
     let mirror = Mirror::standard().await;
-    let config = format!(
-        "listen = \"0.0.0.0:0\"\n[copy]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
-    );
+    let config = superheavy_toml("0.0.0.0:0", "");
     let path = write(&mirror.root, "public.toml", &config);
     let error = Server::bind(Config::load(&path).unwrap())
         .await
         .err()
         .unwrap();
-    assert!(error.to_string().contains("[tls] and [tenancy]"), "{error}");
+    assert!(
+        error.to_string().contains("[tls] and [pgwire.tenancy]"),
+        "{error}"
+    );
     let _ = &mirror.dir;
 }
 
@@ -1907,12 +1917,128 @@ mod slots {
                 "[tenancy.columns]",
                 &format!("max_connections_per_tenant = {value}\n[tenancy.columns]"),
             );
-            let config = format!(
-                "listen = \"127.0.0.1:0\"\nmax_connections = 4\n{tenancy}\n[copy]\nsource = \"{SOURCE}\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n"
-            );
-            let path = write(&mirror.root, "pgwire.toml", &config);
+            let config = superheavy_toml("127.0.0.1:0", &format!("max_connections = 4\n{tenancy}"));
+            let path = write(&mirror.root, "superheavy.toml", &config);
             let loaded = Config::load(&path);
             assert_eq!(loaded.is_ok(), ok, "{value}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_its_own_tls_the_postgres_listener_uses_the_top_level_tls() {
+    let mirror = Mirror::standard().await;
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    write(&mirror.root, "server.pem", &certified.cert.pem());
+    write(
+        &mirror.root,
+        "server.key",
+        &certified.signing_key.serialize_pem(),
+    );
+    let tenancy = hs256_tenancy(&mirror);
+    let tls = "[tls]\ncertificate = \"server.pem\"\nprivate_key = \"server.key\"\n";
+    for (i, listen) in ["127.0.0.1:0", "0.0.0.0:0"].into_iter().enumerate() {
+        let config = format!("{tls}{}", superheavy_toml(listen, &tenancy)).replace(
+            "work_dir = \"worker\"",
+            &format!("work_dir = \"worker-{i}\""),
+        );
+        let path = write(&mirror.root, "superheavy.toml", &config);
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.tls.is_some(), "{listen}");
+        let server = Server::bind(loaded).await.unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], server.local_addr().port()));
+        tokio::spawn(server.serve());
+        let plain = connect(addr, Some(&tenant_token("acme")))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&plain), "28000", "{listen}: {plain:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_postgres_listener_sharing_the_copy_with_the_snowflake_server_answers_from_it_through_the_bypass()
+ {
+    let mirror = Mirror::standard().await;
+    let config = format!(
+        "listen = \"127.0.0.1:0\"\nsnowflake = \"https://acme.snowflakecomputing.com\"\naudit_log = \"audit.jsonl\"\n\
+         [clients]\nallow = [\"127.0.0.1/32\"]\n{}",
+        superheavy_toml("127.0.0.1:0", "")
+    );
+    let path = write(&mirror.root, "superheavy.toml", &config);
+    let loaded = superheavy_frontdoor::config::Config::load(&path).unwrap();
+    let reader = superheavy_frontdoor::serving::Reader::open(loaded.copy.as_ref().unwrap())
+        .await
+        .unwrap();
+    let bypass = superheavy_core::Bypass::new(false);
+    let snowflake =
+        superheavy_frontdoor::FrontDoor::bind_with(&loaded, Some(reader.clone()), bypass.clone())
+            .await
+            .unwrap();
+    let postgres = Server::bind_with(&Config::of(&loaded).unwrap(), reader, FirstRead::Required)
+        .await
+        .unwrap();
+    let addr = postgres.local_addr();
+    tokio::spawn(postgres.serve());
+    tokio::spawn(snowflake.serve());
+    let client = connect(addr, None).await.unwrap();
+    let all = vec![1, 2, 3, 4, 5, 6];
+    assert_eq!(ids(&client, "select id from orders order by id").await, all);
+    bypass.set(true);
+    assert_eq!(ids(&client, "select id from orders order by id").await, all);
+    let files = mirror.root.join("worker").join("files");
+    assert!(
+        std::fs::read_dir(&files).unwrap().next().is_some(),
+        "{} keeps the cached data files",
+        files.display()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_started_on_an_unreadable_copy_refuses_until_it_can_read_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let mirror = Mirror::standard().await;
+    let path = write(
+        &mirror.root,
+        "superheavy.toml",
+        &superheavy_toml("127.0.0.1:0", ""),
+    );
+    let config = Config::load(&path).unwrap();
+    let store = mirror.root.join("mirror");
+    let reader = superheavy_frontdoor::serving::Reader::open(&config.copy)
+        .await
+        .unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let refused = Server::bind_with(&config, reader.clone(), FirstRead::Required).await;
+    assert!(matches!(refused, Err(superheavy_pgwire::Error::Refresh(_))));
+    let server = Server::bind_with(&config, reader, FirstRead::Retried)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    tokio::spawn(server.serve());
+    let client = connect(addr, None).await.unwrap();
+    let error = client
+        .simple_query("select id from orders")
+        .await
+        .unwrap_err();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(error.as_db_error().is_some(), "{error:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match client
+            .simple_query("select id from orders order by id")
+            .await
+        {
+            Ok(_) => break,
+            Err(e) if std::time::Instant::now() < deadline => {
+                assert!(e.as_db_error().is_some(), "{e:?}");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(e) => panic!("the copy was not read again: {e:?}"),
+        }
+    }
+    assert_eq!(
+        ids(&client, "select id from orders order by id").await,
+        vec![1, 2, 3, 4, 5, 6]
+    );
 }

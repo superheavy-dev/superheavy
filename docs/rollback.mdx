@@ -2,32 +2,37 @@
 title: "Roll back to Snowflake"
 ---
 
-There are two ways back to Snowflake. The bypass switch makes a running server send every
-query to Snowflake instead of the copy, with no restart and no client change. Repointing clients takes Superheavy out of
+There are two ways back to Snowflake. The bypass switch in `superheavy.toml` makes a running
+server send every query to Snowflake instead of the copy, with no restart and no client change. Repointing clients takes Superheavy out of
 the path, for when Superheavy itself is failing or is being removed.
 
 ## Turn on the bypass
 
-Run this on each host that runs a Superheavy server, with that server's configuration file:
+Set `bypass` in `superheavy.toml` on every host that runs a Superheavy server:
 
-```sh
-superheavy bypass on superheavy.toml
+```toml
+bypass = true
 ```
 
-From the next statement, Superheavy answers nothing from the copy or from its metadata
-cache and forwards every query to Snowflake. Open connections and sessions stay open, and clients
-keep their host, port and credentials. The switch is the file `bypass` in the copy's `work_dir`,
-so it persists across restarts, and any tool that can create a file, such as a configuration
-manager or a remote command runner, can turn it on. If Superheavy cannot check whether the file
-exists, for example because it lost permission on `work_dir`, it treats the bypass as on. A server
-restarted while the bypass is on starts even when it cannot read the copy, as long as it can
-reach the copy's store.
+Superheavy rereads the file every second, and at once on `SIGHUP`
+(`kill -HUP <pid>`). From the next statement after it sees the change, it answers nothing from
+the copy or from its metadata cache and forwards every query to Snowflake. The process keeps
+running, open connections and sessions stay open, and clients keep their host, port and
+credentials. Because the switch lives in the configuration file, it persists across restarts,
+and any tool that can edit a file, such as a configuration manager, a remote command runner or a
+Kubernetes ConfigMap, can turn it on. Put `bypass` above the first `[table]`; a key after a table
+header belongs to that table. A change applies only when the whole file is a valid
+configuration: an empty, half-written or invalid file leaves the switch as it was and prints
+`bypass unchanged:` and the reason to standard error. A server started with the bypass on starts
+even when it cannot read the copy, as long as it can reach the copy's store.
 
-Check that it took effect:
+The bypass applies to Snowflake drivers. A [Postgres listener](/postgres) has no Snowflake
+session behind it, so it keeps answering from the copy.
 
-```sh
-superheavy bypass status superheavy.toml
-```
+Check that it took effect: the server prints
+`bypass on: every Snowflake query goes live to Snowflake` when it sees the change, and
+`superheavy_bypass` on `/metrics` and `bypass` in the dashboard's `/api/status` read `1` and
+`true`.
 
 Every single-statement query or metadata command (`SELECT`, `SHOW`, `DESCRIBE`) answered
 during the bypass carries the response header `X-Superheavy-Source: live; reason=bypass`, and its
@@ -50,21 +55,17 @@ does not hold the queries the copy answered. New sessions are not affected.
 
 ## Turn off the bypass
 
-```sh
-superheavy bypass off superheavy.toml
-```
-
-The next eligible query is served from the copy again.
+Set `bypass = false`, or remove the key. The server prints
+`bypass off: Superheavy answers eligible queries from the copy`, and the next eligible query is
+served from the copy again.
 
 ## Switchover time
 
-Superheavy checks the switch before each statement, so the first statement after the command
-returns goes live, and the first statement after `off` is served from the copy. The switch itself
-adds no wait: in Superheavy's test suite, with a local stand-in for Snowflake, the first answer
-after `on` arrived 0.7 ms after the file was created and the first answer from the copy after `off`
-1.2 ms after it was removed. Against a real account, the first live answer takes as long as the same
-query takes on Snowflake. A query already running when the switch changes finishes where it
-started.
+Superheavy checks the switch before each statement, so the first statement after the server
+prints `bypass on` goes live, and the first statement after it prints `bypass off` is served from
+the copy. The server sees a change within a second of the file changing, or at once on `SIGHUP`.
+Against a real account, the first live answer takes as long as the same query takes on
+Snowflake. A query already running when the switch changes finishes where it started.
 
 Live queries run on your warehouses and cost Snowflake credits for as long as the bypass is on.
 

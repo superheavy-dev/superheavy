@@ -1,14 +1,19 @@
 use std::error::Error;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::parser::ValueSource;
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use superheavy_core::Bypass;
 use superheavy_estimate::cli::{self as estimate, EstimateArgs};
 use superheavy_frontdoor::FrontDoor;
 use superheavy_frontdoor::config::Config;
 use superheavy_telemetry::{Event, Exit, Product, Telemetry};
+use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -31,34 +36,17 @@ enum Command {
     /// Plan, approve and run the copy of the Snowflake tables Superheavy serves
     #[command(subcommand, arg_required_else_help = true, long_about = superheavy_sync::LONG_ABOUT)]
     Sync(superheavy_sync::Command),
-    /// Forward Snowflake driver traffic to the account in a configuration file
+    /// Run Superheavy's servers from a superheavy.toml
     #[command(
-        long_about = "Forward Snowflake driver traffic to the account in a configuration file.\n\nPoint a driver's host and port at the address it prints."
+        long_about = "Run Superheavy's servers from a superheavy.toml.\n\nWith listen set, Snowflake drivers connect to the address it prints; with [pgwire] set,\nPostgres clients connect to the address it prints. Both answer from the same copy and the\nsame local cache. Set bypass = true in the file to send every Snowflake query live to\nSnowflake; the change applies within a second, or at once on SIGHUP, with no restart and\nno dropped connection."
     )]
     Serve {
         /// Superheavy's configuration file
         #[arg(value_name = "CONFIG.TOML")]
         config: PathBuf,
-    },
-    /// Answer Postgres clients from the copy, scoped per tenant by signed tokens
-    #[command(
-        long_about = "Answer Postgres clients from the copy, scoped per tenant by signed tokens.\n\nPoint psql, an ORM or any Postgres driver at the address it prints. Statements are read-only\nSELECTs over copied tables; with [tenancy], each connection's password is a signed token\nand every statement reads only that tenant's rows."
-    )]
-    Pgwire {
-        /// The listener's configuration file
-        #[arg(value_name = "CONFIG.TOML")]
-        config: PathBuf,
-    },
-    /// Send every query live to Snowflake, or answer from the copy again
-    #[command(
-        long_about = "Send every query live to Snowflake, or answer from the copy again.\n\non makes the server with this configuration file send every query live to Snowflake from\nits next statement, off resumes answering from the copy, and status says which is in effect.\nClients stay connected and need no change. The switch persists across restarts."
-    )]
-    Bypass {
-        #[arg(value_parser = ["on", "off", "status"])]
-        action: String,
-        /// Superheavy's configuration file
-        #[arg(value_name = "CONFIG.TOML")]
-        config: PathBuf,
+        /// Which of the configured servers to run
+        #[arg(long, value_enum, default_value_t = Role::All)]
+        role: Role,
     },
     /// Show or change whether anonymous usage telemetry is sent
     #[command(
@@ -116,9 +104,7 @@ fn main() -> ExitCode {
             let sending = telemetry.as_ref().unwrap_or(&off);
             (days, superheavy_sync::run(command, sending, &mut finished))
         }
-        Command::Serve { config } => (None, run_server(config)),
-        Command::Pgwire { config } => (None, pgwire(config)),
-        Command::Bypass { action, config } => (None, bypass(&action, &config)),
+        Command::Serve { config, role } => (None, run_server(config, role)),
         Command::Telemetry { action } => {
             return superheavy_telemetry::command(std::slice::from_ref(&action));
         }
@@ -220,10 +206,33 @@ fn run_estimate(
         .block_on(estimate::run(args, finished))
 }
 
-const SERVE_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const SERVE_REPORT_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-fn run_server(config: PathBuf) -> Result<(), Box<dyn Error>> {
-    let config = Config::load(&config)?;
+const REREAD_EVERY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Role {
+    /// Every server the file configures
+    All,
+    /// Only the server for Snowflake drivers, set by listen
+    Serve,
+    /// Only the Postgres listener, set by [pgwire]
+    Pgwire,
+}
+
+fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
+    let config = Config::load(&path)?;
+    let runs_serve = role != Role::Pgwire && config.serve.is_some();
+    let pgwire = match role {
+        Role::Serve => None,
+        _ => superheavy_pgwire::config::Config::of(&config),
+    };
+    if role == Role::Serve && !runs_serve {
+        return Err(format!("{}: --role serve needs listen", path.display()).into());
+    }
+    if role == Role::Pgwire && pgwire.is_none() {
+        return Err(format!("{}: --role pgwire needs [pgwire]", path.display()).into());
+    }
     let root = config.copy.as_ref().map(|m| m.work_dir.clone());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -231,100 +240,163 @@ fn run_server(config: PathBuf) -> Result<(), Box<dyn Error>> {
         .expect("the Tokio runtime starts")
         .block_on(async {
             let mut stop = std::pin::pin!(shutdown()?);
-            let dashboard = match &config.ui {
-                Some(ui) => {
+            let mut hangup = signal(SignalKind::hangup())?;
+            let reader = match &config.copy {
+                Some(mirror) if runs_serve || pgwire.is_some() => {
+                    Some(superheavy_frontdoor::serving::Reader::open(mirror).await?)
+                }
+                _ => None,
+            };
+            let bypass = Bypass::new(config.bypass);
+            let dashboard = match (&config.ui, &config.serve) {
+                (Some(ui), Some(serve)) if runs_serve => {
                     let listener = tokio::net::TcpListener::bind(ui.listen)
                         .await
                         .map_err(|e| {
                             format!("listening for the dashboard on {}: {e}", ui.listen)
                         })?;
-                    let mirror = match &config.copy {
-                        Some(mirror) => Some(superheavy_dashboard::Mirror {
-                            catalog: superheavy_core::FileCatalog::new(
-                                superheavy_frontdoor::serving::store(mirror).await?,
-                            ),
-                            source: superheavy_core::SourceId(mirror.source.clone()),
-                            bypass: mirror.bypass_file(),
-                        }),
-                        None => None,
-                    };
+                    let mirror = reader.as_ref().map(|reader| superheavy_dashboard::Mirror {
+                        catalog: superheavy_core::FileCatalog::new(reader.store.clone()),
+                        source: superheavy_core::SourceId(reader.mirror.source.clone()),
+                        bypass: bypass.clone(),
+                    });
                     Some((
                         listener,
-                        config.clients.allow.clone(),
+                        serve.clients.allow.clone(),
                         mirror,
                         ui.estimate.clone(),
                     ))
                 }
-                None => None,
+                _ => None,
             };
-            let front_door = tokio::select! {
-                bound = FrontDoor::bind(config) => bound?,
-                () = &mut stop => return Ok(()),
+            let front_door = match runs_serve {
+                true => Some(tokio::select! {
+                    bound = FrontDoor::bind_with(&config, reader.clone(), bypass.clone()) => bound?,
+                    () = &mut stop => return Ok(()),
+                }),
+                false => None,
             };
-            println!("superheavy listening on {}", front_door.local_addr());
-            if let Some(addr) = front_door.metrics_addr() {
-                println!("metrics on http://{addr}/metrics");
+            let first_read = if front_door.is_some() && bypass.is_on() {
+                superheavy_pgwire::FirstRead::Retried
+            } else {
+                superheavy_pgwire::FirstRead::Required
+            };
+            let pgwire = match (pgwire, &reader) {
+                (Some(pgwire), Some(reader)) => Some(tokio::select! {
+                    bound = superheavy_pgwire::Server::bind_with(&pgwire, reader.clone(), first_read) => bound?,
+                    () = &mut stop => return Ok(()),
+                }),
+                _ => None,
+            };
+            if let Some(front_door) = &front_door {
+                println!("superheavy listening on {}", front_door.local_addr());
+                if let Some(addr) = front_door.metrics_addr() {
+                    println!("metrics on http://{addr}/metrics");
+                }
             }
-            let front_door_fallbacks = front_door.fallbacks();
-            let telemetry = match &root {
-                Some(root) => Telemetry::start_in_root(Product::Serve, root),
-                None => Telemetry::off(Product::Serve),
+            if let Some(pgwire) = &pgwire {
+                println!("postgres listening on {}", pgwire.local_addr());
+            }
+            let switch = front_door.as_ref().and_then(FrontDoor::bypass);
+            if let Some(switch) = switch.clone() {
+                tokio::spawn(async move {
+                    let mut failed = None;
+                    loop {
+                        tokio::select! {
+                            () = tokio::time::sleep(REREAD_EVERY) => {}
+                            _ = hangup.recv() => {}
+                        }
+                        match Config::load(&path) {
+                            Ok(Config { bypass: on, .. }) => {
+                                failed = None;
+                                if switch.set(on) != on {
+                                    let _ = writeln!(std::io::stdout(), "{}", bypass_line(on));
+                                }
+                            }
+                            Err(e) => {
+                                let e = e.to_string();
+                                if failed.as_ref() != Some(&e) {
+                                    let _ = writeln!(std::io::stderr(), "bypass unchanged: {e}");
+                                    failed = Some(e);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            let fallbacks = front_door.as_ref().map(FrontDoor::fallbacks);
+            let telemetry = match (&root, &fallbacks) {
+                (Some(root), Some(_)) if config.telemetry => {
+                    Telemetry::start_in_root(Product::Serve, root)
+                }
+                _ => Telemetry::off(Product::Serve),
             };
-            front_door_fallbacks.set_counting(telemetry.sends());
-            if let Some((listener, allow, mirror, estimate)) = dashboard {
+            if let Some(fallbacks) = &fallbacks {
+                fallbacks.set_counting(telemetry.sends());
+            }
+            if let (Some((listener, allow, mirror, estimate)), Some(fallbacks)) =
+                (dashboard, &fallbacks)
+            {
                 println!("dashboard on http://{}", listener.local_addr()?);
                 tokio::spawn(superheavy_dashboard::serve(
                     listener,
-                    std::sync::Arc::new(superheavy_dashboard::Dashboard::new(
-                        front_door_fallbacks.clone(),
+                    Arc::new(superheavy_dashboard::Dashboard::new(
+                        fallbacks.clone(),
                         allow,
                         mirror,
                         estimate,
                     )),
                 ));
             }
+            if switch.is_some_and(|s| s.is_on()) {
+                let _ = writeln!(std::io::stdout(), "{}", bypass_line(true));
+            }
             let serve = async {
+                let front_door = async {
+                    match front_door {
+                        Some(front_door) => front_door.serve().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let pgwire = async {
+                    match pgwire {
+                        Some(pgwire) => pgwire.serve().await,
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
-                    () = front_door.serve() => {}
+                    () = front_door => {}
+                    () = pgwire => {}
                     () = stop => {}
                 }
             };
-            superheavy_telemetry::report_while(
-                &front_door_fallbacks,
-                SERVE_REPORT_EVERY,
-                |statements| telemetry.send(&[Event::ServeStatements(statements)]),
-                serve,
-            )
-            .await;
-            Ok(())
-        })
-}
-
-fn pgwire(config: PathBuf) -> Result<(), Box<dyn Error>> {
-    let config = superheavy_pgwire::config::Config::load(&config)?;
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("the Tokio runtime starts")
-        .block_on(async {
-            let mut stop = std::pin::pin!(shutdown()?);
-            let server = tokio::select! {
-                bound = superheavy_pgwire::Server::bind(config) => bound?,
-                () = &mut stop => return Ok(()),
-            };
-            println!("postgres listening on {}", server.local_addr());
-            tokio::select! {
-                () = server.serve() => {}
-                () = stop => {}
+            match &fallbacks {
+                Some(fallbacks) => {
+                    superheavy_telemetry::report_while(
+                        fallbacks,
+                        SERVE_REPORT_EVERY,
+                        |statements| telemetry.send(&[Event::ServeStatements(statements)]),
+                        serve,
+                    )
+                    .await;
+                }
+                None => serve.await,
             }
             Ok(())
         })
 }
 
+fn bypass_line(on: bool) -> &'static str {
+    if on {
+        "bypass on: every Snowflake query goes live to Snowflake"
+    } else {
+        "bypass off: Superheavy answers eligible queries from the copy"
+    }
+}
+
 /// Resolves on SIGTERM or SIGINT. The handlers are installed before this returns, so a signal
 /// sent after it returns is never lost.
 fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     Ok(async move {
@@ -333,37 +405,6 @@ fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
             _ = interrupt.recv() => {}
         }
     })
-}
-
-fn bypass(action: &str, config: &Path) -> Result<(), Box<dyn Error>> {
-    let loaded = Config::load(config)?;
-    let Some(mirror) = &loaded.copy else {
-        return Err(format!(
-            "{} has no [copy] table, so this server already sends every query live",
-            config.display()
-        )
-        .into());
-    };
-    let file = mirror.bypass_file();
-    let at = |e: std::io::Error| format!("{}: {e}", file.display());
-    match action {
-        "on" => {
-            std::fs::create_dir_all(&mirror.work_dir)
-                .map_err(|e| format!("{}: {e}", mirror.work_dir.display()))?;
-            std::fs::write(&file, b"").map_err(at)?;
-        }
-        "off" => match std::fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(at(e).into()),
-            _ => {}
-        },
-        _ => {}
-    }
-    if file.try_exists().map_err(at)? {
-        println!("bypass on: every query goes live to Snowflake");
-    } else {
-        println!("bypass off: Superheavy answers eligible queries from the copy");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -492,71 +533,34 @@ mod tests {
     }
 
     #[test]
-    fn bypass_takes_an_action_and_one_configuration_file() {
-        assert!(matches!(
-            parse("superheavy bypass on superheavy.toml"),
-            Ok(Command::Bypass { action, config })
-                if action == "on" && config.as_os_str() == "superheavy.toml"
-        ));
-        assert!(parse("superheavy bypass maybe superheavy.toml").is_err());
-        assert!(parse("superheavy bypass on").is_err());
-    }
-
-    #[test]
-    fn bypass_on_and_off_create_and_remove_the_file_the_front_door_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("superheavy.toml");
-        std::fs::write(
-            &config,
-            "listen = \"127.0.0.1:0\"\nsnowflake = \"https://acme.snowflakecomputing.com\"\n\
-             audit_log = \"audit.jsonl\"\n[clients]\nallow = []\n\
-             [copy]\nsource = \"ACME\"\nstore = \"copy\"\nwork_dir = \"worker\"\n",
-        )
-        .unwrap();
-        let file = dir.path().join("worker").join("bypass");
-        for (action, on) in [
-            ("status", false),
-            ("off", false),
-            ("on", true),
-            ("on", true),
-            ("status", true),
-            ("off", false),
-        ] {
-            bypass(action, &config).unwrap();
-            assert_eq!(file.exists(), on, "{action}");
-        }
-    }
-
-    #[test]
-    fn bypass_without_a_mirror_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("superheavy.toml");
-        std::fs::write(
-            &config,
-            "listen = \"127.0.0.1:0\"\nsnowflake = \"https://acme.snowflakecomputing.com\"\n\
-             audit_log = \"audit.jsonl\"\n[clients]\nallow = []\n",
-        )
-        .unwrap();
-        assert!(bypass("on", &config).is_err());
-    }
-
-    #[test]
     fn serve_takes_one_configuration_file() {
         assert!(matches!(
             parse("superheavy serve superheavy.toml"),
-            Ok(Command::Serve { config }) if config.as_os_str() == "superheavy.toml"
+            Ok(Command::Serve { config, role: Role::All }) if config.as_os_str() == "superheavy.toml"
         ));
         assert!(parse("superheavy serve").is_err());
         assert!(parse("superheavy serve a.toml b.toml").is_err());
     }
 
     #[test]
-    fn pgwire_takes_one_configuration_file() {
-        assert!(matches!(
-            parse("superheavy pgwire pgwire.toml"),
-            Ok(Command::Pgwire { config }) if config.as_os_str() == "pgwire.toml"
-        ));
-        assert!(parse("superheavy pgwire").is_err());
+    fn serve_takes_a_role() {
+        for (word, role) in [
+            ("all", Role::All),
+            ("serve", Role::Serve),
+            ("pgwire", Role::Pgwire),
+        ] {
+            assert!(
+                matches!(
+                    parse(&format!("superheavy serve --role {word} superheavy.toml")),
+                    Ok(Command::Serve { role: parsed, .. }) if parsed == role
+                ),
+                "{word}"
+            );
+        }
+        assert_eq!(
+            parse("superheavy serve --role sync superheavy.toml").err(),
+            Some(ErrorKind::InvalidValue)
+        );
     }
 
     #[test]
@@ -573,6 +577,8 @@ mod tests {
             "superheavy run --root mirror",
             "superheavy sync mirror DB.S.T",
             "superheavy front-door superheavy.toml",
+            "superheavy pgwire pgwire.toml",
+            "superheavy bypass on superheavy.toml",
             "superheavy superheavy-estimate",
             "superheavy superheavy-sync plan --credit-price 3",
         ] {

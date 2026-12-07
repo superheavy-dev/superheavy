@@ -2,9 +2,9 @@
 
 A reproducible load test for the workload Superheavy is built for: a customer-facing dashboard
 embedded in a multi-tenant SaaS product, where every viewer sees only their own tenant's rows. It
-runs the same dashboard SQL against `superheavy pgwire` and against Snowflake warehouses, at a
-range of concurrent viewers, and reports latency percentiles, throughput, errors, the server's CPU
-and memory, and queries per dollar.
+runs the same dashboard SQL against Superheavy's Postgres listener and against Snowflake
+warehouses, at a range of concurrent viewers, and reports latency percentiles, throughput, errors,
+the server's CPU and memory, and queries per dollar.
 
 ## Workload
 
@@ -46,9 +46,9 @@ Both systems receive identical SQL. Two cache modes make result caching explicit
 ## Running
 
 Prerequisites: [uv](https://docs.astral.sh/uv/), a Snowflake key-pair user whose role can create a
-schema, and for `pgwire` targets a running `superheavy sync run` and `superheavy pgwire` with
-`[tenancy]` (claim `tenant_id`, column `TENANT_ID`, algorithm `RS256`) covering the two
-tables. See [Serve Postgres clients](../../docs/postgres.mdx).
+schema, and for `pgwire` targets a running `superheavy sync run` and a `superheavy serve` whose
+`superheavy.toml` sets `[pgwire]` with `[pgwire.tenancy]` (claim `tenant_id`, column `TENANT_ID`,
+algorithm `RS256`) covering the two tables. See [Serve Postgres clients](../../docs/postgres.mdx).
 
 ```sh
 export SNOWFLAKE_ACCOUNT=<org>-<account> SNOWFLAKE_USER=<user> \

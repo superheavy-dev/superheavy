@@ -23,11 +23,9 @@ use arrow_array::RecordBatch;
 use futures_util::TryStreamExt;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use superheavy_core::{Engine, FileCatalog, MirrorTable, SourceId, SourceInstant, TableRef};
-use superheavy_engine::{DuckDbEngine, Resources};
-use superheavy_frontdoor::serving::MirrorStore;
-use superheavy_router::{AppSession, Config as RouterConfig, Router, SourceClock};
-use superheavy_store::{DirectoryStore, S3Store};
+use superheavy_core::{Engine, MirrorTable, SourceInstant, TableRef};
+use superheavy_frontdoor::serving::{CopyEngine, MirrorStore, Reader};
+use superheavy_router::{AppSession, Router, SourceClock};
 use superheavy_translate::{Allowlist, OutputColumn};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -44,10 +42,6 @@ use crate::protocol::{Field, Frontend, Out, Startup};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
-const CACHE_BYTES: u64 = 8 << 30;
-
-const MEMORY_LIMIT_BYTES: u64 = 4 << 30;
-
 const CLOCK_SKEW: Duration = Duration::from_secs(1);
 
 const FLUSH_BYTES: usize = 64 << 10;
@@ -63,21 +57,28 @@ pub enum Error {
     #[error("listening on {0}: {1}")]
     Listen(SocketAddr, std::io::Error),
     #[error(
-        "{0} is not a loopback address; serving it needs [tls] and [tenancy], so that every connection is encrypted and scoped to one tenant"
+        "{0} is not a loopback address; serving it needs [tls] and [pgwire.tenancy], so that every connection is encrypted and scoped to one tenant"
     )]
     Exposed(SocketAddr),
     #[error("TLS: {0}")]
     Tls(String),
     #[error("tenancy: {0}")]
     Tenancy(#[from] jwt::Error),
-    #[error("the copy's store {0}: {1}")]
-    Store(String, String),
-    #[error("the copy's worker: {0}")]
-    Worker(String),
+    #[error(transparent)]
+    Copy(#[from] superheavy_frontdoor::serving::Error),
     #[error("copy: {0}")]
     Config(String),
     #[error("reading the copy: {0}")]
     Refresh(String),
+}
+
+/// What a listener does when its first read of the copy fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstRead {
+    /// Refuse to start.
+    Required,
+    /// Start, refuse statements that need the copy, and read it again every few seconds.
+    Retried,
 }
 
 pub struct Server {
@@ -148,14 +149,30 @@ impl Tenants {
 }
 
 impl Server {
+    /// Binds the listener of CONFIG with its own reader of the copy.
     pub async fn bind(config: Config) -> Result<Self, Error> {
+        let reader = Reader::open(&config.copy).await?;
+        Self::bind_with(&config, reader, FirstRead::Required).await
+    }
+
+    /// Binds the listener of CONFIG, answering from READER's copy. Servers in one process share
+    /// one reader, so they share its cache and memory limit.
+    pub async fn bind_with(
+        config: &Config,
+        reader: Reader,
+        first_read: FirstRead,
+    ) -> Result<Self, Error> {
         if !config.listen.ip().is_loopback() && (config.tls.is_none() || config.tenancy.is_none()) {
             return Err(Error::Exposed(config.listen));
         }
         let tls = config.tls.as_ref().map(acceptor).transpose()?;
         let tenancy = config.tenancy.as_ref().map(tenants).transpose()?;
-        let router = Arc::new(router(&config.copy).await?);
-        router.refresh().await.map_err(Error::Refresh)?;
+        let router = Arc::new(router(reader)?);
+        if let Err(e) = router.refresh().await
+            && first_read == FirstRead::Required
+        {
+            return Err(Error::Refresh(e));
+        }
         let refreshing = Arc::downgrade(&router);
         tokio::spawn(async move {
             loop {
@@ -245,56 +262,18 @@ fn acceptor(tls: &Tls) -> Result<TlsAcceptor, Error> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-async fn router(mirror: &config::Mirror) -> Result<MirrorRouter, Error> {
-    let store = match mirror.store.strip_prefix("s3://") {
-        Some(location) => {
-            let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
-            MirrorStore::S3(
-                S3Store::new(bucket, prefix)
-                    .await
-                    .map_err(|e| Error::Store(mirror.store.clone(), e.to_string()))?,
-            )
-        }
-        None => MirrorStore::Directory(
-            DirectoryStore::open(Path::new(&mirror.store))
-                .map_err(|e| Error::Store(mirror.store.clone(), e.to_string()))?,
-        ),
-    };
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let engine = DuckDbEngine::open(
-        FileCatalog::new(store.clone()),
-        store.clone(),
-        &Resources {
-            local_dir: mirror.work_dir.clone(),
-            cache_bytes: CACHE_BYTES,
-            memory_limit_bytes: MEMORY_LIMIT_BYTES,
-            threads,
-        },
-    )
-    .map_err(|e| Error::Worker(e.to_string()))?;
-    let mut config = RouterConfig::new(SourceId(mirror.source.clone()));
-    if matches!(store, MirrorStore::Directory(_)) {
-        config.state_ttl = Duration::ZERO;
-    }
-    if let Some(seconds) = mirror.tolerance_seconds {
-        config.tolerance = Duration::from_secs(seconds);
-    }
-    config.tolerances = mirror
-        .tolerances
-        .iter()
-        .map(|(table, seconds)| (table.clone(), Duration::from_secs(*seconds)))
-        .collect();
+fn router(reader: Reader) -> Result<MirrorRouter, Error> {
     Router::new(
-        store,
-        Worker(engine),
+        reader.store.clone(),
+        Worker(reader.engine.clone()),
         HostClock,
-        config,
+        reader.router_config(),
         Allowlist::shipped(),
     )
     .map_err(|e| Error::Config(e.to_string()))
 }
 
-struct Worker(DuckDbEngine<FileCatalog<MirrorStore>, MirrorStore>);
+struct Worker(Arc<CopyEngine>);
 
 impl superheavy_router::Worker for Worker {
     fn relation(&self, table: &TableRef) -> String {

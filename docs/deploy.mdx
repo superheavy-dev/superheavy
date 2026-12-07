@@ -3,8 +3,10 @@ title: "Deploy"
 ---
 
 Superheavy runs as two long-lived processes: `superheavy sync run`, one per copy, and
-one or more `superheavy serve` processes that read the copy. `superheavy pgwire` reads the
-same copy when Postgres clients need it. Each stops cleanly on SIGTERM or SIGINT.
+one or more `superheavy serve` processes that read the copy. One `superheavy serve` runs every
+server its `superheavy.toml` configures: the server for Snowflake drivers when `listen` is set,
+and the [Postgres listener](/postgres) when `[pgwire]` is set. Each process stops cleanly on
+SIGTERM or SIGINT.
 
 On a stop, `superheavy sync run` sends no new statement to Snowflake, cancels the statements still
 running there so they stop using warehouse time, logs each one as a `cancelled` event in
@@ -102,6 +104,13 @@ Sync writes large files to S3 in parts. If you create the bucket yourself, add a
 that aborts incomplete multipart uploads after a day, so a process stopped mid-upload leaves no
 parts behind; the [Terraform](#terraform) module adds one.
 
+[`deploy/docker-compose.yml`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/docker-compose.yml)
+runs the same two containers with Docker Compose; its header lists the files and settings it
+needs. It mounts the directory that holds `superheavy.toml` rather than the file, so an edit to
+the file, such as `bypass = true`, reaches the running server even when the editor replaces the
+file. Each container reads AWS credentials from its own optional `aws.env`, so the server can hold
+a role that only reads the copy while sync holds one that writes it.
+
 Both read S3 with the standard AWS credential chain: environment variables, a profile, or the
 role of the host or task. The state directories must be writable by the container's user, and sync
 refuses a private key that other users can read, so keep `rsa_key.p8` at mode 0600.
@@ -153,21 +162,25 @@ helm install superheavy deploy/helm/superheavy -n superheavy -f values.yaml \
 | `server.serviceAccount.annotations`, `sync.serviceAccount.annotations` | IRSA annotations with the `reader_role_arn` and `writer_role_arn` outputs. |
 | `sync.env`, `sync.privateKeySecret` | Sync's `SNOWFLAKE_*` variables and the Secret holding its key under `rsa_key.p8`. |
 | `metrics.serviceMonitor.enabled` | A ServiceMonitor for the Prometheus Operator. |
+| `bypass` | Send every query live to Snowflake, with no restart. |
+| `telemetry` | Send anonymous usage telemetry from the servers. |
 
 [`ci/eks-values.yaml`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/helm/superheavy/ci/eks-values.yaml)
 is a complete example. The chart serves metrics on port 9090 and uses `/healthz` for its probes.
-It does not run the dashboard or `superheavy pgwire`; run those from the same image with their
+It does not run the dashboard or the Postgres listener; run those from the same image with their
 own configuration.
 
-To send every query live, run the bypass in every server pod. Each pod keeps the switch in its
-own `work_dir`, so a pod that starts later serves from the copy until you run it there too:
+To send every query live, set `bypass`. It reaches every server pod, including pods that start
+later, through the mounted ConfigMap, with no restart and no dropped connection:
 
 ```sh
-for pod in $(kubectl -n superheavy get pods -o name \
-    -l app.kubernetes.io/instance=superheavy,app.kubernetes.io/component=server); do
-  kubectl -n superheavy exec "$pod" -- /usr/local/bin/superheavy bypass on /etc/superheavy/superheavy.toml
-done
+helm upgrade superheavy deploy/helm/superheavy -n superheavy --reuse-values --set bypass=true
 ```
+
+The kubelet delivers a ConfigMap change to running pods after its sync period, so the servers see
+it within about a minute of the upgrade ([Kubernetes: mounted ConfigMaps are updated
+automatically](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically)).
+Every other value in the chart's configuration restarts the server pods when it changes.
 
 ## Sizing
 

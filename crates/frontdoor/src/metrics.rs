@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt::Write as _;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -14,6 +13,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use superheavy_core::Bypass;
 use tokio::net::TcpListener;
 
 const HEADER_DEADLINE: Duration = Duration::from_secs(10);
@@ -132,7 +132,7 @@ fn escape(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-pub(crate) async fn serve(listener: TcpListener, metrics: Arc<Metrics>, bypass: Option<PathBuf>) {
+pub(crate) async fn serve(listener: TcpListener, metrics: Arc<Metrics>, bypass: Option<Bypass>) {
     loop {
         let (stream, _) = crate::accept(&listener).await;
         let metrics = metrics.clone();
@@ -155,7 +155,7 @@ pub(crate) async fn serve(listener: TcpListener, metrics: Arc<Metrics>, bypass: 
 async fn answer(
     request: &Request<Incoming>,
     metrics: &Metrics,
-    bypass: Option<PathBuf>,
+    bypass: Option<Bypass>,
 ) -> Response<Full<Bytes>> {
     let reply = |status: StatusCode, content_type: &'static str, body: String| {
         Response::builder()
@@ -172,17 +172,11 @@ async fn answer(
         );
     }
     match request.uri().path() {
-        "/metrics" => {
-            let bypass = match bypass {
-                Some(file) => Some(crate::switched_on(Some(&file)).await),
-                None => None,
-            };
-            reply(
-                StatusCode::OK,
-                "text/plain; version=0.0.4; charset=utf-8",
-                metrics.render(bypass),
-            )
-        }
+        "/metrics" => reply(
+            StatusCode::OK,
+            "text/plain; version=0.0.4; charset=utf-8",
+            metrics.render(bypass.as_ref().map(Bypass::is_on)),
+        ),
         "/healthz" => reply(StatusCode::OK, "text/plain; charset=utf-8", "ok\n".into()),
         _ => reply(
             StatusCode::NOT_FOUND,
