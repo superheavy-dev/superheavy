@@ -80,9 +80,17 @@ fn positive(value: &str) -> Result<f64, String> {
 
 fn pdf_path(value: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(value);
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(extension) if extension.eq_ignore_ascii_case("pdf") => Ok(path),
-        _ => Err("--pdf needs a path ending in .pdf".to_string()),
+    let has_extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let ends_in_pdf = value
+        .get(value.len().saturating_sub(4)..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(".pdf"));
+    if has_extension && ends_in_pdf {
+        Ok(path)
+    } else {
+        Err("--pdf needs a path ending in .pdf".to_string())
     }
 }
 
@@ -626,7 +634,14 @@ mod tests {
             parse(&["--pdf", "Q4.PDF"]).pdf,
             Some(PathBuf::from("Q4.PDF"))
         );
-        for path in ["Quarterly estimate", "report.png", "report.pdf.png", ".pdf"] {
+        for path in [
+            "Quarterly estimate",
+            "report.png",
+            "report.pdf.png",
+            ".pdf",
+            "report.pdf/.",
+            "report.pdf/",
+        ] {
             let error = Cli::try_parse_from(["estimate", "--pdf", path])
                 .err()
                 .unwrap_or_else(|| panic!("{path} is accepted"));
