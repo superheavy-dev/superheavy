@@ -19,7 +19,7 @@ use superheavy_snowflake::{
     Client, Connection, Credential, KeyPair, connected_account, read_policies, sign_in_with_browser,
 };
 
-use crate::cache::{self, Collected, Replay};
+use crate::cache::{self, Collected};
 use crate::connection::{self, Auth, Settings};
 use crate::{
     Commitment, CreditPrice, DAYS_PER_MONTH, Estimate, Inputs, LIST_CREDIT_PRICE_USD, Plan,
@@ -35,7 +35,7 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 pub const ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.";
 
 /// The full description for --help.
-pub const LONG_ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.\n\nReads the account's usage logs for the last --days days and prints the savings in dollars a\nmonth as a conservative range, with every figure and its formula in a CSV file. It runs only\nSELECTs on SNOWFLAKE.ACCOUNT_USAGE and SHOW WAREHOUSES, connects only to the account's\nsnowflakecomputing.com host (or the connection's host) and, unless telemetry is off,\ntel.superheavy.dev, follows no redirects, and writes no SQL text or literal anywhere.\nHTTPS_PROXY is honoured, with TLS end to end.\n\nWhat it reads is kept for 24 hours in your user cache directory, readable only by you, so a\nrerun on the same account, role and --days with another --credit-price, commitment, --out or\n--pdf needs no sign-in. --refresh reads the account again.\n\nTelemetry sends anonymous usage data and nothing read from the account: the flags given (not\ntheir values), how long each stage took, error kinds, counts and the savings figures. Every\nfield is listed in TELEMETRY.md. Turn it off with `superheavy telemetry disable` or\nDO_NOT_TRACK=1; `superheavy telemetry status` says whether it is on.\n\nThe connection comes from the Snowflake CLI's connections.toml (--connection, else its\ndefault), with SNOWFLAKE_ACCOUNT, SNOWFLAKE_HOST, SNOWFLAKE_USER, SNOWFLAKE_ROLE,\nSNOWFLAKE_WAREHOUSE, SNOWFLAKE_AUTHENTICATOR and SNOWFLAKE_PRIVATE_KEY_PATH taking precedence.\nauthenticator = \"externalbrowser\" signs in through the browser, which needs a terminal and\nno --yes or --json; a key pair or a programmatic access token works unattended. The role needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database\nroles and USAGE on the warehouse.";
+pub const LONG_ABOUT: &str = "Estimate what Superheavy would save on your Snowflake bill.\n\nReads the account's usage logs for the last --days days and prints the savings in dollars a\nmonth as a conservative range, with every figure and its formula in a CSV file. It runs only\nSELECTs on SNOWFLAKE.ACCOUNT_USAGE and SHOW WAREHOUSES, connects only to the account's\nsnowflakecomputing.com host (or the connection's host) and, unless telemetry is off,\ntel.superheavy.dev, follows no redirects, and writes no SQL text or literal anywhere.\nHTTPS_PROXY is honoured, with TLS end to end.\n\nWhat it reads is kept for 24 hours in your user cache directory, readable only by you, when\nthe connection names a user. A rerun with the same connection settings and --days then needs\nno sign-in when only the commitment, --out or --pdf changes, or a --credit-price that leaves\nthe same reads served; otherwise it reads the account again. --refresh always does.\n\nTelemetry sends anonymous usage data and nothing read from the account: the flags given (not\ntheir values), how long each stage took, error kinds, counts and the savings figures. Every\nfield is listed in TELEMETRY.md. Turn it off with `superheavy telemetry disable` or\nDO_NOT_TRACK=1; `superheavy telemetry status` says whether it is on.\n\nThe connection comes from the Snowflake CLI's connections.toml (--connection, else its\ndefault), with SNOWFLAKE_ACCOUNT, SNOWFLAKE_HOST, SNOWFLAKE_USER, SNOWFLAKE_ROLE,\nSNOWFLAKE_WAREHOUSE, SNOWFLAKE_AUTHENTICATOR and SNOWFLAKE_PRIVATE_KEY_PATH taking precedence.\nauthenticator = \"externalbrowser\" signs in through the browser, which needs a terminal and\nno --yes or --json; a key pair or a programmatic access token works unattended. The role needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database\nroles and USAGE on the warehouse.";
 
 /// The arguments of `estimate`.
 #[derive(clap::Args, Debug)]
@@ -237,8 +237,7 @@ pub async fn run(
     let (inputs, plan, estimate) = match figures(
         &args,
         &ui,
-        cache::dir(env).as_deref(),
-        &key,
+        cache::dir(env).as_deref().zip(key.as_ref()),
         Timestamp::now(),
         &TimeZone::system(),
         &mut account,
@@ -426,7 +425,8 @@ impl Account for Snowflake {
             policies,
             warehouses,
             resized,
-            replays: Vec::new(),
+            served: BTreeSet::new(),
+            busy: Vec::new(),
         })
     }
 
@@ -526,26 +526,43 @@ async fn sign_in(ui: &Ui, settings: &Settings) -> Result<(Client, SourceId), Box
 async fn figures(
     args: &EstimateArgs,
     ui: &Ui,
-    dir: Option<&Path>,
-    key: &cache::Key,
+    store: Option<(&Path, &cache::Key)>,
     now: Timestamp,
     tz: &TimeZone,
     account: &mut impl Account,
 ) -> Result<(Inputs, Plan, Estimate), Box<dyn Error>> {
-    let kept = match dir {
-        Some(dir) if !args.refresh => cache::load(dir, key, now),
+    let kept = match store {
+        Some((dir, key)) if !args.refresh => cache::load(dir, key, now),
         _ => None,
     };
-    let reused = kept.is_some();
-    let mut collected = match kept {
-        Some(kept) => {
+    if let Some(kept) = kept {
+        let inputs = inputs_for(&kept, args);
+        let plan = plan(&inputs);
+        if plan.served_hashes == kept.served {
             ui.note(&cache::reuse_line(kept.collected_at, now, tz));
-            kept
+            let estimate = estimate_from(&kept, &inputs, &plan);
+            return Ok((inputs, plan, estimate));
         }
-        None => account.collect(ui, args.days).await?,
-    };
-    let mut changed = !reused;
+        ui.note(
+            "This credit price changes which reads Superheavy would serve, so the estimate \
+             reads the account again.",
+        );
+    }
+    let mut collected = account.collect(ui, args.days).await?;
+    let inputs = inputs_for(&collected, args);
+    let plan = plan(&inputs);
+    collected.busy = account
+        .replay(ui, &inputs.lookback, &plan.served_hashes)
+        .await?;
+    collected.served = plan.served_hashes.clone();
+    if let Some((dir, key)) = store {
+        let _ = cache::save(dir, key, &collected);
+    }
+    let estimate = estimate_from(&collected, &inputs, &plan);
+    Ok((inputs, plan, estimate))
+}
 
+fn inputs_for(collected: &Collected, args: &EstimateArgs) -> Inputs {
     let commitment = match (args.commitment, args.commitment_end.clone()) {
         (Some(annual_usd), Some(end)) => {
             let days = days_from_civil(&end)
@@ -559,7 +576,7 @@ async fn figures(
         }
         _ => None,
     };
-    let inputs = Inputs {
+    Inputs {
         lookback: collected.lookback.clone(),
         region: collected.region.clone(),
         price: CreditPrice {
@@ -573,37 +590,20 @@ async fn figures(
         table_writes: collected.table_writes.clone(),
         policies: collected.policies.clone(),
         commitment,
-    };
-    let plan = plan(&inputs);
-    let busy = match collected.replay(&plan.served_hashes) {
-        Some(busy) => busy.to_vec(),
-        None => {
-            if reused {
-                ui.note(
-                    "This credit price changes which reads Superheavy would serve, so the \
-                     estimate signs in to replay warehouse uptime for them.",
-                );
-            }
-            let busy = account
-                .replay(ui, &inputs.lookback, &plan.served_hashes)
-                .await?;
-            collected.replays.push(Replay {
-                served: plan.served_hashes.clone(),
-                busy: busy.clone(),
-            });
-            changed = true;
-            busy
-        }
-    };
-    if let Some(dir) = dir.filter(|_| changed) {
-        let _ = cache::save(dir, key, &collected);
     }
-    let estimate = estimate(
-        &inputs,
-        &plan,
-        &warehouses(&inputs, &busy, &collected.warehouses, &collected.resized),
-    );
-    Ok((inputs, plan, estimate))
+}
+
+fn estimate_from(collected: &Collected, inputs: &Inputs, plan: &Plan) -> Estimate {
+    estimate(
+        inputs,
+        plan,
+        &warehouses(
+            inputs,
+            &collected.busy,
+            &collected.warehouses,
+            &collected.resized,
+        ),
+    )
 }
 
 fn rerun_with_pdf(args: &EstimateArgs) -> String {
@@ -725,25 +725,29 @@ mod tests {
     struct Fake {
         now: Timestamp,
         collects: usize,
-        replays: Vec<BTreeSet<String>>,
+        replays: Vec<(Lookback, BTreeSet<String>)>,
+        before_replay: Option<Box<dyn FnOnce()>>,
     }
 
     impl Account for Fake {
         async fn collect(&mut self, _: &Ui, _: u32) -> Result<Collected, Box<dyn Error>> {
             self.collects += 1;
-            Ok(Collected {
-                replays: Vec::new(),
-                ..cache::tests::sample(self.now)
-            })
+            let mut collected = cache::tests::sample(self.now);
+            collected.served = BTreeSet::new();
+            collected.busy = Vec::new();
+            Ok(collected)
         }
 
         async fn replay(
             &mut self,
             _: &Ui,
-            _: &Lookback,
+            lookback: &Lookback,
             served: &BTreeSet<String>,
         ) -> Result<Vec<Busy>, Box<dyn Error>> {
-            self.replays.push(served.clone());
+            self.replays.push((lookback.clone(), served.clone()));
+            if let Some(hook) = self.before_replay.take() {
+                hook();
+            }
             Ok(
                 [(0, 100, false), (1_000, 1_010, true), (2_000, 2_100, false)]
                     .map(|(start, end, served)| Busy {
@@ -766,6 +770,7 @@ mod tests {
             now: now.parse().unwrap(),
             collects: 0,
             replays: Vec::new(),
+            before_replay: None,
         }
     }
 
@@ -774,18 +779,26 @@ mod tests {
         pdf: Vec<(String, String)>,
     }
 
-    async fn run_at(dir: &Path, list: &[&str], now: &str, account: &mut Fake) -> Run {
+    fn key(days: u32) -> cache::Key {
+        cache::Key::new(&cache::tests::settings(), days).unwrap()
+    }
+
+    async fn run_with(
+        dir: &Path,
+        key: Option<&cache::Key>,
+        list: &[&str],
+        now: &str,
+        account: &mut Fake,
+    ) -> Run {
         let args = parse(list);
         let ui = Ui {
             interactive: false,
             stages: RefCell::default(),
         };
-        let key = cache::Key::new(&cache::tests::settings(), args.days);
         let (inputs, plan, estimate) = figures(
             &args,
             &ui,
-            Some(dir),
-            &key,
+            key.map(|key| (dir, key)),
             now.parse().unwrap(),
             &TimeZone::UTC,
             account,
@@ -796,6 +809,11 @@ mod tests {
             csv: report::csv(&report::rows(&inputs, &plan, &estimate)),
             pdf: pdf::project(&inputs, &plan, &estimate, Some("superheavy-estimate.csv")),
         }
+    }
+
+    async fn run_at(dir: &Path, list: &[&str], now: &str, account: &mut Fake) -> Run {
+        let key = key(parse(list).days);
+        run_with(dir, Some(&key), list, now, account).await
     }
 
     const PRICED: &[&str] = &[
@@ -834,6 +852,22 @@ mod tests {
         assert_eq!(reused.csv, fresh.csv);
         assert_eq!(reused.pdf, fresh.pdf);
         assert!(reused.csv.contains("2.6"), "{}", reused.csv);
+    }
+
+    #[tokio::test]
+    async fn a_connection_without_a_user_never_reuses_or_keeps_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            user: String::new(),
+            auth: connection::Auth::Browser,
+            ..cache::tests::settings()
+        };
+        assert_eq!(cache::Key::new(&settings, 30), None);
+        let mut account = fake("2026-12-07T02:00:00Z");
+        run_with(dir.path(), None, &[], "2026-12-07T02:00:00Z", &mut account).await;
+        run_with(dir.path(), None, &[], "2026-12-07T02:01:00Z", &mut account).await;
+        assert_eq!(account.collects, 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -882,9 +916,12 @@ mod tests {
         )
         .await;
         assert_eq!(account.collects, 2);
-        let key = cache::Key::new(&cache::tests::settings(), 30);
-        let kept = cache::load(dir.path(), &key, "2026-12-08T04:59:00Z".parse().unwrap())
-            .expect("the refreshed inputs are kept");
+        let kept = cache::load(
+            dir.path(),
+            &key(30),
+            "2026-12-08T04:59:00Z".parse().unwrap(),
+        )
+        .expect("the refreshed inputs are kept");
         assert_eq!(kept.collected_at, account.now);
         run_at(dir.path(), &[], "2026-12-07T06:00:00Z", &mut account).await;
         assert_eq!(account.collects, 2);
@@ -909,27 +946,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plan_that_serves_other_reads_replays_only_the_uptime() {
+    async fn a_price_that_serves_other_reads_reads_everything_again() {
         let dir = tempfile::tempdir().unwrap();
-        let key = cache::Key::new(&cache::tests::settings(), 30);
-        let now = "2026-12-07T02:00:00Z";
-        cache::save(
-            dir.path(),
-            &key,
-            &cache::tests::sample(now.parse().unwrap()),
-        )
-        .unwrap();
-        let mut account = fake(now);
-        let reused = run_at(dir.path(), PRICED, "2026-12-07T03:00:00Z", &mut account).await;
-        assert_eq!(account.collects, 0);
+        let mut old = cache::tests::sample("2026-12-07T02:00:00Z".parse().unwrap());
+        old.lookback.from = "2026-10-31T00:00:00.000Z".into();
+        cache::save(dir.path(), &key(30), &old).unwrap();
+        let mut account = fake("2026-12-07T03:00:00Z");
+        let rerun = run_at(dir.path(), PRICED, "2026-12-07T03:00:00Z", &mut account).await;
+        assert_eq!(account.collects, 1);
         assert_eq!(account.replays.len(), 1);
-        assert_ne!(account.replays[0], BTreeSet::from(["zzz".to_string()]));
+        assert_ne!(account.replays[0].0, old.lookback);
+        assert_ne!(account.replays[0].1, old.served);
 
         run_at(dir.path(), PRICED, "2026-12-07T03:05:00Z", &mut account).await;
-        assert_eq!((account.collects, account.replays.len()), (0, 1));
+        assert_eq!((account.collects, account.replays.len()), (1, 1));
 
         let empty = tempfile::tempdir().unwrap();
-        let mut fresh_account = fake(now);
+        let mut fresh_account = fake("2026-12-07T03:00:00Z");
         let fresh = run_at(
             empty.path(),
             PRICED,
@@ -937,8 +970,30 @@ mod tests {
             &mut fresh_account,
         )
         .await;
-        assert_eq!(reused.csv, fresh.csv);
-        assert_eq!(reused.pdf, fresh.pdf);
+        assert_eq!(rerun.csv, fresh.csv);
+        assert_eq!(rerun.pdf, fresh.pdf);
+    }
+
+    #[tokio::test]
+    async fn kept_inputs_always_come_from_one_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = cache::tests::sample("2026-12-07T02:00:00Z".parse().unwrap());
+        cache::save(dir.path(), &key(30), &old).unwrap();
+        let mut account = fake("2026-12-07T03:00:00Z");
+        let (path, stale) = (dir.path().to_path_buf(), old.clone());
+        account.before_replay = Some(Box::new(move || {
+            cache::save(&path, &key(30), &stale).unwrap();
+        }));
+        run_at(dir.path(), PRICED, "2026-12-07T03:00:00Z", &mut account).await;
+        let kept = cache::load(
+            dir.path(),
+            &key(30),
+            "2026-12-07T03:02:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kept.collected_at, account.now);
+        assert_eq!(kept.lookback, account.replays[0].0);
+        assert_eq!(kept.served, account.replays[0].1);
     }
 
     #[test]

@@ -1,8 +1,8 @@
-//! Keeps what an estimate read from an account for 24 hours, so that a rerun with other prices,
-//! a commitment, another CSV path or a PDF report computes again without signing in.
+//! Keeps what an estimate read from an account for 24 hours, so that a rerun with a commitment,
+//! another CSV path, a PDF report or a credit price that serves the same reads computes again
+//! without signing in.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
@@ -36,8 +36,10 @@ pub struct Key {
 }
 
 impl Key {
-    pub fn new(settings: &Settings, days: u32) -> Key {
-        Key {
+    /// None when the connection names no user, so that two people who sign in to the same
+    /// account and role through it never share inputs.
+    pub fn new(settings: &Settings, days: u32) -> Option<Key> {
+        (!settings.user.is_empty()).then(|| Key {
             version: env!("CARGO_PKG_VERSION").to_string(),
             account: settings.account.clone(),
             host: settings.host.clone(),
@@ -45,7 +47,7 @@ impl Key {
             role: settings.role.clone(),
             authenticator: settings.auth.label().to_string(),
             days,
-        }
+        })
     }
 
     fn file_name(&self) -> String {
@@ -56,8 +58,8 @@ impl Key {
     }
 }
 
-/// Everything an estimate reads from the account except the uptime replay, which depends on
-/// the plan.
+/// Everything an estimate reads from an account, with the uptime replay for the reads its plan
+/// served.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Collected {
     pub collected_at: Timestamp,
@@ -74,23 +76,9 @@ pub struct Collected {
     pub policies: BTreeMap<TableRef, Policy>,
     pub warehouses: Vec<WarehouseSettings>,
     pub resized: BTreeSet<String>,
-    /// Warehouse uptime replayed for each set of served hashes a plan picked.
-    pub replays: Vec<Replay>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Replay {
+    /// The served hashes the uptime was replayed for.
     pub served: BTreeSet<String>,
     pub busy: Vec<Busy>,
-}
-
-impl Collected {
-    pub fn replay(&self, served: &BTreeSet<String>) -> Option<&[Busy]> {
-        self.replays
-            .iter()
-            .find(|r| &r.served == served)
-            .map(|r| r.busy.as_slice())
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,43 +111,127 @@ pub fn dir(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
 }
 
 /// The inputs collected for KEY in DIR less than [LIFETIME] before NOW. A missing, unreadable,
-/// expired or older-format file reads as none.
+/// expired or older-format file reads as none, and so does any file or directory that is a
+/// symbolic link, belongs to another user or that others can read or write.
 pub fn load(dir: &Path, key: &Key, now: Timestamp) -> Option<Collected> {
-    let text = std::fs::read(dir.join(key.file_name())).ok()?;
+    let text = private::read(dir, &key.file_name()).ok()?;
     let file: File = serde_json::from_slice(&text).ok()?;
     let age = now.duration_since(file.collected.collected_at);
     (file.format == FORMAT && &file.key == key && age >= SignedDuration::ZERO && age < LIFETIME)
         .then_some(file.collected)
 }
 
-/// Replaces the inputs kept for KEY in DIR, readable and writable only by the user.
+/// Replaces the inputs kept for KEY in DIR. DIR is created, or made, readable only by the user,
+/// and a directory that is a symbolic link or belongs to another user is refused.
 pub fn save(dir: &Path, key: &Key, collected: &Collected) -> std::io::Result<()> {
-    create_private_dir(dir)?;
     let json = serde_json::to_vec(&File {
         format: FORMAT,
         key: key.clone(),
         collected: collected.clone(),
     })
     .map_err(std::io::Error::other)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(&json)?;
-    file.persist(dir.join(key.file_name()))
-        .map_err(|e| e.error)?;
-    Ok(())
+    private::write(dir, &key.file_name(), &json)
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+#[cfg(unix)]
+mod private {
+    use std::io::{Error, ErrorKind, Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+
+    use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open, openat, renameat, unlinkat};
+    use rustix::process::geteuid;
+
+    fn owned(fd: &OwnedFd, kind: FileType) -> std::io::Result<u32> {
+        let stat = fstat(fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != kind || stat.st_uid != geteuid().as_raw() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "not the user's own",
+            ));
+        }
+        Ok(stat.st_mode as u32 & 0o777)
+    }
+
+    fn directory(dir: &Path, create: bool) -> std::io::Result<OwnedFd> {
+        if create {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(dir)?;
+        }
+        let fd = open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mode = owned(&fd, FileType::Directory)?;
+        if mode & 0o077 != 0 {
+            if !create {
+                return Err(Error::new(ErrorKind::PermissionDenied, "open to others"));
+            }
+            fchmod(&fd, Mode::from_raw_mode(0o700))?;
+        }
+        Ok(fd)
+    }
+
+    pub fn read(dir: &Path, name: &str) -> std::io::Result<Vec<u8>> {
+        let dir = directory(dir, false)?;
+        let fd = openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if owned(&fd, FileType::RegularFile)? & 0o077 != 0 {
+            return Err(Error::new(ErrorKind::PermissionDenied, "open to others"));
+        }
+        let mut text = Vec::new();
+        std::fs::File::from(fd).read_to_end(&mut text)?;
+        Ok(text)
+    }
+
+    pub fn write(dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<()> {
+        let dir = directory(dir, true)?;
+        let temporary = format!(".{name}.{}.{}", std::process::id(), nanos());
+        let fd = openat(
+            &dir,
+            &temporary,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
+        let written = std::fs::File::from(fd)
+            .write_all(contents)
+            .and_then(|()| Ok(renameat(&dir, &temporary, &dir, name)?));
+        if written.is_err() {
+            let _ = unlinkat(&dir, &temporary, rustix::fs::AtFlags::empty());
+        }
+        written
+    }
+
+    fn nanos() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    }
+}
+
+#[cfg(not(unix))]
+mod private {
+    use std::io::Write;
+    use std::path::Path;
+
+    pub fn read(dir: &Path, name: &str) -> std::io::Result<Vec<u8>> {
+        std::fs::read(dir.join(name))
+    }
+
+    pub fn write(dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(contents)?;
+        file.persist(dir.join(name)).map_err(|e| e.error)?;
+        Ok(())
+    }
 }
 
 /// The line a reused run prints, with the collection time in the local time zone.
@@ -299,18 +371,16 @@ pub(crate) mod tests {
                 auto_suspend_seconds: Some(60),
             }],
             resized: BTreeSet::new(),
-            replays: vec![Replay {
-                served: BTreeSet::from(["zzz".to_string()]),
-                busy: vec![Busy {
-                    warehouse: "BI_WH".into(),
-                    cluster: 1,
-                    served: false,
-                    start_ms: 0,
-                    end_ms: 100_000,
-                    credits_per_hour: 33.1,
-                    warehouse_type: "STANDARD".into(),
-                    resized: false,
-                }],
+            served: BTreeSet::from(["zzz".to_string()]),
+            busy: vec![Busy {
+                warehouse: "BI_WH".into(),
+                cluster: 1,
+                served: false,
+                start_ms: 0,
+                end_ms: 100_000,
+                credits_per_hour: 33.1,
+                warehouse_type: "STANDARD".into(),
+                resized: false,
             }],
         }
     }
@@ -334,7 +404,7 @@ pub(crate) mod tests {
     fn inputs_come_back_for_the_same_key_only() {
         let dir = tempfile::tempdir().unwrap();
         let now = at("2026-12-07T02:42:00Z");
-        let key = Key::new(&settings(), 30);
+        let key = Key::new(&settings(), 30).unwrap();
         save(dir.path(), &key, &sample(now)).unwrap();
         assert_eq!(load(dir.path(), &key, now), Some(sample(now)));
 
@@ -343,7 +413,7 @@ pub(crate) mod tests {
             ..settings()
         };
         assert_eq!(
-            load(dir.path(), &Key::new(&other_warehouse, 30), now),
+            load(dir.path(), &Key::new(&other_warehouse, 30).unwrap(), now),
             Some(sample(now)),
             "the warehouse that runs the queries does not change what they read"
         );
@@ -352,7 +422,7 @@ pub(crate) mod tests {
             ..settings()
         };
         assert_eq!(
-            load(dir.path(), &Key::new(&other_key_file, 30), now),
+            load(dir.path(), &Key::new(&other_key_file, 30).unwrap(), now),
             Some(sample(now))
         );
 
@@ -365,7 +435,8 @@ pub(crate) mod tests {
                         ..settings()
                     },
                     30,
-                ),
+                )
+                .unwrap(),
             ),
             (
                 "host",
@@ -375,7 +446,8 @@ pub(crate) mod tests {
                         ..settings()
                     },
                     30,
-                ),
+                )
+                .unwrap(),
             ),
             (
                 "user",
@@ -385,7 +457,8 @@ pub(crate) mod tests {
                         ..settings()
                     },
                     30,
-                ),
+                )
+                .unwrap(),
             ),
             (
                 "role",
@@ -395,7 +468,8 @@ pub(crate) mod tests {
                         ..settings()
                     },
                     30,
-                ),
+                )
+                .unwrap(),
             ),
             (
                 "authenticator",
@@ -405,14 +479,15 @@ pub(crate) mod tests {
                         ..settings()
                     },
                     30,
-                ),
+                )
+                .unwrap(),
             ),
-            ("days", Key::new(&settings(), 14)),
+            ("days", Key::new(&settings(), 14).unwrap()),
             (
                 "version",
                 Key {
                     version: "0.0.1".into(),
-                    ..Key::new(&settings(), 30)
+                    ..Key::new(&settings(), 30).unwrap()
                 },
             ),
         ];
@@ -424,7 +499,7 @@ pub(crate) mod tests {
     #[test]
     fn inputs_expire_after_24_hours() {
         let dir = tempfile::tempdir().unwrap();
-        let key = Key::new(&settings(), 30);
+        let key = Key::new(&settings(), 30).unwrap();
         let collected = at("2026-12-06T02:42:00Z");
         save(dir.path(), &key, &sample(collected)).unwrap();
         assert!(load(dir.path(), &key, at("2026-12-07T02:41:59Z")).is_some());
@@ -435,7 +510,7 @@ pub(crate) mod tests {
     #[test]
     fn a_corrupt_or_older_file_reads_as_none() {
         let dir = tempfile::tempdir().unwrap();
-        let key = Key::new(&settings(), 30);
+        let key = Key::new(&settings(), 30).unwrap();
         let now = at("2026-12-07T02:42:00Z");
         let path = dir.path().join(key.file_name());
 
@@ -455,13 +530,69 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("superheavy").join("estimate");
-        let key = Key::new(&settings(), 30);
+        let key = Key::new(&settings(), 30).unwrap();
         save(&dir, &key, &sample(at("2026-12-07T02:42:00Z"))).unwrap();
         save(&dir, &key, &sample(at("2026-12-07T03:42:00Z"))).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.join(key.file_name())), 0o600);
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_directory_open_to_others_is_made_private_before_use() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("estimate");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let key = Key::new(&settings(), 30).unwrap();
+        let now = at("2026-12-07T02:42:00Z");
+        save(&dir, &key, &sample(now)).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(load(&dir, &key, now).is_some());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            load(&dir, &key, now),
+            None,
+            "a directory open to others is not read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_and_files_open_to_others_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        let key = Key::new(&settings(), 30).unwrap();
+        let now = at("2026-12-07T02:42:00Z");
+        save(&real, &key, &sample(now)).unwrap();
+
+        let linked_dir = root.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked_dir).unwrap();
+        assert_eq!(load(&linked_dir, &key, now), None);
+        assert!(save(&linked_dir, &key, &sample(now)).is_err());
+
+        let file = real.join(key.file_name());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load(&real, &key, now), None);
+
+        std::fs::rename(&file, real.join("elsewhere.json")).unwrap();
+        std::fs::set_permissions(
+            real.join("elsewhere.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(real.join("elsewhere.json"), &file).unwrap();
+        assert_eq!(load(&real, &key, now), None);
+
+        save(&real, &key, &sample(now)).unwrap();
+        assert!(!std::fs::symlink_metadata(&file).unwrap().is_symlink());
+        assert!(load(&real, &key, now).is_some());
     }
 
     #[test]
@@ -471,7 +602,7 @@ pub(crate) mod tests {
             auth: Auth::ProgrammaticAccessToken("pat-secret-value".into()),
             ..settings()
         };
-        let key = Key::new(&settings, 30);
+        let key = Key::new(&settings, 30).unwrap();
         save(dir.path(), &key, &sample(at("2026-12-07T02:42:00Z"))).unwrap();
         let text = std::fs::read_to_string(dir.path().join(key.file_name())).unwrap();
         assert!(!text.contains("pat-secret-value"));

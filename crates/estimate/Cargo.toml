@@ -23,5 +23,8 @@ tempfile = "3"
 tokio.workspace = true
 toml = "1.2.3"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
 [lints]
 workspace = true

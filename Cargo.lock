@@ -3929,6 +3929,7 @@ dependencies = [
  "cliclack",
  "console",
  "jiff",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.3",
