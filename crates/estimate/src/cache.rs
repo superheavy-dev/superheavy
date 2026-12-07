@@ -89,9 +89,12 @@ struct File {
 }
 
 /// The directory collected inputs are kept in: `XDG_CACHE_HOME` when set, else the platform's
-/// cache directory (`~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows, `~/.cache`
-/// elsewhere), each under `superheavy/estimate`.
+/// cache directory (`~/Library/Caches` on macOS, `~/.cache` elsewhere), each under
+/// `superheavy/estimate`. None on platforms other than Unix, which keep nothing.
 pub fn dir(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if cfg!(not(unix)) {
+        return None;
+    }
     let set = |name: &str| {
         env(name)
             .filter(|v| !v.is_empty())
@@ -99,9 +102,7 @@ pub fn dir(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
             .filter(|p| p.is_absolute())
     };
     let base = set("XDG_CACHE_HOME").or_else(|| {
-        if cfg!(windows) {
-            set("LOCALAPPDATA")
-        } else if cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos") {
             set("HOME").map(|home| home.join("Library").join("Caches"))
         } else {
             set("HOME").map(|home| home.join(".cache"))
@@ -218,19 +219,18 @@ mod private {
 
 #[cfg(not(unix))]
 mod private {
-    use std::io::Write;
     use std::path::Path;
 
-    pub fn read(dir: &Path, name: &str) -> std::io::Result<Vec<u8>> {
-        std::fs::read(dir.join(name))
+    fn unsupported() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::Unsupported, "kept only on Unix")
     }
 
-    pub fn write(dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(contents)?;
-        file.persist(dir.join(name)).map_err(|e| e.error)?;
-        Ok(())
+    pub fn read(_: &Path, _: &str) -> std::io::Result<Vec<u8>> {
+        Err(unsupported())
+    }
+
+    pub fn write(_: &Path, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(unsupported())
     }
 }
 
@@ -611,7 +611,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_cache_lives_in_the_user_cache_directory() {
+    fn the_cache_lives_in_the_user_cache_directory_on_unix_only() {
         let env = |vars: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 vars.iter()
@@ -619,23 +619,24 @@ pub(crate) mod tests {
                     .map(|(_, v)| v.to_string())
             }
         };
+        let unix = |path: &str| cfg!(unix).then(|| PathBuf::from(path));
         assert_eq!(
             dir(env(&[("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home/u")])),
-            Some(PathBuf::from("/xdg/superheavy/estimate"))
+            unix("/xdg/superheavy/estimate")
         );
-        let platform = if cfg!(windows) {
-            dir(env(&[("LOCALAPPDATA", "C:\\Users\\u\\AppData\\Local")]))
+        let platform = if cfg!(target_os = "macos") {
+            unix("/home/u/Library/Caches/superheavy/estimate")
         } else {
-            dir(env(&[("XDG_CACHE_HOME", "relative"), ("HOME", "/home/u")]))
+            unix("/home/u/.cache/superheavy/estimate")
         };
-        let expected = if cfg!(windows) {
-            PathBuf::from("C:\\Users\\u\\AppData\\Local\\superheavy\\estimate")
-        } else if cfg!(target_os = "macos") {
-            PathBuf::from("/home/u/Library/Caches/superheavy/estimate")
-        } else {
-            PathBuf::from("/home/u/.cache/superheavy/estimate")
-        };
-        assert_eq!(platform, Some(expected));
+        assert_eq!(
+            dir(env(&[("XDG_CACHE_HOME", "relative"), ("HOME", "/home/u")])),
+            platform
+        );
+        assert_eq!(
+            dir(env(&[("LOCALAPPDATA", "C:\\Users\\u\\AppData\\Local")])),
+            None
+        );
         assert_eq!(dir(env(&[])), None);
     }
 

@@ -111,11 +111,11 @@ the account's host, so a proxy sees only that host name. The estimate follows no
 
 ### Reruns
 
-When the connection names a user, what the estimate reads from the account is kept for 24 hours,
-and a rerun that changes only the commitment, `--out` or `--pdf` computes again at once, with no
-Snowflake sign-in and no query. That covers the `--pdf` rerun the report suggests. A rerun with
-another `--credit-price` is just as quick unless the new price changes which reads Superheavy would
-serve; then it reads the account again. A reused run prints when the data was read:
+On macOS and Linux, when the connection names a user, what the estimate reads from the account is
+kept for 24 hours, and a rerun that changes only the commitment, `--out` or `--pdf` computes again
+at once, with no Snowflake sign-in and no query. That covers the `--pdf` rerun the report suggests.
+A rerun with another `--credit-price` is just as quick unless the new price changes which reads
+Superheavy would serve; then it reads the account again. A reused run prints when the data was read:
 
 ```text
 Using data collected at 11:42 (2 h ago). Run with --refresh to collect again.
@@ -125,17 +125,17 @@ The estimate also reads the account again when the data is 24 hours old, when `-
 or when any of these differ from the run that read it: the Superheavy version, `--days`, or the
 connection's account identifier, host, user, role or kind of sign-in (key pair, programmatic access
 token, OAuth or browser). The connection's name and warehouse don't matter. A connection without a
-`user` (or `SNOWFLAKE_USER`) keeps nothing, so every run signs in.
+`user` (or `SNOWFLAKE_USER`) keeps nothing, and nothing is kept on Windows; every run there
+signs in.
 
 The data is a JSON file per connection in `superheavy/estimate` under `XDG_CACHE_HOME` when it is
-set, else under the platform's cache directory (`~/Library/Caches` on macOS, `%LOCALAPPDATA%` on
-Windows, `~/.cache` elsewhere). Only you can read it. On macOS and Linux the estimate makes the
-directory private and ignores the file if it or the directory is a symbolic link, belongs to another
-user or is open to others. It holds the figures the estimate computes from: credits per warehouse
-and day, query counts and credits per role, user and client application, table names with their
-sizes, write counts and policy names, query-shape hashes with their credits and the names of the
-constructs that keep them on Snowflake, and warehouse uptime. It holds no SQL text, no literal and
-no credential, and the file is never sent anywhere. Delete the directory to remove it.
+set, else under `~/Library/Caches` on macOS or `~/.cache` on Linux. Only you can read it. The
+estimate makes the directory private and ignores the file if it or the directory is a symbolic link,
+belongs to another user or is open to others. It holds the figures the estimate computes from:
+credits per warehouse and day, query counts and credits per role, user and client application, table
+names with their sizes, write counts and policy names, query-shape hashes with their credits and the
+names of the constructs that keep them on Snowflake, and warehouse uptime. It holds no SQL text, no
+literal and no credential, and the file is never sent anywhere. Delete the directory to remove it.
 
 The estimate tags its session with `QUERY_TAG = '{"app":"superheavy","purpose":"estimate"}'`, so you
 can find its queries in `QUERY_HISTORY`. Any `ALTER WAREHOUSE` statement in the output is a
