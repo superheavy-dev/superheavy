@@ -56,6 +56,9 @@ pub struct EstimateArgs {
     /// Also write a PDF report to share, printed by the Hatchmark CLI [default path: superheavy-estimate.pdf]
     #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = DEFAULT_PDF)]
     pub pdf: Option<PathBuf>,
+    /// Write the PDF report without opening it [default: opens on a terminal, outside CI]
+    #[arg(long, requires = "pdf")]
+    pub no_open: bool,
     /// Print the figures as JSON on stdout instead of the report
     #[arg(long)]
     pub json: bool,
@@ -249,7 +252,7 @@ pub async fn run(
                 ui.note(&format!(
                     "Sign in to {account} in your browser. If it does not open, visit:\n{url}"
                 ));
-                open_browser(url);
+                open_in_default_app(url);
             };
             let token = ui
                 .step("sign_in", "Waiting for the browser sign-in", async {
@@ -404,6 +407,12 @@ pub async fn run(
             pdf::render(&project, &absolute)
         })
         .await?;
+        if !args.no_open
+            && std::io::stdout().is_terminal()
+            && std::env::var_os("CI").is_none_or(|v| v.is_empty())
+        {
+            open_in_default_app(&absolute.to_string_lossy());
+        }
     }
     if args.json {
         println!("{}", report::json(&rows));
@@ -481,7 +490,7 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-fn open_browser(url: &str) {
+fn open_in_default_app(url: &str) {
     let command = if cfg!(target_os = "macos") {
         ("open", vec![url])
     } else if cfg!(windows) {
@@ -604,6 +613,12 @@ mod tests {
         assert_eq!(
             parse(&["--pdf", "q4.pdf"]).pdf,
             Some(PathBuf::from("q4.pdf"))
+        );
+        assert!(parse(&["--pdf", "--no-open"]).no_open);
+        assert!(!parse(&["--pdf"]).no_open);
+        assert!(
+            Cli::try_parse_from(["estimate", "--no-open"]).is_err(),
+            "--no-open needs --pdf"
         );
     }
 

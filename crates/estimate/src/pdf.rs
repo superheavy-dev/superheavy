@@ -1,7 +1,6 @@
 //! The estimate as a PDF report, printed by the Hatchmark CLI from a project written to a
 //! temporary directory.
 
-use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,14 +8,12 @@ use std::process::{Command, Stdio};
 use superheavy_core::rightsizing::recommendations;
 
 use crate::report::{action_label, share_label};
-use crate::{
-    DAYS_PER_MONTH, Estimate, Inputs, Plan, Range, SHORT_LOOKBACK_DAYS, Share, Tier,
-    solo_resume_factor,
-};
+use crate::{Estimate, Inputs, Plan, Range, SHORT_LOOKBACK_DAYS, Share, Tier, solo_resume_factor};
 
 const TOP: usize = 5;
-const HOURS_PER_SCALED_MONTH: f64 = DAYS_PER_MONTH * 24.0;
 const REPORT: &str = "estimate";
+const LOGO: &str = include_str!("../../../docs/logo/light.svg");
+const WHAT: &str = "**A Snowflake cache in your own cloud.** Superheavy is an open-source read cache for Snowflake. It copies the tables your tools read most into object storage in your cloud and answers eligible queries there with DuckDB. Superheavy answers eligible queries on its own servers. Otherwise, including on an engine error, it forwards the query to Snowflake. Snowflake keeps every table and remains the source of truth.";
 
 /// The command that installs the Hatchmark CLI.
 pub const INSTALL: &str = "npm install -g hatchmark";
@@ -291,44 +288,35 @@ pub fn project(
     let mut sources: Vec<&'static str> = Vec::new();
 
     let sync = estimate.sync_credits_per_month * price;
-    let tier = plan
+    let servers = plan
         .tier
-        .map_or("no deployment needed".to_string(), |t: Tier| {
-            format!(
-                "2 x {}, {:.1} GB mirror, AWS us-east-1 on-demand prices",
-                t.instance,
-                plan.hot_set_bytes as f64 / 1e9
-            )
+        .map_or("Superheavy servers in your cloud".to_string(), |t: Tier| {
+            format!("Superheavy servers in your cloud (2 x {})", t.instance)
         });
     let lines = [
         (
-            "Warehouse time that stops".to_string(),
+            "Snowflake warehouse time that stops".to_string(),
             Range {
                 low: estimate.avoided_compute_range.low * m * price,
                 high: estimate.avoided_compute_range.high * m * price,
             },
         ),
         (
-            "Cloud services: saved, or at the low end the lost daily allowance and sync polling"
-                .to_string(),
+            "Snowflake cloud services".to_string(),
             Range {
                 low: -estimate.cloud_services_increase_bound * m * price,
                 high: estimate.cloud_services_saved * m * price,
             },
         ),
         (
-            format!(
-                "Sync copies ({:.1} credits a month, {:.1} times at the low end)",
-                estimate.sync_credits_per_month + 0.0,
-                solo_resume_factor()
-            ),
+            "Snowflake credits to keep the copy in sync".to_string(),
             Range {
                 low: -solo_resume_factor() * sync,
                 high: -sync,
             },
         ),
         (
-            format!("Infrastructure in your cloud ({tier})"),
+            servers,
             Range {
                 low: -estimate.infrastructure_usd_per_month,
                 high: -estimate.infrastructure_usd_per_month,
@@ -345,43 +333,34 @@ pub fn project(
     files.push(("data/savings.csv".to_string(), savings.0));
     sources.push("savings");
     for (name, label) in [
-        ("low_month", "Low, a month"),
-        ("high_month", "High, a month"),
-        ("low_year", "Low, a year"),
-        ("high_year", "High, a year"),
+        ("low_month", "Low end"),
+        ("high_month", "High end"),
+        ("low_year", "Low end, a year"),
+        ("high_year", "High end, a year"),
     ] {
         metrics.push((name, metric(label, "savings", name, Format::Usd)));
     }
 
     let read_total: f64 = plan.shares.values().sum();
     let served = plan.shares.get(&Share::Served).copied().unwrap_or(0.0);
-    let reads_total: u64 = plan.queries.values().sum();
-    let served_reads = plan.queries.get(&Share::Served).copied().unwrap_or(0);
-    let reads_a_month = |share: &Share| plan.queries.get(share).copied().unwrap_or(0) as f64 * m;
-    let mut reads = Csv::new(&["reads", "answered_by", "reads_month", "spend_month"]);
+    let mut reads = Csv::new(&["answered_by", "spend_month"]);
     for (share, credits) in &plan.shares {
         reads.row(
-            &[
-                share_label(*share),
-                if *share == Share::Served {
-                    "Mirror"
-                } else {
-                    "Snowflake"
-                },
-            ],
-            &[reads_a_month(share), month(*credits)],
+            &[if *share == Share::Served {
+                "Superheavy"
+            } else {
+                "Snowflake"
+            }],
+            &[month(*credits)],
         );
     }
     files.push(("data/reads.csv".to_string(), reads.0));
     sources.push("reads");
     metrics.push((
-        "reads_month",
-        metric("Reads a month", "reads", "reads_month", Format::Number(0)),
-    ));
-    metrics.push((
         "spend_month",
-        metric("Spend a month", "reads", "spend_month", Format::Usd),
+        metric("Read spend a month", "reads", "spend_month", Format::Usd),
     ));
+
     let fallbacks: Vec<(&Share, &f64)> = plan
         .shares
         .iter()
@@ -396,26 +375,12 @@ pub fn project(
         sources.push("fallbacks");
         metrics.push((
             "fallback_spend",
-            metric("Spend a month", "fallbacks", "spend_month", Format::Usd),
-        ));
-    }
-
-    let mut constructs: BTreeMap<String, f64> = BTreeMap::new();
-    for (name, credits) in &plan.constructs {
-        *constructs
-            .entry(superheavy_telemetry::construct(name))
-            .or_default() += credits;
-    }
-    if !constructs.is_empty() {
-        let mut csv = Csv::new(&["construct", "spend_month"]);
-        for (name, credits) in &constructs {
-            csv.row(&[name], &[month(*credits)]);
-        }
-        files.push(("data/constructs.csv".to_string(), csv.0));
-        sources.push("constructs");
-        metrics.push((
-            "construct_spend",
-            metric("Spend a month", "constructs", "spend_month", Format::Usd),
+            metric(
+                "Read spend a month",
+                "fallbacks",
+                "spend_month",
+                Format::Usd,
+            ),
         ));
     }
 
@@ -432,60 +397,31 @@ pub fn project(
         sources.push("warehouses");
         metrics.push((
             "saved_low",
-            metric("Saved a month, low", "warehouses", "low", Format::Usd),
+            metric("Saved a month, low end", "warehouses", "low", Format::Usd),
         ));
         metrics.push((
             "saved_high",
-            metric("Saved a month, high", "warehouses", "high", Format::Usd),
+            metric("Saved a month, high end", "warehouses", "high", Format::Usd),
         ));
     }
 
-    let served_per_month = served_reads as f64 * m;
-    let share = |part: f64, whole: f64| if whole > 0.0 { part / whole } else { 0.0 };
-    let facts: [(&'static str, &'static str, Format, f64); 9] = [
+    let facts: [(&'static str, &'static str, Format, f64); 3] = [
         ("credit_price", "Credit price", Format::UsdCents, price),
         (
             "lookback_days",
-            "Lookback days",
+            "Days of usage logs",
             Format::Number(1),
             inputs.lookback.days,
         ),
         (
-            "month_days",
-            "Days in a month",
-            Format::Number(2),
-            DAYS_PER_MONTH,
-        ),
-        ("scaled_by", "Scaled by", Format::Number(0), m),
-        (
             "served_spend",
-            "Read spend from the mirror",
+            "Read spend Superheavy answers",
             Format::Percent,
-            share(served, read_total),
-        ),
-        (
-            "served_reads",
-            "Reads from the mirror",
-            Format::Percent,
-            share(served_reads as f64, reads_total as f64),
-        ),
-        (
-            "free_reads",
-            "Reads with no warehouse",
-            Format::Number(0),
-            inputs.workload.warehouse_free_reads as f64,
-        ),
-        (
-            "mirror_reads_month",
-            "Mirror reads a month",
-            Format::Number(0),
-            served_per_month,
-        ),
-        (
-            "mirror_reads_hour",
-            "Mirror reads an hour",
-            Format::Number(1),
-            served_per_month / HOURS_PER_SCALED_MONTH,
+            if read_total > 0.0 {
+                served / read_total
+            } else {
+                0.0
+            },
         ),
     ];
     let names: Vec<&str> = facts.iter().map(|f| f.0).collect();
@@ -498,7 +434,7 @@ pub fn project(
     }
 
     let mut project = String::from(
-        "version: 1\nname: Superheavy\ndataDir: data\nmetricsDir: metrics\ndashboardsDir: dashboards\noutDir: dist\nlocale: en-US\ncurrency: USD\ntimezone: UTC\ntelemetry: false\nsources:\n",
+        "version: 1\nname: Savings estimate\nbrand:\n  logo: logo.svg\ndataDir: data\nmetricsDir: metrics\ndashboardsDir: dashboards\noutDir: dist\nlocale: en-US\ncurrency: USD\ntimezone: UTC\ntelemetry: false\nsources:\n",
     );
     for source in &sources {
         let _ = write!(
@@ -507,109 +443,69 @@ pub fn project(
         );
     }
     files.push(("hatchmark.yaml".to_string(), project));
+    files.push(("logo.svg".to_string(), LOGO.to_string()));
     for (name, metric) in &metrics {
         files.push((format!("metrics/{name}.yaml"), metric.yaml()));
     }
 
     let mut report = format!(
-        "---\ntitle: Superheavy savings estimate\n{}---\n\n",
+        "---\ntitle: Snowflake savings estimate\n{}pdf:\n  paper: letter\n---\n\n",
         period(inputs)
     );
     let _ = writeln!(
         report,
-        "Net savings of **{{{{low_month}}}} to {{{{high_month}}}} a month**, {{{{low_year}}}} to {{{{high_year}}}} a year.\n"
+        "Superheavy would save this Snowflake account **{{{{low_month}}}} to {{{{high_month}}}} a month**, {{{{low_year}}}} to {{{{high_year}}}} a year, after its own running cost.\n"
+    );
+    let _ = writeln!(report, "## What Superheavy is\n\n{WHAT}\n");
+    let _ = writeln!(
+        report,
+        "## Where the savings come from\n\nSuperheavy would answer {{{{served_spend}}}} of the account's read spend. The rest stays on Snowflake."
+    );
+    block(
+        &mut report,
+        "type: table\ntitle: Net savings a month\nby: [line]\nmetrics: [low_month, high_month]\nsort:\n  by: high_month\n  order: desc\n",
     );
     let _ = writeln!(
         report,
-        "The lookback holds {{{{lookback_days}}}} days of usage logs, scaled to a {{{{month_days}}}}-day month. Region {}. Credit price {{{{credit_price}}}}{}.",
-        markdown(&inputs.region),
+        "The low end counts the least warehouse time that stops and a whole warehouse resume for every sync. {}\n",
         if inputs.price.assumed {
-            ", the on-demand Enterprise list price in us-east-1; pass \\-\\-credit\\-price with yours"
+            "Priced at {{credit_price}} a credit, the list price; \\-\\-credit\\-price sets yours."
         } else {
-            ""
+            "Priced at {{credit_price}} a credit."
         }
     );
     if inputs.lookback.days < SHORT_LOOKBACK_DAYS {
         let _ = writeln!(
             report,
-            "\n**Only {{{{lookback_days}}}} days of history, so every monthly figure is that history scaled {{{{scaled_by}}}} times.** Run again once the account has a week or more."
+            "**Based on only {{{{lookback_days}}}} days of usage logs.**\n"
         );
     }
-    block(
-        &mut report,
-        "type: table\ntitle: Net savings\nby: [line]\nmetrics: [low_month, high_month, low_year, high_year]\nsort:\n  by: high_month\n  order: desc\n",
-    );
-    let _ = writeln!(
+    let _ = write!(
         report,
-        "The low end takes the least warehouse time that stops, every cloud-services increase and no cloud-services saving, and charges each sync copy a whole resume. Infrastructure leaves out the sync controller, NAT, monitoring and data transfer.\n"
+        "## Next step\n\nSet up Superheavy in your cloud: [superheavy.dev/docs/quickstart](https://superheavy.dev/docs/quickstart)."
     );
-
-    let _ = writeln!(
-        report,
-        "---\n\n## Reads answered from the mirror and by Snowflake\n\nSuperheavy answers {{{{served_spend}}}} of read spend ({{{{served_reads}}}} of reads) from the mirror. The rest goes to Snowflake. {{{{free_reads}}}} successful SELECTs were answered by the result cache or metadata. They use no warehouse compute and are not counted."
-    );
+    if let Some(csv) = csv {
+        let _ = write!(report, " Every figure and its formula: {}.", markdown(csv));
+    }
+    let _ = writeln!(report, "\n\n---\n\n## Detail");
     block(
         &mut report,
-        "type: pie\ntitle: Read spend a month\nby: answered_by\nmetric: spend_month\nheight: compact\n",
+        "type: pie\ntitle: Who answers the read spend\nby: answered_by\nmetric: spend_month\nheight: compact\n",
     );
-    block(
-        &mut report,
-        "type: table\ntitle: Reads by who answers them\nby: [reads, answered_by]\nmetrics: [reads_month, spend_month]\npercentOfTotal: [spend_month]\nsort:\n  by: spend_month\n  order: desc\n",
-    );
-    let _ = writeln!(report, "---\n\n## Top reasons reads stay on Snowflake\n");
     if !fallbacks.is_empty() {
         block(
             &mut report,
             &format!(
-                "type: bar_list\ntitle: Read spend a month that stays on Snowflake\nmetric: fallback_spend\nby: reads\nlimit: {TOP}\n"
+                "type: bar_list\ntitle: Why the other reads stay on Snowflake\nmetric: fallback_spend\nby: reads\nlimit: {TOP}\n"
             ),
         );
-    } else {
-        let _ = writeln!(
-            report,
-            "None: every attributed read is answered from the mirror.\n"
-        );
     }
-    if !constructs.is_empty() {
-        block(
-            &mut report,
-            &format!(
-                "type: bar_list\ntitle: Constructs outside the allowlist, by the read spend they keep on Snowflake\nmetric: construct_spend\nby: construct\nlimit: {TOP}\n"
-            ),
-        );
-        let _ = writeln!(
-            report,
-            "A function that is not a Snowflake built-in, such as a user-defined function, is listed as function other.\n"
-        );
-    }
-
-    let _ = writeln!(
-        report,
-        "## Embedded BI headroom\n\nThe mirror takes {{{{mirror_reads_month}}}} reads a month, {{{{mirror_reads_hour}}}} an hour on average over the lookback. None of them waits for a Snowflake warehouse to resume or for a cluster to free up."
-    );
-    if recommended.is_empty() {
-        let _ = writeln!(
-            report,
-            "\nNo warehouse suspends, shrinks or splits once the served reads move.\n"
-        );
-    } else {
+    if !recommended.is_empty() {
         block(
             &mut report,
             "type: table\ntitle: Warehouses once the served reads move\nby: [warehouse, action]\nmetrics: [saved_low, saved_high]\nsort:\n  by: saved_high\n  order: desc\n",
         );
     }
-    let _ = writeln!(
-        report,
-        "Peak clusters come from a replay of each warehouse's uptime with and without the served reads. Latency is not estimated: the usage logs hold no timing for answers from the mirror.\n"
-    );
-    if let Some(csv) = csv {
-        let _ = write!(report, "Every figure and its formula: {}. ", markdown(csv));
-    }
-    let _ = writeln!(
-        report,
-        "Printed by superheavy {}. The estimate runs only read-only queries on the account's usage views. This report holds no SQL text or literal.",
-        markdown(env!("CARGO_PKG_VERSION"))
-    );
     files.push((format!("reports/{REPORT}.md"), report));
     files
 }

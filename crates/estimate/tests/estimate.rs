@@ -1748,29 +1748,20 @@ fn number(field: &str) -> f64 {
 }
 
 #[test]
-fn the_pdf_report_shows_net_savings_a_month_and_a_year_and_where_reads_go() {
-    let (files, e) = report_files("AWS_US_EAST_1", None);
+fn the_pdf_report_leads_with_net_savings_and_says_what_superheavy_is() {
+    let (files, e) = report_files("AWS_US_EAST_1", Some("superheavy-estimate.csv"));
     let net = e.net_usd_per_month(3.0);
     let savings = csv_rows(&files["data/savings.csv"]);
     let lines: Vec<&str> = savings.iter().map(|r| r[0].as_str()).collect();
-    assert_eq!(lines.len(), 4);
-    assert_eq!(lines[0], "Warehouse time that stops");
     assert_eq!(
-        lines[1],
-        "Cloud services: saved, or at the low end the lost daily allowance and sync polling"
+        lines,
+        [
+            "Snowflake warehouse time that stops",
+            "Snowflake cloud services",
+            "Snowflake credits to keep the copy in sync",
+            "Superheavy servers in your cloud (2 x c8gd.xlarge)",
+        ]
     );
-    assert!(lines[2].starts_with("Sync copies ("), "{}", lines[2]);
-    assert!(
-        lines[3].starts_with("Infrastructure in your cloud (2 x c8gd.xlarge, 10.0 GB mirror"),
-        "{}",
-        lines[3]
-    );
-
-    let report = &files["reports/estimate.md"];
-    assert!(report.contains(
-        "Net savings of **{{low_month}} to {{high_month}} a month**, {{low_year}} to {{high_year}} a year."
-    ));
-    assert!(report.contains("by: [line]\nmetrics: [low_month, high_month, low_year, high_year]"));
     for (i, metric) in ["low_month", "high_month", "low_year", "high_year"]
         .iter()
         .enumerate()
@@ -1780,24 +1771,42 @@ fn the_pdf_report_shows_net_savings_a_month_and_a_year_and_where_reads_go() {
         let want = [net.low, net.high, 12.0 * net.low, 12.0 * net.high][i];
         assert!((total - want).abs() < 1e-6, "{metric}: {total} vs {want}");
     }
+
+    let report = &files["reports/estimate.md"];
+    let body = &report[report.find("\n---\n\n").expect("frontmatter") + 6..];
+    assert!(body.starts_with(
+        "Superheavy would save this Snowflake account **{{low_month}} to {{high_month}} a month**, {{low_year}} to {{high_year}} a year, after its own running cost.\n"
+    ), "{body}");
+    assert!(report.contains("pdf:\n  paper: letter\n"));
+    assert!(report.contains(
+        "**A Snowflake cache in your own cloud.** Superheavy is an open-source read cache for Snowflake. It copies the tables your tools read most into object storage in your cloud and answers eligible queries there with DuckDB."
+    ));
+    assert!(report.contains("by: [line]\nmetrics: [low_month, high_month]"));
     assert!(report.contains("period:\n  asOf: 2026-11-02\n  range: { start: 2026-11-01, end: 2026-11-03 }\n  compare: none\n"));
-    assert!(report.contains("Region AWS\\_US\\_EAST\\_1."));
+    assert!(report.contains("**Based on only {{lookback_days}} days of usage logs.**"));
+    assert!(report.contains("for every sync. Priced at {{credit_price}} a credit.\n"));
+    assert!(report.contains("[superheavy.dev/docs/quickstart](https://superheavy.dev/docs/quickstart). Every figure and its formula: superheavy\\-estimate\\.csv."));
+    let next = report.find("## Next step").expect("next step");
+    let detail = report.find("## Detail").expect("detail");
+    assert!(next < detail);
+    assert!(report[..detail].ends_with("---\n\n"));
+    assert!(files["hatchmark.yaml"].contains("brand:\n  logo: logo.svg\n"));
+    assert!(files["logo.svg"].starts_with("<svg"));
+    assert!(files["hatchmark.yaml"].contains("telemetry: false\n"));
 
     let reads = csv_rows(&files["data/reads.csv"]);
-    let mirror: Vec<_> = reads.iter().filter(|r| r[1] == "Mirror").collect();
-    assert_eq!(mirror.len(), 1);
-    assert_eq!(
-        reads.iter().filter(|r| r[1] == "Snowflake").count() + 1,
-        reads.len()
-    );
-    let spend: f64 = reads.iter().map(|r| number(&r[3])).sum();
-    assert!((100.0 * number(&mirror[0][3]) / spend - 71.4).abs() < 0.05);
+    let spend: f64 = reads.iter().map(|r| number(&r[1])).sum();
+    let answered: f64 = reads
+        .iter()
+        .filter(|r| r[0] == "Superheavy")
+        .map(|r| number(&r[1]))
+        .sum();
+    assert!((100.0 * answered / spend - 71.4).abs() < 0.05);
     assert!(
-        report.contains(
-            "type: pie\ntitle: Read spend a month\nby: answered_by\nmetric: spend_month\n"
-        )
+        reads
+            .iter()
+            .all(|r| r[0] == "Superheavy" || r[0] == "Snowflake")
     );
-
     let facts = csv_rows(&files["data/facts.csv"]);
     let names: Vec<&str> = files["data/facts.csv"]
         .lines()
@@ -1813,24 +1822,12 @@ fn the_pdf_report_shows_net_savings_a_month_and_a_year_and_where_reads_go() {
         number(&facts[0][at])
     };
     assert!((fact("served_spend") - 0.714).abs() < 0.0005);
-    assert!((fact("served_reads") - 0.25).abs() < 1e-9);
-    assert_eq!(fact("free_reads"), 7.0);
-    assert_eq!(fact("mirror_reads_month").round(), 152.0);
     assert_eq!(fact("credit_price"), 3.0);
-    assert!(report.contains(
-        "{{free_reads}} successful SELECTs were answered by the result cache or metadata."
-    ));
-    assert!(report.contains("**Only {{lookback_days}} days of history"));
 
-    let fallbacks = &report[report
-        .find("## Top reasons reads stay on Snowflake")
-        .expect("fallbacks")..];
-    assert!(fallbacks.contains("metric: fallback_spend\nby: reads\nlimit: 5\n"));
-    let fallback_rows = csv_rows(&files["data/fallbacks.csv"]);
-    assert_eq!(fallback_rows.len(), reads.len() - 1);
-    assert!(fallback_rows.iter().all(|r| r[0] != mirror[0][0]));
-    assert!(!report.contains("Every figure and its formula"));
-    assert!(files["hatchmark.yaml"].contains("telemetry: false\n"));
+    let fallbacks = csv_rows(&files["data/fallbacks.csv"]);
+    assert!(!fallbacks.is_empty());
+    assert!(fallbacks.iter().all(|r| r[0] != "eligible and recommended"));
+    assert!(report[detail..].contains("metric: fallback_spend\nby: reads\nlimit: 5\n"));
 }
 
 #[test]
@@ -1839,7 +1836,6 @@ fn the_pdf_report_keeps_account_names_out_of_its_markup() {
     let (files, _) = report_files(hostile, Some("[out](x).csv"));
     let report = &files["reports/estimate.md"];
     assert!(!report.contains(hostile));
-    assert!(report.contains(&format!("Region {}.", markdown(hostile))));
     assert!(report.contains("Every figure and its formula: \\[out\\]\\(x\\)\\.csv."));
     assert_eq!(
         report.matches("```hatchmark\n").count(),
@@ -1884,11 +1880,6 @@ fn the_pdf_report_holds_no_sql_text_or_literals_and_names_no_udf() {
     assert!(!all.to_lowercase().contains("from orders"));
     assert!(!all.to_lowercase().contains("rank("));
     assert!(!all.contains("ACME_SCORE"));
-    let constructs = files
-        .iter()
-        .find(|(path, _)| path == "data/constructs.csv")
-        .expect("constructs");
-    assert!(constructs.1.contains("\"function other\","));
 }
 
 #[test]
