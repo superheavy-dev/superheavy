@@ -26,6 +26,7 @@ const ARCHIVE: &str = "superheavy-aarch64-unknown-linux-musl.tar.gz";
 const PLAN_KEY: &str = "mirror/control/superheavy-plan.json";
 const QUERY_TAG: &str = "superheavy-deploy";
 const DAYS_PER_MONTH: f64 = 30.4;
+const CONFIRMATION_WAIT: Duration = Duration::from_secs(3 * 60);
 
 pub const LONG_ABOUT: &str = "Run sync and Superheavy's server in your own cloud account, next to your \
 Snowflake account.
@@ -1093,7 +1094,18 @@ async fn verify(
     let driver = Driver::login(port, account, deployment, pem).await?;
     driver.query("select 1").await?;
     let statement = format!("select count(*) from {table}");
-    let (source, count) = driver.query(&statement).await?;
+    let deadline = Instant::now() + CONFIRMATION_WAIT;
+    let (source, count) = loop {
+        let (source, count) = driver.query(&statement).await?;
+        let unconfirmed = source
+            .strip_prefix("live; reason=")
+            .is_some_and(|reason| reason == "no_common_instant" || reason.starts_with("stale:"));
+        if !unconfirmed || Instant::now() >= deadline {
+            break (source, count);
+        }
+        spinner.set_message("Waiting for sync to confirm the copy still matches Snowflake");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    };
     let count = count.map(|c| format!(" returned {c}")).unwrap_or_default();
     match source.as_str() {
         "mirror" => spinner.stop(format!(
