@@ -147,13 +147,19 @@ function tableName(name) {
   return node;
 }
 
+function confirmedAge(table, now) {
+  const node = element("span", "confirmed-age");
+  node.append(element("span", "age-label", "Last confirmed "), element("span", "", ago(table.confirmed_at, now) || "—"));
+  return node;
+}
+
 function tableRow(table, now) {
   const [kind, label] = tableState(table, now);
   const row = element("li", "row table");
   row.append(
     tableName(String(table.table)),
     element("span", "table-status " + kind, label),
-    element("span", "confirmed-age", ago(table.confirmed_at, now) || "—")
+    confirmedAge(table, now)
   );
   return row;
 }

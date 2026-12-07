@@ -175,8 +175,9 @@ test("one table not current expands the tables and lists every one", async () =>
   const rows = p.el("tables").children;
   assert.equal(rows.length, 5);
   assert.ok(p.shown("tables-columns"));
-  assert.match(rows[0].textContent, /CUSTOMERS current 41 s ago$/);
-  assert.match(rows[2].textContent, /ORDER_ITEMS changed in Snowflake 3 min ago, recopy pending 5 s ago$/);
+  assert.equal(rows[0].children.at(-1).children[0].className, "age-label");
+  assert.match(rows[0].textContent, /CUSTOMERS current Last confirmed\s+41 s ago$/);
+  assert.match(rows[2].textContent, /ORDER_ITEMS changed in Snowflake 3 min ago, recopy pending Last confirmed\s+5 s ago$/);
 });
 
 test("an oldest confirmation is never understated", async () => {
@@ -249,9 +250,9 @@ test("first sync shows the first-copy note and every table", async () => {
   assert.ok(p.shown("tables"));
   assert.equal(p.text("tables-count"), "1 of 3 current");
   const rows = p.el("tables").children.map((r) => r.textContent);
-  assert.match(rows[0], /CUSTOMERS copying —$/);
-  assert.match(rows[1], /DAILY_METRICS not copied yet —$/);
-  assert.match(rows[2], /PRODUCTS current 8 s ago$/);
+  assert.match(rows[0], /CUSTOMERS copying Last confirmed\s+—$/);
+  assert.match(rows[1], /DAILY_METRICS not copied yet Last confirmed\s+—$/);
+  assert.match(rows[2], /PRODUCTS current Last confirmed\s+8 s ago$/);
 });
 
 test("a recopy of a table that has a copy is not a first copy", async () => {
