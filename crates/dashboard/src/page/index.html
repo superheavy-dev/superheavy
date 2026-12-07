@@ -17,6 +17,7 @@
 
 <div class="notices">
 <p id="unreachable" class="notice" role="status" hidden><span class="icon alert" aria-hidden="true"></span><span><strong>Superheavy does not answer.</strong> The figures below are from the last answer.</span></p>
+<p id="no-answer" class="notice" role="status" hidden><span class="icon alert" aria-hidden="true"></span><span><strong>Superheavy does not answer yet.</strong> The page tries again every 5 seconds.</span></p>
 <p id="bypass-on" class="notice" hidden><span class="icon alert" aria-hidden="true"></span><span><strong>Bypass on.</strong> Every query goes to Snowflake.</span></p>
 <p id="no-copy" class="notice" hidden><span class="icon pending" aria-hidden="true"></span><span><strong>No copy is set up.</strong> Every query goes to Snowflake and none is counted.</span></p>
 <p id="first-copy" class="notice" hidden><span class="icon copying" aria-hidden="true"></span><span><strong>First copy in progress.</strong> Queries that read a table go to Snowflake until its first copy finishes.</span></p>
@@ -27,7 +28,7 @@
 <div class="hero-body">
 <div class="split">
 <p id="counts" class="lead"></p>
-<div class="bar" aria-hidden="true"><div id="answered-bar" class="answered"></div><div class="sent"></div></div>
+<div id="split-bar" class="bar" aria-hidden="true"><div id="answered-bar" class="answered"></div><div class="sent"></div></div>
 <p class="legend"><span class="key"><span class="icon current" aria-hidden="true"></span>Answered by Superheavy <strong id="answered">-</strong></span><span class="key"><span class="icon pending" aria-hidden="true"></span>Sent to Snowflake <strong id="sent">-</strong></span><span>SQL API requests are not counted.</span></p>
 </div>
 <div class="panel">

@@ -5,6 +5,7 @@
   --color-ink-muted: #5c5a55;
   --color-rule: #d6d3cb;
   --color-accent: #ff4d00;
+  --color-accent-text: color-mix(in srgb, var(--color-accent) 88%, var(--color-ink));
   --color-code-surface: #111111;
   --color-code-text: #f2f0eb;
   --color-code-muted: #9a978f;
@@ -33,6 +34,7 @@
     --color-rule: #2e2d2a;
     --color-code-surface: #1a1917;
     --color-code-muted: #8a877f;
+    --color-accent-text: var(--color-accent);
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -113,7 +115,7 @@ main {
   font-weight: 900;
 }
 .display {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-family: var(--font-display);
   font-size: var(--text-display);
   letter-spacing: var(--tracking-display);
@@ -223,7 +225,7 @@ main {
 }
 .pill:hover { background: var(--color-ink); color: var(--color-surface); }
 .table-name { flex: 0 0 420px; min-width: 0; font-family: var(--font-mono); }
-.qualifier { color: var(--color-code-muted); }
+.qualifier { color: var(--color-ink-muted); }
 .table-state { display: flex; flex: 1 1 0; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
 .table-state .aside { margin-left: -4px; }
 

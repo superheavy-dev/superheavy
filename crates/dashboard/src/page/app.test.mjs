@@ -90,7 +90,10 @@ function page(status) {
     setInterval: () => 0,
     Date: FixedDate,
   });
-  vm.runInContext(script, context);
+  for (const [, src] of html.matchAll(/<script src="\/([a-z.]+)" defer><\/script>/g)) {
+    vm.runInContext(readFileSync(new URL(src, here), "utf8"), context);
+  }
+  assert.equal(typeof context.refresh, "function", "the page loads its script");
   return {
     el: (id) => elements[id],
     text: (id) => elements[id].textContent,
@@ -172,6 +175,13 @@ test("one table not current expands the tables and lists every one", async () =>
   assert.equal(rows.length, 5);
   assert.match(rows[0].textContent, /CUSTOMERS current as of 41 s ago$/);
   assert.match(rows[2].textContent, /ORDER_ITEMS changed in Snowflake 3 min ago, recopy pending$/);
+});
+
+test("an oldest confirmation is never understated", async () => {
+  const tables = live().tables;
+  tables[1] = confirmed(TABLES[1], 175);
+  const p = await loaded(live({ tables }));
+  assert.equal(p.text("summary-detail"), "all confirmed equal to Snowflake within the last 3 min");
 });
 
 test("the toggle overrides the rule until the rule's answer changes", async () => {
@@ -277,13 +287,24 @@ test("bypass, no copy and an unanswered fetch each say so", async () => {
   assert.ok(!p.shown("reasons"));
   assert.ok(!p.shown("tables-section"));
   assert.ok(!p.shown("counts"));
+  assert.ok(!p.shown("split-bar"), "nothing measured draws no split");
   assert.equal(p.text("hit-rate"), "-");
+
+  p = await loaded(live({ statements: { mirror: 0, snowflake: 0, hit_rate: null }, fallbacks: [] }));
+  assert.ok(!p.shown("split-bar"));
 
   p = await loaded(live());
   assert.ok(!p.shown("unreachable"));
   await p.load(null);
   assert.ok(p.shown("unreachable"));
+  assert.ok(!p.shown("no-answer"));
   assert.equal(p.text("hit-rate"), "90%", "the last answer stays on the page");
+
+  p = await loaded(null);
+  assert.ok(p.shown("no-answer"), "a first outage claims no last answer");
+  assert.ok(!p.shown("unreachable"));
+  await p.load(live());
+  assert.ok(!p.shown("no-answer"));
 });
 
 function documentedMeanings() {
@@ -302,11 +323,12 @@ test("every reason in the troubleshooting guide shows its meaning line from the 
   const meanings = documentedMeanings();
   assert.ok(meanings.size >= 20, "the guide's reason table was found");
   const reasons = [...meanings.keys()].map((key) => key.replace(/\.\.\.$/, "fn:APPROX_PERCENTILE"));
+  const shownAs = { unmirrored: "uncopied", mirror_unreadable: "copy_unreadable" };
   const p = await loaded(live({ fallbacks: reasons.map((reason, i) => ({ reason, count: 100 - i })) }));
   const rows = p.el("fallbacks").children;
   assert.equal(rows.length, reasons.length);
   [...meanings.values()].forEach((meaning, i) => {
-    assert.equal(rows[i].find("reason-key")[0].textContent, reasons[i]);
+    assert.equal(rows[i].find("reason-key")[0].textContent, shownAs[reasons[i]] || reasons[i]);
     assert.equal(rows[i].find("meaning")[0]?.textContent, meaning, reasons[i]);
   });
 });
@@ -328,6 +350,7 @@ test("no reasons yet says so", async () => {
 test("the page names no internal component outside the guide's reason lines", async () => {
   const statusText = html.replace(/<[^>]*>/g, " ");
   const states = [
+    live({ fallbacks: [...documentedMeanings().keys()].map((reason, i) => ({ reason, count: 50 - i })) }),
     live(),
     live({ bypass: true, savings: null, tables: [], fallbacks: [] }),
     live({ bypass: null, statements: null, fallbacks: null, tables: [] }),
@@ -335,9 +358,19 @@ test("the page names no internal component outside the guide's reason lines", as
   ];
   for (const status of states) {
     const p = await loaded(status);
-    for (const row of p.el("fallbacks").children) row.replaceChildren();
+    for (const meaning of p.el("fallbacks").find("meaning")) meaning.textContent = "";
     for (const words of [statusText, p.visibleText()]) {
       assert.doesNotMatch(words, /front[ -]?door|mirror/i);
     }
+  }
+});
+
+test("the page wires exactly its own script and stylesheet", () => {
+  assert.equal(html.match(/<script\b/g).length, 1);
+  assert.match(html, /<script src="\/app\.js" defer><\/script>/);
+  assert.match(html, /<link rel="stylesheet" href="\/app\.css">/);
+  const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
+  for (const [, id] of script.matchAll(/(?:byId|text)\("([^"]+)"/g)) {
+    assert.ok(ids.has(id), id + " is in the page");
   }
 });

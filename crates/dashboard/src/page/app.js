@@ -30,6 +30,11 @@ const MEANINGS = {
   bypass: "The bypass is on.",
 };
 
+const KEY_LABELS = {
+  unmirrored: "uncopied",
+  mirror_unreadable: "copy_unreadable",
+};
+
 const MEANING_PREFIXES = [
   ["not_allowlisted:", OUTSIDE_ALLOWLIST],
   ["unsupported:", OUTSIDE_ALLOWLIST],
@@ -63,6 +68,10 @@ function meaning(reason) {
   return "";
 }
 
+function keyLabel(reason) {
+  return Object.hasOwn(KEY_LABELS, reason) ? KEY_LABELS[reason] : reason;
+}
+
 function number(value) {
   return value === null || value === undefined ? "-" : Number(value).toLocaleString("en-US");
 }
@@ -94,6 +103,13 @@ function age(seconds) {
   if (seconds < 3600) return Math.floor(seconds / 60) + " min";
   if (seconds < 86400) return Math.floor(seconds / 3600) + " h";
   return Math.floor(seconds / 86400) + " d";
+}
+
+function atMost(seconds) {
+  if (seconds < 60) return seconds + " s";
+  if (seconds < 3600) return Math.ceil(seconds / 60) + " min";
+  if (seconds < 86400) return Math.ceil(seconds / 3600) + " h";
+  return Math.ceil(seconds / 86400) + " d";
 }
 
 function secondsSince(instant, now) {
@@ -146,7 +162,7 @@ function tableRow(table, now) {
 function reasonRow(fallback, top, sent) {
   const row = element("li", "row reason");
   const label = element("div", "reason-text");
-  label.append(element("code", "reason-key", fallback.reason));
+  label.append(element("code", "reason-key", keyLabel(fallback.reason)));
   const line = meaning(fallback.reason);
   if (line) label.append(element("p", "meaning", line));
   const track = element("div", "track");
@@ -173,6 +189,7 @@ function renderStatements(status) {
           number(sent) + " went to Snowflake."
       : ""
   );
+  byId("split-bar").hidden = !(routed > 0);
   const bar = byId("answered-bar");
   bar.hidden = !(answered > 0);
   bar.style.width = (routed > 0 ? (100 * answered) / routed : 0) + "%";
@@ -235,7 +252,7 @@ function renderTables(status, now) {
   text(
     "summary-detail",
     allCurrent && !ages.includes(null)
-      ? "all confirmed equal to Snowflake within the last " + age(Math.max(...ages))
+      ? "all confirmed equal to Snowflake within the last " + atMost(Math.max(...ages))
       : ""
   );
 
@@ -263,10 +280,12 @@ async function refresh() {
     if (!response.ok) throw new Error(String(response.status));
     status = await response.json();
   } catch (_) {
-    byId("unreachable").hidden = false;
+    byId("unreachable").hidden = last === null;
+    byId("no-answer").hidden = last !== null;
     return;
   }
   byId("unreachable").hidden = true;
+  byId("no-answer").hidden = true;
   last = status;
   lastAt = Date.now();
   render(last, lastAt);
