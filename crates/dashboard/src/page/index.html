@@ -16,11 +16,11 @@
 </header>
 
 <div class="notices">
-<p id="unreachable" class="notice" role="status" hidden><span class="icon alert" aria-hidden="true"></span><span><strong>Superheavy does not answer.</strong> The figures below are from the last answer.</span></p>
-<p id="no-answer" class="notice" role="status" hidden><span class="icon alert" aria-hidden="true"></span><span><strong>Superheavy does not answer yet.</strong> The page tries again every 5 seconds.</span></p>
-<p id="bypass-on" class="notice" hidden><span class="icon alert" aria-hidden="true"></span><span><strong>Bypass on.</strong> Every query goes to Snowflake.</span></p>
-<p id="no-copy" class="notice" hidden><span class="icon pending" aria-hidden="true"></span><span><strong>No copy is set up.</strong> Every query goes to Snowflake and none is counted.</span></p>
-<p id="first-copy" class="notice" hidden><span class="icon copying" aria-hidden="true"></span><span><strong>First copy in progress.</strong> Queries that read a table go to Snowflake until its first copy finishes.</span></p>
+<p id="unreachable" class="notice" role="status" hidden><span><strong>Superheavy does not answer.</strong> The figures below are from the last answer.</span></p>
+<p id="no-answer" class="notice" role="status" hidden><span><strong>Superheavy does not answer yet.</strong> The page tries again every 5 seconds.</span></p>
+<p id="bypass-on" class="notice" hidden><span><strong>Bypass on.</strong> Every query goes to Snowflake.</span></p>
+<p id="no-copy" class="notice" hidden><span><strong>No copy is set up.</strong> Every query goes to Snowflake and none is counted.</span></p>
+<div id="first-copy" class="notice" hidden><span><strong>First copy in progress.</strong> Queries that read a table go to Snowflake until its first copy finishes.</span><span id="first-copy-progress" class="aside"></span></div>
 </div>
 
 <section class="hero">
@@ -61,6 +61,7 @@
 <h2 id="tables-heading" class="tables-heading">Copied tables <span id="tables-count" class="aside"></span></h2>
 <button id="tables-toggle" class="pill" type="button" aria-controls="tables" aria-expanded="false">Show tables</button>
 </div>
+<div id="tables-columns" class="row table-head" aria-hidden="true"><span>Table</span><span>Status</span><span>Last confirmed</span></div>
 <ul id="tables" class="rows"></ul>
 <p id="tables-note" class="empty" hidden></p>
 </section>

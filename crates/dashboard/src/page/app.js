@@ -124,20 +124,18 @@ function ago(instant, now) {
 
 function tableState(table, now) {
   switch (table.state) {
-    case "confirmed": {
-      const since = ago(table.confirmed_at, now);
-      return ["current", "current", since ? "as of " + since : ""];
-    }
+    case "confirmed":
+      return ["current", "current"];
     case "changed": {
       const since = ago(table.changed_at, now);
-      return ["changed", "changed in Snowflake", since ? since + ", recopy pending" : "recopy pending"];
+      return ["changed", since ? "changed in Snowflake " + since + ", recopy pending" : "changed in Snowflake, recopy pending"];
     }
     case "copying":
-      return ["copying", "copying", ""];
+      return ["copying", "copying"];
     case "not_copied":
-      return ["pending", "not copied yet", ""];
+      return ["pending", "not copied yet"];
     default:
-      return ["pending", String(table.state), ""];
+      return ["pending", String(table.state)];
   }
 }
 
@@ -150,12 +148,13 @@ function tableName(name) {
 }
 
 function tableRow(table, now) {
-  const [icon, label, detail] = tableState(table, now);
+  const [kind, label] = tableState(table, now);
   const row = element("li", "row table");
-  const state = element("span", "table-state");
-  state.append(element("span", "icon " + icon), element("span", "state-label", label));
-  if (detail) state.append(element("span", "aside", detail));
-  row.append(tableName(String(table.table)), state);
+  row.append(
+    tableName(String(table.table)),
+    element("span", "table-status " + kind, label),
+    element("span", "confirmed-age", ago(table.confirmed_at, now) || "—")
+  );
   return row;
 }
 
@@ -223,6 +222,7 @@ function renderSavings(savings) {
 function renderTables(status, now) {
   const list = Array.isArray(status.tables) ? status.tables : [];
   byId("tables-section").hidden = status.bypass === null;
+  text("first-copy-progress", list.filter((t) => t.copied_at).length + " of " + list.length + " copied");
   byId("first-copy").hidden = !list.some(
     (t) => (t.state === "copying" || t.state === "not_copied") && !t.copied_at
   );
@@ -240,6 +240,7 @@ function renderTables(status, now) {
   byId("tables-summary").hidden = open;
   byId("tables-heading").hidden = !open;
   byId("tables").hidden = !open || !listed;
+  byId("tables-columns").hidden = !open || !listed;
   const toggle = byId("tables-toggle");
   toggle.hidden = !listed;
   toggle.textContent = open ? "Hide tables" : "Show tables";

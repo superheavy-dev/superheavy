@@ -152,6 +152,7 @@ test("every table current collapses the tables to one line", async () => {
   const p = await loaded(live());
   assert.ok(p.shown("tables-section"));
   assert.ok(p.shown("tables-summary"));
+  assert.ok(!p.shown("tables-columns"));
   assert.equal(p.text("summary-count"), "5 of 5 tables current");
   assert.equal(p.text("summary-detail"), "all confirmed equal to Snowflake within the last 2 min");
   assert.ok(!p.shown("tables"));
@@ -173,8 +174,9 @@ test("one table not current expands the tables and lists every one", async () =>
   assert.equal(p.el("tables-toggle").getAttribute("aria-expanded"), "true");
   const rows = p.el("tables").children;
   assert.equal(rows.length, 5);
-  assert.match(rows[0].textContent, /CUSTOMERS current as of 41 s ago$/);
-  assert.match(rows[2].textContent, /ORDER_ITEMS changed in Snowflake 3 min ago, recopy pending$/);
+  assert.ok(p.shown("tables-columns"));
+  assert.match(rows[0].textContent, /CUSTOMERS current 41 s ago$/);
+  assert.match(rows[2].textContent, /ORDER_ITEMS changed in Snowflake 3 min ago, recopy pending 5 s ago$/);
 });
 
 test("an oldest confirmation is never understated", async () => {
@@ -217,6 +219,7 @@ test("no tables or an unreadable table list never collapse to a count", async ()
     assert.ok(!p.shown("tables-summary"));
     assert.ok(!p.shown("tables-toggle"));
     assert.ok(!p.shown("tables"));
+    assert.ok(!p.shown("tables-columns"));
     assert.equal(p.text("tables-note"), note);
     assert.ok(p.shown("tables-note"));
   }
@@ -237,6 +240,7 @@ test("first sync shows the first-copy note and every table", async () => {
     })
   );
   assert.ok(p.shown("first-copy"));
+  assert.equal(p.text("first-copy-progress"), "1 of 3 copied");
   assert.equal(p.text("hit-rate"), "7%");
   assert.equal(p.text("uptime"), "Up 4 min");
   assert.equal(p.text("counts"), "96 of 1,380 driver statements since Superheavy started. 1,284 went to Snowflake.");
@@ -245,9 +249,9 @@ test("first sync shows the first-copy note and every table", async () => {
   assert.ok(p.shown("tables"));
   assert.equal(p.text("tables-count"), "1 of 3 current");
   const rows = p.el("tables").children.map((r) => r.textContent);
-  assert.match(rows[0], /CUSTOMERS copying$/);
-  assert.match(rows[1], /DAILY_METRICS not copied yet$/);
-  assert.match(rows[2], /PRODUCTS current as of 8 s ago$/);
+  assert.match(rows[0], /CUSTOMERS copying —$/);
+  assert.match(rows[1], /DAILY_METRICS not copied yet —$/);
+  assert.match(rows[2], /PRODUCTS current 8 s ago$/);
 });
 
 test("a recopy of a table that has a copy is not a first copy", async () => {
@@ -370,6 +374,7 @@ test("the page wires exactly its own script and stylesheet", () => {
   assert.equal(html.match(/<script\b/g).length, 1);
   assert.match(html, /<script src="\/app\.js" defer><\/script>/);
   assert.match(html, /<link rel="stylesheet" href="\/app\.css">/);
+  assert.match(html, /id="tables-columns"[^>]*><span>Table<\/span><span>Status<\/span><span>Last confirmed<\/span>/);
   const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
   for (const [, id] of script.matchAll(/(?:byId|text)\("([^"]+)"/g)) {
     assert.ok(ids.has(id), id + " is in the page");
