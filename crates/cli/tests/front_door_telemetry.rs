@@ -125,7 +125,7 @@ impl Drop for Door {
 
 impl Door {
     fn start(home: &Path, upstream: SocketAddr, extra: &[(&str, &str)], limited: bool) -> Door {
-        Door::start_with(home, upstream, extra, limited, true)
+        Door::start_with(home, upstream, extra, limited, true, "")
     }
 
     fn start_with(
@@ -134,15 +134,15 @@ impl Door {
         extra: &[(&str, &str)],
         limited: bool,
         with_home: bool,
+        top: &str,
     ) -> Door {
         let config = home.join("superheavy.toml");
         std::fs::create_dir_all(home.join("store")).expect("store");
         std::fs::create_dir_all(home.join("worker")).expect("worker");
-        std::fs::write(home.join("worker/bypass"), "").expect("bypass");
         std::fs::write(
             &config,
             format!(
-                "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{upstream}\"\naudit_log = \"audit.jsonl\"\n\
+                "{top}bypass = true\nlisten = \"127.0.0.1:0\"\nsnowflake = \"http://{upstream}\"\naudit_log = \"audit.jsonl\"\n\
                  [clients]\nallow = [\"127.0.0.1/32\"]\n\
                  [copy]\nsource = \"ACME\"\nstore = \"store\"\nwork_dir = \"worker\"\n"
             ),
@@ -274,6 +274,21 @@ fn a_stopping_front_door_reports_its_fallbacks_and_an_opt_out_sends_nothing() {
 }
 
 #[test]
+fn telemetry_false_in_the_configuration_sends_nothing() {
+    let (addr, seen) = upstream();
+    let home = home();
+    let door = Door::start_with(home.path(), addr, &[], false, true, "telemetry = false\n");
+    assert_eq!(door.query("select 1").0, 200);
+    door.stop();
+    assert!(batches_after(&seen, Duration::from_secs(3)).is_empty());
+
+    let door = Door::start_with(home.path(), addr, &[], false, true, "telemetry = true\n");
+    assert_eq!(door.query("select 1").0, 200);
+    door.stop();
+    assert_eq!(batches_after(&seen, Duration::from_secs(10)).len(), 1);
+}
+
+#[test]
 fn a_query_refused_before_it_is_forwarded_is_not_counted() {
     let (addr, seen) = upstream();
     let home = home();
@@ -310,14 +325,14 @@ fn a_query_refused_before_it_is_forwarded_is_not_counted() {
 fn a_front_door_without_a_home_directory_keeps_its_install_id_in_the_mirror_work_dir() {
     let (addr, seen) = upstream();
     let dir = tempfile::tempdir().expect("dir");
-    let door = Door::start_with(dir.path(), addr, &[], false, false);
+    let door = Door::start_with(dir.path(), addr, &[], false, false, "");
     assert_eq!(door.query("select 1").0, 200);
     door.stop();
     assert!(batches_after(&seen, Duration::from_secs(2)).is_empty());
     let kept = std::fs::read_to_string(dir.path().join("worker/telemetry.toml"))
         .expect("the work dir keeps the settings");
     for _ in 0..2 {
-        let door = Door::start_with(dir.path(), addr, &[], false, false);
+        let door = Door::start_with(dir.path(), addr, &[], false, false, "");
         assert_eq!(door.query("select 1").0, 200);
         door.stop();
     }

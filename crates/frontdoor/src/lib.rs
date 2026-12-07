@@ -17,7 +17,6 @@ mod tls;
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,6 +32,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde_json::{Value as Json, json};
+use superheavy_core::Bypass;
 use superheavy_router::{Context, Decision, MetadataKey, Route, Upstream, Written};
 use superheavy_telemetry::Fallbacks;
 use tokio::net::TcpListener;
@@ -113,6 +113,8 @@ const HOP_BY_HOP: [&str; 9] = [
 pub enum Error {
     #[error(transparent)]
     Edge(#[from] edge::Error),
+    #[error("the configuration has no listen address for Snowflake drivers")]
+    NoListener,
     #[error("listening on {0}: {1}")]
     Listen(SocketAddr, std::io::Error),
     #[error("opening the audit log: {0}")]
@@ -142,14 +144,32 @@ struct Shared {
     slots: Budget,
     small: Budget,
     router: Option<Arc<MirrorRouter>>,
-    bypass: Option<PathBuf>,
+    bypass: Option<Bypass>,
     fallbacks: Arc<Fallbacks>,
     metrics: Arc<metrics::Metrics>,
 }
 
 impl FrontDoor {
+    /// Binds the Snowflake server of CONFIG with its own reader of the copy and its own bypass
+    /// switch.
     pub async fn bind(config: Config) -> Result<Self, Error> {
-        let edge = Edge::new(&config)?;
+        let reader = match &config.copy {
+            Some(mirror) => Some(serving::Reader::open(mirror).await?),
+            None => None,
+        };
+        Self::bind_with(&config, reader, Bypass::new(config.bypass)).await
+    }
+
+    /// Binds the Snowflake server of CONFIG, answering from READER's copy while BYPASS is off.
+    /// Servers in one process share one reader, so they share its cache and memory limit.
+    pub async fn bind_with(
+        config: &Config,
+        reader: Option<serving::Reader>,
+        bypass: Bypass,
+    ) -> Result<Self, Error> {
+        let tls = config.tls.as_ref();
+        let config = config.serve.as_ref().ok_or(Error::NoListener)?;
+        let edge = Edge::new(config, tls)?;
         let store = match &config.session_store {
             Some(dir) => SessionStore::Directory(DirectoryStore::open(dir).map_err(Error::Store)?),
             None => SessionStore::Memory(MemoryStore::default()),
@@ -172,12 +192,11 @@ impl FrontDoor {
             ),
             None => None,
         };
-        let bypass = config.copy.as_ref().map(config::Mirror::bypass_file);
-        let router = match &config.copy {
-            Some(mirror) => {
-                let router = Arc::new(serving::router(mirror).await?);
+        let router = match reader {
+            Some(reader) => {
+                let router = Arc::new(serving::router(reader)?);
                 if let Err(e) = router.refresh().await
-                    && !switched_on(bypass.as_deref()).await
+                    && !bypass.is_on()
                 {
                     return Err(Error::Refresh(e));
                 }
@@ -216,12 +235,18 @@ impl FrontDoor {
                 audit: AuditLog::open(&config.audit_log, instance).map_err(Error::Audit)?,
                 slots: Budget::new(SLOTS, 1),
                 small: Budget::new(SMALL_BODY_BYTES, CLIENT_SMALL_BODY_BYTES),
+                bypass: router.is_some().then_some(bypass),
                 router,
-                bypass,
                 fallbacks: Arc::default(),
                 metrics,
             }),
         })
+    }
+
+    /// The switch that sends every query live to Snowflake while on; None without a copy, when
+    /// every query already goes live.
+    pub fn bypass(&self) -> Option<Bypass> {
+        self.shared.bypass.clone()
     }
 
     /// The counts of the queries this front door routes, for telemetry.
@@ -886,7 +911,7 @@ impl Shared {
                             .then_some("request_options")
                     });
                     let sql = bound.as_deref().unwrap_or(&*sql_text);
-                    let bypassed = switched_on(self.bypass.as_deref()).await;
+                    let bypassed = self.bypass.as_ref().is_some_and(Bypass::is_on);
                     let served = match (block, &effect) {
                         _ if bypassed => {
                             live = Some("bypass".to_owned());
@@ -1419,16 +1444,6 @@ fn answer_error(code: &str, message: &str) -> Response<Body> {
         .headers_mut()
         .insert(SOURCE_HEADER, HeaderValue::from_static("superheavy"));
     response
-}
-
-async fn switched_on(file: Option<&Path>) -> bool {
-    match file {
-        Some(file) => !matches!(
-            tokio::fs::metadata(file).await,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        ),
-        None => false,
-    }
 }
 
 fn drain(mut body: Incoming) {

@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use ipnet::IpNet;
 use serde::Deserialize;
 
-/// The configuration of a server `superheavy serve` runs, read from a TOML file.
+/// `superheavy.toml`: the configuration `superheavy serve` reads.
 ///
-/// `@toml
+/// ```toml
+/// # The Snowflake server. Optional when [pgwire] is set.
 /// listen = "127.0.0.1:8085"
 /// snowflake = "https://myorg-myaccount.snowflakecomputing.com"
 /// audit_log = "audit.jsonl"
@@ -14,6 +17,10 @@ use serde::Deserialize;
 /// session_store = "sessions"
 /// # Optional: serve /metrics and /healthz over plain HTTP on this address.
 /// metrics = "0.0.0.0:9090"
+/// # Send every Snowflake query live to Snowflake. Reread while the server runs.
+/// bypass = false
+/// # Send anonymous usage telemetry. SUPERHEAVY_TELEMETRY=off and DO_NOT_TRACK=1 turn it off.
+/// telemetry = true
 ///
 /// [clients]
 /// allow = ["127.0.0.1/32", "::1/128"]
@@ -29,7 +36,7 @@ use serde::Deserialize;
 /// # certificate = "superheavy.pem"
 /// # private_key = "superheavy.key"
 ///
-/// # Optional: answer eligible SELECTs from the copy the sync daemon keeps.
+/// # Optional for the Snowflake server, required for [pgwire]: the copy the sync daemon keeps.
 /// [copy]
 /// source = "MYORG-MYACCOUNT"
 /// # A directory, or s3://bucket/prefix.
@@ -41,17 +48,57 @@ use serde::Deserialize;
 /// [copy.tolerances]
 /// "SALES.PUBLIC.ORDERS" = 120
 ///
+/// # Optional: a Postgres listener that answers from the same copy.
+/// [pgwire]
+/// listen = "127.0.0.1:5433"
+/// # Connections past this many are refused with SQLSTATE 53300.
+/// max_connections = 100
+/// # A connection that has not authenticated this long after it opened is closed.
+/// authentication_timeout_seconds = 60
+/// # Optional: [pgwire.tls] with certificate and private_key; otherwise the certificate files
+/// # of the top-level [tls]. An acme certificate serves only Snowflake drivers.
+/// # Required off loopback. Every connection presents a signed token as its password and
+/// # reads only the rows of the tenant the token names; a table without the tenant column is
+/// # not read.
+/// [pgwire.tenancy]
+/// claim = "tenant_id"
+/// column = "TENANT_ID"
+/// algorithm = "RS256"
+/// # HS256: the shared secret. RS256 and ES256: a PEM public key or a JWKS.
+/// key = "tenant-tokens.pem"
+/// issuer = "https://auth.example.com/"
+/// audience = "analytics"
+/// # Below max_connections; unset, a tenant may hold up to max_connections.
+/// max_connections_per_tenant = 20
+/// [pgwire.tenancy.columns]
+/// "SALES.PUBLIC.ACCOUNTS" = "ACCOUNT_ID"
+///
 /// # Optional: a read-only dashboard over plain HTTP, for loopback and [clients] allow.
 /// [ui]
 /// listen = "127.0.0.1:8086"
 /// # Optional: the CSV `superheavy estimate` wrote, for its savings range.
 /// estimate = "superheavy-estimate.csv"
-/// `@
+/// ```
 ///
 /// Relative paths are relative to the configuration file.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Config {
+    /// The Snowflake server, set by a top-level `listen`.
+    pub serve: Option<Serve>,
+    pub pgwire: Option<Pgwire>,
+    pub tls: Option<Tls>,
+    pub copy: Option<Mirror>,
+    pub ui: Option<Ui>,
+    /// While on, the Snowflake server sends every query live to Snowflake and records `bypass`
+    /// as the reason. While on at startup, the server starts even when its first read of the
+    /// copy fails.
+    pub bypass: bool,
+    pub telemetry: bool,
+}
+
+/// The Snowflake server: what Snowflake drivers connect to.
+#[derive(Debug)]
+pub struct Serve {
     pub listen: SocketAddr,
     /// The Snowflake account URL every request is forwarded to.
     pub snowflake: url::Url,
@@ -62,9 +109,54 @@ pub struct Config {
     /// counts in [crate::metrics::Metrics] and whether the bypass is on.
     pub metrics: Option<SocketAddr>,
     pub clients: Clients,
-    pub tls: Option<Tls>,
-    pub copy: Option<Mirror>,
-    pub ui: Option<Ui>,
+}
+
+/// The Postgres listener. Its `tls` is `[pgwire.tls]`, or the certificate files of the
+/// top-level `[tls]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pgwire {
+    pub listen: SocketAddr,
+    #[serde(default = "max_connections")]
+    pub max_connections: usize,
+    #[serde(default = "authentication_timeout_seconds")]
+    pub authentication_timeout_seconds: u64,
+    pub tls: Option<CertificateFiles>,
+    pub tenancy: Option<Tenancy>,
+}
+
+fn max_connections() -> usize {
+    100
+}
+
+fn authentication_timeout_seconds() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tenancy {
+    /// The token claim that names the tenant: a non-empty string or an integer.
+    pub claim: String,
+    /// The column every table's rows are scoped by.
+    pub column: String,
+    pub algorithm: Signing,
+    pub key: PathBuf,
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+    /// The most connections one tenant holds at once; unset, only `max_connections` applies.
+    pub max_connections_per_tenant: Option<NonZeroUsize>,
+    /// The tenant column of a table, by `DATABASE.SCHEMA.TABLE`, where it differs from
+    /// [`Tenancy::column`].
+    #[serde(default)]
+    pub columns: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Signing {
+    HS256,
+    RS256,
+    ES256,
 }
 
 /// The dashboard: a page and `/api/status`, which carry counts, reason keys from a fixed list,
@@ -77,7 +169,7 @@ pub struct Ui {
     pub estimate: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mirror {
     /// The source id the sync daemon stores the copy's tables under.
@@ -88,7 +180,7 @@ pub struct Mirror {
     pub tolerance_seconds: Option<u64>,
     /// Freshness tolerances in seconds by `DATABASE.SCHEMA.TABLE`.
     #[serde(default)]
-    pub tolerances: std::collections::BTreeMap<String, u64>,
+    pub tolerances: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,46 +335,165 @@ pub enum Error {
     Read(PathBuf, std::io::Error),
     #[error("{0}: {1}")]
     Parse(PathBuf, toml::de::Error),
+    #[error("{0}: {1}")]
+    Invalid(PathBuf, String),
 }
 
-impl Mirror {
-    /// While this file exists, the server sends every query live to Snowflake and records
-    /// `bypass` as the reason. It is read before each statement, so creating or removing it
-    /// takes effect from the next statement, with no restart and no client change. A file whose
-    /// presence cannot be checked counts as present. While it exists, a server starts even
-    /// when its first read of the copy fails.
-    pub fn bypass_file(&self) -> PathBuf {
-        self.work_dir.join("bypass")
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    listen: Option<SocketAddr>,
+    snowflake: Option<url::Url>,
+    audit_log: Option<PathBuf>,
+    session_store: Option<PathBuf>,
+    metrics: Option<SocketAddr>,
+    #[serde(default)]
+    bypass: bool,
+    #[serde(default = "on")]
+    telemetry: bool,
+    clients: Option<Clients>,
+    tls: Option<Tls>,
+    copy: Option<Mirror>,
+    pgwire: Option<Pgwire>,
+    ui: Option<Ui>,
+}
+
+fn on() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct Live {
+    #[serde(default)]
+    bypass: bool,
+}
+
+/// The `bypass` key of the configuration file at `path`, false when absent. Only the TOML
+/// syntax and this key are checked, so a mistake elsewhere in the file never blocks the switch.
+pub fn bypass(path: &Path) -> Result<bool, Error> {
+    let text = std::fs::read_to_string(path).map_err(|e| Error::Read(path.to_owned(), e))?;
+    let live: Live = toml::from_str(&text).map_err(|e| Error::Parse(path.to_owned(), e))?;
+    Ok(live.bypass)
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path).map_err(|e| Error::Read(path.to_owned(), e))?;
-        let mut config: Self =
-            toml::from_str(&text).map_err(|e| Error::Parse(path.to_owned(), e))?;
-        let base = path.parent().unwrap_or(Path::new("."));
+        let file: File = toml::from_str(&text).map_err(|e| Error::Parse(path.to_owned(), e))?;
+        let invalid = |message: &str| Error::Invalid(path.to_owned(), message.to_owned());
+        let serve = match file.listen {
+            Some(listen) => Some(Serve {
+                listen,
+                snowflake: file
+                    .snowflake
+                    .ok_or_else(|| invalid("listen needs snowflake, the account URL"))?,
+                audit_log: file
+                    .audit_log
+                    .ok_or_else(|| invalid("listen needs audit_log"))?,
+                session_store: file.session_store,
+                metrics: file.metrics,
+                clients: file
+                    .clients
+                    .ok_or_else(|| invalid("listen needs [clients]"))?,
+            }),
+            None => {
+                let orphans = [
+                    ("snowflake", file.snowflake.is_some()),
+                    ("audit_log", file.audit_log.is_some()),
+                    ("session_store", file.session_store.is_some()),
+                    ("metrics", file.metrics.is_some()),
+                    ("[clients]", file.clients.is_some()),
+                    ("[ui]", file.ui.is_some()),
+                ];
+                if let Some((key, _)) = orphans.iter().find(|(_, set)| *set) {
+                    return Err(invalid(&format!(
+                        "{key} applies to the Snowflake server, which runs only when listen is set"
+                    )));
+                }
+                None
+            }
+        };
+        if serve.is_none() && file.pgwire.is_none() {
+            return Err(invalid(
+                "nothing to serve: set listen for Snowflake drivers or [pgwire] for Postgres clients",
+            ));
+        }
+        if let Some(pgwire) = &file.pgwire {
+            if file.copy.is_none() {
+                return Err(invalid(
+                    "[pgwire] needs [copy]: Postgres clients are answered only from the copy",
+                ));
+            }
+            if pgwire.tls.is_none()
+                && matches!(file.tls, Some(Tls::Acme(_)))
+                && !pgwire.listen.ip().is_loopback()
+            {
+                return Err(invalid(
+                    "[pgwire] off loopback needs [pgwire.tls] with certificate and private_key: the acme certificate in [tls] serves only Snowflake drivers",
+                ));
+            }
+            if let Some(cap) = pgwire
+                .tenancy
+                .as_ref()
+                .and_then(|t| t.max_connections_per_tenant)
+                && cap.get() >= pgwire.max_connections
+            {
+                return Err(invalid(&format!(
+                    "max_connections_per_tenant ({cap}) must be below max_connections ({}), or one tenant can still hold every connection",
+                    pgwire.max_connections
+                )));
+            }
+        }
+        let mut config = Config {
+            serve,
+            pgwire: file.pgwire,
+            tls: file.tls,
+            copy: file.copy,
+            ui: file.ui,
+            bypass: file.bypass,
+            telemetry: file.telemetry,
+        };
+        config.resolve(path.parent().unwrap_or(Path::new(".")));
+        Ok(config)
+    }
+
+    fn resolve(&mut self, base: &Path) {
         let resolve = |p: &mut PathBuf| *p = base.join(&*p);
-        resolve(&mut config.audit_log);
-        config.session_store.as_mut().map(resolve);
-        if let Some(ui) = &mut config.ui {
+        let resolve_files = |files: &mut CertificateFiles| {
+            resolve(&mut files.certificate);
+            resolve(&mut files.private_key);
+        };
+        if let Some(serve) = &mut self.serve {
+            resolve(&mut serve.audit_log);
+            serve.session_store.as_mut().map(resolve);
+        }
+        if let Some(ui) = &mut self.ui {
             ui.estimate.as_mut().map(resolve);
         }
-        match &mut config.tls {
-            Some(Tls::Files(files)) => {
-                resolve(&mut files.certificate);
-                resolve(&mut files.private_key);
-            }
+        match &mut self.tls {
+            Some(Tls::Files(files)) => resolve_files(files),
             Some(Tls::Acme(acme)) => resolve(&mut acme.state),
             None => {}
         }
-        if let Some(copy) = &mut config.copy {
+        if let Some(pgwire) = &mut self.pgwire {
+            match &mut pgwire.tls {
+                Some(files) => resolve_files(files),
+                None => {
+                    if let Some(Tls::Files(files)) = &self.tls {
+                        pgwire.tls = Some(files.clone());
+                    }
+                }
+            }
+            if let Some(tenancy) = &mut pgwire.tenancy {
+                resolve(&mut tenancy.key);
+            }
+        }
+        if let Some(copy) = &mut self.copy {
             resolve(&mut copy.work_dir);
             if !copy.store.starts_with("s3://") {
                 copy.store = base.join(&copy.store).to_string_lossy().into_owned();
             }
         }
-        Ok(config)
     }
 }
 

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use superheavy_core::{
-    Catalog, CommittedCopy, ETag, FileCatalog, IcebergLocation, Ident, MirrorTable, Object,
+    Bypass, Catalog, CommittedCopy, ETag, FileCatalog, IcebergLocation, Ident, MirrorTable, Object,
     ObjectPath, ObjectStore, PutMode, SnapshotId, SourceId, SourceInstant, SourceVersion,
     StoreError, TableRef, TableState, Watermark,
 };
@@ -84,6 +84,7 @@ struct Running {
     addr: SocketAddr,
     root: tempfile::TempDir,
     fallbacks: Arc<Fallbacks>,
+    bypass: Bypass,
 }
 
 async fn start() -> Running {
@@ -113,13 +114,14 @@ async fn start() -> Running {
     fallbacks.live(&format!("unsupported:function:ACME_SECRET_UDF('{SECRET}')"));
     fallbacks.live("not_copied:SALES.PUBLIC.SECRET_PAYROLL");
     fallbacks.live("not_copied:SALES.PUBLIC.SECRET_PAYROLL");
+    let bypass = Bypass::default();
     let dashboard = Dashboard::new(
         fallbacks.clone(),
         Vec::new(),
         Some(Mirror {
             catalog: FileCatalog::new(store),
             source: SourceId("ACME-PROD".into()),
-            bypass: root.path().join("bypass"),
+            bypass: bypass.clone(),
         }),
         Some(root.path().join("estimate.csv")),
     );
@@ -130,6 +132,7 @@ async fn start() -> Running {
         addr,
         root,
         fallbacks,
+        bypass,
     }
 }
 
@@ -318,7 +321,7 @@ async fn status_reports_counts_reasons_bypass_freshness_and_savings() {
     );
     assert_eq!(status["tables_error"], Value::Null);
 
-    std::fs::write(running.root.path().join("bypass"), "").unwrap();
+    running.bypass.set(true);
     running.fallbacks.live("bypass");
     let status: Value =
         serde_json::from_str(&request(running.addr, "GET", "/api/status").await.body).unwrap();
@@ -412,7 +415,7 @@ fn broken(stalls: bool) -> Dashboard<Broken> {
         Some(Mirror {
             catalog: FileCatalog::new(Broken { stalls }),
             source: SourceId("ACME-PROD".into()),
-            bypass: "/nonexistent/acme/bypass".into(),
+            bypass: Bypass::default(),
         }),
         Some("/nonexistent/acme/estimate.csv".into()),
     )

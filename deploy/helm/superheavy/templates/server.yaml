@@ -18,7 +18,7 @@ spec:
         {{- include "superheavy.selector" . | nindent 8 }}
         app.kubernetes.io/component: server
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/config: {{ include "superheavy.serverConfig" . | sha256sum }}
         {{- with $server.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -35,7 +35,7 @@ spec:
         - name: server
           image: {{ include "superheavy.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: [serve, /etc/superheavy/superheavy.toml]
+          args: [serve, /etc/superheavy/config/superheavy.toml]
           env:
             - name: AWS_REGION
               value: {{ .Values.copy.region | quote }}
@@ -69,8 +69,7 @@ spec:
             {{- toYaml $server.resources | nindent 12 }}
           volumeMounts:
             - name: config
-              mountPath: /etc/superheavy/superheavy.toml
-              subPath: superheavy.toml
+              mountPath: /etc/superheavy/config
               readOnly: true
             - name: work
               mountPath: /var/lib/superheavy

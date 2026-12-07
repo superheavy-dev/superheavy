@@ -1,0 +1,72 @@
+# Superheavy on one host: its servers and the sync daemon that keeps the copy. Copy this file
+# into a directory holding:
+#
+#   superheavy/superheavy.toml    the servers' configuration, listening on 0.0.0.0:8085 and, with
+#                                 [pgwire], 0.0.0.0:5432
+#   superheavy/tls.crt, tls.key   when superheavy.toml sets [tls]
+#   sync/superheavy-plan.json     the approved plan
+#   sync/rsa_key.p8               the sync user's private key, mode 0600
+#   server-state/, sync-state/    empty directories the container's user can write
+#
+# then run:
+#
+#   SUPERHEAVY_VERSION=0.1.0 SUPERHEAVY_UID="$(id -u)" SUPERHEAVY_GID="$(id -g)" docker compose up -d
+#
+# The configuration directory is mounted rather than the file, so an edit to superheavy.toml
+# reaches the running server even when the editor replaces the file. Set bypass = true there to
+# send every Snowflake query live with no restart and no dropped connection.
+
+name: superheavy
+
+x-image: &image ghcr.io/superheavy-dev/superheavy:${SUPERHEAVY_VERSION:?set SUPERHEAVY_VERSION}
+
+services:
+  server:
+    image: *image
+    command: [serve, /etc/superheavy/superheavy.toml]
+    user: "${SUPERHEAVY_UID:-65532}:${SUPERHEAVY_GID:-65532}"
+    read_only: true
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    environment:
+      HOME: /var/lib/superheavy
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+    ports:
+      - "443:8085"
+      - "5432:5432"
+      - "9090:9090"
+    volumes:
+      - ./superheavy:/etc/superheavy:ro
+      - ./server-state:/var/lib/superheavy
+
+  sync:
+    image: *image
+    command:
+      - sync
+      - run
+      - --root
+      - /var/lib/superheavy/sync
+      - --plan
+      - /etc/superheavy/superheavy-plan.json
+    user: "${SUPERHEAVY_UID:-65532}:${SUPERHEAVY_GID:-65532}"
+    read_only: true
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    environment:
+      HOME: /var/lib/superheavy
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      SUPERHEAVY_S3_BUCKET: ${SUPERHEAVY_S3_BUCKET:?set SUPERHEAVY_S3_BUCKET}
+      SUPERHEAVY_S3_PREFIX: ${SUPERHEAVY_S3_PREFIX:-copy}
+      SNOWFLAKE_STORAGE_INTEGRATION: ${SNOWFLAKE_STORAGE_INTEGRATION:-SUPERHEAVY_COPY}
+      SNOWFLAKE_ACCOUNT: ${SNOWFLAKE_ACCOUNT:?set SNOWFLAKE_ACCOUNT}
+      SNOWFLAKE_USER: ${SNOWFLAKE_USER:?set SNOWFLAKE_USER}
+      SNOWFLAKE_ROLE: ${SNOWFLAKE_ROLE:?set SNOWFLAKE_ROLE}
+      SNOWFLAKE_WAREHOUSE: ${SNOWFLAKE_WAREHOUSE:?set SNOWFLAKE_WAREHOUSE}
+      SNOWFLAKE_DATABASE: ${SNOWFLAKE_DATABASE:?set SNOWFLAKE_DATABASE}
+      SNOWFLAKE_SCHEMA: ${SNOWFLAKE_SCHEMA:-}
+      SNOWFLAKE_PRIVATE_KEY_PATH: /etc/superheavy/rsa_key.p8
+    volumes:
+      - ./sync:/etc/superheavy:ro
+      - ./sync-state:/var/lib/superheavy

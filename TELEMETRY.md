@@ -24,6 +24,7 @@ Any one of these turns telemetry off:
   (`%APPDATA%\superheavy\telemetry.toml` on Windows).
 - For `superheavy sync run` only, put `enabled = false` in `telemetry.toml` in its `--root`
   directory; for `superheavy serve`, in the `work_dir` of its `[copy]` table.
+- For `superheavy serve`, put `telemetry = false` in its `superheavy.toml`.
 
 Telemetry is also off in CI: when `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI`,
 `JENKINS_URL`, `TF_BUILD`, `TEAMCITY_VERSION`, `CODEBUILD_BUILD_ID`, `BITBUCKET_BUILD_NUMBER`,

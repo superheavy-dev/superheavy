@@ -23,7 +23,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
 use serde_json::{Value, json};
 use superheavy_core::{
-    Catalog, FileCatalog, ObjectStore, SourceId, SourceInstant, TableRef, TableState, Watermark,
+    Bypass, Catalog, FileCatalog, ObjectStore, SourceId, SourceInstant, TableRef, TableState,
+    Watermark,
 };
 use superheavy_telemetry::Fallbacks;
 use tokio::io::AsyncReadExt;
@@ -59,8 +60,8 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; c
 pub struct Mirror<S> {
     pub catalog: FileCatalog<S>,
     pub source: SourceId,
-    /// While this file exists, every query goes to Snowflake.
-    pub bypass: PathBuf,
+    /// While on, every Snowflake query goes live to Snowflake.
+    pub bypass: Bypass,
 }
 
 pub struct Dashboard<S> {
@@ -108,10 +109,7 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
     pub async fn status(&self) -> Value {
         let totals = self.fallbacks.totals();
         let routed = totals.served + totals.live;
-        let bypass = match &self.mirror {
-            Some(mirror) => Some(tokio::fs::try_exists(&mirror.bypass).await.unwrap_or(true)),
-            None => None,
-        };
+        let bypass = self.mirror.as_ref().map(|mirror| mirror.bypass.is_on());
         let counted = self.mirror.is_some();
         let slow = self.slow().await;
         json!({

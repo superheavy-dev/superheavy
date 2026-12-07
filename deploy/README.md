@@ -5,6 +5,7 @@ This directory takes Superheavy from a laptop to a staging or production cluster
 | Path | What it is |
 | --- | --- |
 | [`../Dockerfile`](../Dockerfile) | A static `superheavy` binary on a distroless, non-root base, for linux/amd64 and linux/arm64. |
+| [`docker-compose.yml`](docker-compose.yml) | Superheavy and the sync daemon on one host with Docker Compose. |
 | [`terraform/aws`](terraform/aws) | The bucket for the copy, a read-only role for the servers that answer queries, a read-write role for sync, and, if you use one, the role a Snowflake storage integration assumes. |
 | [`helm/superheavy`](helm/superheavy) | Superheavy and the sync daemon on Kubernetes. |
 | [`observability`](observability) | Prometheus scrape config and alerts, and a Grafana dashboard. |
@@ -85,15 +86,12 @@ cluster's log pipeline, and keeps cached data files and spill on an `emptyDir` s
 `server.workDir.sizeLimit`. Sync keeps its state on a persistent volume and runs as exactly
 one replica.
 
-To send every query live to Snowflake, run the bypass in every server pod. Each pod keeps the
-switch in its own `emptyDir`, so a pod that starts later serves from the copy until you run it
-there too:
+To send every query live to Snowflake, set `bypass`. Every server pod, including pods that start
+later, picks it up from the mounted ConfigMap once the kubelet delivers the change, with no
+restart and no dropped connection:
 
 ```sh
-for pod in $(kubectl -n superheavy get pods -o name \
-    -l app.kubernetes.io/instance=superheavy,app.kubernetes.io/component=server); do
-  kubectl -n superheavy exec "$pod" -- /usr/local/bin/superheavy bypass on /etc/superheavy/superheavy.toml
-done
+helm upgrade superheavy helm/superheavy -n superheavy --reuse-values --set bypass=true
 ```
 
 ## 5. Watch it

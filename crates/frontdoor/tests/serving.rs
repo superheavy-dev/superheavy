@@ -508,15 +508,27 @@ struct Door {
     audit: PathBuf,
     fallbacks: Arc<superheavy_telemetry::Fallbacks>,
     metrics: SocketAddr,
+    bypass: superheavy_core::Bypass,
     _front_door: tokio::task::JoinHandle<()>,
 }
 
 async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr, extra: &str) -> Door {
+    front_door_with(dir, mirror, snowflake, "", extra).await
+}
+
+/// A server whose configuration starts with the top-level keys TOP and ends with EXTRA.
+async fn front_door_with(
+    dir: &Path,
+    mirror: &Mirror,
+    snowflake: SocketAddr,
+    top: &str,
+    extra: &str,
+) -> Door {
     let config = dir.join("superheavy.toml");
     std::fs::write(
         &config,
         format!(
-            "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{snowflake}\"\naudit_log = \"audit.jsonl\"\n\
+            "{top}listen = \"127.0.0.1:0\"\nsnowflake = \"http://{snowflake}\"\naudit_log = \"audit.jsonl\"\n\
              metrics = \"127.0.0.1:0\"\n\
              [clients]\nallow = [\"127.0.0.1/32\"]\n\
              [copy]\nsource = \"{SOURCE}\"\nstore = \"{}\"\nwork_dir = \"worker\"\n{extra}",
@@ -533,6 +545,9 @@ async fn front_door(dir: &Path, mirror: &Mirror, snowflake: SocketAddr, extra: &
         audit: dir.join("audit.jsonl"),
         fallbacks: door.fallbacks(),
         metrics: door.metrics_addr().unwrap(),
+        bypass: door
+            .bypass()
+            .expect("a server with a copy has a bypass switch"),
         _front_door: tokio::spawn(door.serve()),
     }
 }
@@ -2477,16 +2492,16 @@ fn statement_reasons(door: &Door) -> Vec<Option<String>> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_bypass_file_sends_the_next_query_live_and_removing_it_resumes_the_mirror() {
-    let (dir, mirror, snowflake, door) = setup("json").await;
-    let bypass = dir.path().join("worker").join("bypass");
+async fn the_bypass_sends_the_next_query_live_and_turning_it_off_resumes_the_copy() {
+    let (_dir, mirror, snowflake, door) = setup("json").await;
+    let bypass = door.bypass.clone();
     let client = Client::login(&door).await;
     client.warm().await;
     assert!(mirrored(&client.query(BY_REGION).await));
     assert_eq!(snowflake.ran(BY_REGION), 0);
 
     let switched = std::time::Instant::now();
-    std::fs::write(&bypass, b"").unwrap();
+    bypass.set(true);
     live_because(&client.query(BY_REGION).await, "bypass");
     let switchover = switched.elapsed();
     assert_eq!(snowflake.ran(BY_REGION), 1);
@@ -2498,7 +2513,7 @@ async fn the_bypass_file_sends_the_next_query_live_and_removing_it_resumes_the_m
     assert_eq!(snowflake.ran(BY_REGION), 2);
 
     let resumed = std::time::Instant::now();
-    std::fs::remove_file(&bypass).unwrap();
+    bypass.set(false);
     let answer = client.query(BY_REGION).await;
     let recovery = resumed.elapsed();
     assert!(mirrored(&answer), "{:?} {}", answer.source, answer.json);
@@ -2514,13 +2529,13 @@ async fn the_bypass_file_sends_the_next_query_live_and_removing_it_resumes_the_m
     );
     assert!(recovery < std::time::Duration::from_secs(2), "{recovery:?}");
 
-    std::fs::write(&bypass, b"").unwrap();
+    bypass.set(true);
     let insert = client
         .query("insert into orders values (5, 'SOUTH', 1.00)")
         .await;
     assert_eq!(insert.json["data"]["rowset"], json!([["snowflake"]]));
     live_because(&client.query(BY_REGION).await, "bypass");
-    std::fs::remove_file(&bypass).unwrap();
+    bypass.set(false);
     live_because(
         &client.query(BY_REGION).await,
         "write_fence:SALES.PUBLIC.ORDERS",
@@ -2534,7 +2549,7 @@ async fn the_bypass_file_sends_the_next_query_live_and_removing_it_resumes_the_m
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_metrics_address_answers_health_and_reports_the_bypass_and_statement_counts() {
-    let (dir, _mirror, _snowflake, door) = setup("json").await;
+    let (_dir, _mirror, _snowflake, door) = setup("json").await;
     let get = |path: &'static str| {
         let url = format!("http://{}{path}", door.metrics);
         async move {
@@ -2566,7 +2581,7 @@ async fn the_metrics_address_answers_health_and_reports_the_bypass_and_statement
         "{text}"
     );
 
-    std::fs::write(bypass_file(&dir), b"").unwrap();
+    door.bypass.set(true);
     live_because(&client.query(BY_REGION).await, "bypass");
     let text = get("/metrics").await.1;
     assert!(has(&text, "superheavy_bypass 1"), "{text}");
@@ -2579,40 +2594,18 @@ async fn the_metrics_address_answers_health_and_reports_the_bypass_and_statement
     );
 }
 
-fn bypass_file(dir: &tempfile::TempDir) -> PathBuf {
-    dir.path().join("worker").join("bypass")
-}
-
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bypass_file_that_cannot_be_checked_counts_as_on() {
-    use std::os::unix::fs::PermissionsExt;
-    let (dir, _mirror, _snowflake, door) = setup("json").await;
-    let client = Client::login(&door).await;
-    client.warm().await;
-    assert!(mirrored(&client.query(BY_REGION).await));
-    let worker = dir.path().join("worker");
-    std::fs::write(bypass_file(&dir), b"").unwrap();
-    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let answer = client.query(BY_REGION).await;
-    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    live_because(&answer, "bypass");
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_front_door_restarted_with_the_bypass_on_starts_when_the_mirror_cannot_be_read() {
+async fn a_server_started_with_the_bypass_on_starts_when_the_copy_cannot_be_read() {
     use std::os::unix::fs::PermissionsExt;
     let (dir, mirror, snowflake, door) = setup("json").await;
     drop(door);
-    std::fs::write(bypass_file(&dir), b"").unwrap();
     let store = mirror.root.join("mirror");
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
     let addr = snowflake.start().await;
     let restarted = dir.path().join("restarted");
-    std::fs::create_dir_all(restarted.join("worker")).unwrap();
-    std::fs::write(restarted.join("worker").join("bypass"), b"").unwrap();
-    let door = front_door(&restarted, &mirror, addr, "").await;
+    std::fs::create_dir_all(&restarted).unwrap();
+    let door = front_door_with(&restarted, &mirror, addr, "bypass = true\n", "").await;
     let client = Client::login(&door).await;
     client.warm().await;
     let answer = client.query(BY_REGION).await;
@@ -2627,7 +2620,7 @@ async fn privilege_changes_during_the_bypass_reach_the_class_copies_after_it() {
         "use role analyst",
         "use secondary roles none",
     ] {
-        let (dir, _mirror, snowflake, door) = row_access().await;
+        let (_dir, _mirror, snowflake, door) = row_access().await;
         snowflake
             .0
             .lock()
@@ -2642,10 +2635,10 @@ async fn privilege_changes_during_the_bypass_reach_the_class_copies_after_it() {
             west.json["data"]["rowset"],
             json!([["1", "WEST"], ["3", "WEST"]])
         );
-        std::fs::write(bypass_file(&dir), b"").unwrap();
+        door.bypass.set(true);
         snowflake.0.lock().unwrap().held.clear();
         client.query(change).await;
-        std::fs::remove_file(bypass_file(&dir)).unwrap();
+        door.bypass.set(false);
         let after = client.query(ROW_ACCESS).await;
         assert_ne!(
             after.json["data"]["rowset"],
@@ -2671,14 +2664,14 @@ async fn every_kind_of_write_during_the_bypass_holds_the_mirror_after_it() {
         "begin; delete from orders; commit",
         "call refresh_orders()",
     ] {
-        let (dir, _mirror, _snowflake, door) = setup("json").await;
+        let (_dir, _mirror, _snowflake, door) = setup("json").await;
         let client = Client::login(&door).await;
         client.warm().await;
         assert!(mirrored(&client.query(BY_REGION).await));
-        std::fs::write(bypass_file(&dir), b"").unwrap();
+        door.bypass.set(true);
         client.query(write).await;
         live_because(&client.query(BY_REGION).await, "bypass");
-        std::fs::remove_file(bypass_file(&dir)).unwrap();
+        door.bypass.set(false);
         let after = client.query(BY_REGION).await;
         assert!(!mirrored(&after), "{write}: {:?}", after.source);
     }
@@ -2686,14 +2679,14 @@ async fn every_kind_of_write_during_the_bypass_holds_the_mirror_after_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_bypass_labels_queries_and_metadata_and_forwards_writes_as_always() {
-    let (dir, _mirror, snowflake, door) = setup("json").await;
+    let (_dir, _mirror, snowflake, door) = setup("json").await;
     let client = Client::login(&door).await;
     client.warm().await;
     let show = "show tables in schema sales.public";
     client.query(show).await;
     assert_eq!(client.query(show).await.source.as_deref(), Some("metadata"));
     assert!(mirrored(&client.query(BY_REGION).await));
-    std::fs::write(bypass_file(&dir), b"").unwrap();
+    door.bypass.set(true);
     live_because(&client.query(show).await, "bypass");
     live_because(&client.query(BY_REGION).await, "bypass");
 
@@ -2714,18 +2707,18 @@ async fn the_bypass_labels_queries_and_metadata_and_forwards_writes_as_always() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn toggling_the_bypass_under_concurrent_queries_never_mixes_answers() {
-    let (dir, _mirror, _snowflake, door) = setup("json").await;
+    let (_dir, _mirror, _snowflake, door) = setup("json").await;
     let client = Arc::new(Client::login(&door).await);
     client.warm().await;
-    let path = bypass_file(&dir);
+    let bypass = door.bypass.clone();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let toggler = {
         let stop = stop.clone();
         tokio::task::spawn_blocking(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                std::fs::write(&path, b"").unwrap();
+                bypass.set(true);
                 std::thread::sleep(std::time::Duration::from_micros(300));
-                std::fs::remove_file(&path).unwrap();
+                bypass.set(false);
                 std::thread::sleep(std::time::Duration::from_micros(300));
             }
         })

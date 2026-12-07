@@ -67,7 +67,7 @@ priced at $3.00 unless `--credit-price` sets yours. Every figure and its formula
 ```mermaid
 flowchart LR
   BI["Snowflake drivers, dbt and BI tools"] --> FD["superheavy serve"]
-  APP["Postgres clients"] --> PG["superheavy pgwire"]
+  APP["Postgres clients"] --> PG["superheavy serve, [pgwire]"]
   FD -- "eligible reads" --> M[("Iceberg copy in S3")]
   FD -- "everything else" --> SF["Snowflake"]
   PG --> M
@@ -88,8 +88,8 @@ truth.
 - Superheavy answers a statement with DuckDB only when every construct in it is on an
   allowlist tested against Snowflake, every table it reads has a copy equal to Snowflake within
   the table's freshness tolerance, and its policies and session state are known.
-- `superheavy pgwire` answers Postgres clients from the same copies, scoped per tenant by signed
-  tokens.
+- With `[pgwire]` in `superheavy.toml`, `superheavy serve` also answers Postgres clients from
+  the same copies, scoped per tenant by signed tokens.
 
 See [How Superheavy works](https://superheavy.dev/docs/how-it-works) for the full rules.
 
@@ -106,8 +106,9 @@ Superheavy sends these to Snowflake and counts the reason:
 | Columns under masking or projection policies, and row access policies that depend on more than the role | The copy cannot reproduce the values or rows Snowflake returns. |
 | Sessions with an open transaction or unknown state | The copy cannot see the transaction's writes. |
 
-`superheavy pgwire` has no Snowflake session behind it, so it fails these statements with a
-SQLSTATE. `superheavy bypass` sends every statement to Snowflake from the next one.
+The Postgres listener has no Snowflake session behind it, so it fails these statements with a
+SQLSTATE. `bypass = true` in `superheavy.toml` sends every statement from Snowflake drivers to
+Snowflake, with no restart.
 
 Status: v0.1.0, the first release. CI runs Snowflake's Python connector and JDBC driver through
 Superheavy on every code change.

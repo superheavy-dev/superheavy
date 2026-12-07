@@ -22,7 +22,7 @@ groups:
           severity: warning
         annotations:
           summary: Server {{ $labels.instance }} has sent every query live to Snowflake for an hour.
-          description: Run `superheavy bypass off <config>` to answer from the copy again.
+          description: Set `bypass = false` in superheavy.toml to answer from the copy again.
       - alert: SuperheavyHitRateLow
         expr: |
           superheavy:hit_rate:ratio_rate1h < 0.2

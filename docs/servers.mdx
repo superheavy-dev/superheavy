@@ -53,9 +53,11 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 
 | Key | Meaning |
 | --- | --- |
-| `listen` | The address drivers connect to. |
+| `listen` | The address Snowflake drivers connect to. Optional when `[pgwire]` is set; `snowflake`, `audit_log` and `[clients]` are required with it. |
 | `snowflake` | The account URL every forwarded request goes to. |
 | `audit_log` | The audit log file, one JSON line per event. `/dev/stdout` hands it to a log pipeline. |
+| `bypass` | Optional. `true` sends every query from Snowflake drivers live to Snowflake. Reread every second and on `SIGHUP`, with no restart; see [Roll back to Snowflake](/rollback). `false` by default. |
+| `telemetry` | Optional. `false` turns off [telemetry](/telemetry) for this server. `true` by default. |
 | `session_store` | Optional. A directory shared by every server on this host that serves the same clients, so a session can move between them. |
 | `metrics` | Optional. The address for Prometheus metrics at `/metrics` and a health check at `/healthz`, over plain HTTP. |
 | `clients.allow` | The client networks allowed through this server. |
@@ -66,10 +68,11 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 | `tls.certificate`, `tls.private_key` | Instead of `tls.acme`: PEM certificate chain (leaf first) and key for Superheavy's host name, re-read when they change. |
 | `copy.source` | The account the copy was planned for: the `source` value in the plan file. |
 | `copy.store` | The copy's store: a directory, or `s3://bucket/prefix`. |
-| `copy.work_dir` | Local disk for cached data files, DuckDB spill and the bypass switch; NVMe where the machine has it. |
+| `copy.work_dir` | Local disk for cached data files and DuckDB spill, shared by every server in the process; NVMe where the machine has it. |
 | `copy.tolerance_seconds` | Optional. How far behind Snowflake an answer may be, in seconds: at least 60, 300 by default. |
 | `copy.tolerances` | Optional. Tolerances in seconds by `DATABASE.SCHEMA.TABLE`. |
 | `ui.listen`, `ui.estimate` | Optional. The [dashboard](/monitoring#dashboard)'s address and the estimate CSV it shows. |
+| `pgwire` | Optional. The [Postgres listener](/postgres): `listen`, `max_connections`, `authentication_timeout_seconds`, and `tls` and `tenancy` tables. Its TLS is the top-level `[tls]` unless `[pgwire.tls]` is set. |
 
 Plain HTTP is accepted only on a loopback address. On any other address, add a `[tls]` table, or
 list the load balancer that terminates TLS under `clients.trusted_proxies`. A request from a trusted

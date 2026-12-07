@@ -13,9 +13,17 @@ fn help_lists_every_command_and_version_names_the_binary() {
     let help = superheavy(&["--help"]);
     assert!(help.status.success());
     let help = String::from_utf8_lossy(&help.stdout);
-    for command in ["estimate", "sync", "serve", "pgwire", "bypass", "telemetry"] {
+    for command in ["estimate", "sync", "serve", "telemetry"] {
         assert!(help.contains(command), "{command} missing from:\n{help}");
     }
+    let commands = help
+        .lines()
+        .skip_while(|line| !line.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect::<Vec<_>>();
+    assert_eq!(commands, ["estimate", "sync", "serve", "telemetry", "help"]);
     let sync = String::from_utf8_lossy(&superheavy(&["sync", "--help"]).stdout).into_owned();
     for command in ["plan", "approve", "run"] {
         assert!(sync.contains(command), "{command} missing from:\n{sync}");
@@ -37,8 +45,6 @@ fn no_help_text_names_the_front_door_or_the_mirror() {
         &["sync", "approve", "--help"],
         &["sync", "run", "--help"],
         &["serve", "--help"],
-        &["pgwire", "--help"],
-        &["bypass", "--help"],
         &["telemetry", "--help"],
     ] {
         let help = superheavy(args);

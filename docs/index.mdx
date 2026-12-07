@@ -6,17 +6,16 @@ Superheavy is an open-source read cache for Snowflake. It copies the tables your
 object storage in your cloud and answers eligible queries there with DuckDB. Clients keep their
 Snowflake drivers, account name and credentials, and change the host, port and protocol.
 
-Superheavy is one binary, `superheavy`, with four commands:
+Superheavy is one binary, `superheavy`, with three commands:
 
 | Command | What it does |
 | --- | --- |
 | `superheavy estimate` | Reads your account's usage logs and prints what Superheavy would save a month. |
 | `superheavy sync` | Picks the tables worth copying, records your approval, and keeps their copies fresh. |
-| `superheavy serve` | Speaks the Snowflake driver protocol, answers eligible statements from the copy and forwards the rest to Snowflake. |
-| `superheavy pgwire` | Answers Postgres clients from the copy, scoped per tenant by signed tokens. |
+| `superheavy serve` | Speaks the Snowflake driver protocol, answers eligible statements from the copy and forwards the rest to Snowflake. With `[pgwire]` in `superheavy.toml`, it also answers Postgres clients from the copy, scoped per tenant by signed tokens. |
 
-`superheavy bypass` sends every query live from the next statement, and `superheavy telemetry`
-shows or changes whether anonymous usage data is sent.
+`bypass = true` in `superheavy.toml` sends every query live from the next statement, with no
+restart, and `superheavy telemetry` shows or changes whether anonymous usage data is sent.
 
 <CardGroup cols={2}>
   <Card title="Quickstart" href="/quickstart">

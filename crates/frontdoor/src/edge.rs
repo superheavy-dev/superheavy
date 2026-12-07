@@ -4,7 +4,7 @@ use http::Uri;
 use http::uri::{Authority, PathAndQuery, Scheme};
 use ipnet::IpNet;
 
-use crate::config::{Clients, Config};
+use crate::config::{Clients, Serve};
 use crate::tls::Tls;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,12 +45,12 @@ pub struct Edge {
 }
 
 impl Edge {
-    pub fn new(config: &Config) -> Result<Self, Error> {
+    pub fn new(config: &Serve, tls: Option<&crate::config::Tls>) -> Result<Self, Error> {
         let Clients {
             allow,
             trusted_proxies,
         } = &config.clients;
-        let proxies_only = config.tls.is_none() && !config.listen.ip().is_loopback();
+        let proxies_only = tls.is_none() && !config.listen.ip().is_loopback();
         if proxies_only && trusted_proxies.is_empty() {
             return Err(Error::PlainHttp(config.listen));
         }
@@ -77,12 +77,7 @@ impl Edge {
             .zip(upstream.authority().cloned())
             .ok_or_else(|| Error::UpstreamPath(url.clone()))?;
         Ok(Self {
-            tls: config
-                .tls
-                .as_ref()
-                .map(Tls::new)
-                .transpose()
-                .map_err(Error::Tls)?,
+            tls: tls.map(Tls::new).transpose().map_err(Error::Tls)?,
             allow: allow.clone(),
             trusted_proxies: trusted_proxies.clone(),
             proxies_only,

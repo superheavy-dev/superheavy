@@ -9,7 +9,7 @@ copies with DuckDB, and every other statement goes to Snowflake unchanged.
 ```mermaid
 flowchart LR
   BI["Snowflake drivers, dbt and BI tools"] --> FD["superheavy serve"]
-  APP["Postgres clients"] --> PG["superheavy pgwire"]
+  APP["Postgres clients"] --> PG["superheavy serve, [pgwire]"]
   FD -- "eligible reads" --> M[("Iceberg copy (S3 or a directory)")]
   FD -- "everything else" --> SF["Snowflake"]
   PG --> M
@@ -88,7 +88,7 @@ procedure calls and multi-statement requests always go to Snowflake.
 
 ## Postgres clients
 
-`superheavy pgwire` answers the Postgres wire protocol from the same copy, under the same
-allowlist and freshness rules. It has no Snowflake session behind it, so a statement it cannot
-answer fails with a SQLSTATE instead of going to Snowflake. With `[tenancy]`, every connection
+With `[pgwire]` set, `superheavy serve` also answers the Postgres wire protocol from the same
+copy, under the same allowlist and freshness rules. It has no Snowflake session behind it, so a statement it cannot
+answer fails with a SQLSTATE instead of going to Snowflake. With `[pgwire.tenancy]`, every connection
 reads only its tenant's rows. [Serve Postgres clients](/postgres) has the details.

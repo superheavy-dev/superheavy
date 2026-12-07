@@ -2,7 +2,7 @@
 //! DuckDB worker over it, and the source's clock as Snowflake's responses bound it.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use arrow_array::RecordBatch;
@@ -72,7 +72,7 @@ impl ObjectStore for MirrorStore {
     }
 }
 
-pub struct Worker(DuckDbEngine<FileCatalog<MirrorStore>, MirrorStore>);
+pub struct Worker(Arc<CopyEngine>);
 
 impl superheavy_router::Worker for Worker {
     fn relation(&self, table: &TableRef) -> String {
@@ -252,37 +252,66 @@ pub async fn store(mirror: &Mirror) -> Result<MirrorStore, Error> {
     })
 }
 
-pub async fn router(mirror: &Mirror) -> Result<MirrorRouter, Error> {
-    let store = store(mirror).await?;
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let engine = DuckDbEngine::open(
-        FileCatalog::new(store.clone()),
-        store.clone(),
-        &Resources {
-            local_dir: mirror.work_dir.clone(),
-            cache_bytes: CACHE_BYTES,
-            memory_limit_bytes: MEMORY_LIMIT_BYTES,
-            threads,
-        },
-    )
-    .map_err(|e| Error::Worker(e.to_string()))?;
-    let mut config = RouterConfig::new(SourceId(mirror.source.clone()));
-    if matches!(store, MirrorStore::Directory(_)) {
-        config.state_ttl = Duration::ZERO;
+pub type CopyEngine = DuckDbEngine<FileCatalog<MirrorStore>, MirrorStore>;
+
+/// What reads the copy: its configuration, its object store and the one DuckDB worker that
+/// owns its `work_dir`. Clones share the worker, so every server in a process reads the copy
+/// through one file cache and one memory limit.
+#[derive(Clone)]
+pub struct Reader {
+    pub mirror: Mirror,
+    pub store: MirrorStore,
+    pub engine: Arc<CopyEngine>,
+}
+
+impl Reader {
+    pub async fn open(mirror: &Mirror) -> Result<Self, Error> {
+        let store = store(mirror).await?;
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let engine = DuckDbEngine::open(
+            FileCatalog::new(store.clone()),
+            store.clone(),
+            &Resources {
+                local_dir: mirror.work_dir.clone(),
+                cache_bytes: CACHE_BYTES,
+                memory_limit_bytes: MEMORY_LIMIT_BYTES,
+                threads,
+            },
+        )
+        .map_err(|e| Error::Worker(e.to_string()))?;
+        Ok(Self {
+            mirror: mirror.clone(),
+            store,
+            engine: Arc::new(engine),
+        })
     }
-    if let Some(seconds) = mirror.tolerance_seconds {
-        config.tolerance = Duration::from_secs(seconds);
+
+    /// The router settings of the copy: its source, its freshness tolerances, and no cached
+    /// table states for a directory store, whose reads are local.
+    pub fn router_config(&self) -> RouterConfig {
+        let mirror = &self.mirror;
+        let mut config = RouterConfig::new(SourceId(mirror.source.clone()));
+        if matches!(self.store, MirrorStore::Directory(_)) {
+            config.state_ttl = Duration::ZERO;
+        }
+        if let Some(seconds) = mirror.tolerance_seconds {
+            config.tolerance = Duration::from_secs(seconds);
+        }
+        config.tolerances = mirror
+            .tolerances
+            .iter()
+            .map(|(table, seconds)| (table.clone(), Duration::from_secs(*seconds)))
+            .collect();
+        config
     }
-    config.tolerances = mirror
-        .tolerances
-        .iter()
-        .map(|(table, seconds)| (table.clone(), Duration::from_secs(*seconds)))
-        .collect();
+}
+
+pub fn router(reader: Reader) -> Result<MirrorRouter, Error> {
     Router::new(
-        store,
-        Worker(engine),
+        reader.store.clone(),
+        Worker(reader.engine.clone()),
         Clock::default(),
-        config,
+        reader.router_config(),
         Allowlist::shipped(),
     )
     .map_err(|e| Error::Config(e.to_string()))

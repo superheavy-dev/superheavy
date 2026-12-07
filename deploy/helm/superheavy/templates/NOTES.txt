@@ -1,5 +1,5 @@
 Point Snowflake drivers at the {{ include "superheavy.fullname" . }}-server Service on port {{ .Values.server.service.port }}, keeping your account name.
 
 Metrics (inside the cluster): http://{{ include "superheavy.fullname" . }}-metrics.{{ .Release.Namespace }}:9090/metrics
-Send every query live to Snowflake (per server pod):
-  kubectl exec deploy/{{ include "superheavy.fullname" . }}-server -- /usr/local/bin/superheavy bypass on /etc/superheavy/superheavy.toml
+Send every query live to Snowflake, with no restart:
+  helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values --set bypass=true

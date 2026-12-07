@@ -6,6 +6,13 @@ image:
 
 imagePullSecrets: []
 
+# Send every query live to Snowflake. A change reaches running servers through their mounted
+# ConfigMap, with no restart and no dropped connection.
+bypass: false
+
+# Send anonymous usage telemetry from the servers (see TELEMETRY.md).
+telemetry: true
+
 # The Snowflake account every request is forwarded to and the copy is made from.
 snowflake:
   # https://<org>-<account>.snowflakecomputing.com
