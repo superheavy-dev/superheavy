@@ -1,14 +1,14 @@
 :root {
   color-scheme: light dark;
-  --color-surface: #f2f0eb;
+  --color-surface: #fafafa;
   --color-ink: #111111;
-  --color-ink-muted: #5c5a55;
-  --color-rule: #d6d3cb;
+  --color-ink-muted: #595959;
+  --color-rule: #e0e0e0;
   --color-accent: #ff4d00;
   --color-accent-text: color-mix(in srgb, var(--color-accent) 88%, var(--color-ink));
   --color-code-surface: #111111;
-  --color-code-text: #f2f0eb;
-  --color-code-muted: #9a978f;
+  --color-code-text: #f5f5f5;
+  --color-code-muted: #a3a3a3;
   --font-display: "Inter Tight", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-body: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -28,12 +28,12 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --color-surface: #0e0e0d;
-    --color-ink: #f2f0eb;
-    --color-ink-muted: #a19e97;
-    --color-rule: #2e2d2a;
-    --color-code-surface: #1a1917;
-    --color-code-muted: #8a877f;
+    --color-surface: #0f0f0f;
+    --color-ink: #f5f5f5;
+    --color-ink-muted: #a3a3a3;
+    --color-rule: #2e2e2e;
+    --color-code-surface: #1a1a1a;
+    --color-code-muted: #8f8f8f;
     --color-accent-text: var(--color-accent);
   }
 }
