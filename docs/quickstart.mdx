@@ -67,15 +67,18 @@ export SNOWFLAKE_ACCOUNT=myorg-myaccount SNOWFLAKE_USER=superheavy_sync \
 ```
 
 `sync plan` reads the last 7 days of access logs, picks the tables whose copies cost less than
-the reads they take off Snowflake, and writes them to `superheavy-plan.json`. Review the list,
-then approve the tables at the revision `plan` printed:
+the reads they take off Snowflake, and writes them to `superheavy-plan.json`. `--scope` limits
+the pick to the databases and schemas you allow, and `--max-usd-per-day` caps what copies may
+cost per day. Review the scope and the tables it selects, then approve the scope at the revision
+`plan` printed:
 
 ```sh
-superheavy sync plan --credit-price 2.60
-superheavy sync approve --revision <revision> SALES.PUBLIC.ORDERS SALES.PUBLIC.CUSTOMERS
+superheavy sync plan --credit-price 2.60 --scope SALES --exclude SALES.PII --max-usd-per-day 5
+superheavy sync approve --revision <revision>
 ```
 
-Nothing is mirrored until it is approved. `--include` and `--exclude` pin tables in or out of
+Nothing is mirrored until it is approved. Tables under masking or row access policies stay out
+of the scope unless you add `--protected`. `--include` and `--exclude` pin tables in or out of
 the plan.
 
 ## 4. Run sync

@@ -21,6 +21,9 @@ fn block_reasons(blocks: &[Block]) -> BTreeSet<String> {
             Block::Excluded => {
                 reasons.insert("excluded".into());
             }
+            Block::OutsideScope => {
+                reasons.insert("outside_scope".into());
+            }
             Block::Unlisted => {
                 reasons.insert("unlisted".into());
             }

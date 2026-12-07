@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 use sha2::{Digest, Sha256};
 use superheavy_core::policy::{LONGEST_POLL, PolicyState, TablePolicies};
 use superheavy_core::selection::{
-    CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
+    CostModel, Decision, Family, Limits, Lists, Policy, STOP_RATIO, Selection, TableFacts,
+    select_within,
 };
 use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{
@@ -24,9 +25,11 @@ mod classes;
 mod plan;
 mod policies;
 mod run;
+mod scope;
 mod telemetry;
 
 use plan::{Inputs, Plan};
+use scope::Scope;
 use superheavy_telemetry::{Event, SyncHeartbeat, Telemetry};
 
 /// The full description of `superheavy sync` for --help.
@@ -38,6 +41,13 @@ re-plan keeps the include and exclude lists, and the approvals of tables that we
 recreated and are still selected. plan and approve re-read the policies of each table they
 select or approve, so a policy set since the access logs were last refreshed blocks it. approve
 records the owner's approval of selected tables; nothing is mirrored until it is approved.
+
+plan --scope <database|schema>... --max-usd-per-day <usd> limits the plan to the tables in those
+databases and schemas instead: --exclude also takes a database or schema inside it, tables under
+masking, projection or row access policies stay out unless --protected is given, and families are
+picked only while the plan's sync cost stays within the daily cap. approve --revision <revision>
+with no tables approves the scope and every table selected in it. A re-plan keeps the scope and its
+approval; giving --scope again replaces the scope, and its approval holds only if nothing changed.
 run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
 copy, row-count check and commit to <dir>/events.jsonl. On a stop it sends no new statement,
 abandons the poll and copy in flight, cancels the statements Snowflake is still running and logs
@@ -155,14 +165,23 @@ pub enum Command {
         /// Mirror this table whenever it is eligible, even when it does not pay for itself
         #[arg(long, value_name = "TABLE")]
         include: Vec<String>,
-        /// Never mirror this table
-        #[arg(long, value_name = "TABLE")]
+        /// Never mirror this table, or any table in this database or schema
+        #[arg(long, value_name = "TABLE|SCHEMA")]
         exclude: Vec<String>,
+        /// Let sync pick tables in this database or schema from the reads; replaces the scope
+        #[arg(long = "scope", value_name = "DATABASE|SCHEMA")]
+        scope: Vec<String>,
+        /// Let the scope hold policy-protected tables the mirror can copy under their policies
+        #[arg(long, requires = "scope")]
+        protected: bool,
+        /// The most sync may spend on copies per day in the scope, in US dollars
+        #[arg(id = "max_usd_per_day", long = "max-usd-per-day", value_name = "USD", value_parser = positive, requires = "scope")]
+        max_usd_per_day: Option<f64>,
         /// The plan file
         #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
         plan: PathBuf,
     },
-    /// Record the owner's approval of selected tables at a reviewed revision of the plan
+    /// Record the owner's approval of the plan's scope, or of selected tables, at a reviewed revision of the plan
     Approve {
         /// The revision of the plan that was reviewed, as plan and approve print it
         #[arg(long)]
@@ -170,8 +189,8 @@ pub enum Command {
         /// The plan file
         #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
         plan: PathBuf,
-        /// The tables to approve
-        #[arg(value_name = "TABLE", required = true)]
+        /// The tables to approve, for a plan without a scope
+        #[arg(value_name = "TABLE")]
         tables: Vec<String>,
     },
     /// Mirror the approved tables into a directory until SIGTERM or SIGINT
@@ -206,12 +225,20 @@ pub fn run(
             days,
             include,
             exclude,
+            scope,
+            protected,
+            max_usd_per_day,
             plan,
         } => runtime().block_on(plan_tables(
             credit_price_usd,
             days,
-            &include,
-            &exclude,
+            &Asked {
+                include,
+                exclude,
+                scope,
+                protected,
+                max_usd_per_day,
+            },
             &plan,
             finished,
         )),
@@ -360,35 +387,77 @@ fn policy_seen(
     }
 }
 
+#[derive(Default)]
+struct Asked {
+    include: Vec<String>,
+    exclude: Vec<String>,
+    scope: Vec<String>,
+    protected: bool,
+    max_usd_per_day: Option<f64>,
+}
+
 async fn plan_tables(
     credit_price_usd: f64,
     days: u32,
-    include: &[String],
-    exclude: &[String],
+    asked: &Asked,
     path: &Path,
     finished: &mut Option<Event>,
 ) -> Result<(), Box<dyn Error>> {
-    plan_with(
-        credit_price_usd,
-        days,
-        include,
-        exclude,
-        path,
-        finished,
-        || {
-            let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
-            let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
-            Ok((warehouse, client, policy_client))
-        },
-    )
+    plan_with(credit_price_usd, days, asked, path, finished, || {
+        let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
+        let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
+        Ok((warehouse, client, policy_client))
+    })
     .await
+}
+
+fn scope_asked(
+    source: &SourceId,
+    asked: &Asked,
+    previous: Option<&Scope>,
+) -> Result<(Option<Scope>, Vec<String>), String> {
+    let mut containers = Vec::new();
+    let mut tables = Vec::new();
+    for name in &asked.exclude {
+        if parse_table_name(source, name)
+            .map_err(|e| format!("{name}: {e}"))?
+            .path
+            .len()
+            < 3
+        {
+            containers.push(name.clone());
+        } else {
+            tables.push(name.clone());
+        }
+    }
+    if asked.scope.is_empty() {
+        if let Some(name) = containers.first() {
+            return Err(format!(
+                "{name} is a database or schema; excluding one changes the scope, so give the whole scope with --scope"
+            ));
+        }
+        return Ok((previous.cloned(), tables));
+    }
+    let max_usd_per_day = asked
+        .max_usd_per_day
+        .ok_or("--scope needs --max-usd-per-day, the most sync may spend on copies per day")?;
+    let mut scope = Scope::new(
+        source,
+        &asked.scope,
+        &containers,
+        asked.protected,
+        max_usd_per_day,
+    )?;
+    if let Some(previous) = previous.filter(|p| p.same_bounds(&scope)) {
+        scope.approved.clone_from(&previous.approved);
+    }
+    Ok((Some(scope), tables))
 }
 
 async fn plan_with(
     credit_price_usd: f64,
     days: u32,
-    include: &[String],
-    exclude: &[String],
+    asked: &Asked,
     path: &Path,
     finished: &mut Option<Event>,
     open: impl FnOnce() -> Result<(String, Client, Client), Box<dyn Error>>,
@@ -407,19 +476,36 @@ async fn plan_with(
         Some(previous) => previous.lists(&source)?,
         None => Default::default(),
     };
-    for (names, list) in [(include, &mut lists.include), (exclude, &mut lists.exclude)] {
+    let (scope, excluded_tables) = scope_asked(
+        &source,
+        asked,
+        previous.as_ref().and_then(|p| p.scope.as_ref()),
+    )?;
+    for (names, list) in [
+        (&asked.include, &mut lists.include),
+        (&excluded_tables, &mut lists.exclude),
+    ] {
         for name in names {
             list.insert(parse_table_name(&source, name)?);
         }
     }
 
     let usage = read_usage(&client, &source, days).await?;
-    let wanted: BTreeSet<TableRef> = usage
+    let read: BTreeSet<TableRef> = usage
         .families
         .iter()
         .flat_map(|f| f.tables.iter().cloned())
         .chain(lists.include.iter().cloned())
-        .filter(|t| !usage.other_objects.contains_key(t))
+        .collect();
+    let in_scope = |table: &TableRef| scope.as_ref().is_none_or(|s| s.contains(table));
+    let limits = Limits {
+        stop_ratio: STOP_RATIO,
+        sync_credits_per_day: scope.as_ref().map(|s| s.max_usd_per_day / credit_price_usd),
+        outside: read.iter().filter(|t| !in_scope(t)).cloned().collect(),
+    };
+    let wanted: BTreeSet<TableRef> = read
+        .into_iter()
+        .filter(|t| !usage.other_objects.contains_key(t) && in_scope(t))
         .collect();
     let listed = list_tables(&client, &wanted).await?;
     let policies = read_policies(&client).await;
@@ -460,16 +546,20 @@ async fn plan_with(
             .as_secs_f64(),
     };
     let check = PolicyCheck::new(policy_client.clone(), source.clone()).await;
+    let protected_allowed = scope.as_ref().is_none_or(|s| s.protected);
     let selection = select_checked(
         &usage.families,
         facts,
         &lists,
         &model,
         f64::from(days),
-        async |table| {
-            check
-                .now(table, listed.get(table).map(|l| l.created_on.as_str()))
-                .await
+        &limits,
+        async |table| match check
+            .now(table, listed.get(table).map(|l| l.created_on.as_str()))
+            .await
+        {
+            Policy::Enforced(names) if !protected_allowed => Policy::Protected(names),
+            policy => policy,
         },
     )
     .await;
@@ -497,6 +587,7 @@ async fn plan_with(
             unattributed_queries: usage.unattributed_queries,
         },
     );
+    plan.scope = scope;
     let dropped = previous
         .map(|previous| plan.carry_approvals(&previous))
         .unwrap_or_default();
@@ -515,6 +606,7 @@ async fn select_checked(
     lists: &Lists,
     model: &CostModel,
     days: f64,
+    limits: &Limits,
     mut live: impl AsyncFnMut(&TableRef) -> Policy,
 ) -> Selection {
     let mut checked = BTreeSet::new();
@@ -527,7 +619,7 @@ async fn select_checked(
         }
     }
     loop {
-        let selection = select(families, &facts, lists, model, days);
+        let selection = select_within(families, &facts, lists, model, days, limits);
         let unchecked: Vec<&TableRef> = selection
             .tables
             .iter()
@@ -603,11 +695,31 @@ async fn approve(
         .into());
     }
     let source = SourceId(plan.source.clone());
-    let tables = tables
-        .iter()
-        .map(|name| parse_table_name(&source, name).map(|table| table_name(&table)))
-        .collect::<Result<Vec<_>, _>>()?;
-    plan.approve(&tables, &at, revision)?;
+    let tables = match (tables.is_empty(), plan.scope.is_some()) {
+        (true, true) => plan.approve_scope(&at, revision)?,
+        (true, false) => {
+            return Err(format!(
+                "{} has no scope; name the tables to approve",
+                path.display()
+            )
+            .into());
+        }
+        (false, true) => {
+            return Err(format!(
+                "{} has a scope; approve the scope with superheavy sync approve --revision {revision}",
+                path.display()
+            )
+            .into());
+        }
+        (false, false) => {
+            let tables = tables
+                .iter()
+                .map(|name| parse_table_name(&source, name).map(|table| table_name(&table)))
+                .collect::<Result<Vec<_>, _>>()?;
+            plan.approve(&tables, &at, revision)?;
+            tables
+        }
+    };
     for name in &tables {
         let created_on = plan
             .tables
@@ -626,6 +738,9 @@ async fn approve(
         }
     }
     let revision = write_plan(path, &plan)?;
+    if let Some(scope) = &plan.scope {
+        println!("approved the scope {} at {at}", scope.describe());
+    }
     for table in &tables {
         println!("approved {table} at {at}");
     }
@@ -970,6 +1085,7 @@ mod tests {
             &lists,
             &model,
             1.0,
+            &Limits::default(),
             async |table: &TableRef| {
                 asked.push(table.clone());
                 protected_a(table)
@@ -1009,15 +1125,8 @@ mod tests {
         path
     }
 
-    #[tokio::test]
-    async fn replanning_with_the_suggested_exclude_recovers_from_a_refused_tolerance() {
+    async fn fake_clients() -> (Client, Client) {
         use superheavy_snowflake::Rows;
-
-        let path = plan_file("exclude-recovery");
-        let mut plan = read_plan(&path).unwrap();
-        plan.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
-        plan.tables[0].tolerance_seconds = 0;
-        write_plan(&path, &plan).unwrap();
 
         let (client, _) = superheavy_snowflake::fake::fake_account(|sql| {
             let rows: Vec<Vec<&str>> = if sql.starts_with("select current_organization_name()") {
@@ -1064,9 +1173,84 @@ mod tests {
             )
         })
         .await;
-        let result = plan_with(1.0, 1, &[], &["DB.S.A".into()], &path, &mut None, || {
+        (client, policy_client)
+    }
+
+    async fn plan_asked(path: &Path, asked: &Asked) -> Result<(), Box<dyn Error>> {
+        let (client, policy_client) = fake_clients().await;
+        plan_with(1.0, 1, asked, path, &mut None, || {
             Ok(("W".into(), client, policy_client))
         })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_replan_keeps_an_approved_scope_until_it_is_given_differently() {
+        let path = plan_file("replan-scope");
+        let scoped = Asked {
+            scope: vec!["DB".into()],
+            max_usd_per_day: Some(5.0),
+            ..Asked::default()
+        };
+        plan_asked(&path, &scoped).await.unwrap();
+        let revision = revision_of(&std::fs::read(&path).unwrap());
+        approve(
+            &[],
+            &path,
+            &revision,
+            &SourceId("ACCT".into()),
+            async |_: &TableRef, _: &str| Policy::None,
+        )
+        .await
+        .unwrap();
+        plan_asked(&path, &Asked::default()).await.unwrap();
+        let kept = read_plan(&path).unwrap().scope.unwrap();
+        plan_asked(
+            &path,
+            &Asked {
+                max_usd_per_day: Some(9.0),
+                ..scoped
+            },
+        )
+        .await
+        .unwrap();
+        let changed = read_plan(&path).unwrap().scope.unwrap();
+        let refused = plan_asked(
+            &path,
+            &Asked {
+                exclude: vec!["DB.PII".into()],
+                ..Asked::default()
+            },
+        )
+        .await;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(kept.include, ["DB"]);
+        assert_eq!(kept.approved.unwrap().revision, revision);
+        assert_eq!(changed.max_usd_per_day, 9.0);
+        assert!(changed.approved.is_none());
+        assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn replanning_with_the_suggested_exclude_recovers_from_a_refused_tolerance() {
+        let path = plan_file("exclude-recovery");
+        let mut plan = read_plan(&path).unwrap();
+        plan.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
+        plan.tables[0].tolerance_seconds = 0;
+        write_plan(&path, &plan).unwrap();
+
+        let (client, policy_client) = fake_clients().await;
+        let result = plan_with(
+            1.0,
+            1,
+            &Asked {
+                exclude: vec!["DB.S.A".into()],
+                ..Asked::default()
+            },
+            &path,
+            &mut None,
+            || Ok(("W".into(), client, policy_client)),
+        )
         .await;
         let recovered = read_plan(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -1451,6 +1635,7 @@ mod tests {
             &lists,
             &model,
             1.0,
+            &Limits::default(),
             async |table: &TableRef| {
                 enforced(
                     policy_names(table),
@@ -1695,6 +1880,129 @@ mod tests {
         assert!(!lock_left);
     }
 
+    fn scoped_plan_file(name: &str) -> PathBuf {
+        let path = plan_file(name);
+        let mut plan = read_plan(&path).unwrap();
+        plan.scope =
+            Some(Scope::new(&SourceId("acct".into()), &["DB".into()], &[], false, 5.0).unwrap());
+        write_plan(&path, &plan).unwrap();
+        path
+    }
+
+    #[test]
+    fn approving_a_scope_approves_it_with_every_selected_table_at_the_reviewed_revision() {
+        let path = scoped_plan_file("scope-approve");
+        let revision = revision_of(&std::fs::read(&path).unwrap());
+        runtime()
+            .block_on(approve(
+                &[],
+                &path,
+                &revision,
+                &SourceId("acct".into()),
+                async |_: &TableRef, _: &str| Policy::None,
+            ))
+            .unwrap();
+        let plan = read_plan(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let approval = plan.scope.unwrap().approved.unwrap();
+        assert_eq!(approval.revision, revision);
+        assert!(plan.tables.iter().all(|t| t.approved.is_some()));
+    }
+
+    #[test]
+    fn a_scope_is_approved_whole_and_tables_only_without_one() {
+        let path = scoped_plan_file("scope-by-name");
+        let revision = revision_of(&std::fs::read(&path).unwrap());
+        let by_name = runtime().block_on(approve(
+            &["DB.S.A".into()],
+            &path,
+            &revision,
+            &SourceId("acct".into()),
+            async |_: &TableRef, _: &str| Policy::None,
+        ));
+        let protected = runtime().block_on(approve(
+            &[],
+            &path,
+            &revision,
+            &SourceId("acct".into()),
+            async |table: &TableRef, _: &str| protected_a(table),
+        ));
+        let untouched = read_plan(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(by_name.is_err());
+        assert!(protected.is_err());
+        assert!(untouched.scope.unwrap().approved.is_none());
+        assert!(untouched.tables.iter().all(|t| t.approved.is_none()));
+
+        let path = plan_file("no-scope");
+        let revision = revision_of(&std::fs::read(&path).unwrap());
+        let nothing = runtime().block_on(approve(
+            &[],
+            &path,
+            &revision,
+            &SourceId("acct".into()),
+            async |_: &TableRef, _: &str| Policy::None,
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(nothing.is_err());
+    }
+
+    #[test]
+    fn a_scope_needs_a_cap_and_keeps_its_approval_only_while_its_bounds_hold() {
+        let source = SourceId("acct".into());
+        let asked = |scope: &[&str], exclude: &[&str], cap: Option<f64>| Asked {
+            scope: scope.iter().map(|s| s.to_string()).collect(),
+            exclude: exclude.iter().map(|s| s.to_string()).collect(),
+            max_usd_per_day: cap,
+            ..Asked::default()
+        };
+        assert!(scope_asked(&source, &asked(&["DB"], &[], None), None).is_err());
+        assert!(scope_asked(&source, &asked(&[], &["DB.PII"], None), None).is_err());
+        assert!(scope_asked(&source, &asked(&["DB.S.T"], &[], Some(1.0)), None).is_err());
+
+        let (scope, tables) = scope_asked(
+            &source,
+            &asked(&["db"], &["db.pii", "DB.S.T"], Some(5.0)),
+            None,
+        )
+        .unwrap();
+        let mut approved = scope.unwrap();
+        assert_eq!(approved.include, ["DB"]);
+        assert_eq!(approved.exclude, ["DB.PII"]);
+        assert_eq!(tables, ["DB.S.T"]);
+        approved.approved = Some(scope::ScopeApproval {
+            at: "t".into(),
+            revision: "r".into(),
+        });
+
+        let (kept, _) =
+            scope_asked(&source, &asked(&[], &["DB.S.U"], None), Some(&approved)).unwrap();
+        assert_eq!(kept.unwrap().approved, approved.approved);
+        let (same, _) = scope_asked(
+            &source,
+            &asked(&["DB"], &["DB.PII"], Some(5.0)),
+            Some(&approved),
+        )
+        .unwrap();
+        assert_eq!(same.unwrap().approved, approved.approved);
+        for (scope, exclude, cap) in [
+            (&["DB", "DB2"][..], &["DB.PII"][..], 5.0),
+            (&["DB"][..], &[][..], 5.0),
+            (&["DB"][..], &["DB.PII"][..], 6.0),
+        ] {
+            let (changed, _) =
+                scope_asked(&source, &asked(scope, exclude, Some(cap)), Some(&approved)).unwrap();
+            assert!(
+                changed.unwrap().approved.is_none(),
+                "{scope:?} {exclude:?} {cap}"
+            );
+        }
+        let mut protected = asked(&["DB"], &["DB.PII"], Some(5.0));
+        protected.protected = true;
+        let (changed, _) = scope_asked(&source, &protected, Some(&approved)).unwrap();
+        assert!(changed.unwrap().approved.is_none());
+    }
+
     #[test]
     fn approve_refuses_a_plan_replaced_since_its_revision_was_reviewed() {
         let path = plan_file("replaced");
@@ -1793,7 +2101,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_needs_a_positive_credit_price_and_approve_needs_tables() {
+    fn plan_needs_a_positive_credit_price_and_approve_needs_a_revision() {
         assert!(matches!(
             parse(&args("plan --credit-price 4.05 --days 3 --include DB.S.T --plan p.json")),
             Some(Command::Plan { days: 3, ref include, .. }) if include == &["DB.S.T"]
@@ -1806,7 +2114,10 @@ mod tests {
             "approve",
             "approve --days 3 DB.S.T",
             "approve DB.S.T",
-            "approve --revision DB.S.T",
+            "approve --revision",
+            "plan --credit-price 2 --protected",
+            "plan --credit-price 2 --max-usd-per-day 5",
+            "plan --credit-price 2 --scope DB --max-usd-per-day 0",
             "mirror DB.S.T",
         ] {
             assert!(parse(&args(bad)).is_none(), "{bad}");
@@ -1815,6 +2126,15 @@ mod tests {
             parse(&args("approve --revision 0f DB.S.A DB.S.B")),
             Some(Command::Approve { ref tables, ref revision, .. })
                 if tables.len() == 2 && revision == "0f"
+        ));
+        assert!(matches!(
+            parse(&args("approve --revision 0f")),
+            Some(Command::Approve { ref tables, .. }) if tables.is_empty()
+        ));
+        assert!(matches!(
+            parse(&args("plan --credit-price 2 --scope DB --scope DB2.S --exclude DB.PII --protected --max-usd-per-day 5")),
+            Some(Command::Plan { ref scope, ref exclude, protected: true, max_usd_per_day: Some(5.0), .. })
+                if scope == &["DB", "DB2.S"] && exclude == &["DB.PII"]
         ));
     }
 
@@ -2053,6 +2373,7 @@ mod tests {
                 &include_all(&all),
                 &model(),
                 1.0,
+                &Limits::default(),
                 async |table: &TableRef| {
                     calls.borrow_mut().push(table.clone());
                     cases

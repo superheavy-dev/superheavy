@@ -458,6 +458,7 @@ mod tests {
             include,
             exclude,
             plan,
+            ..
         })) = parse(
             "superheavy sync plan --credit-price 3 --include DB.S.A --include DB.S.B --exclude DB.S.C",
         )
