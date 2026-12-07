@@ -31,7 +31,7 @@ Snowflake account.
 
 deploy aws signs in with the same Snowflake connection as superheavy estimate and with your \
 default AWS profile, shows the AWS account and region, creates a Snowflake service user for sync, \
-asks you to approve the tables to mirror, and creates one CloudFormation stack: the mirror bucket, \
+asks you to approve the tables to cache, and creates one CloudFormation stack: a bucket for the copy, \
 two roles and one VM with no inbound port. deploy tunnel forwards Superheavy's server to this machine, \
 and deploy destroy removes everything deploy aws created.";
 
@@ -421,7 +421,7 @@ async fn deploy(
     ];
     let price = credit_price.to_string();
     let spinner = cliclack::spinner();
-    spinner.start("Picking the tables worth mirroring from your access logs");
+    spinner.start("Picking the tables worth caching from your access logs");
     let planned_tables = sync(
         &["plan", "--credit-price", &price, "--plan", &plan_arg],
         &env,
@@ -433,11 +433,11 @@ async fn deploy(
     });
     let plan = match planned_tables {
         Ok(plan) => {
-            spinner.stop("Planned the mirror");
+            spinner.stop("Planned the cache");
             plan
         }
         Err(e) => {
-            spinner.error("Planning the mirror");
+            spinner.error("Planning the cache");
             let _ = std::fs::remove_dir_all(&work);
             let _ = run_sql(&admin.client, &revokes).await;
             return Err(e);
@@ -648,7 +648,7 @@ fn stack_parameters(
 fn choose(schemas: &[String], tables: &[Planned]) -> Result<Option<Vec<String>>, Error> {
     if tables.is_empty() {
         return Err(
-            "sync plan found no table it can mirror: the access logs of the last 7 days \
+            "sync plan found no table it can cache: the access logs of the last 7 days \
                     name no eligible table"
                 .into(),
         );
@@ -656,7 +656,7 @@ fn choose(schemas: &[String], tables: &[Planned]) -> Result<Option<Vec<String>>,
     let selected: Vec<&Planned> = tables.iter().filter(|t| t.selected).collect();
     let width = tables.iter().map(|t| t.table.len()).max().unwrap_or(0);
     let planned = if selected.is_empty() {
-        "No table pays for itself yet; edit the tables to mirror some anyway.".to_string()
+        "No table pays for itself yet; edit the tables to cache some anyway.".to_string()
     } else {
         selected
             .iter()
@@ -677,7 +677,7 @@ fn choose(schemas: &[String], tables: &[Planned]) -> Result<Option<Vec<String>>,
             plural(schemas.len(), "schema")
         ),
         format!(
-            "{}\n\nTables sync mirrors from it now:\n{planned}\n\nDeployment cost: about $3 a day \
+            "{}\n\nTables sync caches from it now:\n{planned}\n\nDeployment cost: about $3 a day \
              (c8gd.large, at us-east-1 prices) while it runs",
             schemas.join(", ")
         ),
@@ -700,7 +700,7 @@ fn choose(schemas: &[String], tables: &[Planned]) -> Result<Option<Vec<String>>,
     match choice {
         "approve" => Ok(Some(selected.iter().map(|t| t.table.clone()).collect())),
         "edit" => {
-            let mut pick = cliclack::multiselect("Tables to mirror")
+            let mut pick = cliclack::multiselect("Tables to cache")
                 .initial_values(selected.iter().map(|t| t.table.clone()).collect());
             for t in tables {
                 pick = pick.item(
@@ -1061,7 +1061,7 @@ async fn verify(
     let count = count.map(|c| format!(" returned {c}")).unwrap_or_default();
     match source.as_str() {
         "mirror" => spinner.stop(format!(
-            "{statement}{count}, answered from the mirror in your bucket"
+            "{statement}{count}, answered from the copy in your bucket"
         )),
         other => spinner.stop(format!(
             "{statement}{count}, answered by Snowflake ({})",
@@ -1125,7 +1125,7 @@ async fn destroy(connection: Option<&str>, deployment: &Deployment) -> Result<()
     let caller = aws::caller(&caller_config).await?;
     let summary = match &found {
         Some((aws, _)) => format!(
-            "This removes the stack {} in AWS account {} ({}): the VM, the mirror bucket and its \
+            "This removes the stack {} in AWS account {} ({}): the VM, the bucket with the copy and its \
              roles. Clients pointed at its server stop working; repoint them at Snowflake \
              first (https://superheavy.dev/docs/rollback).",
             deployment.stack(),

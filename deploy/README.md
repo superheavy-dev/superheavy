@@ -5,7 +5,7 @@ This directory takes Superheavy from a laptop to a staging or production cluster
 | Path | What it is |
 | --- | --- |
 | [`../Dockerfile`](../Dockerfile) | A static `superheavy` binary on a distroless, non-root base, for linux/amd64 and linux/arm64. |
-| [`aws`](aws) | The CloudFormation template `superheavy deploy aws` creates for a trial in your own account: one VM running sync and Superheavy's server, the mirror bucket and two roles, with no inbound port. `deployer-policy.json` is the least privilege that deploys and removes it. |
+| [`aws`](aws) | The CloudFormation template `superheavy deploy aws` creates for a trial in your own account: one VM running sync and Superheavy's server, the bucket for the copy and two roles, with no inbound port. `deployer-policy.json` is the least privilege that deploys and removes it. |
 | [`terraform/aws`](terraform/aws) | The mirror bucket, a read-only role for the front door, a read-write role for sync, and the role a Snowflake storage integration assumes. |
 | [`helm/superheavy`](helm/superheavy) | The front door and the sync daemon on Kubernetes. |
 | [`observability`](observability) | Prometheus scrape config and alerts, and a Grafana dashboard. |

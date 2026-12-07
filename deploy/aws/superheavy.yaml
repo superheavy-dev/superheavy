@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Superheavy in your cloud: one VM running sync and Superheavy's server under systemd, the
-  mirror bucket, and two roles. Nothing listens on a public port; reach Superheavy through an SSM
+  bucket for the copy, and two roles. Nothing listens on a public port; reach Superheavy through an SSM
   port forward (superheavy deploy tunnel).
 
 Parameters:
