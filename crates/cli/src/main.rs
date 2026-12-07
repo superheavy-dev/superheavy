@@ -211,15 +211,18 @@ enum Role {
 
 fn run_server(path: PathBuf, role: Role, dry_run: bool) -> Result<(), Box<dyn Error>> {
     let config = Config::load(&path)?;
-    let sync = superheavy_sync::Settings::of(&config, |name| std::env::var(name))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let sync = match dry_run || matches!(role, Role::All | Role::Sync) {
+        true => superheavy_sync::Settings::of(&config, |name| std::env::var(name))
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+        false => None,
+    };
     if dry_run {
-        let Some(sync) = sync else {
-            return Err(format!("{}: --dry-run needs [sync]", path.display()).into());
-        };
         if !matches!(role, Role::All | Role::Sync) {
             return Err("--dry-run previews [sync]; leave out --role or pass --role sync".into());
         }
+        let Some(sync) = sync else {
+            return Err(format!("{}: --dry-run needs [sync]", path.display()).into());
+        };
         let preview = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -234,6 +237,10 @@ fn run_server(path: PathBuf, role: Role, dry_run: bool) -> Result<(), Box<dyn Er
         Role::Serve | Role::Sync => None,
     };
     let sync = sync.filter(|_| matches!(role, Role::All | Role::Sync));
+    if let Some(sync) = &sync {
+        sync.check_key()
+            .map_err(|e| format!("{}: [sync] {e}", path.display()))?;
+    }
     if role == Role::Serve && !runs_serve {
         return Err(format!("{}: --role serve needs listen", path.display()).into());
     }
@@ -390,7 +397,7 @@ fn run_server(path: PathBuf, role: Role, dry_run: bool) -> Result<(), Box<dyn Er
                 let stop = async move {
                     let _ = stopped.wait_for(|stopped| *stopped).await;
                 };
-                superheavy_sync::run(sync, &sync_telemetry, stop).await
+                superheavy_sync::run(sync, &sync_telemetry, stop).await;
             };
             let mut syncing = std::pin::pin!(syncing);
             let serve = async {
@@ -428,13 +435,13 @@ fn run_server(path: PathBuf, role: Role, dry_run: bool) -> Result<(), Box<dyn Er
             };
             tokio::select! {
                 () = serving => {}
-                synced = &mut syncing => return synced,
+                () = &mut syncing => {}
             }
             stopping.send_replace(true);
-            match &sync {
-                Some(_) => syncing.await,
-                None => Ok(()),
+            if sync.is_some() {
+                syncing.await;
             }
+            Ok(())
         })
 }
 

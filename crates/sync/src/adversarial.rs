@@ -55,6 +55,7 @@ fn proposal(selection: &Selection, pins: &BTreeSet<TableRef>) -> Proposal {
         selection,
         pins,
         &[t("DB.S.A")].into(),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         crate::describe::describe_block,
     )

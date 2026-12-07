@@ -51,6 +51,8 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
 const REPLAN_EVERY_SECONDS: u64 = 6 * 60 * 60;
 const MIN_DELETE_DELAY: Duration = Duration::from_secs(60 * 60);
+const RESTART_FIRST: Duration = Duration::from_secs(5);
+const RESTART_LONGEST: Duration = Duration::from_secs(5 * 60);
 const CACHE_DWELL_SECONDS: u64 = 24 * 60 * 60;
 const DEFAULT_TOLERANCE_SECONDS: u64 = 300;
 const TIGHTEST_TOLERANCE_SECONDS: u64 = 60;
@@ -213,6 +215,13 @@ impl Settings {
         }
     }
 
+    /// Reads the private key, so that a missing or unreadable key stops Superheavy at start
+    /// rather than leaving sync to retry it.
+    pub fn check_key(&self) -> Result<(), Box<dyn Error>> {
+        KeyPair::from_pkcs8_pem_file(&self.private_key)?;
+        Ok(())
+    }
+
     fn connect(&self) -> Result<(Client, Client), Box<dyn Error>> {
         let client = |role: &str| -> Result<Client, Box<dyn Error>> {
             Ok(Client::new(
@@ -291,7 +300,10 @@ async fn preview(
 ) -> Result<String, Box<dyn Error>> {
     let (selecting, every) = (&settings.selecting, &settings.every);
     let source = settings.connected(&client).await?;
-    let state = open_store(&settings.store).await?.copied(&source).await?;
+    let state = match settings.store.starts_with("s3://") || Path::new(&settings.store).exists() {
+        true => open_store(&settings.store).await?.copied(&source).await?,
+        false => auto::CacheState::default(),
+    };
     let copied: BTreeSet<TableRef> = state.tables(&source)?.into_keys().collect();
     let replanner = Replanner {
         client,
@@ -314,20 +326,52 @@ async fn preview(
 }
 
 /// Runs the sync daemon under SETTINGS until STOP resolves, sending its heartbeats through
-/// TELEMETRY. On a stop it sends no new statement, cancels the statements Snowflake is still
+/// TELEMETRY. When the daemon fails, for example on a Snowflake login error or a change to
+/// `state/copied.json` it did not make, it is written to standard error and the daemon starts
+/// again from the store's state, 5 s later at first and up to 5 minutes later after repeated
+/// failures. On a stop it sends no new statement, cancels the statements Snowflake is still
 /// running and returns within `SUPERHEAVY_STOP_WITHIN_SECONDS` (20 s by default).
-pub async fn run(
-    settings: &Settings,
-    telemetry: &Telemetry,
-    stop: impl Future<Output = ()>,
-) -> Result<(), Box<dyn Error>> {
-    daemon(
-        settings,
-        || settings.connect(),
-        stop,
-        |beat| telemetry.send(&[Event::SyncHeartbeat(beat)]),
-    )
-    .await
+pub async fn run(settings: &Settings, telemetry: &Telemetry, stop: impl Future<Output = ()>) {
+    let (stopping, stopped) = tokio::sync::watch::channel(false);
+    let stop = async {
+        stop.await;
+        stopping.send_replace(true);
+    };
+    let attempts = async {
+        let mut wait = RESTART_FIRST;
+        loop {
+            let started = tokio::time::Instant::now();
+            let mut until = stopped.clone();
+            let ran = daemon(
+                settings,
+                || settings.connect(),
+                async move {
+                    let _ = until.wait_for(|stopped| *stopped).await;
+                },
+                |beat| telemetry.send(&[Event::SyncHeartbeat(beat)]),
+            )
+            .await;
+            let Err(e) = ran else { return };
+            if *stopped.borrow() {
+                eprintln!("error: sync: {e}");
+                return;
+            }
+            if started.elapsed() >= RESTART_LONGEST {
+                wait = RESTART_FIRST;
+            }
+            eprintln!(
+                "error: sync: {e}; starting sync again in {} s",
+                wait.as_secs()
+            );
+            let mut until = stopped.clone();
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                _ = until.wait_for(|stopped| *stopped) => return,
+            }
+            wait = (wait * 2).min(RESTART_LONGEST);
+        }
+    };
+    tokio::join!(stop, attempts);
 }
 
 async fn daemon(
@@ -430,8 +474,10 @@ async fn daemon(
     telemetry::with_heartbeats(tables, HEARTBEAT_EVERY, heartbeat, Box::pin(copying)).await
 }
 
-async fn policy_blind_spot(client: &Client) -> Option<String> {
-    match missing_policy_privileges(client).await {
+fn policy_blind_spot(
+    privileges: Result<Vec<String>, superheavy_snowflake::Error>,
+) -> Option<String> {
+    match privileges {
         Ok(missing) if missing.is_empty() => None,
         Ok(missing) => Some(format!(
             "the role lacks {} on the account, so Snowflake would hide policies from it",
@@ -448,18 +494,30 @@ struct PolicyCheck {
     poller: PolicyPoller,
     account: SourceId,
     blind_spot: Option<String>,
+    privileges_unread: bool,
     serve_as: Vec<Ident>,
+    unread: std::sync::Mutex<BTreeSet<TableRef>>,
 }
 
 impl PolicyCheck {
     async fn new(client: Client, account: SourceId, serve_as: Vec<Ident>) -> Self {
+        let privileges = missing_policy_privileges(&client).await;
         Self {
             poller: PolicyPoller::new(client.clone(), account.clone(), POLICY_EVERY),
-            blind_spot: policy_blind_spot(&client).await,
+            privileges_unread: privileges.is_err(),
+            blind_spot: policy_blind_spot(privileges),
             serve_as,
             client,
             account,
+            unread: Default::default(),
         }
+    }
+
+    fn unread(&self, table: &TableRef) {
+        self.unread
+            .lock()
+            .expect("lock poisoned")
+            .insert(table.clone());
     }
 
     async fn now(&self, table: &TableRef, created_on: Option<&str>) -> Policy {
@@ -467,11 +525,17 @@ impl PolicyCheck {
             Some(_) => Ok(Vec::new()),
             None => live_policies(&self.client, &self.account, table).await,
         };
+        if self.privileges_unread || read.is_err() {
+            self.unread(table);
+        }
         let policy = policy_seen(self.blind_spot.as_deref(), read);
         let Policy::Protected(names) = policy else {
             return policy;
         };
         let read = self.poller.cycle(std::slice::from_ref(table)).await;
+        if read.is_err() {
+            self.unread(table);
+        }
         enforced(
             names,
             read.ok().and_then(|states| states.into_iter().next()),
@@ -524,6 +588,7 @@ fn policy_seen(
 struct Reading {
     usage: UsageLog,
     listed: BTreeMap<TableRef, ListedTable>,
+    unread: BTreeSet<TableRef>,
     facts: Vec<TableFacts>,
     model: CostModel,
     outside: BTreeSet<TableRef>,
@@ -559,8 +624,12 @@ async fn read_planning(
         .into_iter()
         .filter(|t| !usage.other_objects.contains_key(t) && (in_scope(t) || copied.contains(t)))
         .collect();
-    let listed = list_tables(client, &wanted).await?;
+    let listing = list_tables(client, &wanted).await?;
+    let (listed, mut unread) = (listing.tables, listing.unread);
     let policies = read_policies(client).await;
+    if policies.is_err() {
+        unread.extend(listed.keys().cloned());
+    }
     let credits_per_hour = warehouse_credits_per_hour(client, warehouse).await?;
 
     let facts: Vec<TableFacts> = listed
@@ -595,6 +664,7 @@ async fn read_planning(
     Ok(Reading {
         usage,
         listed,
+        unread,
         facts,
         model,
         outside,
@@ -731,6 +801,12 @@ impl Replanner {
             .iter()
             .map(|(table, listed)| (table.clone(), listed.bytes))
             .collect();
+        let unread: BTreeSet<TableRef> = reading
+            .unread
+            .iter()
+            .cloned()
+            .chain(check.unread.into_inner().expect("lock poisoned"))
+            .collect();
         Ok(auto::Proposal::from_selections(
             (
                 reading.usage.window.from.clone(),
@@ -742,6 +818,7 @@ impl Replanner {
             &keep,
             &self.lists.include,
             copied,
+            &unread,
             &bytes,
             describe::describe_block,
         ))
@@ -1965,6 +2042,120 @@ mod tests {
                     "{listed:?}"
                 );
             }
+        }
+    }
+
+    mod unread_tables {
+        use super::*;
+        use superheavy_snowflake::Rows;
+
+        fn rows(rows: Vec<Vec<&str>>) -> Rows {
+            Rows {
+                columns: (0..rows.first().map_or(0, Vec::len))
+                    .map(|i| i.to_string())
+                    .collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|r| r.into_iter().map(|v| Some(v.to_string())).collect())
+                    .collect(),
+            }
+        }
+
+        async fn clients(show_tables_fails: bool, policies_fail: bool) -> (Client, Client) {
+            let (client, _) = superheavy_snowflake::fake::fake_account(move |sql| {
+                let lower = sql.trim_start().to_ascii_lowercase();
+                if lower.starts_with("select current_organization_name()") {
+                    Ok(rows(vec![vec!["acct"]]))
+                } else if lower.starts_with("select to_varchar(dateadd(second,") {
+                    Ok(rows(vec![vec!["2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"]]))
+                } else if lower.starts_with("show warehouses like") {
+                    Ok(rows(vec![vec!["X-Small"]]))
+                } else if lower.starts_with("show databases") {
+                    Ok(rows(vec![vec!["DB", "STANDARD"]]))
+                } else if lower.starts_with("show tables in") {
+                    if show_tables_fails {
+                        Err("000630 Statement reached its statement or warehouse timeout of 30 second(s) and was canceled.".into())
+                    } else {
+                        Ok(rows(vec![vec![
+                            "S", "A", "2026-01-01T00:00:00.000000000+00:00", "TABLE", "10",
+                            "1000", "1", "N", "N", "N", "N", "N",
+                        ]]))
+                    }
+                } else if lower.contains("snowflake.account_usage.policy_references") && policies_fail {
+                    Err("000603 SQL execution internal error: Processing aborted due to error 300005:1234".into())
+                } else {
+                    Ok(rows(vec![]))
+                }
+            })
+            .await;
+            let (policy_client, _) = superheavy_snowflake::fake::fake_account(|sql| {
+                Ok(
+                    if sql == "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())" {
+                        Rows {
+                            columns: vec!["NOW".into()],
+                            rows: vec![vec![Some("1000".into())]],
+                        }
+                    } else {
+                        Rows {
+                            columns: [
+                                "created_on",
+                                "name",
+                                "database_name",
+                                "schema_name",
+                                "dropped_on",
+                            ]
+                            .map(String::from)
+                            .to_vec(),
+                            rows: vec![],
+                        }
+                    },
+                )
+            })
+            .await;
+            (client, policy_client)
+        }
+
+        async fn printed(show_tables_fails: bool, policies_fail: bool) -> String {
+            let dir = tempfile::tempdir().unwrap();
+            state_with(dir.path(), &["DB.S.A"]).await;
+            let pair = clients(show_tables_fails, policies_fail).await;
+            match preview(&dry_run_settings(dir.path()), pair).await {
+                Ok(s) => s,
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_listed_copied_table_in_its_dwell_is_kept() {
+            let out = printed(false, false).await;
+            eprintln!("{out}");
+            assert!(!out.contains("stop copying DB.S.A"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn a_show_tables_statement_error_must_not_evict_the_database() {
+            let out = printed(true, false).await;
+            eprintln!("{out}");
+            assert!(!out.contains("stop copying DB.S.A"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn a_failed_policy_read_must_not_evict_every_copied_table() {
+            let out = printed(false, true).await;
+            eprintln!("{out}");
+            assert!(!out.contains("stop copying DB.S.A"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn a_dry_run_on_a_missing_local_store_creates_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("never-made");
+            let pair = clients(false, false).await;
+            let out = preview(&dry_run_settings(&store), pair)
+                .await
+                .map_err(|e| e.to_string());
+            eprintln!("{out:?}");
+            assert!(!store.exists(), "the dry run created {}", store.display());
         }
     }
 }

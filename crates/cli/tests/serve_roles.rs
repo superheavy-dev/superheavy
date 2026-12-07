@@ -187,3 +187,74 @@ fn a_bad_sync_section_or_interval_is_refused_before_anything_starts() {
     }
     assert!(!dir.path().join("worker").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_sync_that_fails_after_start_leaves_the_servers_running_and_starts_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("dir");
+    let key = dir.path().join("rsa_key.p8");
+    let made = Command::new("openssl")
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-out",
+        ])
+        .arg(&key)
+        .stderr(Stdio::null())
+        .status()
+        .expect("openssl runs");
+    assert!(made.success());
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let config = format!(
+        "{SNOWFLAKE}{COPY}{}",
+        SYNC.replace("missing.p8", "rsa_key.p8")
+    );
+    std::fs::write(dir.path().join("superheavy.toml"), config).expect("config");
+    let mut child = command(dir.path(), &[])
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("superheavy starts");
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+    let mut running = Running(child);
+    let mut stdout = BufReader::new(stdout).lines();
+    let listening = stdout.next().expect("a line").expect("stdout");
+    assert!(
+        listening.starts_with("superheavy listening on "),
+        "{listening}"
+    );
+    let failed = BufReader::new(stderr)
+        .lines()
+        .map(|line| line.expect("stderr"))
+        .find(|line| line.contains("starting sync again in 5 s"))
+        .expect("sync fails and starts again");
+    assert!(failed.starts_with("error: sync: "), "{failed}");
+    assert!(running.0.try_wait().expect("wait").is_none());
+    let address = listening
+        .trim_start_matches("superheavy listening on ")
+        .split_whitespace()
+        .next()
+        .expect("address")
+        .to_string();
+    std::net::TcpStream::connect(&address).expect("the server still accepts connections");
+}
+
+#[test]
+fn a_serve_only_role_ignores_a_sync_section_it_does_not_run() {
+    let dir = tempfile::tempdir().expect("dir");
+    let config = format!(
+        "{SNOWFLAKE}{COPY}{}",
+        SYNC.replace("private_key_path = \"missing.p8\"\n", "")
+    );
+    let lines = first_lines(dir.path(), &config, &["--role", "serve"], 1);
+    assert!(
+        lines[0].starts_with("superheavy listening on "),
+        "{lines:?}"
+    );
+}

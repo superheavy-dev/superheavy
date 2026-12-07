@@ -208,6 +208,15 @@ Every name is checked when `superheavy serve` starts, before it connects to Snow
 copying and why, and the estimated sync cost per day, then exits without writing to the store or
 changing Snowflake.
 
+Unlike `bypass`, a change to `[sync]` applies when Superheavy restarts. A key that is wrong only
+once Superheavy connects, such as a rejected private key or an account other than the copy's, does
+not stop the servers in the same process: sync writes the error to standard error and starts again
+5 seconds later, waiting up to 5 minutes between attempts while it keeps failing. It also starts
+again from the store's `state/copied.json` when that file changed under it, so it never acts on a
+list of copied tables it could not save. When Snowflake cannot say whether a copied table still
+exists or which policies it has, sync keeps copying it and decides again at the next pass;
+the servers still check each table's policies before they answer from its copy.
+
 Sync polls Snowflake for changes every 60 seconds, lists the account for tables sharing a
 creation time every 600 seconds, and reads policies every 300 seconds. Each poll and listing runs
 metadata statements that count as cloud-services usage, so these intervals set the fixed cost of

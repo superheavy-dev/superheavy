@@ -470,15 +470,15 @@ pub(crate) async fn run_selecting<
 
     let selecting = async {
         let Some(mut selector) = selector else {
-            return;
+            return Ok(());
         };
         let mut stopped = stopped.clone();
         let mut first_poll = first_poll.clone();
         tokio::select! {
-            _ = stopped.wait_for(|s| *s) => return,
+            _ = stopped.wait_for(|s| *s) => return Ok(()),
             _ = first_poll.wait_for(|p| *p) => {}
         }
-        loop {
+        let lost = loop {
             let next = Instant::now() + selector.every;
             let mut selection = Selection {
                 controller: &controller,
@@ -489,7 +489,9 @@ pub(crate) async fn run_selecting<
                 log: &log,
                 delete_delay: selector.delete_delay,
             };
-            selection.resume(&source_id).await;
+            if let Err(e) = selection.resume(&source_id).await {
+                break e;
+            }
             let cached = selection.cached(&source_id);
             match (selector.replan)(cached.keys().cloned().collect()).await {
                 Err(e) => log.write(json!({ "event": "error", "during": "replan", "error": e })),
@@ -507,18 +509,32 @@ pub(crate) async fn run_selecting<
                         "copied": cached.keys().map(table_name).collect::<Vec<_>>(),
                         "changes": changes.len(),
                     }));
+                    let mut applied = Ok(());
                     for change in changes {
-                        selection.apply(change, &proposal).await;
+                        applied = selection.apply(change, &proposal).await;
+                        if applied.is_err() {
+                            break;
+                        }
+                    }
+                    if let Err(e) = applied {
+                        break e;
                     }
                 }
             }
             if rest(&mut stopped, next).await {
-                return;
+                return Ok(());
             }
-        }
+        };
+        stopping.send_replace(true);
+        Err(lost)
     };
 
-    let mut work = Box::pin(async { tokio::join!(polling, copying, selecting).0 });
+    let mut work = Box::pin(async {
+        match tokio::join!(polling, copying, selecting) {
+            (_, _, Err(lost)) => Err::<(), Box<dyn Error>>(lost.into()),
+            (polled, _, Ok(())) => polled.map_err(Into::into),
+        }
+    });
     let mut census = Box::pin(census);
     let Stop {
         signal,
@@ -559,7 +575,7 @@ pub(crate) async fn run_selecting<
             format!("the event log could not be written, so the trace is incomplete: {e}").into(),
         );
     }
-    Ok(outcome?)
+    outcome
 }
 
 fn cancelled_event(cancelled: Cancelled) -> Json {
@@ -1114,18 +1130,17 @@ where
     W: SnapshotWriter,
     St: MirrorStore,
 {
-    async fn persist(&mut self) -> bool {
-        match self.cache.save(self.store, self.etag).await {
-            Ok(()) => true,
-            Err(e) => {
+    async fn persist(&mut self) -> Result<(), String> {
+        self.cache
+            .save(self.store, self.etag)
+            .await
+            .inspect_err(|e| {
                 self.log.write(json!({
                     "event": "error",
                     "during": "copied_state",
                     "error": e,
                 }));
-                false
-            }
-        }
+            })
     }
 
     fn cached(&self, source: &SourceId) -> BTreeMap<TableRef, SystemTime> {
@@ -1143,7 +1158,7 @@ where
         }
     }
 
-    async fn resume(&mut self, source: &SourceId) {
+    async fn resume(&mut self, source: &SourceId) -> Result<(), String> {
         let evicting: Vec<TableRef> = self
             .cache
             .tables
@@ -1152,7 +1167,7 @@ where
             .filter_map(|(name, _)| parse_table_name(source, name).ok())
             .collect();
         for table in evicting {
-            self.evict(&table).await;
+            self.evict(&table).await?;
         }
         let now = SystemTime::now();
         let tracked: BTreeSet<String> = self
@@ -1201,7 +1216,7 @@ where
             }
         }
         self.cache.deleting = kept;
-        self.persist().await;
+        self.persist().await
     }
 
     async fn holds_copy(&self, source: &SourceId, name: &str) -> Result<bool, String> {
@@ -1213,15 +1228,12 @@ where
         Ok(state.is_some_and(|(state, _)| state.copy.is_some()))
     }
 
-    async fn apply(&mut self, change: Change, proposal: &Proposal) {
+    async fn apply(&mut self, change: Change, proposal: &Proposal) -> Result<(), String> {
         self.log.write(change.event(proposal));
         match change {
             Change::Add { table, layout, .. } => {
                 self.cache.add(&table, &layout, SystemTime::now());
-                if !self.persist().await {
-                    self.cache.tables.remove(&table_name(&table));
-                    return;
-                }
+                self.persist().await?;
                 self.tracked
                     .lock()
                     .expect("lock poisoned")
@@ -1230,18 +1242,18 @@ where
             }
             Change::Evict { table, .. } => {
                 let Some(cached) = self.cache.tables.get_mut(&table_name(&table)) else {
-                    return;
+                    return Ok(());
                 };
                 cached.evicting = true;
-                if self.persist().await {
-                    self.evict(&table).await;
-                }
+                self.persist().await?;
+                self.evict(&table).await?;
             }
             Change::Skip { .. } => {}
         }
+        Ok(())
     }
 
-    async fn evict(&mut self, table: &TableRef) {
+    async fn evict(&mut self, table: &TableRef) -> Result<(), String> {
         match self.controller.untrack(table).await {
             Ok(withdrawn) => {
                 self.tracked.lock().expect("lock poisoned").remove(table);
@@ -1256,20 +1268,24 @@ where
                         after: after.clone(),
                     });
                 }
-                self.persist().await;
+                let persisted = self.persist().await;
                 self.log.write(json!({
                     "event": "copy_evicted",
                     "table": table_name(table),
                     "withdrawn": withdrawn.iter().map(table_name).collect::<Vec<_>>(),
                     "delete_after": after,
                 }));
+                persisted
             }
-            Err(e) => self.log.write(json!({
-                "event": "error",
-                "during": "copy_evict",
-                "table": table_name(table),
-                "error": e.to_string(),
-            })),
+            Err(e) => {
+                self.log.write(json!({
+                    "event": "error",
+                    "during": "copy_evict",
+                    "table": table_name(table),
+                    "error": e.to_string(),
+                }));
+                Ok(())
+            }
         }
     }
 }
@@ -2938,6 +2954,7 @@ mod tests {
                 BTreeSet::new()
             },
             blocked: BTreeMap::new(),
+            unread: BTreeSet::new(),
             pins: BTreeSet::new(),
             numbers: BTreeMap::new(),
         }
@@ -9250,6 +9267,315 @@ mod tests {
                 "the catalog serves {west:?} from {:?}, but its files were deleted: {} objects left under its prefix",
                 copy.metadata,
                 objects.len()
+            );
+        }
+    }
+
+    mod state_races {
+        use super::*;
+
+        async fn foreign_write(root: &Path) {
+            let store = DirectoryStore::open(&root.join("store")).unwrap();
+            let (mut state, mut etag) = CacheState::load(&store, &SourceId("acct".into()))
+                .await
+                .unwrap();
+            let other = TableRef {
+                source: SourceId("acct".into()),
+                path: ["D", "S", "OTHER"].map(|p| Ident(p.into())).to_vec(),
+            };
+            state.add(&other, &Layout::default(), SystemTime::now());
+            state.save(&store, &mut etag).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_daemon_that_lost_the_state_race_must_not_evict_or_delete_what_it_cannot_record()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account(root.join("store"), unexpected.clone()).await;
+            let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+            let hot = Arc::new(AtomicBool::new(true));
+            let stop = async {
+                wait_for(root, |log| {
+                    confirmed_after_commit(log, 1) && !kind(log, "local_copy").is_empty()
+                })
+                .await;
+                foreign_write(root).await;
+                hot.store(false, Ordering::SeqCst);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    wait_for(root, |log| !kind(log, "copy_deleted").is_empty()),
+                )
+                .await;
+            };
+            let daemon = run_selecting(
+                root,
+                SourceId("acct".into()),
+                BTreeMap::new(),
+                directory_store(root).unwrap(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(60),
+                },
+                Stop::on(stop),
+                Some(Selector {
+                    every: Duration::from_millis(300),
+                    dwell: Duration::ZERO,
+                    delete_delay: Duration::from_millis(300),
+                    replan: async |_| Ok(proposal(hot.load(Ordering::SeqCst))),
+                }),
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(60), daemon)
+                .await
+                .unwrap();
+            let all = events(root);
+            let state = copied_state(root).await;
+            let served = catalog
+                .load(&table())
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .copy
+                .is_some();
+            let objects = mirror_objects(root).await;
+            let state_errors = all.iter().filter(|e| e["during"] == "copied_state").count();
+            eprintln!(
+                "outcome={:?} state_errors={state_errors} evicted={} deleted={} served={served} mirror_objects={objects} state={state:?}",
+                outcome.as_ref().err().map(ToString::to_string),
+                kind(&all, "copy_evicted").len(),
+                kind(&all, "copy_deleted").len(),
+            );
+            let listed = state
+                .tables
+                .get(&table_name(&table()))
+                .is_some_and(|c| !c.evicting);
+            assert!(
+                !(listed && (!served || objects == 0)),
+                "the store's copied.json still lists {} as copied while the daemon withdrew it (served={served}) and deleted its objects (left {objects})",
+                table_name(&table())
+            );
+        }
+
+        #[tokio::test]
+        async fn two_daemons_on_one_store() {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = dir.path().join("shared");
+            let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+            std::fs::create_dir_all(&a).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let hot = Arc::new(AtomicBool::new(true));
+            let daemon =
+                |root: PathBuf,
+                 client: superheavy_snowflake::Client,
+                 stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>| {
+                    let hot = hot.clone();
+                    let shared = shared.clone();
+                    async move {
+                        run_selecting(
+                            &root,
+                            SourceId("acct".into()),
+                            BTreeMap::new(),
+                            DirectoryStore::open(&shared).unwrap(),
+                            |store| {
+                                SnowflakeSource::new(
+                                    client,
+                                    SourceId("acct".into()),
+                                    store,
+                                    external_stage(),
+                                )
+                                .check_siblings_every(
+                                    Duration::from_millis(500),
+                                    Duration::from_secs(1),
+                                )
+                                .unwrap()
+                            },
+                            Serving::default(),
+                            Timing {
+                                poll_every: Duration::from_millis(200),
+                                poll_timeout: Duration::from_secs(60),
+                            },
+                            Stop::on(stop),
+                            Some(Selector {
+                                every: Duration::from_millis(300),
+                                dwell: Duration::ZERO,
+                                delete_delay: Duration::from_millis(300),
+                                replan: async move |_| Ok(proposal(hot.load(Ordering::SeqCst))),
+                            }),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                    }
+                };
+            let ca = account(shared.clone(), unexpected.clone()).await;
+            let cb = account(shared.clone(), unexpected.clone()).await;
+            let flip = {
+                let hot = hot.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    hot.store(false, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                }
+            };
+            let (stop_a, stop_b) = {
+                let (tx, rx) = watch::channel(false);
+                let mk = |mut rx: watch::Receiver<bool>| -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+                    Box::pin(async move { let _ = rx.wait_for(|s| *s).await; })
+                };
+                let (sa, sb) = (mk(rx.clone()), mk(rx));
+                tokio::spawn(async move {
+                    flip.await;
+                    tx.send_replace(true);
+                });
+                (sa, sb)
+            };
+            let (ra, rb) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(60), daemon(a.clone(), ca, stop_a)),
+                tokio::time::timeout(Duration::from_secs(60), daemon(b.clone(), cb, stop_b)),
+            );
+            let summary = |root: &Path| {
+                let all = events(root);
+                format!(
+                    "adds={} commits={} evicted={} deleted={} state_errors={} errors={:?}",
+                    kind(&all, "copy_add").len(),
+                    kind(&all, "commit").len(),
+                    kind(&all, "copy_evicted").len(),
+                    kind(&all, "copy_deleted").len(),
+                    all.iter().filter(|e| e["during"] == "copied_state").count(),
+                    all.iter()
+                        .filter(|e| e["event"] == "error" || e["event"] == "stopped")
+                        .map(|e| e.to_string())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .take(6)
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let store = DirectoryStore::open(&shared).unwrap();
+            let state = CacheState::load(&store, &SourceId("acct".into()))
+                .await
+                .unwrap()
+                .0;
+            eprintln!("A: {:?} {}", ra, summary(&a));
+            eprintln!("B: {:?} {}", rb, summary(&b));
+            eprintln!("state: {state:?}");
+        }
+    }
+
+    mod lost_state_response {
+        use super::*;
+
+        #[derive(Clone)]
+        struct LostAck {
+            store: DirectoryStore,
+            armed: Arc<AtomicBool>,
+        }
+
+        impl ObjectStore for LostAck {
+            async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+                self.store.get(path).await
+            }
+
+            async fn put(
+                &self,
+                path: &ObjectPath,
+                bytes: Vec<u8>,
+                mode: PutMode,
+            ) -> Result<superheavy_core::ETag, StoreError> {
+                let written = self.store.put(path, bytes, mode).await;
+                if path.0 == "state/copied.json"
+                    && written.is_ok()
+                    && self.armed.swap(false, Ordering::SeqCst)
+                {
+                    return Err(StoreError::Other(
+                        "connection reset before the response".into(),
+                    ));
+                }
+                written
+            }
+
+            async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+                self.store.list(prefix).await
+            }
+
+            async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+                self.store.delete(path).await
+            }
+        }
+
+        impl MirrorStore for LostAck {
+            fn url(&self) -> String {
+                self.store.url()
+            }
+        }
+
+        #[tokio::test]
+        async fn one_lost_response_on_copied_json_must_not_stop_every_later_add() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account(root.join("store"), unexpected.clone()).await;
+            let store = LostAck {
+                store: directory_store(root).unwrap(),
+                armed: Arc::new(AtomicBool::new(true)),
+            };
+            let stop = async {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    wait_for(root, |log| !kind(log, "commit").is_empty()),
+                )
+                .await;
+            };
+            let daemon = run_selecting(
+                root,
+                SourceId("acct".into()),
+                BTreeMap::new(),
+                store,
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(60),
+                },
+                Stop::on(stop),
+                Some(Selector {
+                    every: Duration::from_millis(300),
+                    dwell: Duration::ZERO,
+                    delete_delay: Duration::from_millis(300),
+                    replan: async |_| Ok(proposal(true)),
+                }),
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(60), daemon)
+                .await
+                .unwrap();
+            let all = events(root);
+            let state = copied_state(root).await;
+            eprintln!(
+                "outcome={:?} replans={} adds={} commits={} state_errors={} first_error={:?} state={state:?}",
+                outcome.as_ref().err().map(ToString::to_string),
+                kind(&all, "replan").len(),
+                kind(&all, "copy_add").len(),
+                kind(&all, "commit").len(),
+                all.iter().filter(|e| e["during"] == "copied_state").count(),
+                all.iter()
+                    .find(|e| e["during"] == "copied_state")
+                    .map(|e| e["error"].to_string()),
+            );
+            assert!(
+                !kind(&all, "commit").is_empty() || outcome.is_err(),
+                "one lost response left the daemon running for 10 s without copying a table its copied.json lists"
             );
         }
     }

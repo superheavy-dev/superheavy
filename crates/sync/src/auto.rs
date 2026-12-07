@@ -43,6 +43,7 @@ pub(crate) struct Proposal {
     pub add: BTreeMap<TableRef, Layout>,
     pub keep: BTreeSet<TableRef>,
     pub blocked: BTreeMap<TableRef, Vec<String>>,
+    pub unread: BTreeSet<TableRef>,
     pub pins: BTreeSet<TableRef>,
     pub numbers: BTreeMap<TableRef, Numbers>,
 }
@@ -75,12 +76,15 @@ impl Proposal {
         keep: &Selection,
         pins: &BTreeSet<TableRef>,
         copied: &BTreeSet<TableRef>,
+        unread: &BTreeSet<TableRef>,
         bytes: &BTreeMap<TableRef, u64>,
         describe: impl Fn(&superheavy_core::selection::Block) -> Vec<String>,
     ) -> Self {
+        let unread: BTreeSet<TableRef> = copied.intersection(unread).cloned().collect();
         let blocked = keep
             .tables
             .iter()
+            .filter(|(t, _)| !unread.contains(*t))
             .filter_map(|(t, c)| match &c.decision {
                 Decision::Blocked(blocks) => {
                     Some((t.clone(), blocks.iter().flat_map(&describe).collect()))
@@ -90,7 +94,7 @@ impl Proposal {
             .chain(
                 copied
                     .iter()
-                    .filter(|t| !keep.tables.contains_key(*t))
+                    .filter(|t| !keep.tables.contains_key(*t) && !unread.contains(*t))
                     .map(|t| (t.clone(), vec![UNLISTED.to_string()])),
             )
             .collect();
@@ -127,6 +131,7 @@ impl Proposal {
                 .collect(),
             keep: selected(keep).cloned().collect(),
             blocked,
+            unread,
             pins: pins.clone(),
             numbers,
         }
@@ -177,7 +182,9 @@ pub(crate) fn decide(
     let mut changes = Vec::new();
     let mut next: BTreeSet<TableRef> = BTreeSet::new();
     for (table, added_at) in cached {
-        if let Some(reasons) = proposal.blocked.get(table) {
+        if proposal.unread.contains(table) {
+            next.insert(table.clone());
+        } else if let Some(reasons) = proposal.blocked.get(table) {
             changes.push(Change::Evict {
                 table: table.clone(),
                 reason: format!("blocked: {}", reasons.join("; ")),
@@ -491,6 +498,7 @@ mod tests {
                 add: BTreeMap::new(),
                 keep: BTreeSet::new(),
                 blocked: BTreeMap::new(),
+                unread: BTreeSet::new(),
                 pins: BTreeSet::new(),
                 numbers: BTreeMap::new(),
             })
@@ -664,6 +672,7 @@ mod tests {
             &empty,
             &BTreeSet::from([t("GONE")]),
             &BTreeSet::from([t("GONE"), t("VIEW")]),
+            &BTreeSet::new(),
             &BTreeMap::new(),
             |_| Vec::new(),
         );
