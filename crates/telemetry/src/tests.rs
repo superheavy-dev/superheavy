@@ -221,7 +221,7 @@ fn a_disable_after_start_stops_what_is_still_to_be_sent() {
     assert_ne!(nested, body);
     assert_eq!(deliverable(&fixture.env(), None, nested.as_bytes()), None);
     let fixture_batch = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collector/test/fixtures/accepted.json"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/accepted.json"),
     )
     .expect("accepted fixture");
     for literal in [
@@ -761,7 +761,7 @@ fn a_large_batch_drops_events_until_it_fits() {
 
 #[test]
 fn the_client_and_the_collector_agree_on_the_shared_fixtures() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collector/test/fixtures");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
     let read = |path: &Path| -> Value {
         serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json")
     };

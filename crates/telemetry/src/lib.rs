@@ -1,6 +1,6 @@
 //! Anonymous usage telemetry for Superheavy's command-line tools.
 //!
-//! Every field that can leave the machine is declared in `collector/schema.json`, which the
+//! Every field that can leave the machine is declared in `crates/telemetry/schema.json`, which the
 //! collector enforces and TELEMETRY.md lists. A batch that does not match it is dropped before it
 //! is sent. Telemetry is off when SUPERHEAVY_TELEMETRY is off, 0 or false, when DO_NOT_TRACK is
 //! set, in CI, or when `enabled = false` is in the settings file; the environment is read before
@@ -26,7 +26,7 @@ pub const ENDPOINT: &str = "https://tel.superheavy.dev/v1/batch";
 /// The page that lists every field and how to turn telemetry off.
 pub const DOCS: &str = "https://github.com/superheavy-dev/superheavy/blob/main/TELEMETRY.md";
 /// The schema every batch must match, shared with the collector.
-pub const SCHEMA: &str = include_str!("../../../collector/schema.json");
+pub const SCHEMA: &str = include_str!("../schema.json");
 
 const SCHEMA_VERSION: u16 = 1;
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -60,7 +60,7 @@ pub enum Product {
     FrontDoor,
 }
 
-/// One event. The fields of each are documented in collector/schema.json.
+/// One event. The fields of each are documented in crates/telemetry/schema.json.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {

@@ -227,7 +227,7 @@ fn every_opt_out_sends_nothing() {
 #[test]
 fn the_sender_keeps_every_number_exact_on_the_wire_and_in_history() {
     let fixture = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collector/test/fixtures/accepted.json"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../telemetry/fixtures/accepted.json"),
     )
     .expect("accepted fixture");
     let literal = "0.9999999999999999";
