@@ -24,7 +24,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/estimate-terminal-dark.png">
-    <img alt="superheavy estimate in a terminal, for a generated sample account: 30 days of usage at $3.00 a credit, net savings of $2,277 to $3,379 a month after sync and infrastructure costs" src="docs/assets/estimate-terminal-light.png" width="760">
+    <img alt="superheavy estimate in a terminal, for a generated sample account: 30 days of usage at $3.00 a credit, net savings of $2,605 to $3,707 a month after sync and infrastructure costs" src="docs/assets/estimate-terminal-light.png" width="760">
   </picture>
 </p>
 
