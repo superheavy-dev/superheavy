@@ -83,6 +83,11 @@ docker run -d --name superheavy-sync --user "$(id -u):$(id -g)" \
   sync run --root /var/lib/superheavy/sync --plan /etc/superheavy/superheavy-plan.json
 ```
 
+`SNOWFLAKE_STORAGE_INTEGRATION` is optional. Without it, copies unload to an internal stage and
+sync downloads the files into the bucket, so no integration or Snowflake access to the bucket is
+needed; run sync in the Snowflake account's region, where that transfer is free. With it, unloads
+write straight to the bucket, which makes first copies of large tables about twice as fast.
+
 Both read S3 with the standard AWS credential chain: environment variables, a profile, or the
 role of the host or task. The state directories must be writable by the container's user, and sync
 refuses a private key that other users can read, so keep `rsa_key.p8` at mode 0600.

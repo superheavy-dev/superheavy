@@ -387,6 +387,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_internal_landing_downloads_a_bounded_number_of_files_at_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        let (active, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        tokio::spawn({
+            let (active, most) = (active.clone(), most.clone());
+            async move {
+                loop {
+                    let (mut stream, _) = http.accept().await.unwrap();
+                    let (active, most) = (active.clone(), most.clone());
+                    tokio::spawn(async move {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        let mut request = [0u8; 1024];
+                        let read = stream.read(&mut request).await.unwrap();
+                        let path = String::from_utf8_lossy(&request[..read])
+                            .split(' ')
+                            .nth(1)
+                            .unwrap()
+                            .to_string();
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{path}",
+                            path.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    });
+                }
+            }
+        });
+        let downloads: Vec<Download> = (0..PARALLEL_DOWNLOADS + 3)
+            .map(|i| Download {
+                name: format!("data_{i}.parquet"),
+                url: format!("{base}/data_{i}.parquet"),
+                path: ObjectPath(format!("staging/t/p/data_{i}.parquet")),
+            })
+            .collect();
+        let store = superheavy_store::MemoryStore::default();
+        download(&reqwest::Client::new(), &store, &downloads)
+            .await
+            .unwrap();
+        for file in &downloads {
+            assert_eq!(
+                store.get(&file.path).await.unwrap().bytes,
+                format!("/{}", file.name).into_bytes()
+            );
+        }
+        assert_eq!(most.load(Ordering::SeqCst), PARALLEL_DOWNLOADS);
+
+        let mut failing = downloads;
+        failing[1].url = "http://127.0.0.1:9/refused".into();
+        assert!(
+            download(&reqwest::Client::new(), &store, &failing)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn an_internal_unload_downloads_only_when_landed_and_clears_the_stage_after() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

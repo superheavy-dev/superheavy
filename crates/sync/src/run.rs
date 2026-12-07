@@ -1793,9 +1793,10 @@ mod tests {
                 rows(&["ACCOUNT"], &[&[Some("acct")]])
             } else if sql.starts_with("CREATE STAGE IF NOT EXISTS") {
                 rows(&["status"], &[&[Some("created")]])
-            } else if let (Some(base), Some(calls)) =
-                (&knobs.presigned, sql.strip_prefix("SELECT GET_PRESIGNED_URL("))
-            {
+            } else if let (Some(base), Some(calls)) = (
+                &knobs.presigned,
+                sql.strip_prefix("SELECT GET_PRESIGNED_URL("),
+            ) {
                 let urls: Vec<String> = calls
                     .split("GET_PRESIGNED_URL(")
                     .map(|call| format!("{base}/{}", call.split('\'').nth(1).unwrap()))
@@ -3590,8 +3591,7 @@ mod tests {
             ..Knobs::new()
         };
         let unexpected = Arc::new(Mutex::new(Vec::new()));
-        let (client, requests) =
-            account_recording(PathBuf::new(), unexpected.clone(), knobs).await;
+        let (client, requests) = account_recording(PathBuf::new(), unexpected.clone(), knobs).await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let internal = Stage {
