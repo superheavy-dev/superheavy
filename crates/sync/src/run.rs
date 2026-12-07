@@ -496,7 +496,7 @@ pub(crate) async fn run_selecting<S: MirrorStore, R: AsyncFnMut() -> Result<Prop
                     log.write(json!({
                         "event": "replan",
                         "window": { "from": proposal.window.0, "to": proposal.window.1 },
-                        "cached": cached.keys().map(table_name).collect::<Vec<_>>(),
+                        "copied": cached.keys().map(table_name).collect::<Vec<_>>(),
                         "changes": changes.len(),
                     }));
                     for change in changes {
@@ -1111,7 +1111,7 @@ where
             Err(e) => {
                 self.log.write(json!({
                     "event": "error",
-                    "during": "cache_state",
+                    "during": "copied_state",
                     "error": e.to_string(),
                 }));
                 false
@@ -1128,7 +1128,7 @@ where
                 .collect(),
             Err(e) => {
                 self.log
-                    .write(json!({ "event": "error", "during": "cache_state", "error": e }));
+                    .write(json!({ "event": "error", "during": "copied_state", "error": e }));
                 BTreeMap::new()
             }
         }
@@ -1162,14 +1162,14 @@ where
             }
             match delete_prefix(self.store, &deleting.prefix).await {
                 Ok(objects) => self.log.write(json!({
-                    "event": "cache_deleted",
+                    "event": "copy_deleted",
                     "table": deleting.table,
                     "objects": objects,
                 })),
                 Err(e) => {
                     self.log.write(json!({
                         "event": "error",
-                        "during": "cache_delete",
+                        "during": "copy_delete",
                         "table": deleting.table,
                         "error": e,
                     }));
@@ -1225,7 +1225,7 @@ where
                 }
                 self.persist();
                 self.log.write(json!({
-                    "event": "cache_evicted",
+                    "event": "copy_evicted",
                     "table": table_name(table),
                     "withdrawn": withdrawn.iter().map(table_name).collect::<Vec<_>>(),
                     "delete_after": after,
@@ -1233,7 +1233,7 @@ where
             }
             Err(e) => self.log.write(json!({
                 "event": "error",
-                "during": "cache_evict",
+                "during": "copy_evict",
                 "table": table_name(table),
                 "error": e.to_string(),
             })),
@@ -2905,7 +2905,7 @@ mod tests {
             assert_eq!(local_copies(&local).len(), 1);
             assert!(mirror_objects(root).await > 0);
             hot.store(false, Ordering::SeqCst);
-            wait_for(root, |log| !kind(log, "cache_evicted").is_empty()).await;
+            wait_for(root, |log| !kind(log, "copy_evicted").is_empty()).await;
             assert!(
                 catalog
                     .load(&table())
@@ -2917,7 +2917,7 @@ mod tests {
                     .is_none()
             );
             assert!(local_copies(&local).is_empty());
-            wait_for(root, |log| !kind(log, "cache_deleted").is_empty()).await;
+            wait_for(root, |log| !kind(log, "copy_deleted").is_empty()).await;
             assert_eq!(mirror_objects(root).await, 0);
             let replans = kind(&events(root), "replan").len();
             wait_for(root, |log| kind(log, "replan").len() >= replans + 3).await;
@@ -2951,19 +2951,19 @@ mod tests {
         assert!(unexpected.lock().unwrap().is_empty());
         let all = events(root);
         let at = |name: &str| all.iter().position(|e| e["event"] == name).unwrap();
-        let evicting = at("cache_evict");
-        assert!(at("cache_add") < at("commit"));
-        assert!(evicting < at("cache_evicted"));
-        assert!(at("cache_evicted") < at("cache_deleted"));
+        let evicting = at("copy_evict");
+        assert!(at("copy_add") < at("commit"));
+        assert!(evicting < at("copy_evicted"));
+        assert!(at("copy_evicted") < at("copy_deleted"));
         assert!(
-            all[at("cache_evicted")..]
+            all[at("copy_evicted")..]
                 .iter()
                 .all(|e| e["event"] != "commit" && e["event"] != "local_copy"),
             "{all:#?}"
         );
         let name = serde_json::json!(names(&table()));
         assert!(
-            all[at("cache_evicted")..]
+            all[at("copy_evicted")..]
                 .iter()
                 .filter(|e| e["event"] == "poll")
                 .all(|e| e["tables"]

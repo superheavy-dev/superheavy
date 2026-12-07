@@ -142,9 +142,9 @@ pub(crate) enum Change {
 impl Change {
     pub fn event(&self, proposal: &Proposal) -> Json {
         let (event, table, reason) = match self {
-            Change::Add { table, reason, .. } => ("cache_add", table, (*reason).to_string()),
-            Change::Evict { table, reason } => ("cache_evict", table, reason.clone()),
-            Change::Skip { table, reason } => ("cache_add_skipped", table, reason.clone()),
+            Change::Add { table, reason, .. } => ("copy_add", table, (*reason).to_string()),
+            Change::Evict { table, reason } => ("copy_evict", table, reason.clone()),
+            Change::Skip { table, reason } => ("copy_add_skipped", table, reason.clone()),
         };
         json!({
             "event": event,
@@ -283,7 +283,7 @@ pub(crate) struct Deleting {
 }
 
 pub(crate) fn state_path(root: &Path) -> PathBuf {
-    root.join("cache.json")
+    root.join("copied.json")
 }
 
 impl CacheState {
