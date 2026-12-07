@@ -50,7 +50,7 @@ enum Command {
     },
     /// Show or change whether anonymous usage telemetry is sent
     #[command(
-        long_about = "Show or change whether anonymous usage telemetry is sent.\n\nstatus says whether it is on and why, enable and disable turn it on and off for this user\naccount, and show prints the last batches the collector accepted. Every field is listed in\nTELEMETRY.md."
+        long_about = "Show or change whether anonymous usage telemetry is sent.\n\nstatus says whether it is on and why, enable and disable turn it on and off for this user\naccount, and show prints the last batches the collector accepted. Every field is listed at\nhttps://superheavy.dev/docs/telemetry."
     )]
     Telemetry {
         #[arg(value_parser = ["status", "enable", "disable", "show"])]

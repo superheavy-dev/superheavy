@@ -133,10 +133,10 @@ superheavy sync sends anonymous usage telemetry to tel.superheavy.dev: the comma
 names of its flags, durations, error kinds, and counts of tables and query shapes. run also sends
 a heartbeat with its uptime and the number of approved tables when it starts, once a day and when
 it stops, and keeps its anonymous install id in telemetry.toml in the root directory. It never
-sends names, SQL, data or credentials; every field is listed in TELEMETRY.md. superheavy
-telemetry disable, SUPERHEAVY_TELEMETRY=off or DO_NOT_TRACK=1 turns it off, and it is off in
-CI. superheavy telemetry disable also stops a run that is already running; the variables apply
-from the next start.";
+sends names, SQL, data or credentials; every field is listed at
+https://superheavy.dev/docs/telemetry. superheavy telemetry disable, SUPERHEAVY_TELEMETRY=off or
+DO_NOT_TRACK=1 turns it off, and it is off in CI. superheavy telemetry disable also stops a run
+that is already running; the variables apply from the next start.";
 
 const DEFAULT_PLAN: &str = "superheavy-plan.json";
 const DEFAULT_DAYS: u32 = 7;
