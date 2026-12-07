@@ -259,6 +259,55 @@ pub(crate) fn decide(
     changes
 }
 
+pub(crate) fn preview(
+    root: &Path,
+    source: &SourceId,
+    proposal: &Proposal,
+    dwell: Duration,
+) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let state = CacheState::read(&state_path(root))?.unwrap_or_default();
+    let copied = state.tables(source)?;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\nCopied tables in {} ({}):",
+        root.display(),
+        copied.len()
+    );
+    for (table, cached) in &state.tables {
+        let _ = writeln!(
+            out,
+            "  {table}  since {}{}",
+            cached.added_at,
+            if cached.evicting {
+                "  (being removed)"
+            } else {
+                ""
+            }
+        );
+    }
+    let since = copied
+        .iter()
+        .filter(|(t, _)| !state.tables[&table_name(t)].evicting)
+        .map(|(t, (at, _))| (t.clone(), *at))
+        .collect();
+    let changes = decide(&since, proposal, SystemTime::now(), dwell, None);
+    let _ = writeln!(out, "Next re-plan, from these reads:");
+    if changes.is_empty() {
+        let _ = writeln!(out, "  no change");
+    }
+    for change in &changes {
+        let (verb, table, reason) = match change {
+            Change::Add { table, reason, .. } => ("copy", table, (*reason).to_string()),
+            Change::Evict { table, reason } => ("stop copying", table, reason.clone()),
+            Change::Skip { table, reason } => ("not copy", table, reason.clone()),
+        };
+        let _ = writeln!(out, "  {verb} {}: {reason}", table_name(table));
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CacheState {
     pub tables: BTreeMap<String, CachedTable>,

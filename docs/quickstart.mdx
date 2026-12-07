@@ -77,8 +77,11 @@ superheavy sync plan --credit-price 2.60 --scope SALES --exclude SALES.PII --max
 superheavy sync approve --revision <revision>
 ```
 
-Nothing is mirrored until it is approved. Tables under masking or row access policies stay out
-of the scope unless you add `--protected`. `--include` and `--exclude` pin tables in or out of
+Nothing is copied until the scope is approved. After that, `sync run` keeps choosing the copied
+tables inside the scope from the reads, within the daily cap, so you don't need to plan again.
+`superheavy sync plan --credit-price 2.60 --root sync` shows which tables are copied and what the
+next re-plan would change. Tables under masking or row access policies stay out of the scope
+unless you add `--protected`. `--include` and `--exclude` pin tables in or out of
 the plan.
 
 ## 4. Run sync

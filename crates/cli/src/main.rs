@@ -394,7 +394,7 @@ mod tests {
         );
         assert_eq!(
             flags("superheavy sync plan --credit-price 1 --days 366 --plan --root"),
-            ["credit_price", "days", "plan"]
+            ["credit_price", "days", "root", "plan"]
         );
         assert_eq!(
             flags("superheavy estimate -c prod --yes --days 7 --json"),

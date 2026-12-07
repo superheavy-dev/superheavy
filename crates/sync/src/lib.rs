@@ -49,6 +49,19 @@ masking, projection or row access policies stay out unless --protected is given,
 picked only while the plan's sync cost stays within the daily cap. approve --revision <revision>
 with no tables approves the scope and every table selected in it. A re-plan keeps the scope and its
 approval; giving --scope again replaces the scope, and its approval holds only if nothing changed.
+
+With an approved scope, run picks the copied tables itself. Every 6 hours it reads the last 7 days
+of access logs again and copies a table in the scope once its reads save at least twice what its
+copies cost. It stops copying a table once its reads save less than its copies cost, but not
+within 24 hours of starting to copy it; a table a policy, an exclusion or the scope now keeps out
+stops at once. Tables pinned with --include are always copied. When the copied tables would cost
+more than the daily cap, the tables whose reads save the least per dollar of copying are dropped
+first. A new table is served only once its first copy passes the same checks as every copy. To
+stop copying a table, run first takes its copy out of service, so Snowflake answers its reads,
+then stops polling it, and deletes its files at the next re-plan. Each change is a copy_add,
+copy_add_skipped, copy_evict, copy_evicted or copy_deleted event in <dir>/events.jsonl with its
+reason and numbers, and <dir>/copied.json lists the copied tables. plan --root <dir> shows them and
+what the next re-plan would change.
 run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
 copy, row-count check and commit to <dir>/events.jsonl. On a stop it sends no new statement,
 abandons the poll and copy in flight, cancels the statements Snowflake is still running and logs
@@ -180,6 +193,10 @@ pub enum Command {
         /// The most sync may spend on copies per day in the scope, in US dollars
         #[arg(id = "max_usd_per_day", long = "max-usd-per-day", value_name = "USD", value_parser = positive, requires = "scope")]
         max_usd_per_day: Option<f64>,
+        /// The directory sync run keeps its copies in: also show which tables are copied and what
+        /// the next re-plan would change
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
         /// The plan file
         #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
         plan: PathBuf,
@@ -231,11 +248,13 @@ pub fn run(
             scope,
             protected,
             max_usd_per_day,
+            root,
             plan,
         } => runtime().block_on(plan_tables(
             credit_price_usd,
             days,
             &Asked {
+                root,
                 include,
                 exclude,
                 scope,
@@ -392,6 +411,7 @@ fn policy_seen(
 
 #[derive(Default)]
 struct Asked {
+    root: Option<PathBuf>,
     include: Vec<String>,
     exclude: Vec<String>,
     scope: Vec<String>,
@@ -510,12 +530,7 @@ async fn plan_with(
     let check = PolicyCheck::new(policy_client.clone(), source.clone()).await;
     let selection =
         select_reading(&reading, &lists, scope.as_ref(), &check, STOP_RATIO, true).await;
-    let Reading {
-        usage,
-        listed,
-        model,
-        ..
-    } = reading;
+    let (usage, listed, model) = (&reading.usage, &reading.listed, &reading.model);
     let selected: BTreeSet<TableRef> = selection
         .tables
         .iter()
@@ -532,10 +547,10 @@ async fn plan_with(
             generated_at: now(),
             source: &source,
             window: &usage.window,
-            model: &model,
+            model,
             sync_warehouse: &warehouse,
             lists: &lists,
-            listed: &listed,
+            listed,
             siblings: &siblings,
             unattributed_queries: usage.unattributed_queries,
         },
@@ -549,6 +564,33 @@ async fn plan_with(
         &selection, &plan, days,
     )));
     print!("{}", plan.summary(&dropped));
+    if let (Some(root), Some(scope)) = (
+        &asked.root,
+        plan.scope.as_ref().filter(|s| s.approved.is_some()),
+    ) {
+        let keep = select_reading(
+            &reading,
+            &lists,
+            Some(scope),
+            &check,
+            auto::KEEP_RATIO,
+            false,
+        )
+        .await;
+        let bytes = listed.iter().map(|(t, l)| (t.clone(), l.bytes)).collect();
+        let proposal = auto::Proposal::from_selections(
+            (usage.window.from.clone(), usage.window.to.clone()),
+            credit_price_usd,
+            scope.max_usd_per_day,
+            &selection,
+            &keep,
+            &lists.include,
+            &bytes,
+            plan::describe_block,
+        );
+        let dwell = selecting(&|name| std::env::var(name).ok())?.dwell;
+        print!("{}", auto::preview(root, &source, &proposal, dwell)?);
+    }
     println!("Wrote {} at revision {revision}", path.display());
     Ok(())
 }
@@ -2078,6 +2120,43 @@ mod tests {
             Some(Scope::new(&SourceId("acct".into()), &["DB".into()], &[], false, 5.0).unwrap());
         write_plan(&path, &plan).unwrap();
         path
+    }
+
+    #[test]
+    fn selection_re_plans_every_six_hours_over_seven_days_and_keeps_a_table_a_day_unless_set() {
+        assert_eq!(
+            selecting(&|_| None).unwrap(),
+            Selecting {
+                every: Duration::from_secs(6 * 3_600),
+                dwell: Duration::from_secs(24 * 3_600),
+                window: Duration::from_secs(7 * 86_400),
+            }
+        );
+        let set = |name: &str| {
+            match name {
+                "SUPERHEAVY_REPLAN_EVERY_SECONDS" => Some("600"),
+                "SUPERHEAVY_CACHE_DWELL_SECONDS" => Some("0"),
+                "SUPERHEAVY_REPLAN_WINDOW_SECONDS" => Some("7200"),
+                _ => None,
+            }
+            .map(String::from)
+        };
+        assert_eq!(
+            selecting(&set).unwrap(),
+            Selecting {
+                every: Duration::from_secs(600),
+                dwell: Duration::ZERO,
+                window: Duration::from_secs(7_200),
+            }
+        );
+        for (name, value) in [
+            ("SUPERHEAVY_REPLAN_EVERY_SECONDS", "59"),
+            ("SUPERHEAVY_REPLAN_WINDOW_SECONDS", "3599"),
+            ("SUPERHEAVY_CACHE_DWELL_SECONDS", "1.5"),
+        ] {
+            let refused = selecting(&|n| (n == name).then(|| value.to_string()));
+            assert!(refused.unwrap_err().contains(name));
+        }
     }
 
     #[test]

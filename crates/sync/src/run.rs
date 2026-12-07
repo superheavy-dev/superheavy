@@ -160,8 +160,6 @@ pub(crate) async fn run<S: MirrorStore>(
     .await
 }
 
-/// Picks the cached tables inside an approved scope: every \`every\` it calls \`replan\` and
-/// adds and evicts tables as [\`decide\`] says.
 pub(crate) struct Selector<R> {
     pub every: Duration,
     pub dwell: Duration,
@@ -337,6 +335,7 @@ pub(crate) async fn run_selecting<S: MirrorStore, R: AsyncFnMut() -> Result<Prop
 
     let local_catalog = Arc::new(FileCatalog::new(store.clone()));
     let (stopping, stopped) = watch::channel(false);
+    let (polled, first_poll) = watch::channel(false);
     let polling = async {
         let mut stopped = stopped.clone();
         let outcome = loop {
@@ -346,7 +345,9 @@ pub(crate) async fn run_selecting<S: MirrorStore, R: AsyncFnMut() -> Result<Prop
                 Err(e) => {
                     log.write(json!({ "event": "error", "during": "poll", "error": e.to_string() }))
                 }
-                Ok(()) => {}
+                Ok(()) => {
+                    polled.send_replace(true);
+                }
             }
             if rest(&mut stopped, next).await {
                 break Ok(());
@@ -470,6 +471,11 @@ pub(crate) async fn run_selecting<S: MirrorStore, R: AsyncFnMut() -> Result<Prop
             return;
         };
         let mut stopped = stopped.clone();
+        let mut first_poll = first_poll.clone();
+        tokio::select! {
+            _ = stopped.wait_for(|s| *s) => return,
+            _ = first_poll.wait_for(|p| *p) => {}
+        }
         loop {
             let next = Instant::now() + selector.every;
             let mut selection = Selection {
@@ -2975,6 +2981,65 @@ mod tests {
         );
         let state = CacheState::read(&state_path(root)).unwrap().unwrap();
         assert!(state.tables.is_empty() && state.deleting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_eviction_cut_short_by_a_restart_finishes_before_anything_else_on_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        first(root).await;
+        let mut state = CacheState::default();
+        let (t, layout) = approved_table().into_iter().next().unwrap();
+        state.add(&t, &layout, SystemTime::now());
+        state.tables.values_mut().for_each(|c| c.evicting = true);
+        state.write(&state_path(root)).unwrap();
+        let local = root.join("local").join(table().key());
+        assert_eq!(local_copies(&local).len(), 1);
+
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account(root.join("store"), unexpected.clone()).await;
+        let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+        let stop = wait_for(root, |log| !kind(log, "copy_evicted").is_empty());
+        let daemon = run_selecting(
+            root,
+            SourceId("acct".into()),
+            BTreeMap::new(),
+            directory_store(root).unwrap(),
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Serving::default(),
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(60),
+            },
+            Stop::on(stop),
+            Some(Selector {
+                every: Duration::from_secs(60),
+                dwell: Duration::ZERO,
+                replan: async || Err::<Proposal, String>("no access logs in this test".into()),
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(30), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            catalog
+                .load(&table())
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .copy
+                .is_none()
+        );
+        assert!(local_copies(&local).is_empty());
+        let state = CacheState::read(&state_path(root)).unwrap().unwrap();
+        assert!(state.tables.is_empty());
+        assert_eq!(state.deleting.len(), 1);
     }
 
     #[tokio::test]
