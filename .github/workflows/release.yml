@@ -9,6 +9,7 @@ on:
       - install.sh
       - packaging/**
       - crates/cli/**
+      - deploy/docker-compose.yml
   workflow_dispatch:
 
 permissions:
@@ -133,6 +134,8 @@ jobs:
           done
       - name: Write the Homebrew formula
         run: python3 -I packaging/homebrew/formula.py "$VERSION" dist > dist/superheavy.rb
+      - name: Pin the Compose file to this release
+        run: python3 -I packaging/compose.py "$VERSION" deploy/docker-compose.yml > dist/docker-compose.yml
       - name: Check the install script
         run: shellcheck -s sh install.sh
       - name: Install with the script and with the wheel

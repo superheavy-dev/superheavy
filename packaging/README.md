@@ -15,12 +15,18 @@ The workflow refuses a tag that does not match the workspace version. It then:
 - builds `superheavy-<target>.tar.gz` and `superheavy-<target>.tar.gz.sha256` for each target;
 - installs the Linux x86_64 archive with `install.sh` and its wheel with pip, and checks both
   print the version;
-- creates the GitHub release with the archives, their checksums and `superheavy.rb`, the
-  Homebrew formula for this version;
+- creates the GitHub release with the archives, their checksums, `superheavy.rb`, the
+  Homebrew formula for this version, and `docker-compose.yml` with its image pinned to this
+  version;
 - publishes the wheels to PyPI.
 
-Pull requests that change the workflow, the install script, this directory or `crates/cli` run
-every step except the last two.
+Pull requests that change the workflow, the install script, this directory, `crates/cli` or
+`deploy/docker-compose.yml` run every step except the last two.
+
+`.github/workflows/container.yml` publishes the image `ghcr.io/superheavy-dev/superheavy:<version>`
+for the same tag, then the Helm chart `oci://ghcr.io/superheavy-dev/charts/superheavy` with
+version and appVersion `<version>`. The first push creates the chart package as private; make it
+public once in the organization's package settings.
 
 ## Install script
 

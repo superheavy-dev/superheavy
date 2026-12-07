@@ -11,6 +11,7 @@ on:
       - .dockerignore
       - rust-toolchain.toml
       - deploy/**
+      - packaging/compose.py
   workflow_dispatch:
 
 permissions:
@@ -68,6 +69,28 @@ jobs:
           SNOWFLAKE_WAREHOUSE: SUPERHEAVY_WH
           SNOWFLAKE_DATABASE: SALES
         run: docker compose -f deploy/docker-compose.yml config --quiet
+      - name: Package the chart and the Compose file for the workspace version
+        env:
+          SUPERHEAVY_S3_BUCKET: my-bucket
+          SNOWFLAKE_ACCOUNT: myorg-myaccount
+          SNOWFLAKE_USER: SUPERHEAVY_SYNC
+          SNOWFLAKE_ROLE: SUPERHEAVY_SYNC
+          SNOWFLAKE_WAREHOUSE: SUPERHEAVY_WH
+          SNOWFLAKE_DATABASE: SALES
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          image="ghcr.io/superheavy-dev/superheavy:$version"
+          mkdir -p kit
+          docker run --rm -v "$PWD:/w" -w /w "$HELM" package deploy/helm/superheavy --version "$version" --app-version "$version" -d kit
+          docker run --rm -v "$PWD:/w" -w /w "$HELM" show chart "kit/superheavy-$version.tgz" > kit/Chart.yaml
+          grep -qx "version: $version" kit/Chart.yaml
+          grep -qx "appVersion: $version" kit/Chart.yaml
+          docker run --rm -v "$PWD:/w" -w /w "$HELM" template superheavy "kit/superheavy-$version.tgz" -f deploy/helm/superheavy/ci/eks-values.yaml \
+            | sed -n 's/^ *image: \(ghcr\.io\/.*\)$/\1/p' | sort -u > kit/chart-images
+          printf '%s\n' "$image" | diff - kit/chart-images
+          python3 -I packaging/compose.py "$version" deploy/docker-compose.yml > kit/docker-compose.yml
+          env -u SUPERHEAVY_VERSION docker compose -f kit/docker-compose.yml config --images | sort -u > kit/compose-images
+          printf '%s\n' "$image" | diff - kit/compose-images
       - name: Check the Terraform module
         run: |
           docker run --rm -v "$PWD/deploy/terraform/aws:/m" -w /m "$TERRAFORM" fmt -check -diff -recursive
@@ -156,3 +179,26 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx imagetools create -t "$image" "$image-amd64" "$image-arm64"
+
+  chart:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [manifest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the Helm chart
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w -e GH_TOKEN -e GITHUB_ACTOR -e VERSION="${TAG#v}" \
+            -e CHARTS="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts" --entrypoint sh "$HELM" -euc '
+              helm package deploy/helm/superheavy --version "$VERSION" --app-version "$VERSION" -d /tmp/kit
+              echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+              helm push "/tmp/kit/superheavy-$VERSION.tgz" "$CHARTS"'

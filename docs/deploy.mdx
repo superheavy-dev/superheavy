@@ -20,6 +20,8 @@ fires. Set `AUTO_SUSPEND = 60` on the sync warehouse.
 
 The repository's [`deploy/`](https://github.com/superheavy-dev/superheavy/tree/main/deploy)
 directory has a container image, a Helm chart, a Terraform module and Prometheus and Grafana files.
+Each release publishes the image and the Helm chart and attaches the Compose file at the same
+version. Pin the Terraform module to that version too.
 
 ## Binary
 
@@ -104,12 +106,17 @@ Sync writes large files to S3 in parts. If you create the bucket yourself, add a
 that aborts incomplete multipart uploads after a day, so a process stopped mid-upload leaves no
 parts behind; the [Terraform](#terraform) module adds one.
 
-[`deploy/docker-compose.yml`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/docker-compose.yml)
-runs the same two containers with Docker Compose; its header lists the files and settings it
-needs. It mounts the directory that holds `superheavy.toml` rather than the file, so an edit to
+`docker-compose.yml`, attached to each [release](https://github.com/superheavy-dev/superheavy/releases)
+with its image pinned to that release, runs the same two containers with Docker Compose; its
+header lists the files and settings it needs. It mounts the directory that holds
+`superheavy.toml` rather than the file, so an edit to
 the file, such as `bypass = true`, reaches the running server even when the editor replaces the
 file. Each container reads AWS credentials from its own optional `aws.env`, so the server can hold
 a role that only reads the copy while sync holds one that writes it.
+
+```sh
+curl -fsSLO https://github.com/superheavy-dev/superheavy/releases/download/v<version>/docker-compose.yml
+```
 
 Both read S3 with the standard AWS credential chain: environment variables, a profile, or the
 role of the host or task. The state directories must be writable by the container's user, and sync
@@ -123,7 +130,7 @@ the role a Snowflake storage integration assumes if you use one:
 
 ```hcl
 module "superheavy" {
-  source                = "github.com/superheavy-dev/superheavy//deploy/terraform/aws"
+  source                = "github.com/superheavy-dev/superheavy//deploy/terraform/aws?ref=v<version>"
   eks_oidc_provider_arn = module.eks.oidc_provider_arn
   kubernetes_namespace  = "superheavy"
 }
@@ -148,7 +155,8 @@ runs Superheavy's servers as a Deployment and sync as a single replica with a pe
 ```sh
 kubectl create namespace superheavy
 kubectl -n superheavy create secret generic superheavy-snowflake-key --from-file=rsa_key.p8=<key.p8>
-helm install superheavy deploy/helm/superheavy -n superheavy -f values.yaml \
+helm install superheavy oci://ghcr.io/superheavy-dev/charts/superheavy --version <version> \
+  -n superheavy -f values.yaml \
   --set-file sync.plan=superheavy-plan.json
 ```
 
@@ -174,7 +182,8 @@ To send every query live, set `bypass`. It reaches every server pod, including p
 later, through the mounted ConfigMap, with no restart and no dropped connection:
 
 ```sh
-helm upgrade superheavy deploy/helm/superheavy -n superheavy --reuse-values --set bypass=true
+helm upgrade superheavy oci://ghcr.io/superheavy-dev/charts/superheavy --version <version> \
+  -n superheavy --reuse-values --set bypass=true
 ```
 
 The kubelet delivers a ConfigMap change to running pods after its sync period, so the servers see

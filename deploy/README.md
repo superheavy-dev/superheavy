@@ -26,7 +26,7 @@ and takes much longer; build each one on a machine of its architecture when that
 
 ```hcl
 module "superheavy" {
-  source                = "github.com/superheavy-dev/superheavy//deploy/terraform/aws"
+  source                = "github.com/superheavy-dev/superheavy//deploy/terraform/aws?ref=v<version>"
   eks_oidc_provider_arn = module.eks.oidc_provider_arn
   kubernetes_namespace  = "superheavy"
 }
@@ -68,7 +68,8 @@ Run `superheavy sync plan` and `superheavy sync approve` where you can review th
 ```sh
 kubectl create namespace superheavy
 kubectl -n superheavy create secret generic superheavy-snowflake-key --from-file=rsa_key.p8=<key.p8>
-helm install superheavy deploy/helm/superheavy -n superheavy -f values.yaml \
+helm install superheavy oci://ghcr.io/superheavy-dev/charts/superheavy --version <version> \
+  -n superheavy -f values.yaml \
   --set-file sync.plan=superheavy-plan.json
 ```
 
@@ -91,7 +92,8 @@ later, picks it up from the mounted ConfigMap once the kubelet delivers the chan
 restart and no dropped connection:
 
 ```sh
-helm upgrade superheavy helm/superheavy -n superheavy --reuse-values --set bypass=true
+helm upgrade superheavy oci://ghcr.io/superheavy-dev/charts/superheavy --version <version> \
+  -n superheavy --reuse-values --set bypass=true
 ```
 
 ## 5. Watch it
