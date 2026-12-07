@@ -503,13 +503,22 @@ impl Aws {
     }
 }
 
-pub const INSTANCE_TYPES: [&str; 5] = [
-    "c8gd.large",
-    "c7gd.large",
-    "m8gd.large",
-    "m7gd.large",
-    "c6gd.large",
-];
+fn instance_types(instance: &str) -> Vec<String> {
+    let (family, size) = instance.split_once('.').unwrap_or((instance, ""));
+    let alternatives: &[&str] = match family.chars().next() {
+        Some('c') => &["c8gd", "c7gd", "m8gd", "m7gd", "c6gd", "m6gd"],
+        Some('m') => &["m8gd", "m7gd", "m6gd", "r8gd", "r7gd", "r6gd"],
+        _ => &[],
+    };
+    let mut kinds = vec![instance.to_string()];
+    for alternative in alternatives {
+        let kind = format!("{alternative}.{size}");
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
 
 async fn ec2(config: &SdkConfig, params: &[(&str, String)]) -> Result<String, Error> {
     use aws_credential_types::provider::ProvideCredentials;
@@ -542,21 +551,22 @@ async fn ec2(config: &SdkConfig, params: &[(&str, String)]) -> Result<String, Er
     Ok(request.send().await?.text().await?)
 }
 
-pub async fn placement(config: &SdkConfig) -> Result<(String, String), Error> {
+pub async fn placement(config: &SdkConfig, instance: &str) -> Result<(String, String), Error> {
+    let kinds = instance_types(instance);
     let mut params = vec![
         ("Action", "DescribeInstanceTypeOfferings".to_string()),
         ("LocationType", "availability-zone".to_string()),
         ("Filter.1.Name", "instance-type".to_string()),
     ];
-    let keys: Vec<String> = (1..=INSTANCE_TYPES.len())
+    let keys: Vec<String> = (1..=kinds.len())
         .map(|i| format!("Filter.1.Value.{i}"))
         .collect();
-    for (key, kind) in keys.iter().zip(INSTANCE_TYPES) {
-        params.push((key, kind.to_string()));
+    for (key, kind) in keys.iter().zip(&kinds) {
+        params.push((key, kind.clone()));
     }
     let body = ec2(config, &params).await?;
     let offered = offerings(&body);
-    INSTANCE_TYPES
+    kinds
         .iter()
         .find_map(|kind| {
             offered
@@ -569,7 +579,7 @@ pub async fn placement(config: &SdkConfig) -> Result<(String, String), Error> {
         .ok_or_else(|| {
             format!(
                 "this region offers none of {}: {}",
-                INSTANCE_TYPES.join(", "),
+                kinds.join(", "),
                 body.chars().take(300).collect::<String>()
             )
             .into()
@@ -653,6 +663,32 @@ pub fn parameter(stack: &Stack, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_region_without_the_tier_instance_gets_the_next_arm64_nvme_type_of_its_size() {
+        assert_eq!(
+            instance_types("c8gd.xlarge"),
+            [
+                "c8gd.xlarge",
+                "c7gd.xlarge",
+                "m8gd.xlarge",
+                "m7gd.xlarge",
+                "c6gd.xlarge",
+                "m6gd.xlarge"
+            ]
+        );
+        assert_eq!(
+            instance_types("m7gd.2xlarge"),
+            [
+                "m7gd.2xlarge",
+                "m8gd.2xlarge",
+                "m6gd.2xlarge",
+                "r8gd.2xlarge",
+                "r7gd.2xlarge",
+                "r6gd.2xlarge"
+            ]
+        );
+    }
 
     #[test]
     fn offerings_are_read_from_the_ec2_response() {

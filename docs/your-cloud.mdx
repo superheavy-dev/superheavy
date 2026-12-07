@@ -5,13 +5,22 @@ title: "Try it in your cloud"
 `superheavy deploy aws` runs sync and Superheavy's server in your own AWS account, in the region of
 your Snowflake account, with the copy in a bucket you own. It takes about 10 minutes before
 the first copy starts; the first copy then moves about 2.5 GB of table bytes a minute (measured
-on c8gd.large with an X-Small warehouse, limited by the VM's network). It costs about $3 a day
-while it runs (c8gd.large, its disk and one public IPv4 address, at us-east-1 prices), plus the
-Snowflake warehouse time of each copy. `superheavy deploy destroy` removes all of it.
+on a c8g.large with an X-Small warehouse, limited by the VM's network). `superheavy deploy destroy`
+removes all of it.
 
 Nothing listens on a public port. You reach Superheavy through an encrypted Session Manager
 tunnel to this machine, so hosted BI tools that connect from their own cloud cannot use this
 deployment; desktop tools, notebooks and drivers on your machine can.
+
+## What it costs
+
+Deploy sizes the VM the same way `superheavy estimate` prices it, from the bytes of the tables you
+approve: up to 100 GB runs on one c8gd.xlarge, 100 to 500 GB on one m7gd.2xlarge. When the region
+does not offer that type, deploy takes the next arm64 type with local NVMe of the same size. The
+figure deploy prints before you approve is the instance and the bucket's storage at AWS us-east-1
+on-demand prices; one public IPv4 address and the Snowflake warehouse time of each copy come on
+top. For example, 40 GB of tables runs on a c8gd.xlarge: $0.196 an hour × 730 hours + 40 GB ×
+$0.023 a GB-month = about $144 a month while it runs.
 
 ## Before you start
 
@@ -63,7 +72,7 @@ to the first.
 | Where | What |
 | --- | --- |
 | AWS | A VPC with one public subnet, a security group with no inbound rule, one Elastic IP address |
-| AWS | One VM (c8gd.large, Amazon Linux 2023 arm64, IMDSv2 only) running `superheavy sync run` and `superheavy front-door` under systemd, both on loopback |
+| AWS | One VM (sized as in [What it costs](#what-it-costs), Amazon Linux 2023 arm64, IMDSv2 only) running `superheavy sync run` and `superheavy front-door` under systemd, both on loopback |
 | AWS | The bucket for the copy: Block Public Access, SSE-S3 encryption, TLS-only bucket policy |
 | AWS | Sync's role (read and write under `mirror/` in the bucket, the key parameter, Session Manager) and the server's role (read under `mirror/`) |
 | AWS | The SecureString parameter holding sync's private key |

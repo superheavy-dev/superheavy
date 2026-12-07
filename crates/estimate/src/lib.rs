@@ -119,6 +119,14 @@ impl Tier {
     }
 }
 
+/// The smallest tier whose instance holds HOT_SET_BYTES, or `None` past the largest.
+pub fn tier(hot_set_bytes: u64) -> Option<Tier> {
+    TIERS
+        .iter()
+        .find(|t| hot_set_bytes <= t.max_hot_set_bytes)
+        .copied()
+}
+
 fn s3_usd_per_month(hot_set_bytes: u64) -> f64 {
     hot_set_bytes as f64 / 1e9 * S3_USD_PER_GB_MONTH
 }
@@ -371,10 +379,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
         tier: if tables.is_empty() {
             None
         } else {
-            TIERS
-                .iter()
-                .find(|t| hot_set_bytes <= t.max_hot_set_bytes)
-                .copied()
+            tier(hot_set_bytes)
         },
         tables,
         hot_set_bytes,

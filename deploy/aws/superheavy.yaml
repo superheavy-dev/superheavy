@@ -36,7 +36,7 @@ Parameters:
     Description: SHA-256 of that archive, from the .sha256 file next to it.
   InstanceType:
     Type: String
-    Default: c8gd.large
+    Default: c8gd.xlarge
     Description: An arm64 instance type with local NVMe for Superheavy's cache.
   AvailabilityZone:
     Type: String

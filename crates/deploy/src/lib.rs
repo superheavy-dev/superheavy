@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use clap::Subcommand;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use superheavy_estimate::Tier;
 use superheavy_estimate::connection::{self, Auth};
 use superheavy_snowflake::{Client, Connection, Credential, KeyPair, sign_in_with_browser};
 
@@ -282,6 +283,25 @@ fn size(bytes: Option<u64>) -> String {
     }
 }
 
+fn sizing(hot_set_bytes: u64) -> Result<(Tier, String), Error> {
+    let tier = superheavy_estimate::tier(hot_set_bytes).ok_or_else(|| {
+        format!(
+            "the tables hold {:.0} GB, more than the {:.0} GB one instance serves; approve fewer",
+            hot_set_bytes as f64 / 1e9,
+            superheavy_estimate::MAX_HOT_SET_BYTES as f64 / 1e9
+        )
+    })?;
+    Ok((
+        tier,
+        format!(
+            "one {} (tables {}): about {} a month at AWS us-east-1 on-demand prices while it runs",
+            tier.instance,
+            tier.name,
+            usd(tier.usd_per_month(hot_set_bytes))
+        ),
+    ))
+}
+
 fn usd(value: f64) -> String {
     let rounded = value.round() as i64;
     if rounded < 0 {
@@ -458,6 +478,19 @@ async fn deploy(
             return Ok(());
         }
     };
+    let hot_set_bytes: u64 = tables
+        .iter()
+        .filter(|t| chosen.contains(&t.table))
+        .filter_map(|t| t.bytes)
+        .sum();
+    let (tier, cost) = match sizing(hot_set_bytes) {
+        Ok(sized) => sized,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&work);
+            let _ = run_sql(&admin.client, &revokes).await;
+            return Err(e);
+        }
+    };
     let grants = sql::table_grants(deployment, &chosen);
     if let Err(e) = run_sql(&admin.client, &grants).await {
         cliclack::note(
@@ -488,7 +521,10 @@ async fn deploy(
     })();
     let _ = std::fs::remove_dir_all(&work);
     let approved = approved?;
-    cliclack::log::success(format!("Approved {}", plural(chosen.len(), "table")))?;
+    cliclack::log::success(format!(
+        "Approved {}. Superheavy runs on {cost}",
+        plural(chosen.len(), "table")
+    ))?;
 
     let stack = match aws.stack(deployment).await? {
         Some(stack)
@@ -520,7 +556,7 @@ async fn deploy(
         Some(stack) => stack,
         None => {
             let (url, sha256) = binary().await?;
-            let (instance_type, zone) = aws::placement(&aws.config).await?;
+            let (instance_type, zone) = aws::placement(&aws.config, tier.instance).await?;
             aws.create_stack(
                 deployment,
                 TEMPLATE,
@@ -654,6 +690,7 @@ fn choose(schemas: &[String], tables: &[Planned]) -> Result<Option<Vec<String>>,
         );
     }
     let selected: Vec<&Planned> = tables.iter().filter(|t| t.selected).collect();
+    let (_, cost) = sizing(selected.iter().filter_map(|t| t.bytes).sum())?;
     let width = tables.iter().map(|t| t.table.len()).max().unwrap_or(0);
     let planned = if selected.is_empty() {
         "No table pays for itself yet; edit the tables to cache some anyway.".to_string()
@@ -677,8 +714,7 @@ fn choose(schemas: &[String], tables: &[Planned]) -> Result<Option<Vec<String>>,
             plural(schemas.len(), "schema")
         ),
         format!(
-            "{}\n\nTables sync caches from it now:\n{planned}\n\nDeployment cost: about $3 a day \
-             (c8gd.large, at us-east-1 prices) while it runs",
+            "{}\n\nTables sync caches from it now:\n{planned}\n\nSuperheavy runs on {cost}",
             schemas.join(", ")
         ),
     )?;
@@ -1264,6 +1300,22 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_approved_tables_pick_the_instance_and_price_the_estimate_shows() {
+        let (small, cost) = sizing(40_000_000_000).unwrap();
+        assert_eq!(small.instance, "c8gd.xlarge");
+        assert_eq!(
+            cost,
+            "one c8gd.xlarge (tables up to 100 GB): about $144 a month at AWS us-east-1 \
+             on-demand prices while it runs"
+        );
+        assert_eq!(sizing(0).unwrap().0.instance, "c8gd.xlarge");
+        assert_eq!(sizing(100_000_000_000).unwrap().0.instance, "c8gd.xlarge");
+        assert_eq!(sizing(100_000_000_001).unwrap().0.instance, "m7gd.2xlarge");
+        assert_eq!(sizing(500_000_000_000).unwrap().0.instance, "m7gd.2xlarge");
+        assert!(sizing(500_000_000_001).is_err());
+    }
 
     fn template_parameters() -> Vec<(String, bool)> {
         let section = TEMPLATE
