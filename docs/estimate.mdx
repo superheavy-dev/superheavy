@@ -57,8 +57,10 @@ script, Homebrew, or Cargo:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/superheavy-dev/superheavy/main/install.sh | sh
 brew install superheavy-dev/tap/superheavy
-cargo install --locked --git https://github.com/superheavy-dev/superheavy superheavy
+cargo install --locked --git https://github.com/superheavy-dev/superheavy --tag v0.1.0 superheavy
 ```
+
+`cargo install` builds the v0.1.0 release from source and needs Rust 1.99 or later.
 
 The estimate signs in with a connection from the Snowflake CLI's `~/.snowflake/connections.toml`
 (or `$SNOWFLAKE_HOME/connections.toml`), so a first run needs no new key pair. On a terminal it lets

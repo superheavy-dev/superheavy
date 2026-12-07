@@ -5,7 +5,7 @@ title: "Introduction"
 Superheavy is an open-source read layer in front of Snowflake. It keeps Apache Iceberg copies of the
 tables your reads touch in an S3 bucket in your cloud, answers eligible read queries from those
 copies with DuckDB, and sends every other query to Snowflake. Clients keep their Snowflake drivers,
-account name and credentials; only the host and port change.
+account name and credentials, and change the host, port and protocol.
 
 Superheavy is one binary, `superheavy`, with four commands:
 
@@ -39,8 +39,6 @@ shows or changes whether anonymous usage data is sent.
     The dashboard, Prometheus metrics, health checks and the audit log.
   </Card>
 </CardGroup>
-
-{/* Benchmark and verification report figures go here once published. */}
 
 ## License
 
