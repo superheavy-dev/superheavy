@@ -402,6 +402,23 @@ impl CacheState {
         Ok((state, Some(object.etag)))
     }
 
+    pub async fn unchanged<S: ObjectStore + Sync>(
+        store: &S,
+        etag: &Option<ETag>,
+    ) -> Result<(), String> {
+        let current = match store.get(&state_path()).await {
+            Ok(object) => Some(object.etag),
+            Err(StoreError::NotFound(_)) => None,
+            Err(e) => return Err(format!("reading {STATE} from the copy's store: {e}")),
+        };
+        if current == *etag {
+            return Ok(());
+        }
+        Err(format!(
+            "{STATE} changed in the copy's store since this sync daemon read it: run one sync daemon per store"
+        ))
+    }
+
     pub async fn save<S: ObjectStore + Sync>(
         &self,
         store: &S,

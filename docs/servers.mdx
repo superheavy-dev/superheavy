@@ -163,7 +163,9 @@ each part can run in its own process with its own permissions:
 | `sync` | Only the sync daemon. `listen`, `snowflake`, `audit_log` and `[clients]` may be left out. |
 
 In a cluster, run sync alone with `--role sync` under a role that can write the copy, and the
-servers with a role that can only read it.
+servers with a role that can only read it. Run `[sync]` in exactly one process per copy store: several
+replicas started from one file that sets `[sync]` would each run sync, so start the servers with
+`--role serve` or `--role pgwire`, as the Helm chart and Docker Compose file do.
 
 ## Sync
 

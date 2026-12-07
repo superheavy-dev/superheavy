@@ -1177,13 +1177,16 @@ where
             .keys()
             .map(table_name)
             .collect();
-        let mut kept = Vec::new();
-        for deleting in std::mem::take(&mut self.cache.deleting) {
-            let due = humantime::parse_rfc3339(&deleting.after).is_ok_and(|after| after <= now);
-            if !due || tracked.contains(&deleting.table) {
-                kept.push(deleting);
-                continue;
-            }
+        let (due, kept): (Vec<Deleting>, Vec<Deleting>) = std::mem::take(&mut self.cache.deleting)
+            .into_iter()
+            .partition(|deleting| {
+                humantime::parse_rfc3339(&deleting.after).is_ok_and(|after| after <= now)
+                    && !tracked.contains(&deleting.table)
+            });
+        self.cache.deleting = kept;
+        self.persist().await?;
+        let mut failed = Vec::new();
+        for deleting in due {
             match self.holds_copy(source, &deleting.table).await {
                 Ok(false) => {}
                 Ok(true) => continue,
@@ -1194,11 +1197,20 @@ where
                         "table": deleting.table,
                         "error": e,
                     }));
-                    kept.push(deleting);
+                    failed.push(deleting);
                     continue;
                 }
             }
-            match delete_prefix(self.store, &deleting.prefix).await {
+            let deleted = delete_prefix(self.store, &deleting.prefix, self.etag)
+                .await
+                .inspect_err(|e| {
+                    self.log.write(json!({
+                        "event": "error",
+                        "during": "copied_state",
+                        "error": e,
+                    }));
+                })?;
+            match deleted {
                 Ok(objects) => self.log.write(json!({
                     "event": "copy_deleted",
                     "table": deleting.table,
@@ -1211,11 +1223,14 @@ where
                         "table": deleting.table,
                         "error": e,
                     }));
-                    kept.push(deleting);
+                    failed.push(deleting);
                 }
             }
         }
-        self.cache.deleting = kept;
+        if failed.is_empty() {
+            return Ok(());
+        }
+        self.cache.deleting.extend(failed);
         self.persist().await
     }
 
@@ -1290,15 +1305,22 @@ where
     }
 }
 
-async fn delete_prefix<St: ObjectStore>(store: &St, prefix: &str) -> Result<usize, String> {
-    let objects = store
-        .list(&ObjectPath(prefix.to_string()))
-        .await
-        .map_err(|e| e.to_string())?;
+async fn delete_prefix<St: ObjectStore + Sync>(
+    store: &St,
+    prefix: &str,
+    etag: &Option<ETag>,
+) -> Result<Result<usize, String>, String> {
+    let objects = match store.list(&ObjectPath(prefix.to_string())).await {
+        Ok(objects) => objects,
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+    CacheState::unchanged(store, etag).await?;
     for object in &objects {
-        store.delete(object).await.map_err(|e| e.to_string())?;
+        if let Err(e) = store.delete(object).await {
+            return Ok(Err(e.to_string()));
+        }
     }
-    Ok(objects.len())
+    Ok(Ok(objects.len()))
 }
 
 fn free_bytes(dir: &Path) -> Option<u64> {
@@ -9576,6 +9598,138 @@ mod tests {
             assert!(
                 !kind(&all, "commit").is_empty() || outcome.is_err(),
                 "one lost response left the daemon running for 10 s without copying a table its copied.json lists"
+            );
+        }
+    }
+
+    mod claimed_deletes {
+        use super::*;
+
+        #[derive(Clone)]
+        struct OtherDaemonReAdds {
+            store: DirectoryStore,
+            fired: Arc<AtomicBool>,
+        }
+
+        impl ObjectStore for OtherDaemonReAdds {
+            async fn get(&self, path: &ObjectPath) -> Result<superheavy_core::Object, StoreError> {
+                self.store.get(path).await
+            }
+
+            async fn put(
+                &self,
+                path: &ObjectPath,
+                bytes: Vec<u8>,
+                mode: PutMode,
+            ) -> Result<superheavy_core::ETag, StoreError> {
+                self.store.put(path, bytes, mode).await
+            }
+
+            async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
+                if prefix.0 == format!("mirror/{}/", table().key())
+                    && !self.fired.swap(true, Ordering::SeqCst)
+                {
+                    let (mut state, mut etag) =
+                        CacheState::load(&self.store, &SourceId("acct".into()))
+                            .await
+                            .unwrap();
+                    let (t, layout) = approved_table().into_iter().next().unwrap();
+                    state.add(&t, &layout, SystemTime::now());
+                    state.save(&self.store, &mut etag).await.unwrap();
+                    self.store
+                        .put(
+                            &ObjectPath(format!(
+                                "mirror/{}/data/staged-by-the-other-daemon.parquet",
+                                table().key()
+                            )),
+                            b"rows".to_vec(),
+                            PutMode::Create,
+                        )
+                        .await
+                        .unwrap();
+                }
+                self.store.list(prefix).await
+            }
+
+            async fn delete(&self, path: &ObjectPath) -> Result<(), StoreError> {
+                self.store.delete(path).await
+            }
+        }
+
+        impl MirrorStore for OtherDaemonReAdds {
+            fn url(&self) -> String {
+                self.store.url()
+            }
+        }
+
+        #[tokio::test]
+        async fn a_due_delete_from_a_stale_state_must_not_remove_files_another_daemon_re_added() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut state = CacheState::default();
+            state.deleting.push(crate::auto::Deleting {
+                table: table_name(&table()),
+                prefix: format!("mirror/{}/", table().key()),
+                after: humantime::format_rfc3339_seconds(
+                    SystemTime::now() - Duration::from_secs(7_200),
+                )
+                .to_string(),
+            });
+            write_copied_state(root, &state).await;
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account(root.join("store"), unexpected.clone()).await;
+            let store = OtherDaemonReAdds {
+                store: directory_store(root).unwrap(),
+                fired: Arc::new(AtomicBool::new(false)),
+            };
+            let fired = store.fired.clone();
+            let stop = async {
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !fired.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                })
+                .await;
+            };
+            let daemon = run_selecting(
+                root,
+                SourceId("acct".into()),
+                BTreeMap::new(),
+                store,
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(60),
+                },
+                Stop::on(stop),
+                Some(Selector {
+                    every: Duration::from_millis(300),
+                    dwell: Duration::ZERO,
+                    delete_delay: Duration::from_millis(300),
+                    replan: async |_| Ok(proposal(false)),
+                }),
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(30), daemon)
+                .await
+                .unwrap();
+            let all = events(root);
+            let left = mirror_objects(root).await;
+            let state = copied_state(root).await;
+            eprintln!(
+                "fired={} outcome={:?} deleted={:?} left={left} state={state:?}",
+                fired.load(Ordering::SeqCst),
+                outcome.as_ref().err().map(ToString::to_string),
+                kind(&all, "copy_deleted"),
+            );
+            assert_eq!(
+                left, 1,
+                "the daemon deleted the files of a table the store's copied.json lists as copied again"
             );
         }
     }
