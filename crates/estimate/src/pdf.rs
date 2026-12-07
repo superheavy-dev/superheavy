@@ -8,7 +8,9 @@ use std::process::{Command, Stdio};
 use superheavy_core::rightsizing::recommendations;
 
 use crate::report::{action_label, share_label};
-use crate::{Estimate, Inputs, Plan, Range, SHORT_LOOKBACK_DAYS, Share, Tier, solo_resume_factor};
+use crate::{
+    Estimate, Inputs, NEXT_STEP, Plan, Range, SHORT_LOOKBACK_DAYS, Share, Tier, solo_resume_factor,
+};
 
 const TOP: usize = 5;
 const REPORT: &str = "estimate";
@@ -495,7 +497,7 @@ pub fn project(
     }
     let _ = write!(
         report,
-        "## Next step\n\nSet up Superheavy in your cloud: [superheavy.dev/docs/quickstart](https://superheavy.dev/docs/quickstart)."
+        "## Next step\n\nTry Superheavy in your cloud with one command, `{NEXT_STEP}`: [superheavy.dev/docs/your-cloud](https://superheavy.dev/docs/your-cloud). To set it up yourself: [superheavy.dev/docs/quickstart](https://superheavy.dev/docs/quickstart)."
     );
     if let Some(csv) = csv {
         let _ = write!(report, " Every figure and its formula: {}.", markdown(csv));

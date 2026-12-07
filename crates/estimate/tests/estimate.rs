@@ -1828,6 +1828,7 @@ fn the_pdf_report_leads_with_net_savings_and_says_what_superheavy_is() {
     assert!(report.contains("**Based on only {{lookback_days}} days of usage logs.**"));
     assert!(report.contains("for every sync. Priced at {{credit_price}} a credit.\n"));
     assert!(report.contains("[superheavy.dev/docs/quickstart](https://superheavy.dev/docs/quickstart). Every figure and its formula: superheavy\\-estimate\\.csv."));
+    assert!(report.contains("## Next step\n\nTry Superheavy in your cloud with one command, `superheavy deploy aws`: [superheavy.dev/docs/your-cloud](https://superheavy.dev/docs/your-cloud)."));
     let next = report.find("## Next step").expect("next step");
     let detail = report.find("## Detail").expect("detail");
     assert!(next < detail);

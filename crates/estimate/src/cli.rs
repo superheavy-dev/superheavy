@@ -17,8 +17,8 @@ use superheavy_snowflake::{
 
 use crate::connection::{self, Auth, Settings};
 use crate::{
-    Commitment, CreditPrice, DAYS_PER_MONTH, Inputs, LIST_CREDIT_PRICE_USD, estimate, pdf, plan,
-    report,
+    Commitment, CreditPrice, DAYS_PER_MONTH, Inputs, LIST_CREDIT_PRICE_USD, NEXT_STEP, estimate,
+    pdf, plan, report,
 };
 
 const QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"estimate"}"#;
@@ -456,13 +456,29 @@ pub async fn run(
     } else {
         println!("\nEvery figure and its formula: {out}{pdf_note}");
     }
+    println!();
     if args.pdf.is_none() {
         println!(
-            "\nWant a report to share? Run this → {}",
+            "Want a report to share? Run this → {}",
             console::style(rerun_with_pdf(&args)).bold()
         );
     }
+    println!(
+        "Try it in your cloud?   Run this → {}",
+        console::style(deploy(&args)).bold()
+    );
     Ok(())
+}
+
+fn deploy(args: &EstimateArgs) -> String {
+    let mut words = vec![NEXT_STEP.to_string()];
+    if let Some(connection) = &args.connection {
+        words.push(format!("--connection {}", shell_word(connection)));
+    }
+    if let Some(price) = args.credit_price {
+        words.push(format!("--credit-price {price}"));
+    }
+    words.join(" ")
 }
 
 fn rerun_with_pdf(args: &EstimateArgs) -> String {
@@ -685,6 +701,22 @@ mod tests {
         assert_eq!(
             rerun_with_pdf(&parse(&["--days", "30"])),
             "superheavy estimate --pdf"
+        );
+    }
+
+    #[test]
+    fn the_deploy_hint_carries_the_connection_and_the_credit_price() {
+        assert_eq!(deploy(&parse(&[])), "superheavy deploy aws");
+        assert_eq!(
+            deploy(&parse(&[
+                "-c",
+                "prod west",
+                "--credit-price",
+                "2.60",
+                "--days",
+                "14"
+            ])),
+            "superheavy deploy aws --connection 'prod west' --credit-price 2.6"
         );
     }
 }
