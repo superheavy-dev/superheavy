@@ -128,7 +128,7 @@ impl<F: Future<Output = ()>> Stop<F> {
 pub(crate) const EXIT_MARGIN: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
-type NoReplan = fn() -> std::future::Ready<Result<Proposal, String>>;
+type NoReplan = fn(BTreeSet<TableRef>) -> std::future::Ready<Result<Proposal, String>>;
 
 #[cfg(test)]
 pub(crate) async fn run<S: MirrorStore>(
@@ -163,6 +163,7 @@ pub(crate) async fn run<S: MirrorStore>(
 pub(crate) struct Selector<R> {
     pub every: Duration,
     pub dwell: Duration,
+    pub delete_delay: Duration,
     pub replan: R,
 }
 
@@ -170,7 +171,10 @@ pub(crate) struct Selector<R> {
     clippy::too_many_arguments,
     reason = "each argument is one outside dependency that tests replace"
 )]
-pub(crate) async fn run_selecting<S: MirrorStore, R: AsyncFnMut() -> Result<Proposal, String>>(
+pub(crate) async fn run_selecting<
+    S: MirrorStore,
+    R: AsyncFnMut(BTreeSet<TableRef>) -> Result<Proposal, String>,
+>(
     root: &Path,
     source_id: SourceId,
     approved: BTreeMap<TableRef, Layout>,
@@ -485,13 +489,13 @@ pub(crate) async fn run_selecting<S: MirrorStore, R: AsyncFnMut() -> Result<Prop
                 state_path: &state_path,
                 store: &store,
                 log: &log,
-                every: selector.every,
+                delete_delay: selector.delete_delay,
             };
             selection.resume(&source_id).await;
-            match (selector.replan)().await {
+            let cached = selection.cached(&source_id);
+            match (selector.replan)(cached.keys().cloned().collect()).await {
                 Err(e) => log.write(json!({ "event": "error", "during": "replan", "error": e })),
                 Ok(proposal) => {
-                    let cached = selection.cached(&source_id);
                     let changes = decide(
                         &cached,
                         &proposal,
@@ -1100,7 +1104,7 @@ struct Selection<'a, A, C, S, W, St> {
     state_path: &'a Path,
     store: &'a St,
     log: &'a Log,
-    every: Duration,
+    delete_delay: Duration,
 }
 
 impl<A, C, S, W, St> Selection<'_, A, C, S, W, St>
@@ -1166,6 +1170,20 @@ where
                 kept.push(deleting);
                 continue;
             }
+            match self.holds_copy(source, &deleting.table).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    self.log.write(json!({
+                        "event": "error",
+                        "during": "copy_delete",
+                        "table": deleting.table,
+                        "error": e,
+                    }));
+                    kept.push(deleting);
+                    continue;
+                }
+            }
             match delete_prefix(self.store, &deleting.prefix).await {
                 Ok(objects) => self.log.write(json!({
                     "event": "copy_deleted",
@@ -1185,6 +1203,15 @@ where
         }
         self.cache.deleting = kept;
         self.persist();
+    }
+
+    async fn holds_copy(&self, source: &SourceId, name: &str) -> Result<bool, String> {
+        let table = parse_table_name(source, name).map_err(|e| format!("{name}: {e}"))?;
+        let state = FileCatalog::new(self.store.clone())
+            .load(&table)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(state.is_some_and(|(state, _)| state.copy.is_some()))
     }
 
     async fn apply(&mut self, change: Change, proposal: &Proposal) {
@@ -1221,7 +1248,8 @@ where
                 self.tracked.lock().expect("lock poisoned").remove(table);
                 self.cache.tables.remove(&table_name(table));
                 let after =
-                    humantime::format_rfc3339_seconds(SystemTime::now() + self.every).to_string();
+                    humantime::format_rfc3339_seconds(SystemTime::now() + self.delete_delay)
+                        .to_string();
                 for gone in std::iter::once(table).chain(withdrawn.iter().filter(|w| *w != table)) {
                     self.cache.deleting.push(Deleting {
                         table: table_name(gone),
@@ -2947,7 +2975,8 @@ mod tests {
             Some(Selector {
                 every: Duration::from_millis(300),
                 dwell: Duration::ZERO,
-                replan: async || Ok(proposal(hot.load(Ordering::SeqCst))),
+                delete_delay: Duration::from_millis(300),
+                replan: async |_| Ok(proposal(hot.load(Ordering::SeqCst))),
             }),
         );
         tokio::time::timeout(Duration::from_secs(60), daemon)
@@ -2964,19 +2993,21 @@ mod tests {
         assert!(
             all[at("copy_evicted")..]
                 .iter()
-                .all(|e| e["event"] != "commit" && e["event"] != "local_copy"),
+                .all(|e| e["event"] != "commit"
+                    && !(e["event"] == "local_copy" && e["error"].is_null())),
             "{all:#?}"
         );
         let name = serde_json::json!(names(&table()));
+        let polls: Vec<&Json> = all[at("copy_evicted")..]
+            .iter()
+            .filter(|e| e["event"] == "poll")
+            .collect();
         assert!(
-            all[at("copy_evicted")..]
+            polls.iter().all(|e| e["tables"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .filter(|e| e["event"] == "poll")
-                .all(|e| e["tables"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|t| t["table"] != name)),
+                .all(|t| t["table"] != name || t["confirmed_now"] == false)),
             "{all:#?}"
         );
         let state = CacheState::read(&state_path(root)).unwrap().unwrap();
@@ -3019,7 +3050,8 @@ mod tests {
             Some(Selector {
                 every: Duration::from_secs(60),
                 dwell: Duration::ZERO,
-                replan: async || Err::<Proposal, String>("no access logs in this test".into()),
+                delete_delay: Duration::from_secs(60),
+                replan: async |_| Err::<Proposal, String>("no access logs in this test".into()),
             }),
         );
         tokio::time::timeout(Duration::from_secs(30), daemon)
@@ -8682,6 +8714,210 @@ mod tests {
                 assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
             }
             eprintln!("RACE rebuilt before the withdrawal in {raced}/{rounds} rounds");
+        }
+    }
+
+    mod evictions {
+        use std::sync::atomic::AtomicU8;
+
+        use superheavy_core::policy::PolicyStates;
+
+        use super::*;
+
+        fn selector_source(
+            client: superheavy_snowflake::Client,
+        ) -> impl FnOnce(DirectoryStore) -> SnowflakeSource<DirectoryStore> {
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .with_policy_states()
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            }
+        }
+
+        #[tokio::test]
+        async fn a_table_withdrawn_before_a_crash_is_not_copied_again_while_its_eviction_resumes() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            first(root).await;
+            let catalog = FileCatalog::new(DirectoryStore::open(&root.join("store")).unwrap());
+            let (mut state, token) = catalog.load(&table()).await.unwrap().unwrap();
+            state.withdraw();
+            catalog.commit(&state, Some(&token)).await.unwrap();
+            let mut cache = CacheState::default();
+            let (t, layout) = approved_table().into_iter().next().unwrap();
+            cache.add(&t, &layout, SystemTime::now());
+            cache.tables.values_mut().for_each(|c| c.evicting = true);
+            cache.write(&state_path(root)).unwrap();
+            let before = events(root).len();
+
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account(root.join("store"), unexpected.clone()).await;
+            let stop = wait_for(root, |log| !kind(log, "copy_evicted").is_empty());
+            let daemon = run_selecting(
+                root,
+                SourceId("acct".into()),
+                BTreeMap::new(),
+                directory_store(root).unwrap(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(60),
+                },
+                Stop::on(stop),
+                Some(Selector {
+                    every: Duration::from_secs(60),
+                    dwell: Duration::ZERO,
+                    delete_delay: Duration::from_secs(60),
+                    replan: async |_| Err::<Proposal, String>("no access logs in this test".into()),
+                }),
+            );
+            tokio::time::timeout(Duration::from_secs(30), daemon)
+                .await
+                .unwrap()
+                .unwrap();
+            let all = events(root);
+            let restarted = &all[before..];
+            let evicted = restarted
+                .iter()
+                .position(|e| e["event"] == "copy_evicted")
+                .unwrap();
+            let copied_again: Vec<&Json> = restarted[..evicted]
+                .iter()
+                .filter(|e| e["event"] == "commit" || e["event"] == "local_copy")
+                .collect();
+            assert!(
+                copied_again.is_empty(),
+                "a table whose copy was already withdrawn was copied again before its eviction resumed: {copied_again:#?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_class_copy_derived_again_after_its_base_is_added_back_keeps_its_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let store = directory_store(root).unwrap();
+            PolicyStates::new(&store)
+                .write(&policies_now(Some(by_region("h1"))))
+                .await
+                .unwrap();
+            let mut knobs = Knobs::new();
+            knobs.roles = Some(Roles {
+                current: Arc::new(Mutex::new("R".into())),
+                in_session: regions,
+                rows: region_rows,
+            });
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+            let serving = Serving {
+                policies: None,
+                serve_as: ["BI_WEST", "BI_EAST"].map(|r| Ident(r.into())).to_vec(),
+                warehouse: None,
+            };
+            let west = class_table(&table(), &by_region("h1"), &class("WEST"));
+            let west_name = json!(table_name(&west));
+            let phase = Arc::new(AtomicU8::new(0));
+            let stop = {
+                let (phase, west, west_name) = (phase.clone(), west.clone(), west_name.clone());
+                async move {
+                    wait_for(root, |log| confirmed(log, &west)).await;
+                    phase.store(1, Ordering::SeqCst);
+                    let names = names_of(&west);
+                    wait_for(root, |log| {
+                        let Some(evicted) = log.iter().position(|e| {
+                            e["event"] == "copy_evicted"
+                                && e["withdrawn"].as_array().unwrap().contains(&west_name)
+                        }) else {
+                            return false;
+                        };
+                        let Some(recommitted) = log[evicted..]
+                            .iter()
+                            .position(|e| e["event"] == "commit" && e["table"] == names)
+                        else {
+                            return false;
+                        };
+                        log[evicted + recommitted..]
+                            .iter()
+                            .filter(|e| e["event"] == "replan")
+                            .count()
+                            >= 3
+                    })
+                    .await;
+                }
+            };
+            let replan = {
+                let phase = phase.clone();
+                async move |_| {
+                    let hot = match phase.load(Ordering::SeqCst) {
+                        1 => {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            phase.store(2, Ordering::SeqCst);
+                            false
+                        }
+                        _ => true,
+                    };
+                    Ok(proposal(hot))
+                }
+            };
+            let daemon = run_selecting(
+                root,
+                SourceId("acct".into()),
+                BTreeMap::new(),
+                store.clone(),
+                selector_source(client),
+                serving,
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(60),
+                },
+                Stop::on(stop),
+                Some(Selector {
+                    every: Duration::from_secs(3),
+                    dwell: Duration::ZERO,
+                    delete_delay: Duration::from_secs(3),
+                    replan,
+                }),
+            );
+            tokio::time::timeout(Duration::from_secs(90), daemon)
+                .await
+                .unwrap()
+                .unwrap();
+            let all = events(root);
+            let find = |from: usize, f: &dyn Fn(&Json) -> bool| {
+                all[from..].iter().position(f).map(|i| i + from)
+            };
+            let evicted = find(0, &|e| {
+                e["event"] == "copy_evicted"
+                    && e["withdrawn"].as_array().unwrap().contains(&west_name)
+            })
+            .expect("the class copy was withdrawn with its base");
+            let added_back = find(evicted, &|e| e["event"] == "copy_add").expect("added back");
+            let names = names_of(&west);
+            let recommitted = find(added_back, &|e| {
+                e["event"] == "commit" && e["table"] == names
+            });
+            assert!(
+                recommitted.is_some(),
+                "the class was not committed again after its base was added back"
+            );
+            let catalog = FileCatalog::new(store.clone());
+            let copy = catalog.load(&west).await.unwrap().unwrap().0.copy;
+            let objects = store
+                .list(&ObjectPath(format!("mirror/{}/", west.key())))
+                .await
+                .unwrap();
+            let copy = copy.expect("the class copy is committed again");
+            assert!(
+                objects.contains(&copy.metadata),
+                "the catalog serves {west:?} from {:?}, but its files were deleted: {} objects left under its prefix",
+                copy.metadata,
+                objects.len()
+            );
         }
     }
 }

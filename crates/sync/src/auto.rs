@@ -189,9 +189,24 @@ pub(crate) fn decide(
         .filter(|(t, _)| !cached.contains_key(*t))
         .collect();
     adds.sort_by(|(a, _), (b, _)| ratio(b).total_cmp(&ratio(a)).then(a.cmp(b)));
+    let unpriced: Vec<String> = next
+        .iter()
+        .filter(|t| !proposal.numbers.contains_key(*t))
+        .map(table_name)
+        .collect();
     let mut room = free_bytes.map(|free| (free as f64 * DISK_MARGIN) as u64);
     let mut added: Vec<(TableRef, Layout)> = Vec::new();
     for (table, layout) in adds {
+        if !unpriced.is_empty() && !proposal.pins.contains(table) {
+            changes.push(Change::Skip {
+                table: table.clone(),
+                reason: format!(
+                    "the sync cost of copied tables {} is unknown, so the daily cap cannot be checked",
+                    unpriced.join(", ")
+                ),
+            });
+            continue;
+        }
         let bytes = proposal.numbers.get(table).map_or(0, |n| n.bytes);
         match &mut room {
             Some(room) if bytes > *room => changes.push(Change::Skip {
@@ -244,7 +259,7 @@ pub(crate) fn decide(
         total -= usd(&table);
         changes.push(Change::Evict {
             table,
-            reason: "the cached tables' sync cost passed the daily cap".into(),
+            reason: "the copied tables' sync cost passed the daily cap".into(),
         });
     }
     changes.extend(added.into_iter().map(|(table, layout)| Change::Add {
@@ -335,6 +350,14 @@ pub(crate) fn state_path(root: &Path) -> PathBuf {
     root.join("copied.json")
 }
 
+pub(crate) fn copied_tables(root: &Path, source: &SourceId) -> Result<BTreeSet<TableRef>, String> {
+    let path = state_path(root);
+    match CacheState::read(&path).map_err(|e| format!("{}: {e}", path.display()))? {
+        Some(state) => Ok(state.tables(source)?.into_keys().collect()),
+        None => Ok(BTreeSet::new()),
+    }
+}
+
 impl CacheState {
     pub fn read(path: &Path) -> Result<Option<Self>, String> {
         match std::fs::read(path) {
@@ -352,7 +375,11 @@ impl CacheState {
         let file = std::fs::File::create(&temporary)?;
         serde_json::to_writer_pretty(&file, self).expect("cache states always serialize");
         file.sync_all()?;
-        std::fs::rename(&temporary, path)
+        std::fs::rename(&temporary, path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     }
 
     pub fn tables(
@@ -382,8 +409,11 @@ impl CacheState {
 
     pub fn add(&mut self, table: &TableRef, layout: &Layout, at: SystemTime) {
         let names = |idents: &[Ident]| idents.iter().map(|i| i.0.clone()).collect();
-        self.deleting
-            .retain(|d| d.prefix != format!("mirror/{}/", table.key()));
+        self.deleting.retain(|d| {
+            d.prefix != format!("mirror/{}/", table.key())
+                && !parse_table_name(&table.source, &d.table)
+                    .is_ok_and(|t| t.path.starts_with(&table.path))
+        });
         self.tables.insert(
             table_name(table),
             CachedTable {
@@ -546,5 +576,15 @@ mod tests {
             BTreeMap::from([(t("A"), (at(5), layout))])
         );
         assert_eq!(CacheState::read(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn a_cached_table_the_window_did_not_read_still_counts_against_the_cap() {
+        let p = P::new(1.0).hot("A", 1.0, 9.0);
+        let changes = run(&[("K", 99)], p, 100);
+        assert!(
+            !changes.contains(&"+A".to_string()),
+            "A is added at the full cap while K is still copied: {changes:?}"
+        );
     }
 }

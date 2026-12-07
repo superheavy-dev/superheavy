@@ -58,9 +58,9 @@ stops at once. Tables pinned with --include are always copied. When the copied t
 more than the daily cap, the tables whose reads save the least per dollar of copying are dropped
 first. A new table is served only once its first copy passes the same checks as every copy. To
 stop copying a table, run first takes its copy out of service, so Snowflake answers its reads,
-then stops polling it, and deletes its files at the next re-plan. Each change is a copy_add,
-copy_add_skipped, copy_evict, copy_evicted or copy_deleted event in <dir>/events.jsonl with its
-reason and numbers, and <dir>/copied.json lists the copied tables. plan --root <dir> shows them and
+then stops polling it, and deletes its files at a re-plan at least an hour later. Each change is
+a copy_add, copy_add_skipped, copy_evict, copy_evicted or copy_deleted event in <dir>/events.jsonl
+with its reason and numbers, and <dir>/copied.json lists the copied tables. plan --root <dir> shows them and
 what the next re-plan would change.
 run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
 copy, row-count check and commit to <dir>/events.jsonl. On a stop it sends no new statement,
@@ -165,6 +165,7 @@ const RESUME_MINIMUM_SECONDS: f64 = 60.0;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
 const REPLAN_EVERY_SECONDS: u64 = 6 * 60 * 60;
+const MIN_DELETE_DELAY: Duration = Duration::from_secs(60 * 60);
 const CACHE_DWELL_SECONDS: u64 = 24 * 60 * 60;
 
 /// The subcommands of `superheavy sync`.
@@ -178,7 +179,8 @@ pub enum Command {
         /// Days of access logs to read
         #[arg(long, default_value_t = DEFAULT_DAYS, value_parser = clap::value_parser!(u32).range(1..))]
         days: u32,
-        /// Mirror this table whenever it is eligible, even when it does not pay for itself
+        /// Copy this table whenever it is eligible, even when it does not pay for itself or would
+        /// pass the daily cap
         #[arg(long, value_name = "TABLE")]
         include: Vec<String>,
         /// Never copy this table, or any table in this database or schema
@@ -524,6 +526,10 @@ async fn plan_with(
         u64::from(days) * 86_400,
         &lists,
         scope.as_ref(),
+        &match &asked.root {
+            Some(root) => auto::copied_tables(root, &source)?,
+            None => BTreeSet::new(),
+        },
         poll_interval,
     )
     .await?;
@@ -616,6 +622,7 @@ async fn read_planning(
     seconds: u64,
     lists: &Lists,
     scope: Option<&Scope>,
+    copied: &BTreeSet<TableRef>,
     poll_interval: Duration,
 ) -> Result<Reading, Box<dyn Error>> {
     let usage = read_usage(client, source, seconds).await?;
@@ -624,12 +631,13 @@ async fn read_planning(
         .iter()
         .flat_map(|f| f.tables.iter().cloned())
         .chain(lists.include.iter().cloned())
+        .chain(copied.iter().cloned())
         .collect();
     let in_scope = |table: &TableRef| scope.is_none_or(|s| s.contains(table));
     let outside = read.iter().filter(|t| !in_scope(t)).cloned().collect();
     let wanted: BTreeSet<TableRef> = read
         .into_iter()
-        .filter(|t| !usage.other_objects.contains_key(t) && in_scope(t))
+        .filter(|t| !usage.other_objects.contains_key(t) && (in_scope(t) || copied.contains(t)))
         .collect();
     let listed = list_tables(client, &wanted).await?;
     let policies = read_policies(client).await;
@@ -954,7 +962,8 @@ async fn daemon<S: Future<Output = ()>>(
     let selector = replanner.map(|replanner| run::Selector {
         every: selecting.every,
         dwell: selecting.dwell,
-        replan: async move || replanner.propose().await.map_err(|e| e.to_string()),
+        delete_delay: selecting.every.max(MIN_DELETE_DELAY),
+        replan: async move |copied| replanner.propose(&copied).await.map_err(|e| e.to_string()),
     });
     let poller = PolicyPoller::new(policy_client.clone(), account.clone(), policy_every);
     let census_client = var("SNOWFLAKE_POLICY_ROLE").map(|_| policy_client);
@@ -1010,7 +1019,7 @@ struct Replanner {
 }
 
 impl Replanner {
-    async fn propose(&self) -> Result<auto::Proposal, Box<dyn Error>> {
+    async fn propose(&self, copied: &BTreeSet<TableRef>) -> Result<auto::Proposal, Box<dyn Error>> {
         let reading = read_planning(
             &self.client,
             &self.warehouse,
@@ -1019,6 +1028,7 @@ impl Replanner {
             self.window.as_secs(),
             &self.lists,
             Some(&self.scope),
+            copied,
             self.poll_interval,
         )
         .await?;

@@ -699,7 +699,7 @@ impl Plan {
                 } else {
                     writeln!(
                         out,
-                        "\nSelected since the scope was approved, and copied once it is approved again: {}",
+                        "\nSelected since the scope was approved; sync run copies them within the daily cap, and tables pinned with --include even past it: {}",
                         waiting.join(", ")
                     )
                 }
