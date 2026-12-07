@@ -88,8 +88,9 @@ once in the event log and leaves it to its AUTO_SUSPEND.
 With SUPERHEAVY_S3_BUCKET set, the copy is in S3 under SUPERHEAVY_S3_PREFIX, which must also be
 set, read and written with the standard AWS credential chain; otherwise it is in <dir>/store.
 Copies unload to SYNC_STAGE, and run downloads each file into the copy, four at a time, through a
-URL it signs when the download starts. It removes each unload from the stage once its copy is
-committed or abandoned, and on start removes unloads an earlier run left there over a day ago.
+URL it signs when the download starts. It removes each unload from the stage once its files are
+downloaded or its copy is abandoned, retries a removal that failed, and on start removes unloads
+an earlier run left there over a day ago.
 This needs USAGE on SNOWFLAKE_DATABASE and SNOWFLAKE_SCHEMA and CREATE STAGE on the schema, or
 READ and WRITE on an existing SYNC_STAGE. With SNOWFLAKE_STORAGE_INTEGRATION also set, copies
 unload through an external stage on that integration straight into the bucket, and the

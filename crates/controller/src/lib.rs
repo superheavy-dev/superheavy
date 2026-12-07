@@ -716,8 +716,15 @@ where
     /// published. The round stages the copies one at a time, reports to the adapter that it
     /// staged its last one, and then writes and commits them in the same order. A table whose
     /// copy fails is skipped until the next round, and the round returns the first such error
-    /// after every other table had its turn.
+    /// after every other table had its turn. Whatever the round did, it then calls
+    /// [`SourceAdapter::tidy`].
     pub async fn copy(&self) -> Result<(), ControllerError> {
+        let copied = self.copy_round().await;
+        self.adapter.tidy().await;
+        copied
+    }
+
+    async fn copy_round(&self) -> Result<(), ControllerError> {
         let _copying = self.copier.lock().await;
         if !self.holds_epoch().await? {
             return Ok(());

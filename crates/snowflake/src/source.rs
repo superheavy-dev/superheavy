@@ -1186,35 +1186,41 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     }
 
     async fn round_staged(&self) {
-        use std::sync::atomic::Ordering;
-        if !self.stage_swept.load(Ordering::SeqCst)
-            && self.stage.sweep(&self.client, STALE_UNLOADS).await.is_ok()
-        {
-            self.stage_swept.store(true, Ordering::SeqCst);
-        }
-        let mut clear = std::mem::take(&mut *self.uncleared.lock().expect("uncleared lock"));
         let landings = std::mem::take(&mut *self.landings.lock().expect("landings lock"));
-        let mut landed = Vec::new();
         for (landing, keep) in landings {
             if keep {
                 let _ = self
                     .stage
                     .land(&self.client, &self.http, &self.store, &landing)
                     .await;
-                landed.push(landing.prefix);
-            } else {
-                clear.push(landing.prefix);
+            }
+            if self
+                .stage
+                .clear(&self.client, &landing.prefix)
+                .await
+                .is_err()
+            {
+                self.uncleared
+                    .lock()
+                    .expect("uncleared lock")
+                    .push(landing.prefix);
             }
         }
-        for prefix in clear {
+    }
+
+    async fn tidy(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.stage_swept.load(Ordering::SeqCst)
+            && self.stage.sweep(&self.client, STALE_UNLOADS).await.is_ok()
+        {
+            self.stage_swept.store(true, Ordering::SeqCst);
+        }
+        let uncleared = std::mem::take(&mut *self.uncleared.lock().expect("uncleared lock"));
+        for prefix in uncleared {
             if self.stage.clear(&self.client, &prefix).await.is_err() {
-                landed.push(prefix);
+                self.uncleared.lock().expect("uncleared lock").push(prefix);
             }
         }
-        self.uncleared
-            .lock()
-            .expect("uncleared lock")
-            .extend(landed);
     }
 }
 

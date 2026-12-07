@@ -137,6 +137,13 @@ pub trait SourceAdapter {
     fn round_staged(&self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
+
+    /// Called after every copy round, including rounds that copy nothing and rounds of a
+    /// controller that does not hold the epoch, so an adapter can remove what earlier rounds
+    /// or earlier runs left behind on the source.
+    fn tidy(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 impl<T: SourceAdapter + Sync> SourceAdapter for &T {
@@ -167,5 +174,9 @@ impl<T: SourceAdapter + Sync> SourceAdapter for &T {
 
     fn round_staged(&self) -> impl Future<Output = ()> + Send {
         (**self).round_staged()
+    }
+
+    fn tidy(&self) -> impl Future<Output = ()> + Send {
+        (**self).tidy()
     }
 }

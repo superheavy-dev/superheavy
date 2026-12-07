@@ -54,6 +54,13 @@ pub(crate) fn download_client(stall: Duration) -> reqwest::Client {
         .expect("an HTTP client with timeouts")
 }
 
+fn stopped(file: &Download) -> SourceError {
+    SourceError::Unexpected(format!(
+        "download of {} stopped after another failed",
+        file.name
+    ))
+}
+
 fn store_error(e: reqwest::Error) -> StoreError {
     StoreError::Other(Box::new(e.without_url()))
 }
@@ -164,18 +171,37 @@ impl Stage {
         store: &S,
         landing: &Landing,
     ) -> Result<(), SourceError> {
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let fetch = |file| {
+            self.fetch(
+                client,
+                http,
+                store,
+                &landing.prefix,
+                file,
+                cancelled.clone(),
+            )
+        };
         let mut pending = landing.downloads.iter();
         let mut running = futures_util::stream::FuturesUnordered::new();
         for file in pending.by_ref().take(PARALLEL_DOWNLOADS) {
-            running.push(self.fetch(client, http, store, &landing.prefix, file));
+            running.push(fetch(file));
         }
+        let mut failed = None;
         while let Some(fetched) = running.next().await {
-            fetched?;
-            if let Some(file) = pending.next() {
-                running.push(self.fetch(client, http, store, &landing.prefix, file));
+            match fetched {
+                Ok(()) => {
+                    if let Some(file) = pending.next().filter(|_| failed.is_none()) {
+                        running.push(fetch(file));
+                    }
+                }
+                Err(e) => {
+                    cancel.send_replace(true);
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     async fn fetch<S: ObjectStore + Sync>(
@@ -185,11 +211,19 @@ impl Stage {
         store: &S,
         prefix: &str,
         file: &Download,
+        mut cancelled: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), SourceError> {
-        let mut response = self.request(client, http, prefix, file).await?;
-        if response.status() == reqwest::StatusCode::FORBIDDEN {
-            response = self.request(client, http, prefix, file).await?;
-        }
+        let requested = async {
+            let response = self.request(client, http, prefix, file).await?;
+            if response.status() == reqwest::StatusCode::FORBIDDEN {
+                return self.request(client, http, prefix, file).await;
+            }
+            Ok(response)
+        };
+        let response = tokio::select! {
+            response = requested => response?,
+            _ = cancelled.wait_for(|cancelled| *cancelled) => return Err(stopped(file)),
+        };
         if !response.status().is_success() {
             return Err(SourceError::Unexpected(format!(
                 "downloading {} returned HTTP {}",
@@ -197,10 +231,24 @@ impl Stage {
                 response.status()
             )));
         }
-        let chunks = futures_util::stream::try_unfold(response, |mut response| async move {
-            let chunk = response.chunk().await.map_err(store_error)?;
-            Ok(chunk.map(|chunk| (Vec::from(chunk), response)))
-        });
+        let name = file.name.clone();
+        let chunks = futures_util::stream::try_unfold(
+            (response, cancelled),
+            move |(mut response, mut cancelled)| {
+                let name = name.clone();
+                async move {
+                    let chunk = tokio::select! {
+                        chunk = response.chunk() => chunk.map_err(store_error)?,
+                        _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                            return Err(StoreError::Other(
+                                format!("download of {name} stopped after another failed").into(),
+                            ));
+                        }
+                    };
+                    Ok(chunk.map(|chunk| (Vec::from(chunk), (response, cancelled))))
+                }
+            },
+        );
         store.put_chunks(&file.path, file.size, chunks).await?;
         Ok(())
     }
@@ -264,11 +312,10 @@ impl Stage {
             let Some(prefix) = cell(name).split('/').nth(1).map(str::to_string) else {
                 continue;
             };
-            if prefix.is_empty()
-                || !prefix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            let owned = uuid::Uuid::try_parse(&prefix).is_ok_and(|id| {
+                id.get_version() == Some(uuid::Version::Random) && id.to_string() == prefix
+            });
+            if !owned {
                 continue;
             }
             let Some(at) = http_date(&cell(modified)) else {
@@ -844,15 +891,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sweep_removes_only_unloads_whose_newest_file_is_older_than_the_cutoff() {
+    async fn a_sweep_removes_only_its_own_unloads_whose_newest_file_is_older_than_the_cutoff() {
         let listed = [
-            ("x/old/data_0.parquet", "Sat, 5 Dec 2026 00:00:00 GMT"),
-            ("x/old/data_1.parquet", "Sat, 5 Dec 2026 01:00:00 GMT"),
-            ("x/mixed/data_0.parquet", "Sat, 5 Dec 2026 00:00:00 GMT"),
-            ("x/mixed/data_1.parquet", "Mon, 7 Dec 2026 00:00:00 GMT"),
-            ("x/new/data_0.parquet", "Mon, 7 Dec 2026 00:00:00 GMT"),
+            (OLD, "Sat, 5 Dec 2026 00:00:00 GMT"),
+            (
+                "x/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/data_1.parquet",
+                "Sat, 5 Dec 2026 01:00:00 GMT",
+            ),
+            (
+                "x/5d2e9a40-1c7b-4f88-b3a6-0e9c4d7f2a51/data_0.parquet",
+                "Sat, 5 Dec 2026 00:00:00 GMT",
+            ),
+            (
+                "x/5d2e9a40-1c7b-4f88-b3a6-0e9c4d7f2a51/data_1.parquet",
+                "Mon, 7 Dec 2026 00:00:00 GMT",
+            ),
+            (
+                "x/c3a1f7e2-8d4b-4e6a-9f0c-2b5d7e9a1c34/data_0.parquet",
+                "Mon, 7 Dec 2026 00:00:00 GMT",
+            ),
+            ("x/seed-data/seed.csv", "Sat, 15 Jun 2019 00:00:00 GMT"),
+            (
+                "x/6ba7b810-9dad-11d1-80b4-00c04fd430c8/data_0.parquet",
+                "Sat, 5 Dec 2026 00:00:00 GMT",
+            ),
+            (
+                "x/0B6F8C55-7A63-4C41-9A5E-3F1D2B8E4C10/data_0.parquet",
+                "Sat, 5 Dec 2026 00:00:00 GMT",
+            ),
+            (
+                "x/0b6f8c557a634c419a5e3f1d2b8e4c10/data_0.parquet",
+                "Sat, 5 Dec 2026 00:00:00 GMT",
+            ),
             ("x/not plain/data_0.parquet", "Sat, 5 Dec 2026 00:00:00 GMT"),
         ];
+        const OLD: &str = "x/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/data_0.parquet";
         let (client, requests) = crate::fake::fake_account(move |sql| {
             if sql == "LIST @\"D\".\"S\".\"X\"" {
                 Ok(Rows {
@@ -891,7 +964,10 @@ mod tests {
             .filter(|sql| sql.starts_with("REMOVE @"))
             .cloned()
             .collect();
-        assert_eq!(removed, ["REMOVE @\"D\".\"S\".\"X\"/old/"]);
+        assert_eq!(
+            removed,
+            ["REMOVE @\"D\".\"S\".\"X\"/0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10/"]
+        );
     }
 
     #[test]

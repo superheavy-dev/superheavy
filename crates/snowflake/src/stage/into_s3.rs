@@ -21,6 +21,7 @@ struct Null {
 
 #[derive(Debug, Default)]
 struct Parts {
+    open: AtomicUsize,
     held: AtomicUsize,
     most: AtomicUsize,
 }
@@ -52,6 +53,7 @@ impl MultipartUpload for NullUpload {
         })
     }
     async fn complete(&mut self) -> Result<PutResult> {
+        self.parts.open.fetch_sub(1, Ordering::SeqCst);
         object_store::ObjectStore::put_opts(
             &*self.inner,
             &Path::from("done"),
@@ -61,6 +63,7 @@ impl MultipartUpload for NullUpload {
         .await
     }
     async fn abort(&mut self) -> Result<()> {
+        self.parts.open.fetch_sub(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -78,6 +81,7 @@ impl object_store::ObjectStore for Null {
         _: &Path,
         _: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        self.parts.open.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(NullUpload {
             inner: Arc::new(object_store::memory::InMemory::new()),
             hold: self.hold,
@@ -205,4 +209,106 @@ async fn a_landing_into_s3_holds_a_bounded_number_of_parts_whatever_the_file_siz
     );
     assert!(most > 0);
     assert!(most <= PARALLEL_DOWNLOADS * 3 * (8 << 20), "{most}");
+}
+
+#[tokio::test]
+async fn a_failed_sibling_download_aborts_the_uploads_already_running() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let parts = Arc::new(Parts::default());
+    let server = tokio::spawn({
+        let parts = parts.clone();
+        async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let parts = parts.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    if String::from_utf8_lossy(&request).starts_with("GET /u/large.parquet ") {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9437184\r\n\r\n")
+                            .await
+                            .unwrap();
+                        let mib = vec![7; 1 << 20];
+                        for _ in 0..8 {
+                            stream.write_all(&mib).await.unwrap();
+                        }
+                        std::future::pending::<()>().await;
+                    } else {
+                        while parts.held.load(Ordering::SeqCst) < 8 << 20 {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        }
+    });
+    let (client, _) = crate::fake::fake_account(move |sql| {
+        let path = sql.split('\'').nth(1).unwrap_or_default().to_string();
+        Ok(Rows {
+            columns: vec!["URL".into()],
+            rows: vec![vec![Some(format!("{base}/{path}"))]],
+        })
+    })
+    .await;
+    let stage = Stage {
+        database: Ident("D".into()),
+        schema: Ident("S".into()),
+        name: Ident("X".into()),
+        kind: StageKind::Internal,
+    };
+    let files = [
+        Unloaded {
+            name: "large.parquet".into(),
+            size: 9 << 20,
+            rows: 1,
+        },
+        Unloaded {
+            name: "missing.parquet".into(),
+            size: 1,
+            rows: 1,
+        },
+    ];
+    let s3 = superheavy_store::S3Store::with_client(
+        Arc::new(Null {
+            inner: object_store::memory::InMemory::new(),
+            hold: Duration::from_millis(500),
+            parts: parts.clone(),
+        }),
+        "b",
+        "x",
+    )
+    .unwrap();
+    let landing = stage
+        .locate(&s3, "u", &files, &ObjectPath("staging/t".into()))
+        .await
+        .unwrap()
+        .1
+        .unwrap();
+    let landed = tokio::time::timeout(
+        Duration::from_secs(5),
+        stage.land(
+            &client,
+            &download_client(Duration::from_secs(4)),
+            &s3,
+            &landing,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(landed.unwrap_err().to_string().contains("404"));
+    assert_eq!(
+        s3.list(&ObjectPath("staging/".into())).await.unwrap(),
+        vec![]
+    );
+    assert!(parts.most.load(Ordering::SeqCst) >= 8 << 20);
+    assert_eq!(parts.open.load(Ordering::SeqCst), 0);
+    server.abort();
 }

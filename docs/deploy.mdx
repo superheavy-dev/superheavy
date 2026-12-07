@@ -88,6 +88,10 @@ where that transfer is free. To have Snowflake write straight to the bucket inst
 large tables faster, create a storage integration ([Terraform](#terraform) has the steps) and add
 `-e SNOWFLAKE_STORAGE_INTEGRATION=<name>`.
 
+Sync writes large files to S3 in parts. If you create the bucket yourself, add a lifecycle rule
+that aborts incomplete multipart uploads after a day, so a process stopped mid-upload leaves no
+parts behind; the [Terraform](#terraform) module adds one.
+
 Both read S3 with the standard AWS credential chain: environment variables, a profile, or the
 role of the host or task. The state directories must be writable by the container's user, and sync
 refuses a private key that other users can read, so keep `rsa_key.p8` at mode 0600.

@@ -5,7 +5,7 @@ This directory takes Superheavy from a laptop to a staging or production cluster
 | Path | What it is |
 | --- | --- |
 | [`../Dockerfile`](../Dockerfile) | A static `superheavy` binary on a distroless, non-root base, for linux/amd64 and linux/arm64. |
-| [`terraform/aws`](terraform/aws) | The mirror bucket, a read-only role for the servers that answer queries, a read-write role for sync, and, if you use one, the role a Snowflake storage integration assumes. |
+| [`terraform/aws`](terraform/aws) | The bucket for the copy, a read-only role for the servers that answer queries, a read-write role for sync, and, if you use one, the role a Snowflake storage integration assumes. |
 | [`helm/superheavy`](helm/superheavy) | The front door and the sync daemon on Kubernetes. |
 | [`observability`](observability) | Prometheus scrape config and alerts, and a Grafana dashboard. |
 

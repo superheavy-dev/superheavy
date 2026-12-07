@@ -3550,8 +3550,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_s3_mirror_fills_through_the_internal_stage_and_clears_each_unload_after_its_commit()
-    {
+    async fn an_s3_copy_fills_through_the_internal_stage_and_clears_each_unload_once_it_lands() {
         use futures_util::TryStreamExt as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -3678,17 +3677,23 @@ mod tests {
                 .unwrap()
         };
         let remove = |prefix: &str| format!("REMOVE @\"D\".\"S\".\"STAGE\"/{prefix}/");
-        let first = at(&remove(prefixes[0]));
-        assert_eq!(first.len(), 2, "{sent:?}");
-        assert!(first[0] > unload_at(prefixes[1]), "{sent:?}");
-        assert!(first[1] > unload_at(prefixes[2]), "{sent:?}");
-        assert!(
-            at(&remove(prefixes[1]))
-                .iter()
-                .all(|&i| i > unload_at(prefixes[2])),
-            "{sent:?}"
-        );
-        assert_eq!(at(&remove(prefixes[1])).len(), 1, "{sent:?}");
+        let signed_last = |prefix: &str| {
+            sent.iter()
+                .rposition(|sql| {
+                    sql.starts_with("SELECT GET_PRESIGNED_URL(")
+                        && sql.contains(&format!("'{prefix}/"))
+                })
+                .unwrap()
+        };
+        assert_eq!(prefixes.len(), 3, "{sent:?}");
+        for (i, prefix) in prefixes.iter().enumerate() {
+            let removes = at(&remove(prefix));
+            assert_eq!(removes.len(), if i == 0 { 2 } else { 1 }, "{sent:?}");
+            assert!(removes[0] > signed_last(prefix), "{sent:?}");
+            if let Some(next) = prefixes.get(i + 1) {
+                assert!(removes.iter().all(|&r| r < unload_at(next)), "{sent:?}");
+            }
+        }
 
         let log = events(root);
         let committed = kind(&log, "commit").last().unwrap()["snapshot"]
@@ -3722,6 +3727,120 @@ mod tests {
                 && written.iter().any(|key| key.ends_with(".parquet")),
             "{written:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_table_clears_its_last_unload_and_retries_a_failed_removal_while_idle() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let unloaded: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        tokio::spawn({
+            let unloaded = unloaded.clone();
+            async move {
+                loop {
+                    let (mut stream, _) = http.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0u8; 1];
+                        stream.read_exact(&mut byte).await.unwrap();
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let key = request.split(' ').nth(1).unwrap().trim_start_matches('/');
+                    let body = unloaded
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&body).await.unwrap();
+                }
+            }
+        });
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store = S3Store::with_client(bucket, "bucket", "mirror/dev").unwrap();
+        let knobs = Knobs {
+            unload_to: Some(Arc::new({
+                let unloaded = unloaded.clone();
+                move |key: &str, file: &[u8]| {
+                    unloaded
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_string(), file.to_vec());
+                }
+            })),
+            presigned: Some(base),
+            failed_removes: Arc::new(AtomicU64::new(1)),
+            ..Knobs::new()
+        };
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let (client, requests) = account_recording(PathBuf::new(), unexpected.clone(), knobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let internal = Stage {
+            kind: StageKind::Internal,
+            ..external_stage()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(
+                root,
+                approved_table(),
+                store,
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, internal)
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop::on(async {
+                    wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+                    let polls = kind(&events(root), "poll").len();
+                    wait_for(root, |log| kind(log, "poll").len() >= polls + 15).await;
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        let sent = requests.lock().unwrap().clone();
+        let count = |start: &str| sent.iter().filter(|sql| sql.starts_with(start)).count();
+        assert_eq!(count("COPY INTO"), 1, "{sent:?}");
+        assert_eq!(kind(&events(root), "commit").len(), 1);
+        let prefix = sent
+            .iter()
+            .find_map(|sql| sql.strip_prefix(TARGET))
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let removes: Vec<usize> = sent
+            .iter()
+            .enumerate()
+            .filter(|(_, sql)| **sql == format!("REMOVE @\"D\".\"S\".\"STAGE\"/{prefix}/"))
+            .map(|(i, _)| i)
+            .collect();
+        let signed_last = sent
+            .iter()
+            .rposition(|sql| sql.starts_with("SELECT GET_PRESIGNED_URL("))
+            .unwrap();
+        assert_eq!(removes.len(), 2, "{sent:?}");
+        assert!(removes[0] > signed_last, "{sent:?}");
+        assert_eq!(count("REMOVE @"), 2, "{sent:?}");
+        assert_eq!(count("LIST @"), 1, "{sent:?}");
     }
 
     #[tokio::test]
