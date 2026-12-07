@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Ident, Ineligible, TableRef};
+use serde::{Deserialize, Serialize};
 
 const SECONDS_PER_DAY: f64 = 86_400.0;
 const SECONDS_PER_HOUR: f64 = 3_600.0;
@@ -13,7 +14,7 @@ pub const STOP_RATIO: f64 = 2.0;
 
 /// Reads with one parameterised shape over one set of tables. A family moves off the source
 /// only when every one of its tables is mirrored.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Family {
     /// The source's key for the family, unique within one selection.
     pub id: String,
@@ -29,7 +30,7 @@ pub struct Family {
     pub unsupported: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PredicateColumn {
     pub table: TableRef,
     pub column: Ident,
@@ -47,7 +48,7 @@ pub struct TableFacts {
     pub ineligible: Vec<Ineligible>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Policy {
     None,
     /// Row or column policies apply to the table; each entry names one.

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use superheavy_core::selection::Family;
 use superheavy_core::{Ident, SourceId, TableRef};
@@ -15,7 +16,7 @@ use crate::{Client, Error};
 /// attribution, query and access histories all cover and that is at least [LAG_HOURS] old,
 /// because those views lag the queries they record, and starts no earlier than the account's
 /// first metered hour.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lookback {
     pub from: String,
     pub to: String,
@@ -27,7 +28,7 @@ pub struct Lookback {
 pub const LAG_HOURS: u32 = 8;
 
 /// Compute and cloud-services credits one warehouse metered over the lookback.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WarehouseCredits {
     pub warehouse: String,
     pub compute: f64,
@@ -39,7 +40,7 @@ pub struct WarehouseCredits {
 
 /// Credits the account used on one UTC day of the lookback, before the cloud-services
 /// adjustment.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DayCredits {
     pub day: String,
     pub warehouse_compute: f64,
@@ -48,14 +49,14 @@ pub struct DayCredits {
     pub cloud_services: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Metering {
     pub warehouses: Vec<WarehouseCredits>,
     pub days: Vec<DayCredits>,
 }
 
 /// Queries grouped by who ran them and whether they were reads.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryGroup {
     pub role: String,
     pub user: String,
@@ -69,7 +70,7 @@ pub struct QueryGroup {
     pub cloud_services: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workload {
     pub groups: Vec<QueryGroup>,
     /// Warehouse credits attributed to the queries that ran on each warehouse.
@@ -81,7 +82,7 @@ pub struct Workload {
 }
 
 /// Why a family of reads cannot move off Snowflake whatever is mirrored.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Exclusion {
     /// A read of the family touched data under a row or column policy.
     Policy,
@@ -94,7 +95,7 @@ pub enum Exclusion {
 }
 
 /// Reads with one parameterised hash over one set of base objects that ran on a warehouse.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReadFamily {
     /// Credits are the warehouse credits attributed to the reads; nothing is unsupported and no
     /// predicates are read.
@@ -104,7 +105,7 @@ pub struct ReadFamily {
 }
 
 /// One stretch during which a warehouse cluster ran queries of one class back to back.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Busy {
     pub warehouse: String,
     pub cluster: u32,
@@ -120,7 +121,7 @@ pub struct Busy {
 }
 
 /// A warehouse as SHOW WAREHOUSES lists it to the session's role.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WarehouseSettings {
     pub name: String,
     /// None when the warehouse never suspends.

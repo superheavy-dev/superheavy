@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
 /// How the estimate signs in.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Auth {
     /// An unencrypted PKCS#8 private key registered on the user.
     KeyPair(PathBuf),
@@ -18,7 +18,18 @@ pub enum Auth {
     Browser,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+impl Auth {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Auth::KeyPair(_) => "key_pair",
+            Auth::ProgrammaticAccessToken(_) => "programmatic_access_token",
+            Auth::OAuth(_) => "oauth",
+            Auth::Browser => "browser",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub account: String,
     /// A host name that replaces the account's public host, such as a private endpoint.

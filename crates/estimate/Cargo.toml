@@ -12,8 +12,10 @@ publish.workspace = true
 clap.workspace = true
 cliclack = "0.5.7"
 console = "0.16.6"
-jiff = "1"
-serde_json.workspace = true
+jiff = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
 superheavy-core.workspace = true
 superheavy-snowflake.workspace = true
 superheavy-telemetry.workspace = true
