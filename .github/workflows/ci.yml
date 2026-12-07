@@ -29,6 +29,7 @@ jobs:
       conformance: ${{ steps.paths.outputs.conformance }}
       collector: ${{ steps.paths.outputs.collector }}
       bench: ${{ steps.paths.outputs.bench }}
+      estimate: ${{ steps.paths.outputs.estimate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,7 +42,7 @@ jobs:
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           everything() {
-            printf '%s=true\n' rust conformance collector bench >> "$GITHUB_OUTPUT"
+            printf '%s=true\n' rust conformance collector bench estimate >> "$GITHUB_OUTPUT"
           }
           case "$EVENT" in
             pull_request) base=HEAD^1 ;;
@@ -80,6 +81,7 @@ jobs:
             echo "conformance=$(touches '^(conformance/|crates/translate/sweep/|\.github/workflows/ci\.yml$)')"
             echo "collector=$(touches '^(collector/|\.github/workflows/ci\.yml$)')"
             echo "bench=$(touches '^(bench/|\.github/workflows/ci\.yml$)')"
+            echo "estimate=$(touches '^(crates/estimate/|Cargo\.lock$|\.github/workflows/ci\.yml$)')"
           } >> "$GITHUB_OUTPUT"
 
   lint:
@@ -155,6 +157,30 @@ jobs:
       - name: Test the telemetry collector
         working-directory: collector
         run: node --test
+
+  estimate-pdf:
+    needs: [changes]
+    if: needs.changes.outputs.estimate == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: estimate-pdf-${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm install -g hatchmark@0.1.0 --no-audit --no-fund
+      - name: Print the estimate's PDF report with Hatchmark
+        run: cargo test -p superheavy-estimate --test estimate --locked hatchmark -- --ignored
+        env:
+          HATCHMARK_TELEMETRY_DISABLED: 1
 
   test:
     name: test (${{ matrix.shard }})

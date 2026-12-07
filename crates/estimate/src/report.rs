@@ -439,7 +439,8 @@ pub fn rows(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> Vec<Row> {
         row("savings", "sync_credits_per_month", estimate.sync_credits_per_month, "credits/month", format!("sync_credits_per_day x {DAYS_PER_MONTH}")),
         row("savings", "snowflake_saved_low_credits_per_month", saved.low, "credits/month", format!("avoided_compute_low - cloud_services_increase_bound - {} x sync, which is {} s / {} s: every copy paying a whole resume at the low end", solo_resume_factor(), copy_overhead_seconds(1), copy_overhead_seconds(COPIES_PER_CYCLE))),
         row("savings", "snowflake_saved_high_credits_per_month", saved.high, "credits/month", "avoided_compute_high + cloud_services_saved - sync"),
-        row("savings", "infrastructure_usd_per_month", estimate.infrastructure_usd_per_month, "USD/month", "(2 x instance + load balancer) x 730 h + hot_set_gb x S3 price, us-east-1 on demand"),
+        row("savings", "infrastructure_usd_per_month", estimate.infrastructure_usd_per_month, "USD/month", "instance x 730 h + hot_set_gb x S3 price, us-east-1 on demand"),
+        row("savings", "high_availability_usd_per_month", estimate.high_availability_usd_per_month, "USD/month", "(2 x instance + load balancer) x 730 h + hot_set_gb x S3 price, us-east-1 on demand; for comparison, not in net"),
         row("savings", "net_low_usd_per_month", net.low, "USD/month", "snowflake_saved_low x credit_price - infrastructure"),
         row("savings", "net_high_usd_per_month", net.high, "USD/month", "snowflake_saved_high x credit_price - infrastructure"),
     ]);
@@ -573,9 +574,19 @@ pub(crate) fn usd_range(range: Range) -> String {
     format!("{} to {}", usd(range.low), usd(range.high))
 }
 
+/// VALUE to DECIMALS places, with halves rounded away from zero as the PDF report rounds them.
+pub fn fixed(value: f64, decimals: u8) -> String {
+    let scale = 10f64.powi(i32::from(decimals));
+    format!(
+        "{:.*}",
+        usize::from(decimals),
+        (value * scale).round() / scale + 0.0
+    )
+}
+
 pub(crate) fn percent(part: f64, whole: f64) -> String {
     if whole > 0.0 {
-        format!("{:.0}%", 100.0 * part / whole + 0.0)
+        format!("{}%", fixed(100.0 * part / whole, 0))
     } else {
         "-".into()
     }
@@ -596,8 +607,12 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
     let _ = writeln!(out, "Superheavy savings estimate\n");
     let _ = writeln!(
         out,
-        "Lookback: {} to {} UTC ({:.1} days), scaled to a {DAYS_PER_MONTH:.2}-day month. Region {}.",
-        inputs.lookback.from, inputs.lookback.to, inputs.lookback.days, inputs.region
+        "Lookback: {} to {} UTC ({} days), scaled to a {}-day month. Region {}.",
+        inputs.lookback.from,
+        inputs.lookback.to,
+        fixed(inputs.lookback.days, 1),
+        fixed(DAYS_PER_MONTH, 2),
+        inputs.region
     );
     let _ = writeln!(
         out,
@@ -606,8 +621,9 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
     if inputs.lookback.days < SHORT_LOOKBACK_DAYS {
         let _ = writeln!(
             out,
-            "Warning: only {:.1} days of history, so every monthly figure is that history scaled {:.0}x. Run again once the account has a week or more.",
-            inputs.lookback.days, m
+            "Warning: only {} days of history, so every monthly figure is that history scaled {}x. Run again once the account has a week or more.",
+            fixed(inputs.lookback.days, 1),
+            fixed(m, 0)
         );
     }
     let _ = writeln!(
@@ -787,7 +803,7 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
         .tier
         .map_or("no deployment needed".to_string(), |t: Tier| {
             format!(
-                "2 x {}, {:.1} GB mirror",
+                "1 x {}, {:.1} GB mirror",
                 t.instance,
                 plan.hot_set_bytes as f64 / 1e9
             )
@@ -832,6 +848,14 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
             usd_range(estimate.net_usd_per_month(price)),
         ),
     ] {
+        let _ = writeln!(out, "   {label:<66} {value:>18}");
+    }
+    if let Some(t) = plan.tier {
+        let label = format!(
+            "High availability (2 x {} + load balancer), not in net",
+            t.instance
+        );
+        let value = format!("{}/month", usd(estimate.high_availability_usd_per_month));
         let _ = writeln!(out, "   {label:<66} {value:>18}");
     }
     let _ = writeln!(

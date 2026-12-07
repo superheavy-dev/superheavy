@@ -17,12 +17,13 @@ use superheavy_snowflake::{
 
 use crate::connection::{self, Auth, Settings};
 use crate::{
-    Commitment, CreditPrice, DAYS_PER_MONTH, Inputs, LIST_CREDIT_PRICE_USD, estimate, html, plan,
+    Commitment, CreditPrice, DAYS_PER_MONTH, Inputs, LIST_CREDIT_PRICE_USD, estimate, pdf, plan,
     report,
 };
 
 const QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"estimate"}"#;
 const DEFAULT_OUT: &str = "superheavy-estimate.csv";
+const DEFAULT_PDF: &str = "superheavy-estimate.pdf";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One line for --help.
@@ -52,9 +53,12 @@ pub struct EstimateArgs {
     /// CSV file for every figure and its formula [default: superheavy-estimate.csv; none with --json]
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// HTML file for a report that opens offline in any browser
-    #[arg(long, value_name = "PATH")]
-    pub html: Option<PathBuf>,
+    /// Also write a PDF report to share, printed by the Hatchmark CLI [default path: superheavy-estimate.pdf]
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = DEFAULT_PDF, value_parser = pdf_path)]
+    pub pdf: Option<PathBuf>,
+    /// Write the PDF report without opening it [default: opens on a terminal, outside CI]
+    #[arg(long, requires = "pdf")]
+    pub no_open: bool,
     /// Print the figures as JSON on stdout instead of the report
     #[arg(long)]
     pub json: bool,
@@ -72,6 +76,19 @@ fn positive(value: &str) -> Result<f64, String> {
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or_else(|| format!("{value} is not a positive number"))
+}
+
+fn pdf_path(value: &str) -> Result<PathBuf, String> {
+    let split = value.len().saturating_sub(4);
+    let stem = value.get(..split).unwrap_or_default();
+    let ends_in_pdf = value
+        .get(split..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(".pdf"));
+    if ends_in_pdf && !stem.is_empty() && !stem.ends_with(['/', '\\']) {
+        Ok(PathBuf::from(value))
+    } else {
+        Err("--pdf needs a path ending in .pdf".to_string())
+    }
 }
 
 fn civil_date(value: &str) -> Result<String, String> {
@@ -148,6 +165,9 @@ pub async fn run(
             println!("-- {what}\n{sql};\n");
         }
         return Ok(());
+    }
+    if args.pdf.is_some() {
+        pdf::check()?;
     }
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         console::set_colors_enabled(false);
@@ -245,7 +265,7 @@ pub async fn run(
                 ui.note(&format!(
                     "Sign in to {account} in your browser. If it does not open, visit:\n{url}"
                 ));
-                open_browser(url);
+                open_in_default_app(url);
             };
             let token = ui
                 .step("sign_in", "Waiting for the browser sign-in", async {
@@ -334,7 +354,7 @@ pub async fn run(
         .filter(|(_, p)| *p != Policy::None)
         .collect();
 
-    let commitment = match (args.commitment, args.commitment_end) {
+    let commitment = match (args.commitment, args.commitment_end.clone()) {
         (Some(annual_usd), Some(end)) => {
             let days = days_from_civil(&end)
                 .zip(days_from_civil(&lookback.to))
@@ -392,9 +412,20 @@ pub async fn run(
     if let Some(out) = &out {
         std::fs::write(out, report::csv(&rows))?;
     }
-    if let Some(path) = &args.html {
+    if let Some(path) = &args.pdf {
         let csv = out.as_ref().map(|out| out.display().to_string());
-        std::fs::write(path, html::html(&inputs, &plan, &estimate, csv.as_deref()))?;
+        let project = pdf::project(&inputs, &plan, &estimate, csv.as_deref());
+        let absolute = std::env::current_dir()?.join(path);
+        ui.step("pdf", "Printing the PDF report with Hatchmark", async {
+            pdf::render(&project, &absolute)
+        })
+        .await?;
+        if !args.no_open
+            && std::io::stdout().is_terminal()
+            && std::env::var_os("CI").is_none_or(|v| v.is_empty())
+        {
+            open_in_default_app(&absolute.to_string_lossy());
+        }
     }
     if args.json {
         println!("{}", report::json(&rows));
@@ -402,10 +433,10 @@ pub async fn run(
     }
 
     print!("{}", report::text(&inputs, &plan, &estimate));
-    let html_note = args
-        .html
+    let pdf_note = args
+        .pdf
         .as_ref()
-        .map(|path| format!(". Report: {}", path.display()))
+        .map(|path| format!(". PDF report: {}", path.display()))
         .unwrap_or_default();
     let out = out
         .expect("a CSV path without --json")
@@ -418,17 +449,61 @@ pub async fn run(
                 .map_or(0.0, |r| r.value)
         };
         cliclack::outro(format!(
-            "Net savings {} to {} a month. Every figure and its formula: {out}{html_note}",
+            "Net savings {} to {} a month. Every figure and its formula: {out}{pdf_note}",
             report::usd(value("net_low_usd_per_month")),
             report::usd(value("net_high_usd_per_month")),
         ))?;
     } else {
-        println!("\nEvery figure and its formula: {out}{html_note}");
+        println!("\nEvery figure and its formula: {out}{pdf_note}");
+    }
+    if args.pdf.is_none() {
+        println!(
+            "\nWant a report to share? Run this → {}",
+            console::style(rerun_with_pdf(&args)).bold()
+        );
     }
     Ok(())
 }
 
-fn open_browser(url: &str) {
+fn rerun_with_pdf(args: &EstimateArgs) -> String {
+    let mut words = vec!["superheavy".to_string(), "estimate".to_string()];
+    let mut flag = |name: &str, value: String| {
+        words.push(name.to_string());
+        words.push(shell_word(&value));
+    };
+    if let Some(connection) = &args.connection {
+        flag("--connection", connection.clone());
+    }
+    if let Some(price) = args.credit_price {
+        flag("--credit-price", price.to_string());
+    }
+    if args.days != 30 {
+        flag("--days", args.days.to_string());
+    }
+    if let (Some(amount), Some(end)) = (args.commitment, &args.commitment_end) {
+        flag("--commitment", amount.to_string());
+        flag("--commitment-end", end.clone());
+    }
+    if let Some(out) = &args.out {
+        flag("--out", out.display().to_string());
+    }
+    words.push("--pdf".to_string());
+    words.join(" ")
+}
+
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+=,".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+fn open_in_default_app(url: &str) {
     let command = if cfg!(target_os = "macos") {
         ("open", vec![url])
     } else if cfg!(windows) {
@@ -529,5 +604,87 @@ mod tests {
         assert!(args(&["--days", "0"]).is_err());
         assert!(args(&["--credit-price", "-1"]).is_err());
         assert!(args(&["--commitment-end", "2027-13-01", "--commitment", "1"]).is_err());
+    }
+
+    fn parse(list: &[&str]) -> EstimateArgs {
+        Cli::try_parse_from(std::iter::once("estimate").chain(list.iter().copied()))
+            .expect("arguments parse")
+            .args
+    }
+
+    #[test]
+    fn pdf_takes_an_optional_path() {
+        assert_eq!(parse(&[]).pdf, None);
+        assert_eq!(
+            parse(&["--pdf"]).pdf,
+            Some(PathBuf::from("superheavy-estimate.pdf"))
+        );
+        assert_eq!(
+            parse(&["--pdf", "--yes"]).pdf,
+            Some(PathBuf::from("superheavy-estimate.pdf"))
+        );
+        assert_eq!(
+            parse(&["--pdf", "q4.pdf"]).pdf,
+            Some(PathBuf::from("q4.pdf"))
+        );
+        assert_eq!(
+            parse(&["--pdf", "Q4.PDF"]).pdf,
+            Some(PathBuf::from("Q4.PDF"))
+        );
+        for path in [
+            "Quarterly estimate",
+            "report.png",
+            "report.pdf.png",
+            ".pdf",
+            "dir/.pdf",
+            "report.pdf/.",
+            "Trailing dot.pdf/.",
+            "x.pdf/",
+        ] {
+            let error = Cli::try_parse_from(["estimate", "--pdf", path])
+                .err()
+                .unwrap_or_else(|| panic!("{path} is accepted"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("--pdf needs a path ending in .pdf"),
+                "{error}"
+            );
+        }
+        assert!(parse(&["--pdf", "--no-open"]).no_open);
+        assert!(!parse(&["--pdf"]).no_open);
+        assert!(
+            Cli::try_parse_from(["estimate", "--no-open"]).is_err(),
+            "--no-open needs --pdf"
+        );
+    }
+
+    #[test]
+    fn the_hint_repeats_the_flags_that_change_the_figures() {
+        assert_eq!(rerun_with_pdf(&parse(&[])), "superheavy estimate --pdf");
+        assert_eq!(
+            rerun_with_pdf(&parse(&[
+                "-c",
+                "prod west",
+                "--credit-price",
+                "2.60",
+                "--days",
+                "14",
+                "--commitment",
+                "1200000",
+                "--commitment-end",
+                "2027-06-30",
+                "--out",
+                "it's.csv",
+                "--yes",
+                "--json",
+            ])),
+            "superheavy estimate --connection 'prod west' --credit-price 2.6 --days 14 \
+             --commitment 1200000 --commitment-end 2027-06-30 --out 'it'\\''s.csv' --pdf"
+        );
+        assert_eq!(
+            rerun_with_pdf(&parse(&["--days", "30"])),
+            "superheavy estimate --pdf"
+        );
     }
 }

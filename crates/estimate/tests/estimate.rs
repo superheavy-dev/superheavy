@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Warehouse};
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
-use superheavy_estimate::html::{escape, html};
-use superheavy_estimate::report::{csv, json, rows, statements, text, usd};
+use superheavy_estimate::pdf::{markdown, project};
+use superheavy_estimate::report::{csv, fixed, json, rows, statements, text, usd};
 use superheavy_estimate::{
     Commitment, CreditPrice, Inputs, Share, estimate, plan, solo_resume_factor,
 };
@@ -643,8 +643,12 @@ fn net_savings_follow_the_documented_formula() {
 
     let sync_per_month = sync_per_day * 30.4375;
     approx(e.sync_credits_per_month, sync_per_month);
-    let infrastructure = (2.0 * 0.196 + 0.0225) * 730.0 + 10.0 * 0.023;
+    let infrastructure = 0.196 * 730.0 + 10.0 * 0.023;
     approx(e.infrastructure_usd_per_month, infrastructure);
+    approx(
+        e.high_availability_usd_per_month,
+        (2.0 * 0.196 + 0.0225) * 730.0 + 10.0 * 0.023,
+    );
     let low = 70.0 * BI_RATE / 3600.0;
     let high = 100.0 * BI_RATE / 3600.0;
     approx(e.avoided_compute_range.low, low);
@@ -743,6 +747,44 @@ fn outputs_hold_no_sql_text_or_literals() {
         assert!(!output.to_lowercase().contains("from orders"), "{output}");
         assert!(!output.to_lowercase().contains("rank("), "{output}");
     }
+}
+
+#[test]
+fn high_availability_is_shown_for_comparison_and_left_out_of_net() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let ha = e.high_availability_usd_per_month;
+    assert!(ha > e.infrastructure_usd_per_month);
+
+    let report = text(&inputs, &plan, &e);
+    let line = report
+        .lines()
+        .find(|l| l.contains("High availability (2 x c8gd.xlarge + load balancer), not in net"))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert!(line.ends_with(&format!("{}/month", usd(ha))), "{line}");
+    assert!(
+        report.contains("Minus infrastructure (1 x c8gd.xlarge,"),
+        "{report}"
+    );
+
+    let rows = rows(&inputs, &plan, &e);
+    let row = rows
+        .iter()
+        .find(|r| r.item == "high_availability_usd_per_month")
+        .expect("high availability row");
+    approx(row.value, ha);
+    assert!(row.formula.ends_with("not in net"));
+
+    let files: BTreeMap<String, String> = project(&inputs, &plan, &e, None).into_iter().collect();
+    assert!(files["reports/estimate.md"].contains(
+        "With high availability, two c8gd.xlarge servers behind a load balancer, the servers would cost {{high_availability}} a month instead.\n"
+    ));
+    let facts = csv_rows(&files["data/facts.csv"]);
+    assert!(facts[0].iter().any(|v| (number(v) - ha).abs() < 1e-9));
+    let savings = csv_rows(&files["data/savings.csv"]);
+    let total: f64 = savings.iter().map(|r| number(&r[1])).sum();
+    approx(total, e.net_usd_per_month(inputs.price.usd).low);
 }
 
 #[test]
@@ -1697,138 +1739,150 @@ fn reads_are_counted_in_the_share_that_answers_them() {
 }
 
 #[test]
-fn escaping_leaves_no_markup() {
+fn account_text_in_the_report_words_is_literal() {
     assert_eq!(
-        escape(r#"<a href="x" title='y'>&amp;</a>"#),
-        "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;amp;&lt;/a&gt;"
+        markdown("**{{x}}** [a](b) `c` _d_ <e>"),
+        r"\*\*\{\{x\}\}\*\* \[a\]\(b\) \`c\` \_d\_ \<e\>"
     );
-    assert_eq!(escape("US East (N. Virginia)"), "US East (N. Virginia)");
+    assert_eq!(markdown("US East 1\nok"), "US East 1 ok");
 }
 
-fn html_report(region: &str, csv: Option<&str>) -> (String, superheavy_estimate::Estimate) {
+fn report_files(
+    region: &str,
+    csv: Option<&str>,
+) -> (BTreeMap<String, String>, superheavy_estimate::Estimate) {
     let mut inputs = inputs(None);
     inputs.region = region.into();
     let plan = plan(&inputs);
     let e = estimate(&inputs, &plan, &warehouses());
-    (html(&inputs, &plan, &e, csv), e)
+    (project(&inputs, &plan, &e, csv).into_iter().collect(), e)
+}
+
+fn csv_rows(file: &str) -> Vec<Vec<String>> {
+    file.lines()
+        .skip(1)
+        .map(|line| {
+            let mut fields = Vec::new();
+            let mut field = String::new();
+            let mut quoted = false;
+            let mut chars = line.chars().peekable();
+            while let Some(c) = chars.next() {
+                match (c, quoted) {
+                    ('"', true) if chars.peek() == Some(&'"') => {
+                        field.push('"');
+                        chars.next();
+                    }
+                    ('"', _) => quoted = !quoted,
+                    (',', false) => fields.push(std::mem::take(&mut field)),
+                    _ => field.push(c),
+                }
+            }
+            fields.push(field);
+            fields
+        })
+        .collect()
+}
+
+fn number(field: &str) -> f64 {
+    field
+        .parse()
+        .unwrap_or_else(|_| panic!("{field:?} is not a number"))
 }
 
 #[test]
-fn the_html_report_loads_nothing_and_runs_nothing() {
-    let (page, _) = html_report("AWS_US_EAST_1", Some("superheavy-estimate.csv"));
-    assert!(
-        page.starts_with("<!doctype html>\n<html lang=\"en\">"),
-        "{page}"
-    );
-    assert!(page.trim_end().ends_with("</html>"), "{page}");
-    assert!(page.contains(
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">"
-    ));
-    let lower = page.to_lowercase();
-    for fetches in [
-        "<script",
-        "<link",
-        "<img",
-        "<iframe",
-        "<object",
-        "<embed",
-        "<svg",
-        "src=",
-        "href=",
-        "url(",
-        "@import",
-        "http:",
-        "https:",
-        "//",
-        "javascript:",
-    ] {
-        let at = lower.find(fetches);
-        assert!(
-            at.is_none(),
-            "{fetches:?} at {:?}",
-            at.map(|i| &page[i.saturating_sub(40)..(i + 40).min(page.len())])
-        );
-    }
-    for tag in page.split('<').skip(1) {
-        let tag = tag.split('>').next().unwrap_or_default();
-        for attribute in tag.split_whitespace().skip(1) {
-            assert!(!attribute.to_lowercase().starts_with("on"), "<{tag}>");
-        }
-    }
-    for (open, close) in [
-        ("<html", "</html>"),
-        ("<head>", "</head>"),
-        ("<body>", "</body>"),
-        ("<main>", "</main>"),
-        ("<section", "</section>"),
-        ("<table>", "</table>"),
-        ("<tr>", "</tr>"),
-        ("<td", "</td>"),
-        ("<ol>", "</ol>"),
-        ("<li>", "</li>"),
-        ("<p", "</p>"),
-    ] {
-        assert_eq!(
-            page.matches(open).count(),
-            page.matches(close).count(),
-            "{open}"
-        );
-    }
-}
-
-#[test]
-fn the_html_report_escapes_what_the_account_names() {
-    let hostile = "<img src=x onerror=alert(1)>&\"'";
-    let (page, _) = html_report(hostile, Some("<b>out.csv</b>"));
-    assert!(!page.contains(hostile));
-    assert!(!page.contains("<img"));
-    assert!(!page.contains("<b>"));
-    assert!(page.contains("Region &lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;."));
-    assert!(page.contains("Every figure and its formula: &lt;b&gt;out.csv&lt;/b&gt;."));
-}
-
-#[test]
-fn the_html_report_shows_net_savings_a_month_and_a_year_and_where_reads_go() {
-    let (page, e) = html_report("AWS_US_EAST_1", None);
+fn the_pdf_report_leads_with_net_savings_and_says_what_superheavy_is() {
+    let (files, e) = report_files("AWS_US_EAST_1", Some("superheavy-estimate.csv"));
     let net = e.net_usd_per_month(3.0);
-    let month = format!("{} to {}", usd(net.low), usd(net.high));
-    let year = format!("{} to {}", usd(net.low * 12.0), usd(net.high * 12.0));
-    assert!(
-        page.contains(&format!(
-            "<div><span>A month</span><strong>{month}</strong></div>\n<div><span>A year</span><strong>{year}</strong></div>"
-        )),
-        "{page}"
+    let savings = csv_rows(&files["data/savings.csv"]);
+    let lines: Vec<&str> = savings.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "Snowflake warehouse time that stops",
+            "Snowflake cloud services",
+            "Snowflake credits to keep the copy in sync",
+            "Superheavy server in your cloud (c8gd.xlarge)",
+        ]
     );
-    assert!(page.contains(&format!(
-        "<tfoot><tr><td>Net</td><td class=\"num\">{month}</td><td class=\"num\">{year}</td></tr></tfoot>"
-    )));
-    assert!(page.contains(
-        "Cloud services: saved, or at the low end the lost daily allowance and sync polling"
+    for (i, metric) in ["low_month", "high_month", "low_year", "high_year"]
+        .iter()
+        .enumerate()
+    {
+        assert!(files[&format!("metrics/{metric}.yaml")].contains(&format!("column: {metric}\n")));
+        let total: f64 = savings.iter().map(|r| number(&r[i + 1])).sum();
+        let want = [net.low, net.high, 12.0 * net.low, 12.0 * net.high][i];
+        assert!((total - want).abs() < 1e-6, "{metric}: {total} vs {want}");
+    }
+
+    let report = &files["reports/estimate.md"];
+    let body = &report[report.find("\n---\n\n").expect("frontmatter") + 6..];
+    assert!(body.starts_with(
+        "Superheavy would save this Snowflake account **{{low_month}} to {{high_month}} a month**, {{low_year}} to {{high_year}} a year, after its own running cost.\n"
+    ), "{body}");
+    assert!(report.contains("pdf:\n  paper: letter\n"));
+    assert!(report.contains(
+        "**A Snowflake cache in your own cloud.** Superheavy is an open-source read cache for Snowflake. It copies the tables your tools read most into object storage in your cloud and answers eligible queries there with DuckDB."
     ));
-    assert!(page.contains("Infrastructure in your cloud (2 x c8gd.xlarge, 10.0 GB mirror"));
-    assert!(page.contains("Superheavy answers 71% of read spend (25% of reads) from the mirror."));
-    assert!(page.contains("style=\"width: 71.4%\""));
-    assert!(page.contains("The mirror takes 152 reads a month, 0.2 an hour on average"));
-    assert!(page.contains(
-        "7 successful SELECTs were answered by the result cache or metadata. They use no warehouse compute and are not counted."
-    ));
-    let fallbacks = &page[page.find("<section id=\"fallbacks\">").expect("fallbacks")..];
-    let order: Vec<usize> = [
-        "reads a view or other non-table object",
-        "uses a construct outside the allowlist",
-        "touches a table or data under a row or column policy",
-        "<h3>Constructs outside the allowlist",
-        "<li><span>window function</span>",
-    ]
-    .iter()
-    .map(|item| fallbacks.find(item).unwrap_or_else(|| panic!("{item}")))
-    .collect();
-    assert!(order.is_sorted(), "{order:?}");
+    assert!(report.contains("by: [line]\nmetrics: [low_month, high_month]"));
+    assert!(report.contains("period:\n  asOf: 2026-11-02\n  range: { start: 2026-11-01, end: 2026-11-03 }\n  compare: none\n"));
+    assert!(report.contains("**Based on only {{lookback_days}} days of usage logs.**"));
+    assert!(report.contains("for every sync. Priced at {{credit_price}} a credit.\n"));
+    assert!(report.contains("[superheavy.dev/docs/quickstart](https://superheavy.dev/docs/quickstart). Every figure and its formula: superheavy\\-estimate\\.csv."));
+    let next = report.find("## Next step").expect("next step");
+    let detail = report.find("## Detail").expect("detail");
+    assert!(next < detail);
+    assert!(report[..detail].ends_with("---\n\n"));
+    assert!(files["hatchmark.yaml"].contains("brand:\n  logo: logo.svg\n"));
+    assert!(files["logo.svg"].starts_with("<svg"));
+    assert!(files["hatchmark.yaml"].contains("telemetry: false\n"));
+
+    let reads = csv_rows(&files["data/reads.csv"]);
+    let spend: f64 = reads.iter().map(|r| number(&r[1])).sum();
+    let answered: f64 = reads
+        .iter()
+        .filter(|r| r[0] == "Superheavy")
+        .map(|r| number(&r[1]))
+        .sum();
+    assert!((100.0 * answered / spend - 71.4).abs() < 0.05);
     assert!(
-        !fallbacks[..fallbacks.find("</section>").expect("end")]
-            .contains("eligible and recommended")
+        reads
+            .iter()
+            .all(|r| r[0] == "Superheavy" || r[0] == "Snowflake")
     );
-    assert!(!page.contains("Every figure and its formula"));
+    let facts = csv_rows(&files["data/facts.csv"]);
+    let names: Vec<&str> = files["data/facts.csv"]
+        .lines()
+        .next()
+        .unwrap()
+        .split(',')
+        .collect();
+    let fact = |name: &str| {
+        let at = names
+            .iter()
+            .position(|n| n.trim_matches('"') == name)
+            .unwrap_or_else(|| panic!("{name}"));
+        number(&facts[0][at])
+    };
+    assert!((fact("served_spend") - 0.714).abs() < 0.0005);
+    assert_eq!(fact("credit_price"), 3.0);
+
+    let fallbacks = csv_rows(&files["data/fallbacks.csv"]);
+    assert!(!fallbacks.is_empty());
+    assert!(fallbacks.iter().all(|r| r[0] != "eligible and recommended"));
+    assert!(report[detail..].contains("metric: fallback_spend\nby: reads\nlimit: 5\n"));
+}
+
+#[test]
+fn the_pdf_report_keeps_account_names_out_of_its_markup() {
+    let hostile = "**{{low_month}}** <img src=x>\n```hatchmark";
+    let (files, _) = report_files(hostile, Some("[out](x).csv"));
+    let report = &files["reports/estimate.md"];
+    assert!(!report.contains(hostile));
+    assert!(report.contains("Every figure and its formula: \\[out\\]\\(x\\)\\.csv."));
+    assert_eq!(
+        report.matches("```hatchmark\n").count(),
+        report.matches("\n```\n").count()
+    );
 }
 
 #[test]
@@ -1852,17 +1906,93 @@ fn the_text_report_says_reads_without_a_warehouse_use_no_warehouse_compute() {
 }
 
 #[test]
-fn the_html_report_holds_no_sql_text_or_literals_and_names_no_udf() {
+fn the_pdf_report_holds_no_sql_text_or_literals_and_names_no_udf() {
     let mut inputs = inputs(None);
     inputs.families[2]
         .exclusions
         .push(Exclusion::Construct("function ACME_SCORE".into()));
     let plan = plan(&inputs);
     let e = estimate(&inputs, &plan, &warehouses());
-    let page = html(&inputs, &plan, &e, None);
-    assert!(!page.contains("4111"));
-    assert!(!page.to_lowercase().contains("from orders"));
-    assert!(!page.to_lowercase().contains("rank("));
-    assert!(!page.contains("ACME_SCORE"));
-    assert!(page.contains("<li><span>function other</span>"));
+    let files = project(&inputs, &plan, &e, None);
+    let all: String = files
+        .iter()
+        .map(|(_, contents)| contents.as_str())
+        .collect();
+    assert!(!all.contains("4111"));
+    assert!(!all.to_lowercase().contains("from orders"));
+    assert!(!all.to_lowercase().contains("rank("));
+    assert!(!all.contains("ACME_SCORE"));
+}
+
+#[test]
+#[ignore = "needs the hatchmark CLI on the PATH"]
+fn hatchmark_prints_the_pdf_report() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = dir.path().join("report.pdf");
+    superheavy_estimate::pdf::check().expect("hatchmark runs");
+    superheavy_estimate::pdf::render(
+        &project(&inputs, &plan, &e, Some("superheavy-estimate.csv")),
+        &out,
+    )
+    .expect("hatchmark prints the report");
+    let pdf = std::fs::read(&out).expect("the PDF");
+    assert!(pdf.starts_with(b"%PDF-"));
+    let checked = dir.path().join("project");
+    for (path, contents) in project(&inputs, &plan, &e, None) {
+        let file = checked.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        std::fs::write(file, contents).expect("write");
+    }
+    let check = std::process::Command::new("hatchmark")
+        .args(["check", "--strict", "--json", "--cwd"])
+        .arg(&checked)
+        .output()
+        .expect("hatchmark check");
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+}
+
+#[test]
+fn the_terminal_rounds_halves_up_as_the_pdf_report_does() {
+    assert_eq!(fixed(12.5, 0), "13");
+    assert_eq!(fixed(1.25, 1), "1.3");
+    assert_eq!(fixed(30.4375, 2), "30.44");
+    assert_eq!(fixed(-2.5, 0), "-3");
+    assert_eq!(fixed(-0.04, 1), "0.0");
+    let mut inputs = inputs(None);
+    inputs.lookback.days = 1.25;
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &[]);
+    let report = text(&inputs, &plan, &e);
+    assert!(report.contains("(1.3 days)"), "{report}");
+    assert!(report.contains("only 1.3 days of history"), "{report}");
+}
+
+#[test]
+fn an_exact_half_percent_share_prints_the_same_in_the_terminal_and_the_pdf() {
+    let mut inputs = inputs(None);
+    for (family, (credits, queries)) in
+        inputs
+            .families
+            .iter_mut()
+            .zip([(1.5, 10), (3.0, 30), (3.0, 30), (4.5, 10)])
+    {
+        family.family.credits = credits;
+        family.family.queries = queries;
+    }
+    let plan = plan(&inputs);
+    let read_total: f64 = plan.shares.values().sum();
+    assert_eq!(plan.shares[&Share::Served] / read_total, 0.125);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let report = text(&inputs, &plan, &e);
+    assert!(report.contains(" 13%"), "{report}");
+    assert!(!report.contains(" 12%"), "{report}");
+    let files: BTreeMap<String, String> = project(&inputs, &plan, &e, None).into_iter().collect();
+    assert!(files["metrics/served_spend.yaml"].contains("type: percent\n  decimals: 0\n"));
 }
