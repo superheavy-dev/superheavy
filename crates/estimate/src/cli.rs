@@ -79,16 +79,13 @@ fn positive(value: &str) -> Result<f64, String> {
 }
 
 fn pdf_path(value: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(value);
-    let has_extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let split = value.len().saturating_sub(4);
+    let stem = value.get(..split).unwrap_or_default();
     let ends_in_pdf = value
-        .get(value.len().saturating_sub(4)..)
+        .get(split..)
         .is_some_and(|end| end.eq_ignore_ascii_case(".pdf"));
-    if has_extension && ends_in_pdf {
-        Ok(path)
+    if ends_in_pdf && !stem.is_empty() && !stem.ends_with(['/', '\\']) {
+        Ok(PathBuf::from(value))
     } else {
         Err("--pdf needs a path ending in .pdf".to_string())
     }
@@ -639,8 +636,10 @@ mod tests {
             "report.png",
             "report.pdf.png",
             ".pdf",
+            "dir/.pdf",
             "report.pdf/.",
-            "report.pdf/",
+            "Trailing dot.pdf/.",
+            "x.pdf/",
         ] {
             let error = Cli::try_parse_from(["estimate", "--pdf", path])
                 .err()
