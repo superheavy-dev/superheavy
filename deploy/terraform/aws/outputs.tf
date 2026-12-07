@@ -1,5 +1,5 @@
 output "bucket" {
-  description = "The bucket that holds the copy, for SUPERHEAVY_S3_BUCKET and the chart's copy.bucket."
+  description = "The bucket that holds the copy, for the s3:// store of [copy] in superheavy.toml and the chart's copy.bucket."
   value       = aws_s3_bucket.copy.id
 }
 

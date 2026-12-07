@@ -16,16 +16,18 @@ server:
   ui:
     enabled: true
 sync:
-  plan: '{"source": "MYORG-MYACCOUNT"}'
+  databases: [SALES]
+  exclude: [SALES.PII]
+  maxUsdPerDay: 5
+  creditPrice: 3
+  account: myorg-myaccount
+  user: SUPERHEAVY_SYNC
+  role: SUPERHEAVY_SYNC
+  warehouse: SUPERHEAVY_XS
+  database: SUPERHEAVY
+  schema: SYNC
+  storageIntegration: SUPERHEAVY_COPY
   privateKeySecret: superheavy-snowflake-key
-  env:
-    SNOWFLAKE_ACCOUNT: myorg-myaccount
-    SNOWFLAKE_USER: SUPERHEAVY_SYNC
-    SNOWFLAKE_ROLE: SUPERHEAVY_SYNC
-    SNOWFLAKE_WAREHOUSE: SUPERHEAVY_XS
-    SNOWFLAKE_DATABASE: SALES
-    SNOWFLAKE_SCHEMA: SUPERHEAVY
-    SNOWFLAKE_STORAGE_INTEGRATION: SUPERHEAVY_COPY
   serviceAccount:
     annotations:
       eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/superheavy-copy-writer
