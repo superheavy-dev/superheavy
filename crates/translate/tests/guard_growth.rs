@@ -15,6 +15,7 @@ const MIXED_ZERO: &str = "a FLOAT group holds -0.0 and 0.0";
 const DIVISION: &str = "Division by zero";
 const DEPTH_TEN_BOUND: usize = 16384;
 const DEPTH_SEVENTEEN_BOUND: usize = 65536;
+const CONSTANT_BOUND: usize = 8192;
 
 struct Chain {
     name: &'static str,
@@ -1056,5 +1057,159 @@ fn a_guard_bound_after_another_grows_linearly_and_binds_or_is_refused_at_depth()
         db.prepare(sql).unwrap();
         let elapsed = started.elapsed();
         assert!(elapsed.as_secs() < 15, "{source}: {elapsed:?}");
+    }
+}
+
+struct ConstantChain {
+    name: &'static str,
+    start: &'static str,
+    step: fn(&str) -> String,
+    refused: Option<(usize, &'static str)>,
+}
+
+const CONSTANT_CHAINS: [ConstantChain; 13] = [
+    ConstantChain {
+        name: "split_part over a constant string",
+        start: "'a,b,c'",
+        step: |e| format!("split_part({e}, ',', 1)"),
+        refused: Some((5, "nested SPLIT_PART")),
+    },
+    ConstantChain {
+        name: "split_part at a constant position",
+        start: "1",
+        step: |e| format!("length(split_part('a,b,c', ',', {e}))"),
+        refused: Some((5, "nested SPLIT_PART")),
+    },
+    ConstantChain {
+        name: "nullif of a constant by a repeating constant",
+        start: "5",
+        step: |e| format!("nullif({e}, nullif(nullif(1, 2), 3))"),
+        refused: Some((4, "nested NULLIF")),
+    },
+    ConstantChain {
+        name: "remainder by a constant under a repeating dividend",
+        start: "3",
+        step: |e| format!("((7 % (7 % 3)) % {e})"),
+        refused: Some((4, "nested division")),
+    },
+    ConstantChain {
+        name: "float quotient by a constant under a repeating dividend",
+        start: "3e0",
+        step: |e| format!("((7e0 / (7e0 / 3e0)) / {e})"),
+        refused: Some((4, "nested division")),
+    },
+    ConstantChain {
+        name: "split_part, nullif and remainder over one constant",
+        start: "'a,b,c'",
+        step: |e| format!("cast((7 % length(nullif(split_part({e}, ',', 1), 'z'))) as varchar)"),
+        refused: Some((4, "nested SPLIT_PART")),
+    },
+    ConstantChain {
+        name: "nullif of a constant",
+        start: "5",
+        step: |e| format!("nullif({e}, 2)"),
+        refused: None,
+    },
+    ConstantChain {
+        name: "nullif of a repeating constant by a constant",
+        start: "5",
+        step: |e| format!("nullif(nullif(nullif(1, 2), 3), {e})"),
+        refused: None,
+    },
+    ConstantChain {
+        name: "remainder by a constant",
+        start: "3",
+        step: |e| format!("(7 % {e})"),
+        refused: None,
+    },
+    ConstantChain {
+        name: "substr at a constant start",
+        start: "1",
+        step: |e| format!("length(substr('abcdef', {e}))"),
+        refused: None,
+    },
+    ConstantChain {
+        name: "exact quotient by a constant under a repeating dividend",
+        start: "3",
+        step: |e| format!("((7 % (7 % 3)) / {e})"),
+        refused: None,
+    },
+    ConstantChain {
+        name: "exact quotient of a constant by a repeating divisor",
+        start: "3",
+        step: |e| format!("({e} / nullif(nullif(id, 1), 2))"),
+        refused: None,
+    },
+    ConstantChain {
+        name: "exact quotient of a repeating constant by a column",
+        start: "id",
+        step: |e| format!("((7 % (7 % 3)) / ({e} + 1))"),
+        refused: None,
+    },
+];
+
+#[test]
+fn guards_over_constant_operands_grow_linearly_or_are_refused_at_the_third_nested_null_test() {
+    let (_, catalog) = inputs();
+    for chain in &CONSTANT_CHAINS {
+        let mut sizes = Vec::new();
+        let mut value = chain.start.to_owned();
+        for depth in 1..=14 {
+            value = (chain.step)(&value);
+            let source = format!("select {value} from texts");
+            match (
+                translate(&source, &session(), &catalog).outcome,
+                chain.refused,
+            ) {
+                (Ok(translated), Some((at, _))) if depth < at => {
+                    sizes.push(translated.unproven_sql().len());
+                }
+                (Ok(translated), None) => sizes.push(translated.unproven_sql().len()),
+                (Err(refused), Some((at, key))) if depth == at => {
+                    assert!(
+                        format!("{refused:?}").contains(key),
+                        "{}: {refused:?}",
+                        chain.name
+                    );
+                    break;
+                }
+                (outcome, _) => panic!("{} at depth {depth}: {outcome:?}", chain.name),
+            }
+        }
+        match chain.refused {
+            Some(_) => assert!(
+                sizes.iter().all(|size| *size < CONSTANT_BOUND),
+                "{}: {sizes:?}",
+                chain.name
+            ),
+            None => {
+                let per_level = sizes[13] - sizes[12];
+                for pair in sizes[3..].windows(2) {
+                    assert_eq!(pair[1] - pair[0], per_level, "{}: {sizes:?}", chain.name);
+                }
+                assert!(sizes[13] < 2 * DEPTH_TEN_BOUND, "{}: {sizes:?}", chain.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn guards_over_a_constant_nested_to_the_parser_limit_are_refused() {
+    let (_, catalog) = inputs();
+    for (depth, start, step, key) in [
+        (40, "'a,b,c'", "split_part(@, ',', 1)", "nested SPLIT_PART"),
+        (
+            40,
+            "5",
+            "nullif(@, nullif(nullif(1, 2), 3))",
+            "nested NULLIF",
+        ),
+        (20, "3e0", "((7e0 / (7e0 / 3e0)) / @)", "nested division"),
+    ] {
+        let value = (0..depth).fold(start.to_owned(), |sql, _| step.replace('@', &sql));
+        let refused = translate(&format!("select {value} from texts"), &session(), &catalog)
+            .outcome
+            .unwrap_err();
+        assert!(format!("{refused:?}").contains(key), "{refused:?}");
     }
 }
