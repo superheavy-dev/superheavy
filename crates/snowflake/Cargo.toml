@@ -32,6 +32,8 @@ uuid.workspace = true
 fake = ["dep:rand", "tokio/io-util", "tokio/net"]
 
 [dev-dependencies]
+async-trait = "0.1"
+object_store = { version = "0.14", default-features = false }
 bytes = "1"
 duckdb = { version = "1.20001.0", features = ["bundled", "bundled-icu", "json", "parquet"] }
 rand = "0.10"

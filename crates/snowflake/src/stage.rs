@@ -967,3 +967,6 @@ mod tests {
         assert_eq!(removed(), 2);
     }
 }
+
+#[cfg(test)]
+mod into_s3;
