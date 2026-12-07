@@ -1931,17 +1931,15 @@ fn hatchmark_prints_the_pdf_report() {
     let plan = plan(&inputs);
     let e = estimate(&inputs, &plan, &warehouses());
     let dir = tempfile::tempdir().expect("temp dir");
+    let out = dir.path().join("report.pdf");
     superheavy_estimate::pdf::check().expect("hatchmark runs");
-    for name in ["report.pdf", "Quarterly estimate", "report.png"] {
-        let out = dir.path().join(name);
-        superheavy_estimate::pdf::render(
-            &project(&inputs, &plan, &e, Some("superheavy-estimate.csv")),
-            &out,
-        )
-        .expect("hatchmark prints the report");
-        let pdf = std::fs::read(&out).expect("the PDF");
-        assert!(pdf.starts_with(b"%PDF-"), "{name} is not a PDF");
-    }
+    superheavy_estimate::pdf::render(
+        &project(&inputs, &plan, &e, Some("superheavy-estimate.csv")),
+        &out,
+    )
+    .expect("hatchmark prints the report");
+    let pdf = std::fs::read(&out).expect("the PDF");
+    assert!(pdf.starts_with(b"%PDF-"));
     let checked = dir.path().join("project");
     for (path, contents) in project(&inputs, &plan, &e, None) {
         let file = checked.join(path);

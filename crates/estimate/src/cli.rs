@@ -54,7 +54,7 @@ pub struct EstimateArgs {
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Also write a PDF report to share, printed by the Hatchmark CLI [default path: superheavy-estimate.pdf]
-    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = DEFAULT_PDF)]
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = DEFAULT_PDF, value_parser = pdf_path)]
     pub pdf: Option<PathBuf>,
     /// Write the PDF report without opening it [default: opens on a terminal, outside CI]
     #[arg(long, requires = "pdf")]
@@ -76,6 +76,14 @@ fn positive(value: &str) -> Result<f64, String> {
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or_else(|| format!("{value} is not a positive number"))
+}
+
+fn pdf_path(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(extension) if extension.eq_ignore_ascii_case("pdf") => Ok(path),
+        _ => Err("--pdf needs a path ending in .pdf".to_string()),
+    }
 }
 
 fn civil_date(value: &str) -> Result<String, String> {
@@ -614,6 +622,21 @@ mod tests {
             parse(&["--pdf", "q4.pdf"]).pdf,
             Some(PathBuf::from("q4.pdf"))
         );
+        assert_eq!(
+            parse(&["--pdf", "Q4.PDF"]).pdf,
+            Some(PathBuf::from("Q4.PDF"))
+        );
+        for path in ["Quarterly estimate", "report.png", "report.pdf.png", ".pdf"] {
+            let error = Cli::try_parse_from(["estimate", "--pdf", path])
+                .err()
+                .unwrap_or_else(|| panic!("{path} is accepted"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("--pdf needs a path ending in .pdf"),
+                "{error}"
+            );
+        }
         assert!(parse(&["--pdf", "--no-open"]).no_open);
         assert!(!parse(&["--pdf"]).no_open);
         assert!(

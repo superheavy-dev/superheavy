@@ -88,22 +88,21 @@ pub fn render(project: &[(String, String)], out: &Path) -> Result<(), Error> {
         }
         std::fs::write(path, contents).map_err(io)?;
     }
-    let staged = dir.path().join("report.pdf");
     let output = hatchmark()
         .arg("render")
         .arg(REPORT)
         .arg("--cwd")
         .arg(dir.path())
         .arg("--out")
-        .arg(&staged)
+        .arg(out)
         .args(["--install-browser", "--json"])
         .output()
         .map_err(spawn_error)?;
-    if !output.status.success() {
-        return Err(Error::Failed(failure(&output)));
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(Error::Failed(failure(&output)))
     }
-    std::fs::copy(&staged, out).map_err(io)?;
-    Ok(())
 }
 
 fn failure(output: &std::process::Output) -> String {
