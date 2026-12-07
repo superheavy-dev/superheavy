@@ -17,6 +17,7 @@ use superheavy_snowflake::account_usage::{
     DayCredits, Exclusion, Lookback, Metering, ReadFamily, Workload,
 };
 
+pub mod cache;
 pub mod cli;
 pub mod connection;
 pub mod pdf;

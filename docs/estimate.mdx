@@ -105,10 +105,39 @@ alone they replace the file.
 | `--pdf [file]` | Also writes a PDF report to share with your team, default `superheavy-estimate.pdf`, and opens it. The path must end in `.pdf`. It leads with the net savings, says what Superheavy is, and shows where the savings come from and why the other reads stay on Snowflake. The [Hatchmark](https://hatchmark.dev) CLI prints it (`npm install -g hatchmark`, Node.js 22.18 or later); the estimate checks for it before it connects. Hatchmark runs with its telemetry off and uses Chrome, Edge or Chromium, downloading a headless Chromium once if it finds none. |
 | `--no-open` | Writes the PDF report without opening it. It is never opened when stdout is not a terminal or `CI` is set. |
 | `-y, --yes` | Asks nothing: no connection picker, no confirmation, no browser sign-in. The estimate also asks nothing with `--json` or when stdin or stderr is not a terminal. |
+| `--refresh` | Reads the account again instead of reusing what an estimate read from it in the last 24 hours. |
 | `--show-sql` | Prints every statement the estimate runs, with the figure it feeds, and exits without connecting. |
 
 `NO_COLOR` turns colour off. `HTTPS_PROXY` and `ALL_PROXY` are honoured; TLS still runs end to end to
 the account's host, so a proxy sees only that host name. The estimate follows no redirects.
+
+### Reruns
+
+On macOS and Linux, when the connection names a user, what the estimate reads from the account is
+kept for 24 hours, and a rerun that changes only the commitment, `--out` or `--pdf` computes again
+at once, with no Snowflake sign-in and no query. That covers the `--pdf` rerun the report suggests.
+A rerun with another `--credit-price` is just as quick unless the new price changes which reads
+Superheavy would serve; then it reads the account again. A reused run prints when the data was read:
+
+```text
+Using data collected at 11:42 (2 h ago). Run with --refresh to collect again.
+```
+
+The estimate also reads the account again when the data is 24 hours old, when `--refresh` is given,
+or when any of these differ from the run that read it: the Superheavy version, `--days`, or the
+connection's account identifier, host, user, role or kind of sign-in (key pair, programmatic access
+token, OAuth or browser). The connection's name and warehouse don't matter. A connection without a
+`user` (or `SNOWFLAKE_USER`) keeps nothing, and nothing is kept on Windows; every run there
+signs in.
+
+The data is a JSON file per connection in `superheavy/estimate` under `XDG_CACHE_HOME` when it is
+set, else under `~/Library/Caches` on macOS or `~/.cache` on Linux. Only you can read it. The
+estimate makes the directory private and ignores the file if it or the directory is a symbolic link,
+belongs to another user or is open to others. It holds the figures the estimate computes from:
+credits per warehouse and day, query counts and credits per role, user and client application, table
+names with their sizes, write counts and policy names, query-shape hashes with their credits and the
+names of the constructs that keep them on Snowflake, and warehouse uptime. It holds no SQL text, no
+literal and no credential, and the file is never sent anywhere. Delete the directory to remove it.
 
 The estimate tags its session with `QUERY_TAG = '{"app":"superheavy","purpose":"estimate"}'`, so you
 can find its queries in `QUERY_HISTORY`. Any `ALTER WAREHOUSE` statement in the output is a
