@@ -8,7 +8,6 @@ use crate::{Client, Rows};
 
 const PARALLEL_DOWNLOADS: usize = 4;
 
-/// How long the stall timeout of [`download_client`] waits in production.
 pub(crate) const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,8 +46,6 @@ struct Download {
     path: ObjectPath,
 }
 
-/// The HTTP client that downloads staged files: a download that sends nothing for `stall`
-/// fails instead of holding the round.
 pub(crate) fn download_client(stall: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(stall)
@@ -160,9 +157,6 @@ impl Stage {
         ))
     }
 
-    /// Downloads the landing's files into the store, [`PARALLEL_DOWNLOADS`] at a time. Each
-    /// file's URL is signed when its download starts and signed again once if it is refused,
-    /// so a landing that waits longer than a URL lives still lands the same unload.
     pub(crate) async fn land<S: ObjectStore + Sync>(
         &self,
         client: &Client,
@@ -241,8 +235,6 @@ impl Stage {
             .map_err(|e| crate::Error::from(e.without_url()))?)
     }
 
-    /// Removes the files of every unload under the stage whose newest file is older than
-    /// `older_than`, such as those of a run that stopped before it cleared them.
     pub(crate) async fn sweep(
         &self,
         client: &Client,
@@ -306,8 +298,6 @@ impl Stage {
     }
 }
 
-/// Seconds since the Unix epoch of a date such as `Sun, 6 Dec 2026 13:44:16 GMT`, the form
-/// Snowflake's LIST returns.
 fn http_date(text: &str) -> Option<u64> {
     let [_, day, month, year, time, "GMT"] = text.split_whitespace().collect::<Vec<_>>()[..] else {
         return None;
@@ -520,7 +510,6 @@ mod tests {
             .to_string()
     }
 
-    /// Serves each request with what `respond` returns for its path.
     async fn serve<F, R>(respond: F) -> String
     where
         F: Fn(String) -> R + Send + Sync + 'static,
@@ -542,8 +531,6 @@ mod tests {
         base
     }
 
-    /// A signed URL's path: the milliseconds since `epoch` it was signed at, then the file's
-    /// path under the stage.
     fn signed_at(path: &str) -> u128 {
         path.split('/').nth(1).unwrap().parse().unwrap()
     }
@@ -813,12 +800,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_that_stalls_fails_within_the_stall_timeout() {
-        let base = serve(|_| async {
-            let mut partial = reply("200 OK", b"abcdef");
-            partial.truncate(partial.len() - 3);
-            partial
-        })
-        .await;
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = http.accept().await.unwrap();
+                tokio::spawn(async move {
+                    read_path(&mut stream).await;
+                    let mut partial = reply("200 OK", b"abcdef");
+                    partial.truncate(partial.len() - 3);
+                    let _ = stream.write_all(&partial).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
         let held = serve(|_| async {
             tokio::time::sleep(Duration::from_secs(30)).await;
             Vec::new()
