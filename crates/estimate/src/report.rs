@@ -573,9 +573,19 @@ pub(crate) fn usd_range(range: Range) -> String {
     format!("{} to {}", usd(range.low), usd(range.high))
 }
 
+/// VALUE to DECIMALS places, with halves rounded away from zero as the PDF report rounds them.
+pub fn fixed(value: f64, decimals: u8) -> String {
+    let scale = 10f64.powi(i32::from(decimals));
+    format!(
+        "{:.*}",
+        usize::from(decimals),
+        (value * scale).round() / scale + 0.0
+    )
+}
+
 pub(crate) fn percent(part: f64, whole: f64) -> String {
     if whole > 0.0 {
-        format!("{:.0}%", 100.0 * part / whole + 0.0)
+        format!("{}%", fixed(100.0 * part / whole, 0))
     } else {
         "-".into()
     }
@@ -596,8 +606,12 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
     let _ = writeln!(out, "Superheavy savings estimate\n");
     let _ = writeln!(
         out,
-        "Lookback: {} to {} UTC ({:.1} days), scaled to a {DAYS_PER_MONTH:.2}-day month. Region {}.",
-        inputs.lookback.from, inputs.lookback.to, inputs.lookback.days, inputs.region
+        "Lookback: {} to {} UTC ({} days), scaled to a {}-day month. Region {}.",
+        inputs.lookback.from,
+        inputs.lookback.to,
+        fixed(inputs.lookback.days, 1),
+        fixed(DAYS_PER_MONTH, 2),
+        inputs.region
     );
     let _ = writeln!(
         out,
@@ -606,8 +620,9 @@ pub fn text(inputs: &Inputs, plan: &Plan, estimate: &Estimate) -> String {
     if inputs.lookback.days < SHORT_LOOKBACK_DAYS {
         let _ = writeln!(
             out,
-            "Warning: only {:.1} days of history, so every monthly figure is that history scaled {:.0}x. Run again once the account has a week or more.",
-            inputs.lookback.days, m
+            "Warning: only {} days of history, so every monthly figure is that history scaled {}x. Run again once the account has a week or more.",
+            fixed(inputs.lookback.days, 1),
+            fixed(m, 0)
         );
     }
     let _ = writeln!(

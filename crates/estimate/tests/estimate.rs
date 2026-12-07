@@ -4,7 +4,7 @@ use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Wareh
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
 use superheavy_estimate::pdf::{markdown, project};
-use superheavy_estimate::report::{csv, json, rows, statements, text};
+use superheavy_estimate::report::{csv, fixed, json, rows, statements, text};
 use superheavy_estimate::{
     Commitment, CreditPrice, Inputs, Share, estimate, plan, solo_resume_factor,
 };
@@ -1923,4 +1923,43 @@ fn hatchmark_prints_the_pdf_report() {
         "{}",
         String::from_utf8_lossy(&check.stdout)
     );
+}
+
+#[test]
+fn the_terminal_rounds_halves_up_as_the_pdf_report_does() {
+    assert_eq!(fixed(12.5, 0), "13");
+    assert_eq!(fixed(1.25, 1), "1.3");
+    assert_eq!(fixed(30.4375, 2), "30.44");
+    assert_eq!(fixed(-2.5, 0), "-3");
+    assert_eq!(fixed(-0.04, 1), "0.0");
+    let mut inputs = inputs(None);
+    inputs.lookback.days = 1.25;
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &[]);
+    let report = text(&inputs, &plan, &e);
+    assert!(report.contains("(1.3 days)"), "{report}");
+    assert!(report.contains("only 1.3 days of history"), "{report}");
+}
+
+#[test]
+fn an_exact_half_percent_share_prints_the_same_in_the_terminal_and_the_pdf() {
+    let mut inputs = inputs(None);
+    for (family, (credits, queries)) in
+        inputs
+            .families
+            .iter_mut()
+            .zip([(1.5, 10), (3.0, 30), (3.0, 30), (4.5, 10)])
+    {
+        family.family.credits = credits;
+        family.family.queries = queries;
+    }
+    let plan = plan(&inputs);
+    let read_total: f64 = plan.shares.values().sum();
+    assert_eq!(plan.shares[&Share::Served] / read_total, 0.125);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let report = text(&inputs, &plan, &e);
+    assert!(report.contains(" 13%"), "{report}");
+    assert!(!report.contains(" 12%"), "{report}");
+    let files: BTreeMap<String, String> = project(&inputs, &plan, &e, None).into_iter().collect();
+    assert!(files["metrics/served_spend.yaml"].contains("type: percent\n  decimals: 0\n"));
 }
