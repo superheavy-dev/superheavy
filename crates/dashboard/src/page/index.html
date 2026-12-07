@@ -3,54 +3,70 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Superheavy front door</title>
+<meta name="color-scheme" content="light dark">
+<title>Superheavy</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
 <main>
-<header>
-<h1>Superheavy front door</h1>
-<p class="meta"><span id="version"></span> <span id="uptime"></span> <span id="updated"></span></p>
-<p id="error" class="warning" hidden>The front door does not answer. The figures below are from the last answer.</p>
+<header class="top">
+<p class="brand"><svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><polygon points="11,14 37,14 57,50 37,86 11,86 31,50"></polygon><polygon points="43,14 69,14 89,50 69,86 43,86 63,50"></polygon></svg><span class="wordmark">Superheavy</span></p>
+<p class="meta"><span id="version"></span><span id="uptime"></span><span id="updated" class="strong"></span></p>
 </header>
 
-<section>
-<div class="cards">
-<div class="card"><span>Answered from the mirror</span><strong id="mirror">-</strong></div>
-<div class="card"><span>Sent to Snowflake</span><strong id="snowflake">-</strong></div>
-<div class="card"><span>Hit rate</span><strong id="hit-rate">-</strong></div>
-<div class="card"><span>Bypass</span><strong id="bypass">-</strong></div>
+<div class="notices">
+<p id="unreachable" class="notice" role="status" hidden><span class="icon alert" aria-hidden="true"></span><span><strong>Superheavy does not answer.</strong> The figures below are from the last answer.</span></p>
+<p id="bypass-on" class="notice" hidden><span class="icon alert" aria-hidden="true"></span><span><strong>Bypass on.</strong> Every query goes to Snowflake.</span></p>
+<p id="no-copy" class="notice" hidden><span class="icon pending" aria-hidden="true"></span><span><strong>No copy is set up.</strong> Every query goes to Snowflake and none is counted.</span></p>
+<p id="first-copy" class="notice" hidden><span class="icon copying" aria-hidden="true"></span><span><strong>First copy in progress.</strong> Queries that read a table go to Snowflake until its first copy finishes.</span></p>
 </div>
-<div class="bar" aria-hidden="true"><div id="hit-bar" class="served"></div></div>
-<p id="counts-note" class="note"></p>
+
+<section class="hero">
+<h1 class="headline"><span id="hit-rate" class="display">-</span> <span class="headline-text">of queries answered by Superheavy</span></h1>
+<div class="hero-body">
+<div class="split">
+<p id="counts" class="lead"></p>
+<div class="bar" aria-hidden="true"><div id="answered-bar" class="answered"></div><div class="sent"></div></div>
+<p class="legend"><span class="key"><span class="icon current" aria-hidden="true"></span>Answered by Superheavy <strong id="answered">-</strong></span><span class="key"><span class="icon pending" aria-hidden="true"></span>Sent to Snowflake <strong id="sent">-</strong></span><span>SQL API requests are not counted.</span></p>
+</div>
+<div class="panel">
+<p class="panel-label">Estimated net savings</p>
+<div id="savings" class="panel-stack" hidden>
+<p class="figure"><span id="savings-month"></span><span class="unit"> /mo</span></p>
+<p id="savings-year"></p>
+<p id="savings-source" class="panel-muted"></p>
+</div>
+<div id="no-estimate" class="panel-stack" hidden>
+<p class="command"><span class="prompt">$</span> superheavy estimate</p>
+<p class="panel-muted">No estimate. Run superheavy estimate and set estimate under [ui] to the CSV it writes.</p>
+</div>
+</div>
+</div>
 </section>
 
-<section>
-<h2>Estimated net savings</h2>
-<p id="savings">-</p>
+<section id="reasons" class="reasons" hidden>
+<div class="section-head">
+<h2>Why queries go to Snowflake</h2>
+<p id="reasons-share" class="aside"></p>
+</div>
+<ol id="fallbacks" class="rows"></ol>
+<p id="no-fallbacks" class="empty" hidden>No query has gone to Snowflake since Superheavy started.</p>
 </section>
 
-<section>
-<h2>Top reasons queries go to Snowflake</h2>
-<table>
-<thead><tr><th>Reason</th><th class="num">Queries</th><th class="num">Share</th></tr></thead>
-<tbody id="fallbacks"></tbody>
-</table>
-<p id="no-fallbacks" class="note" hidden>No routed statement has gone to Snowflake since the front door started.</p>
+<section id="tables-section" class="tables" hidden>
+<div id="tables-bar" class="tables-bar">
+<p id="tables-summary" class="summary"><span id="summary-icon" class="icon current" aria-hidden="true"></span><span id="summary-count" class="summary-count"></span><span id="summary-detail" class="aside"></span></p>
+<h2 id="tables-heading" class="tables-heading">Copied tables <span id="tables-count" class="aside"></span></h2>
+<button id="tables-toggle" class="pill" type="button" aria-controls="tables" aria-expanded="false">Show tables</button>
+</div>
+<ul id="tables" class="rows"></ul>
+<p id="tables-note" class="empty" hidden></p>
 </section>
 
-<section>
-<h2>Mirrored tables</h2>
-<table>
-<thead><tr><th>Table</th><th>State</th><th class="num">Rows</th><th>Copied</th><th>Last confirmed equal</th><th>Changed at source</th></tr></thead>
-<tbody id="tables"></tbody>
-</table>
-<p id="tables-note" class="note"></p>
-</section>
-
-<footer>
-<p>Read-only. Times are Snowflake's clock, in UTC. Refreshes every 5 seconds.</p>
+<footer class="foot">
+<p>Read-only. Refreshes every 5 seconds.</p>
+<p>A Snowflake cache in your own cloud.</p>
 </footer>
 </main>
 </body>
