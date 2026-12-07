@@ -1197,6 +1197,7 @@ mod tests {
         hold: Option<Hold>,
         arrivals: Option<PathBuf>,
         presigned: Option<String>,
+        failed_removes: Arc<AtomicU64>,
     }
 
     #[derive(Clone)]
@@ -1454,6 +1455,7 @@ mod tests {
                 hold: None,
                 arrivals: None,
                 presigned: None,
+                failed_removes: Arc::default(),
             }
         }
     }
@@ -1711,6 +1713,15 @@ mod tests {
                 }));
                 let row: Vec<Option<&str>> = row.iter().map(|v| Some(v.as_str())).collect();
                 rows(&["NOW"], &[&row])
+            } else if sql.starts_with("REMOVE @")
+                && knobs
+                    .failed_removes
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return Err("000604".into());
+            } else if sql.starts_with("LIST @") {
+                rows(&["name", "size", "md5", "last_modified"], &[])
             } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
                 rows(&["status"], &[])
             } else if let Some(target) = sql
@@ -3539,7 +3550,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_s3_mirror_fills_through_the_internal_stage() {
+    async fn an_s3_mirror_fills_through_the_internal_stage_and_clears_each_unload_after_its_commit()
+    {
         use futures_util::TryStreamExt as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -3588,8 +3600,10 @@ mod tests {
                 }
             })),
             presigned: Some(base),
+            failed_removes: Arc::new(AtomicU64::new(1)),
             ..Knobs::new()
         };
+        let token = knobs.token.clone();
         let unexpected = Arc::new(Mutex::new(Vec::new()));
         let (client, requests) = account_recording(PathBuf::new(), unexpected.clone(), knobs).await;
         let dir = tempfile::tempdir().unwrap();
@@ -3614,7 +3628,13 @@ mod tests {
                     poll_every: Duration::from_millis(200),
                     poll_timeout: Duration::from_secs(2),
                 },
-                Stop::on(wait_for(root, |log| confirmed_after_commit(log, 1))),
+                Stop::on(async {
+                    wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+                    token.store(8, Ordering::SeqCst);
+                    wait_for(root, |log| confirmed_after_commit(log, 2)).await;
+                    token.store(9, Ordering::SeqCst);
+                    wait_for(root, |log| confirmed_after_commit(log, 3)).await;
+                }),
             ),
         )
         .await
@@ -3640,16 +3660,40 @@ mod tests {
         let mut expected = unloaded_keys.clone();
         expected.sort();
         assert_eq!(fetched_keys, expected);
-        let removed = requests
-            .lock()
-            .unwrap()
+        let sent = requests.lock().unwrap().clone();
+        let prefixes: Vec<&str> = unloads
             .iter()
-            .filter(|sql| sql.starts_with("REMOVE @\"D\".\"S\".\"STAGE\"/"))
-            .count();
-        assert!(removed >= unloaded_keys.len(), "{removed} removes");
+            .map(|sql| sql[TARGET.len()..].split('/').next().unwrap())
+            .collect();
+        let at = |wanted: &str| -> Vec<usize> {
+            sent.iter()
+                .enumerate()
+                .filter(|(_, sql)| *sql == wanted)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let unload_at = |prefix: &str| {
+            sent.iter()
+                .position(|sql| sql.starts_with(&format!("{TARGET}{prefix}/")))
+                .unwrap()
+        };
+        let remove = |prefix: &str| format!("REMOVE @\"D\".\"S\".\"STAGE\"/{prefix}/");
+        let first = at(&remove(prefixes[0]));
+        assert_eq!(first.len(), 2, "{sent:?}");
+        assert!(first[0] > unload_at(prefixes[1]), "{sent:?}");
+        assert!(first[1] > unload_at(prefixes[2]), "{sent:?}");
+        assert!(
+            at(&remove(prefixes[1]))
+                .iter()
+                .all(|&i| i > unload_at(prefixes[2])),
+            "{sent:?}"
+        );
+        assert_eq!(at(&remove(prefixes[1])).len(), 1, "{sent:?}");
 
         let log = events(root);
-        let committed = kind(&log, "commit")[0]["snapshot"].as_i64().unwrap();
+        let committed = kind(&log, "commit").last().unwrap()["snapshot"]
+            .as_i64()
+            .unwrap();
         let state = FileCatalog::new(store.clone())
             .load(&table())
             .await

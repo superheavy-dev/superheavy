@@ -12,13 +12,20 @@ use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
 use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+use futures_util::StreamExt as _;
 use futures_util::TryStreamExt;
 use object_store::CredentialProvider;
+use object_store::WriteMultipart;
 use object_store::aws::{AmazonS3Builder, AwsCredential};
 use object_store::{
     GetOptions, GetRange, ObjectStore as _, ObjectStoreExt as _, PutOptions, UpdateVersion,
 };
-use superheavy_core::{ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError, Suffix};
+use superheavy_core::{
+    ETag, Object, ObjectPath, ObjectStore, PutMode, StoreError, Suffix, check_size, size_mismatch,
+};
+
+const PART_SIZE: usize = 8 * 1024 * 1024;
+const PARTS_IN_FLIGHT: usize = 2;
 use tokio::sync::Mutex;
 
 /// An S3 bucket, or a prefix in one, using S3's conditional writes.
@@ -803,6 +810,61 @@ impl ObjectStore for S3Store {
         }
     }
 
+    async fn put_chunks(
+        &self,
+        path: &ObjectPath,
+        size: u64,
+        chunks: impl futures_util::Stream<Item = Result<Vec<u8>, StoreError>> + Send,
+    ) -> Result<(), StoreError> {
+        let key = self.key(path)?;
+        let mut chunks = std::pin::pin!(chunks);
+        if size < PART_SIZE as u64 {
+            let mut bytes = Vec::with_capacity(PART_SIZE.min(size as usize));
+            while let Some(chunk) = chunks.next().await {
+                bytes.extend_from_slice(&chunk?);
+                check_size(path, size, bytes.len())?;
+            }
+            if bytes.len() as u64 != size {
+                return Err(size_mismatch(path, size, bytes.len() as u64));
+            }
+            return self
+                .bucket
+                .put(&key, bytes.into())
+                .await
+                .map(drop)
+                .map_err(convert);
+        }
+        let mut upload = WriteMultipart::new_with_chunk_size(
+            self.bucket.put_multipart(&key).await.map_err(convert)?,
+            PART_SIZE,
+        );
+        let mut received = 0usize;
+        let written = async {
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk?;
+                received += chunk.len();
+                check_size(path, size, received)?;
+                upload
+                    .wait_for_capacity(PARTS_IN_FLIGHT)
+                    .await
+                    .map_err(convert)?;
+                upload.write(&chunk);
+            }
+            if received as u64 != size {
+                return Err(size_mismatch(path, size, received as u64));
+            }
+            Ok(())
+        }
+        .await;
+        match written {
+            Ok(()) => upload.finish().await.map(drop).map_err(convert),
+            Err(e) => {
+                let _ = upload.abort().await;
+                Err(e)
+            }
+        }
+    }
+
     async fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectPath>, StoreError> {
         let listed = format!("{}{}", self.prefix, prefix.0);
         let directory = listed.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -841,6 +903,57 @@ mod tests {
 
     fn store(prefix: &str) -> S3Store {
         S3Store::with_client(Arc::new(object_store::memory::InMemory::new()), "b", prefix).unwrap()
+    }
+
+    fn chunked(
+        bytes: &[u8],
+        chunk: usize,
+    ) -> impl futures_util::Stream<Item = Result<Vec<u8>, StoreError>> + Send + use<> {
+        let chunks: Vec<Result<Vec<u8>, StoreError>> =
+            bytes.chunks(chunk).map(|c| Ok(c.to_vec())).collect();
+        futures_util::stream::iter(chunks)
+    }
+
+    #[tokio::test]
+    async fn chunks_land_as_one_object_in_parts_or_whole_and_a_wrong_size_changes_nothing() {
+        let store = store("mirror");
+        let large: Vec<u8> = (0..PART_SIZE * 2 + 12_345)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        for (name, bytes) in [("large", &large[..]), ("small", &large[..1000])] {
+            let path = ObjectPath(name.into());
+            store
+                .put_chunks(&path, bytes.len() as u64, chunked(bytes, 64 * 1024))
+                .await
+                .unwrap();
+            assert_eq!(store.get(&path).await.unwrap().bytes, bytes);
+            for claimed in [bytes.len() as u64 - 1, bytes.len() as u64 + 1] {
+                let error = store
+                    .put_chunks(&path, claimed, chunked(&vec![7; bytes.len()], 64 * 1024))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!("{claimed} it should have")),
+                    "{error}"
+                );
+                assert_eq!(store.get(&path).await.unwrap().bytes, bytes);
+            }
+            let failing = futures_util::stream::iter([
+                Ok(vec![7; PART_SIZE]),
+                Err(StoreError::Other("the download broke".into())),
+            ]);
+            let error = store
+                .put_chunks(&path, bytes.len() as u64, failing)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("the download broke") || error.contains("it should have"),
+                "{error}"
+            );
+            assert_eq!(store.get(&path).await.unwrap().bytes, bytes);
+        }
     }
 
     #[test]

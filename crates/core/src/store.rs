@@ -40,6 +40,28 @@ pub enum StoreError {
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// Fails once `received` bytes of an object written by [`ObjectStore::put_chunks`] pass
+/// its `size`.
+pub fn check_size(path: &ObjectPath, size: u64, received: usize) -> Result<(), StoreError> {
+    if received as u64 > size {
+        return Err(size_mismatch(path, size, received as u64));
+    }
+    Ok(())
+}
+
+/// The error of an object written by [`ObjectStore::put_chunks`] whose chunks do not add up
+/// to its `size`.
+pub fn size_mismatch(path: &ObjectPath, size: u64, received: u64) -> StoreError {
+    StoreError::Other(
+        format!(
+            "{:?} received {received}{} bytes, not the {size} it should have",
+            path.0,
+            if received > size { " or more" } else { "" }
+        )
+        .into(),
+    )
+}
+
 pub trait ObjectStore {
     fn get(&self, path: &ObjectPath) -> impl Future<Output = Result<Object, StoreError>> + Send;
 
@@ -71,6 +93,33 @@ pub trait ObjectStore {
         bytes: Vec<u8>,
         mode: PutMode,
     ) -> impl Future<Output = Result<ETag, StoreError>> + Send;
+
+    /// Writes the object at `path` from `chunks` in order, replacing any object there. Fails
+    /// without changing the object when a chunk fails or the chunks do not add up to `size`
+    /// bytes. A store that uploads in parts holds only a few parts in memory; the default
+    /// collects the chunks and calls [`ObjectStore::put`].
+    fn put_chunks(
+        &self,
+        path: &ObjectPath,
+        size: u64,
+        chunks: impl futures_core::Stream<Item = Result<Vec<u8>, StoreError>> + Send,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let mut chunks = std::pin::pin!(chunks);
+            let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+            while let Some(chunk) = std::future::poll_fn(|cx| chunks.as_mut().poll_next(cx)).await {
+                bytes.extend_from_slice(&chunk?);
+                check_size(path, size, bytes.len())?;
+            }
+            if bytes.len() as u64 != size {
+                return Err(size_mismatch(path, size, bytes.len() as u64));
+            }
+            self.put(path, bytes, PutMode::Overwrite).await.map(drop)
+        }
+    }
 
     /// Lists every object whose key starts with `prefix`, in key order.
     fn list(

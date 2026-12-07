@@ -5,7 +5,7 @@ This directory takes Superheavy from a laptop to a staging or production cluster
 | Path | What it is |
 | --- | --- |
 | [`../Dockerfile`](../Dockerfile) | A static `superheavy` binary on a distroless, non-root base, for linux/amd64 and linux/arm64. |
-| [`terraform/aws`](terraform/aws) | The mirror bucket, a read-only role for the front door, a read-write role for sync, and the role a Snowflake storage integration assumes. |
+| [`terraform/aws`](terraform/aws) | The mirror bucket, a read-only role for the front door, a read-write role for sync, and, if you use one, the role a Snowflake storage integration assumes. |
 | [`helm/superheavy`](helm/superheavy) | The front door and the sync daemon on Kubernetes. |
 | [`observability`](observability) | Prometheus scrape config and alerts, and a Grafana dashboard. |
 
@@ -37,8 +37,10 @@ overwritten and deleted versions for `noncurrent_version_days` (7 by default) an
 incomplete uploads after a day. Lifecycle rules never expire current objects, because the mirror
 removes the files it no longer needs itself.
 
-`superheavy sync run` unloads through a Snowflake external stage, which needs a storage
-integration. Create it with the `snowflake_role_arn` output once the role exists, so apply twice:
+Without a storage integration, `superheavy sync run` unloads through an internal stage and
+downloads the files into the bucket, and one apply is enough. To unload straight into the bucket
+through an external stage instead, create the integration with the `snowflake_role_arn` output
+once the role exists, so apply twice:
 
 1. Apply once, then create the integration with a role ARN of
    `arn:aws:iam::<account>:role/superheavy-snowflake-stage` and the `mirror_url` output as its

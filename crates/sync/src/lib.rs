@@ -85,10 +85,13 @@ then suspends SNOWFLAKE_WAREHOUSE when no statement runs or waits on it, so the 
 no idle time while the round writes the mirror; without OPERATE on the warehouse, run says so
 once in the event log and leaves it to its AUTO_SUSPEND.
 
-With SUPERHEAVY_S3_BUCKET and SUPERHEAVY_S3_PREFIX set, the mirror is in S3 under that prefix,
-read and written with the standard AWS credential chain; otherwise it is in <dir>/store. Copies
-unload to SYNC_STAGE and run downloads each file through a pre-signed URL into the mirror, which
-needs only CREATE STAGE on SNOWFLAKE_SCHEMA. With SNOWFLAKE_STORAGE_INTEGRATION also set, copies
+With SUPERHEAVY_S3_BUCKET set, the copy is in S3 under SUPERHEAVY_S3_PREFIX, which must also be
+set, read and written with the standard AWS credential chain; otherwise it is in <dir>/store.
+Copies unload to SYNC_STAGE, and run downloads each file into the copy, four at a time, through a
+URL it signs when the download starts. It removes each unload from the stage once its copy is
+committed or abandoned, and on start removes unloads an earlier run left there over a day ago.
+This needs USAGE on SNOWFLAKE_DATABASE and SNOWFLAKE_SCHEMA and CREATE STAGE on the schema, or
+READ and WRITE on an existing SYNC_STAGE. With SNOWFLAKE_STORAGE_INTEGRATION also set, copies
 unload through an external stage on that integration straight into the bucket, and the
 integration's role must be able to write to the prefix.
 

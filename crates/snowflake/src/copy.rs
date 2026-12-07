@@ -298,7 +298,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         let located = match &unloaded {
             Ok((files, _)) => {
                 self.stage
-                    .locate(&self.client, &self.store, &prefix, files, staging)
+                    .locate(&self.store, &prefix, files, staging)
                     .await
             }
             Err(_) => Ok((Vec::new(), None)),

@@ -19,6 +19,7 @@ pub(crate) const DOES_NOT_EXIST: [&str; 2] = ["002003", "002043"];
 const SERVER_NOW: &str = "DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
 // Snowflake: takes a statement timeout in whole seconds.
 const POLL_STATEMENT_LIMIT: Duration = Duration::from_secs(120);
+const STALE_UNLOADS: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -133,6 +134,8 @@ pub struct SnowflakeSource<S> {
     counts: Mutex<Counts>,
     pub(crate) policy_states: bool,
     pub(crate) landings: Mutex<Vec<(Landing, bool)>>,
+    uncleared: Mutex<Vec<String>>,
+    stage_swept: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -195,11 +198,13 @@ impl<S> SnowflakeSource<S> {
             source,
             store,
             stage,
-            http: reqwest::Client::new(),
+            http: crate::stage::download_client(crate::stage::DOWNLOAD_STALL),
             sibling_check_every: Duration::from_secs(60),
             census: Mutex::new(None),
             counts: Mutex::default(),
             landings: Mutex::default(),
+            uncleared: Mutex::default(),
+            stage_swept: std::sync::atomic::AtomicBool::new(false),
             policy_states: false,
         }
     }
@@ -1181,13 +1186,35 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     }
 
     async fn round_staged(&self) {
-        let landings = std::mem::take(&mut *self.landings.lock().expect("landings lock"));
-        for (landing, keep) in landings {
-            let _ = self
-                .stage
-                .land(&self.client, &self.http, &self.store, landing, keep)
-                .await;
+        use std::sync::atomic::Ordering;
+        if !self.stage_swept.load(Ordering::SeqCst)
+            && self.stage.sweep(&self.client, STALE_UNLOADS).await.is_ok()
+        {
+            self.stage_swept.store(true, Ordering::SeqCst);
         }
+        let mut clear = std::mem::take(&mut *self.uncleared.lock().expect("uncleared lock"));
+        let landings = std::mem::take(&mut *self.landings.lock().expect("landings lock"));
+        let mut landed = Vec::new();
+        for (landing, keep) in landings {
+            if keep {
+                let _ = self
+                    .stage
+                    .land(&self.client, &self.http, &self.store, &landing)
+                    .await;
+                landed.push(landing.prefix);
+            } else {
+                clear.push(landing.prefix);
+            }
+        }
+        for prefix in clear {
+            if self.stage.clear(&self.client, &prefix).await.is_err() {
+                landed.push(prefix);
+            }
+        }
+        self.uncleared
+            .lock()
+            .expect("uncleared lock")
+            .extend(landed);
     }
 }
 

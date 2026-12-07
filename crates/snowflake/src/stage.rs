@@ -1,10 +1,15 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use futures_util::StreamExt as _;
-use superheavy_core::{Ident, ObjectPath, ObjectStore, PutMode};
+use superheavy_core::{Ident, ObjectPath, ObjectStore, StoreError};
 
 use crate::source::{SourceError, literal, quote};
 use crate::{Client, Rows};
 
 const PARALLEL_DOWNLOADS: usize = 4;
+
+/// How long the stall timeout of [`download_client`] waits in production.
+pub(crate) const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {
@@ -32,57 +37,28 @@ pub(crate) struct Unloaded {
 }
 
 pub(crate) struct Landing {
-    prefix: String,
+    pub(crate) prefix: String,
     downloads: Vec<Download>,
 }
 
 struct Download {
     name: String,
-    url: String,
+    size: u64,
     path: ObjectPath,
 }
 
-async fn download<S: ObjectStore + Sync>(
-    http: &reqwest::Client,
-    store: &S,
-    downloads: &[Download],
-) -> Result<(), SourceError> {
-    let mut pending = downloads.iter();
-    let mut running = futures_util::stream::FuturesUnordered::new();
-    for file in pending.by_ref().take(PARALLEL_DOWNLOADS) {
-        running.push(fetch(http, store, file));
-    }
-    while let Some(fetched) = running.next().await {
-        fetched?;
-        if let Some(file) = pending.next() {
-            running.push(fetch(http, store, file));
-        }
-    }
-    Ok(())
+/// The HTTP client that downloads staged files: a download that sends nothing for `stall`
+/// fails instead of holding the round.
+pub(crate) fn download_client(stall: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(stall)
+        .read_timeout(stall)
+        .build()
+        .expect("an HTTP client with timeouts")
 }
 
-async fn fetch<S: ObjectStore + Sync>(
-    http: &reqwest::Client,
-    store: &S,
-    file: &Download,
-) -> Result<(), SourceError> {
-    let response = http
-        .get(&file.url)
-        .send()
-        .await
-        .map_err(crate::Error::from)?;
-    if !response.status().is_success() {
-        return Err(SourceError::Unexpected(format!(
-            "downloading {} returned HTTP {}",
-            file.name,
-            response.status()
-        )));
-    }
-    let bytes = response.bytes().await.map_err(crate::Error::from)?;
-    store
-        .put(&file.path, Vec::from(bytes), PutMode::Overwrite)
-        .await?;
-    Ok(())
+fn store_error(e: reqwest::Error) -> StoreError {
+    StoreError::Other(Box::new(e.without_url()))
 }
 
 impl Stage {
@@ -132,7 +108,6 @@ impl Stage {
 
     pub(crate) async fn locate<S: ObjectStore + Sync>(
         &self,
-        client: &Client,
         store: &S,
         prefix: &str,
         files: &[Unloaded],
@@ -167,40 +142,15 @@ impl Stage {
             }
             return Ok((paths, None));
         }
-        let stage = format!("@{}", self.qualified());
-        let urls: Vec<String> = files
+        let downloads = files
             .iter()
-            .map(|f| {
-                format!(
-                    "GET_PRESIGNED_URL({stage}, {})",
-                    literal(&format!("{prefix}/{}", f.name))
-                )
+            .zip(&paths)
+            .map(|(file, path)| Download {
+                name: file.name.clone(),
+                size: file.size,
+                path: path.clone(),
             })
             .collect();
-        let rows = client
-            .query(&format!("SELECT {}", urls.join(", ")), &[])
-            .await?;
-        let urls = match rows.as_slice() {
-            [row] if row.len() == files.len() => row,
-            _ => {
-                return Err(SourceError::Unexpected(format!(
-                    "GET_PRESIGNED_URL for {} files returned {} rows",
-                    files.len(),
-                    rows.len()
-                )));
-            }
-        };
-        let mut downloads = Vec::with_capacity(files.len());
-        for ((file, url), path) in files.iter().zip(urls).zip(&paths) {
-            let Some(url) = url else {
-                return Err(SourceError::Unexpected(format!("no URL for {}", file.name)));
-            };
-            downloads.push(Download {
-                name: file.name.clone(),
-                url: url.clone(),
-                path: path.clone(),
-            });
-        }
         Ok((
             paths,
             Some(Landing {
@@ -210,21 +160,140 @@ impl Stage {
         ))
     }
 
+    /// Downloads the landing's files into the store, [`PARALLEL_DOWNLOADS`] at a time. Each
+    /// file's URL is signed when its download starts and signed again once if it is refused,
+    /// so a landing that waits longer than a URL lives still lands the same unload.
     pub(crate) async fn land<S: ObjectStore + Sync>(
         &self,
         client: &Client,
         http: &reqwest::Client,
         store: &S,
-        landing: Landing,
-        keep: bool,
+        landing: &Landing,
     ) -> Result<(), SourceError> {
-        let landed = if keep {
-            download(http, store, &landing.downloads).await
-        } else {
-            Ok(())
+        let mut pending = landing.downloads.iter();
+        let mut running = futures_util::stream::FuturesUnordered::new();
+        for file in pending.by_ref().take(PARALLEL_DOWNLOADS) {
+            running.push(self.fetch(client, http, store, &landing.prefix, file));
+        }
+        while let Some(fetched) = running.next().await {
+            fetched?;
+            if let Some(file) = pending.next() {
+                running.push(self.fetch(client, http, store, &landing.prefix, file));
+            }
+        }
+        Ok(())
+    }
+
+    async fn fetch<S: ObjectStore + Sync>(
+        &self,
+        client: &Client,
+        http: &reqwest::Client,
+        store: &S,
+        prefix: &str,
+        file: &Download,
+    ) -> Result<(), SourceError> {
+        let mut response = self.request(client, http, prefix, file).await?;
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            response = self.request(client, http, prefix, file).await?;
+        }
+        if !response.status().is_success() {
+            return Err(SourceError::Unexpected(format!(
+                "downloading {} returned HTTP {}",
+                file.name,
+                response.status()
+            )));
+        }
+        let chunks = futures_util::stream::try_unfold(response, |mut response| async move {
+            let chunk = response.chunk().await.map_err(store_error)?;
+            Ok(chunk.map(|chunk| (Vec::from(chunk), response)))
+        });
+        store.put_chunks(&file.path, file.size, chunks).await?;
+        Ok(())
+    }
+
+    async fn request(
+        &self,
+        client: &Client,
+        http: &reqwest::Client,
+        prefix: &str,
+        file: &Download,
+    ) -> Result<reqwest::Response, SourceError> {
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT GET_PRESIGNED_URL(@{}, {})",
+                    self.qualified(),
+                    literal(&format!("{prefix}/{}", file.name))
+                ),
+                &[],
+            )
+            .await?;
+        let Some(Some(url)) = rows.first().and_then(|row| row.first()) else {
+            return Err(SourceError::Unexpected(format!(
+                "GET_PRESIGNED_URL returned no URL for {}",
+                file.name
+            )));
         };
-        let cleared = self.clear(client, &landing.prefix).await;
-        landed.and(cleared)
+        Ok(http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| crate::Error::from(e.without_url()))?)
+    }
+
+    /// Removes the files of every unload under the stage whose newest file is older than
+    /// `older_than`, such as those of a run that stopped before it cleared them.
+    pub(crate) async fn sweep(
+        &self,
+        client: &Client,
+        older_than: Duration,
+    ) -> Result<(), SourceError> {
+        if let StageKind::External { .. } = self.kind {
+            return Ok(());
+        }
+        let listed = client
+            .query_rows(&format!("LIST @{}", self.qualified()), &[])
+            .await?;
+        let index = |name: &str| {
+            listed
+                .columns
+                .iter()
+                .position(|c| c == name)
+                .ok_or_else(|| SourceError::Unexpected(format!("LIST returned no {name}")))
+        };
+        let (name, modified) = (index("name")?, index("last_modified")?);
+        let cutoff = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs())
+            .saturating_sub(older_than.as_secs());
+        let mut newest = std::collections::BTreeMap::<String, u64>::new();
+        for row in &listed.rows {
+            let cell = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+            let Some(prefix) = cell(name).split('/').nth(1).map(str::to_string) else {
+                continue;
+            };
+            if prefix.is_empty()
+                || !prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                continue;
+            }
+            let Some(at) = http_date(&cell(modified)) else {
+                return Err(SourceError::Unexpected(format!(
+                    "LIST returned last_modified {:?}",
+                    cell(modified)
+                )));
+            };
+            let entry = newest.entry(prefix).or_insert(at);
+            *entry = (*entry).max(at);
+        }
+        for (prefix, at) in newest {
+            if at < cutoff {
+                self.clear(client, &prefix).await?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn clear(&self, client: &Client, prefix: &str) -> Result<(), SourceError> {
@@ -235,6 +304,30 @@ impl Stage {
         }
         Ok(())
     }
+}
+
+/// Seconds since the Unix epoch of a date such as `Sun, 6 Dec 2026 13:44:16 GMT`, the form
+/// Snowflake's LIST returns.
+fn http_date(text: &str) -> Option<u64> {
+    let [_, day, month, year, time, "GMT"] = text.split_whitespace().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == month)? as i64
+        + 1;
+    let (day, year): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+    let mut clock = time.split(':').map(|part| part.parse::<i64>().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
 }
 
 pub(crate) fn parse_unloaded(result: &Rows) -> Result<Vec<Unloaded>, String> {
@@ -342,7 +435,6 @@ mod tests {
             stage.target("p1", &staging).unwrap(),
             "@\"D\".\"S\".\"X\"/staging/t/p1/"
         );
-        let (client, _) = crate::fake::fake_account(|sql| panic!("unexpected {sql}")).await;
         let store = superheavy_store::MemoryStore::default();
         let put = |path: &'static str, bytes: &'static [u8]| {
             let store = &store;
@@ -362,10 +454,10 @@ mod tests {
             rows: 1,
         };
         let locate = |files: Vec<Unloaded>| {
-            let (client, store, stage, staging) = (&client, &store, &stage, &staging);
+            let (store, stage, staging) = (&store, &stage, &staging);
             async move {
                 stage
-                    .locate(client, store, "p1", &files, staging)
+                    .locate(store, "p1", &files, staging)
                     .await
                     .map(|(paths, landing)| {
                         assert!(landing.is_none());
@@ -386,97 +478,403 @@ mod tests {
         assert!(locate(vec![file("data_0.parquet", 3)]).await.is_err());
     }
 
-    #[tokio::test]
-    async fn an_internal_landing_downloads_a_bounded_number_of_files_at_once() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use superheavy_core::PutMode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn internal() -> Stage {
+        Stage {
+            database: Ident("D".into()),
+            schema: Ident("S".into()),
+            name: Ident("X".into()),
+            kind: StageKind::Internal,
+        }
+    }
+
+    fn reply(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut reply = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    async fn read_path(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            if stream.read_exact(&mut byte).await.is_err() {
+                break;
+            }
+            request.push(byte[0]);
+        }
+        String::from_utf8_lossy(&request)
+            .split(' ')
+            .nth(1)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Serves each request with what `respond` returns for its path.
+    async fn serve<F, R>(respond: F) -> String
+    where
+        F: Fn(String) -> R + Send + Sync + 'static,
+        R: Future<Output = Vec<u8>> + Send + 'static,
+    {
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", http.local_addr().unwrap());
-        let (active, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        tokio::spawn({
-            let (active, most) = (active.clone(), most.clone());
-            async move {
-                loop {
-                    let (mut stream, _) = http.accept().await.unwrap();
-                    let (active, most) = (active.clone(), most.clone());
-                    tokio::spawn(async move {
-                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        most.fetch_max(now, Ordering::SeqCst);
-                        let mut request = [0u8; 1024];
-                        let read = stream.read(&mut request).await.unwrap();
-                        let path = String::from_utf8_lossy(&request[..read])
-                            .split(' ')
-                            .nth(1)
-                            .unwrap()
-                            .to_string();
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        active.fetch_sub(1, Ordering::SeqCst);
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{path}",
-                            path.len()
-                        );
-                        stream.write_all(response.as_bytes()).await.unwrap();
-                    });
-                }
+        let respond = Arc::new(respond);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = http.accept().await.unwrap();
+                let respond = respond.clone();
+                tokio::spawn(async move {
+                    let path = read_path(&mut stream).await;
+                    let _ = stream.write_all(&respond(path).await).await;
+                });
             }
         });
-        let downloads: Vec<Download> = (0..PARALLEL_DOWNLOADS + 3)
-            .map(|i| Download {
-                name: format!("data_{i}.parquet"),
-                url: format!("{base}/data_{i}.parquet"),
-                path: ObjectPath(format!("staging/t/p/data_{i}.parquet")),
+        base
+    }
+
+    /// A signed URL's path: the milliseconds since `epoch` it was signed at, then the file's
+    /// path under the stage.
+    fn signed_at(path: &str) -> u128 {
+        path.split('/').nth(1).unwrap().parse().unwrap()
+    }
+
+    fn file_name(path: &str) -> String {
+        path.rsplit('/').next().unwrap().to_string()
+    }
+
+    async fn signing_account(base: String, epoch: Instant) -> (Client, crate::fake::Requests) {
+        crate::fake::fake_account(move |sql| {
+            if let Some(call) = sql.strip_prefix("SELECT GET_PRESIGNED_URL(") {
+                let path = call.split('\'').nth(1).unwrap();
+                Ok(Rows {
+                    columns: vec!["URL".into()],
+                    rows: vec![vec![Some(format!(
+                        "{base}/{}/{path}",
+                        epoch.elapsed().as_millis()
+                    ))]],
+                })
+            } else if sql.starts_with("REMOVE @") {
+                Ok(Rows {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                })
+            } else {
+                Err(format!("unexpected {sql}"))
+            }
+        })
+        .await
+    }
+
+    fn signed(requests: &crate::fake::Requests, name: &str) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with("SELECT GET_PRESIGNED_URL(") && sql.contains(name))
+            .count()
+    }
+
+    async fn locate(
+        stage: &Stage,
+        store: &superheavy_store::MemoryStore,
+        prefix: &str,
+        files: &[(String, u64)],
+    ) -> Landing {
+        let files: Vec<Unloaded> = files
+            .iter()
+            .map(|(name, size)| Unloaded {
+                name: name.clone(),
+                size: *size,
+                rows: 1,
             })
             .collect();
+        stage
+            .locate(store, prefix, &files, &ObjectPath("staging/t".into()))
+            .await
+            .unwrap()
+            .1
+            .unwrap()
+    }
+
+    async fn stored(store: &superheavy_store::MemoryStore, prefix: &str) -> Vec<ObjectPath> {
+        store
+            .list(&ObjectPath(format!("staging/t/{prefix}/")))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_internal_landing_downloads_a_bounded_number_of_files_at_once() {
+        let (active, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let base = serve({
+            let (active, most) = (active.clone(), most.clone());
+            move |path| {
+                let (active, most) = (active.clone(), most.clone());
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    if path.contains("/bad/") && path.ends_with("data_1.parquet") {
+                        return reply("500 Internal Server Error", b"");
+                    }
+                    reply("200 OK", file_name(&path).as_bytes())
+                }
+            }
+        })
+        .await;
+        let (client, requests) = signing_account(base, Instant::now()).await;
+        let stage = internal();
         let store = superheavy_store::MemoryStore::default();
-        download(&reqwest::Client::new(), &store, &downloads)
+        let files: Vec<(String, u64)> = (0..PARALLEL_DOWNLOADS + 3)
+            .map(|i| (format!("data_{i}.parquet"), 14))
+            .collect();
+        let landing = locate(&stage, &store, "good", &files).await;
+        stage
+            .land(&client, &reqwest::Client::new(), &store, &landing)
             .await
             .unwrap();
-        for file in &downloads {
-            assert_eq!(
-                store.get(&file.path).await.unwrap().bytes,
-                format!("/{}", file.name).into_bytes()
-            );
+        for (name, _) in &files {
+            let path = ObjectPath(format!("staging/t/good/{name}"));
+            assert_eq!(store.get(&path).await.unwrap().bytes, name.as_bytes());
+            assert_eq!(signed(&requests, &format!("good/{name}")), 1);
         }
         assert_eq!(most.load(Ordering::SeqCst), PARALLEL_DOWNLOADS);
 
-        let mut failing = downloads;
-        failing[1].url = "http://127.0.0.1:9/refused".into();
+        let landing = locate(&stage, &store, "bad", &files).await;
         assert!(
-            download(&reqwest::Client::new(), &store, &failing)
+            stage
+                .land(&client, &reqwest::Client::new(), &store, &landing)
                 .await
                 .is_err()
+        );
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with("REMOVE @"))
         );
     }
 
     #[tokio::test]
-    async fn an_internal_unload_downloads_only_when_landed_and_clears_the_stage_after() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", http.local_addr().unwrap());
-        let downloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        tokio::spawn({
-            let downloads = downloads.clone();
-            async move {
-                loop {
-                    let (mut stream, _) = http.accept().await.unwrap();
-                    downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let mut request = [0u8; 1024];
-                    let _ = stream.read(&mut request).await.unwrap();
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc",
-                        )
-                        .await
-                        .unwrap();
+    async fn a_landing_longer_than_a_url_lives_signs_each_file_when_it_starts() {
+        let (ttl, each) = (Duration::from_millis(500), Duration::from_millis(300));
+        let epoch = Instant::now();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let base = serve({
+            let refused = refused.clone();
+            move |path| {
+                let refused = refused.clone();
+                async move {
+                    if epoch.elapsed().as_millis() - signed_at(&path) > ttl.as_millis() {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                        return reply("403 Forbidden", b"");
+                    }
+                    tokio::time::sleep(each).await;
+                    reply("200 OK", b"abc")
                 }
             }
-        });
+        })
+        .await;
+        let (client, requests) = signing_account(base, epoch).await;
+        let stage = internal();
+        let store = superheavy_store::MemoryStore::default();
+        let files: Vec<(String, u64)> = (0..12).map(|i| (format!("data_{i}.parquet"), 3)).collect();
+        let landing = locate(&stage, &store, "p", &files).await;
+        let started = Instant::now();
+        stage
+            .land(&client, &reqwest::Client::new(), &store, &landing)
+            .await
+            .unwrap();
+        assert!(started.elapsed() > ttl, "{:?}", started.elapsed());
+        assert_eq!(stored(&store, "p").await.len(), 12);
+        assert_eq!(refused.load(Ordering::SeqCst), 0);
+        for (name, _) in &files {
+            assert_eq!(signed(&requests, name), 1, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_url_is_signed_again_once_for_the_same_unload() {
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let base = serve({
+            let refusals = refusals.clone();
+            move |path| {
+                let refusals = refusals.clone();
+                async move {
+                    let refuse = path.contains("/deny/")
+                        || (path.ends_with("data_2.parquet")
+                            && refusals.fetch_add(1, Ordering::SeqCst) == 0);
+                    if refuse {
+                        return reply("403 Forbidden", b"");
+                    }
+                    reply("200 OK", b"abc")
+                }
+            }
+        })
+        .await;
+        let (client, requests) = signing_account(base, Instant::now()).await;
+        let stage = internal();
+        let store = superheavy_store::MemoryStore::default();
+        let files: Vec<(String, u64)> = (0..4).map(|i| (format!("data_{i}.parquet"), 3)).collect();
+        let landing = locate(&stage, &store, "p", &files).await;
+        stage
+            .land(&client, &reqwest::Client::new(), &store, &landing)
+            .await
+            .unwrap();
+        assert_eq!(stored(&store, "p").await.len(), 4);
+        assert_eq!(signed(&requests, "p/data_2.parquet"), 2);
+        assert_eq!(signed(&requests, "p/data_1.parquet"), 1);
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with("COPY INTO"))
+        );
+
+        let landing = locate(&stage, &store, "deny", &files[..1]).await;
+        let error = stage
+            .land(&client, &reqwest::Client::new(), &store, &landing)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("403"), "{error}");
+        assert!(!error.contains("http://"), "{error}");
+        assert_eq!(signed(&requests, "deny/data_0.parquet"), 2);
+        assert!(stored(&store, "deny").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_first_failed_download_cancels_the_rest_and_leaves_only_whole_files() {
+        let base = serve(|path| async move {
+            if path.ends_with("data_0.parquet") {
+                return reply("500 Internal Server Error", b"");
+            }
+            let mut partial = reply("200 OK", b"abcdef");
+            partial.truncate(partial.len() - 3);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            partial
+        })
+        .await;
+        let (client, _) = signing_account(base, Instant::now()).await;
+        let stage = internal();
+        let store = superheavy_store::MemoryStore::default();
+        let files: Vec<(String, u64)> = (0..7).map(|i| (format!("data_{i}.parquet"), 6)).collect();
+        let landing = locate(&stage, &store, "p", &files).await;
+        let started = Instant::now();
+        let landed = stage
+            .land(&client, &reqwest::Client::new(), &store, &landing)
+            .await;
+        assert!(landed.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(stored(&store, "p").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_whose_bytes_differ_from_the_unload_report_is_not_stored() {
+        let base = serve(|path| async move {
+            if path.ends_with("long.parquet") {
+                reply("200 OK", &[42; 8192])
+            } else {
+                reply("200 OK", b"abc")
+            }
+        })
+        .await;
+        let (client, _) = signing_account(base, Instant::now()).await;
+        let stage = internal();
+        let store = superheavy_store::MemoryStore::default();
+        for (name, reported) in [("long.parquet", 1), ("short.parquet", 10)] {
+            let landing = locate(&stage, &store, "p", &[(name.to_string(), reported)]).await;
+            let error = stage
+                .land(&client, &reqwest::Client::new(), &store, &landing)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("{reported} it should have")),
+                "{error}"
+            );
+        }
+        assert!(stored(&store, "p").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_download_that_stalls_fails_within_the_stall_timeout() {
+        let base = serve(|_| async {
+            let mut partial = reply("200 OK", b"abcdef");
+            partial.truncate(partial.len() - 3);
+            partial
+        })
+        .await;
+        let held = serve(|_| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Vec::new()
+        })
+        .await;
+        let stage = internal();
+        let store = superheavy_store::MemoryStore::default();
+        let landing = locate(&stage, &store, "p", &[("data_0.parquet".into(), 6)]).await;
+        for base in [base, held] {
+            let (client, _) = signing_account(base, Instant::now()).await;
+            let started = Instant::now();
+            let landed = stage
+                .land(
+                    &client,
+                    &download_client(Duration::from_millis(300)),
+                    &store,
+                    &landing,
+                )
+                .await;
+            assert!(landed.is_err());
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                started.elapsed()
+            );
+        }
+        assert!(stored(&store, "p").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_removes_only_unloads_whose_newest_file_is_older_than_the_cutoff() {
+        let listed = [
+            ("x/old/data_0.parquet", "Sat, 5 Dec 2026 00:00:00 GMT"),
+            ("x/old/data_1.parquet", "Sat, 5 Dec 2026 01:00:00 GMT"),
+            ("x/mixed/data_0.parquet", "Sat, 5 Dec 2026 00:00:00 GMT"),
+            ("x/mixed/data_1.parquet", "Mon, 7 Dec 2026 00:00:00 GMT"),
+            ("x/new/data_0.parquet", "Mon, 7 Dec 2026 00:00:00 GMT"),
+            ("x/not plain/data_0.parquet", "Sat, 5 Dec 2026 00:00:00 GMT"),
+        ];
         let (client, requests) = crate::fake::fake_account(move |sql| {
-            if sql.starts_with("SELECT GET_PRESIGNED_URL(") {
+            if sql == "LIST @\"D\".\"S\".\"X\"" {
                 Ok(Rows {
-                    columns: vec!["URL".into()],
-                    rows: vec![vec![Some(format!("{base}/data_0.parquet"))]],
+                    columns: ["name", "size", "md5", "last_modified"]
+                        .map(String::from)
+                        .to_vec(),
+                    rows: listed
+                        .iter()
+                        .map(|(name, at)| {
+                            vec![
+                                Some(name.to_string()),
+                                Some("3".into()),
+                                Some("m".into()),
+                                Some(at.to_string()),
+                            ]
+                        })
+                        .collect(),
                 })
             } else if sql.starts_with("REMOVE @") {
                 Ok(Rows {
@@ -488,19 +886,53 @@ mod tests {
             }
         })
         .await;
-        let stage = Stage {
-            database: Ident("D".into()),
-            schema: Ident("S".into()),
-            name: Ident("X".into()),
-            kind: StageKind::Internal,
-        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let cutoff = Duration::from_secs(1_796_515_200);
+        internal().sweep(&client, now - cutoff).await.unwrap();
+        let removed: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with("REMOVE @"))
+            .cloned()
+            .collect();
+        assert_eq!(removed, ["REMOVE @\"D\".\"S\".\"X\"/old/"]);
+    }
+
+    #[test]
+    fn reads_the_dates_snowflake_lists_stage_files_with() {
+        assert_eq!(
+            http_date("Sun, 6 Dec 2026 13:44:16 GMT"),
+            Some(1_796_564_656)
+        );
+        assert_eq!(
+            http_date("Tue, 29 Feb 2028 00:00:01 GMT"),
+            Some(1_835_395_201)
+        );
+        assert_eq!(http_date("Thu, 1 Jan 1970 00:00:00 GMT"), Some(0));
+        for bad in [
+            "",
+            "Sun, 6 Dec 2026 13:44:16 UTC",
+            "Sun, 6 Dez 2026 13:44:16 GMT",
+        ] {
+            assert_eq!(http_date(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_internal_unload_downloads_only_when_landed_and_clears_the_stage_after() {
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let base = serve({
+            let downloads = downloads.clone();
+            move |_| {
+                downloads.fetch_add(1, Ordering::SeqCst);
+                async { reply("200 OK", b"abc") }
+            }
+        })
+        .await;
+        let (client, requests) = signing_account(base, Instant::now()).await;
+        let stage = internal();
         let store = superheavy_store::MemoryStore::default();
-        let staging = ObjectPath("staging/t".into());
-        let files = [Unloaded {
-            name: "data_0.parquet".into(),
-            size: 3,
-            rows: 1,
-        }];
         let path = ObjectPath("staging/t/p1/data_0.parquet".into());
         let removed = || {
             requests
@@ -511,42 +943,21 @@ mod tests {
                 .count()
         };
 
-        let (paths, landing) = stage
-            .locate(&client, &store, "p1", &files, &staging)
-            .await
-            .unwrap();
-        assert_eq!(paths, std::slice::from_ref(&path));
-        assert_eq!(downloads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let landing = locate(&stage, &store, "p1", &[("data_0.parquet".into(), 3)]).await;
+        assert_eq!(downloads.load(Ordering::SeqCst), 0);
         assert!(store.get(&path).await.is_err());
-        assert_eq!(removed(), 0);
         stage
-            .land(
-                &client,
-                &reqwest::Client::new(),
-                &store,
-                landing.unwrap(),
-                true,
-            )
+            .land(&client, &reqwest::Client::new(), &store, &landing)
             .await
             .unwrap();
         assert_eq!(store.get(&path).await.unwrap().bytes, b"abc");
+        assert_eq!(removed(), 0);
+        stage.clear(&client, &landing.prefix).await.unwrap();
         assert_eq!(removed(), 1);
 
-        let (_, landing) = stage
-            .locate(&client, &store, "p2", &files, &staging)
-            .await
-            .unwrap();
-        stage
-            .land(
-                &client,
-                &reqwest::Client::new(),
-                &store,
-                landing.unwrap(),
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(downloads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let landing = locate(&stage, &store, "p2", &[("data_0.parquet".into(), 3)]).await;
+        stage.clear(&client, &landing.prefix).await.unwrap();
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
         assert!(
             store
                 .get(&ObjectPath("staging/t/p2/data_0.parquet".into()))

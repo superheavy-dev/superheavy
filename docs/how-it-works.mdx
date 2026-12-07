@@ -31,10 +31,9 @@ that is shorter, and copies a table again when Snowflake reports a change. Each 
 policy read suspends the warehouse when nothing else runs on it, so the warehouse bills no idle
 time while the round writes the mirror or between policy reads.
 
-With `SUPERHEAVY_S3_BUCKET` and `SUPERHEAVY_S3_PREFIX` set, the mirror is in S3; otherwise it is
-in `<root>/store`. Unloads go to an internal stage, and sync downloads each file through a
-pre-signed URL into the mirror, so S3 needs no storage integration and no Snowflake access to the
-bucket. With `SNOWFLAKE_STORAGE_INTEGRATION` also set, unloads go through an external stage on
+With `SUPERHEAVY_S3_BUCKET` and `SUPERHEAVY_S3_PREFIX` set, the copy is in S3; otherwise it is in
+`<root>/store`. Unloads go to an internal stage, and sync downloads each file into the copy, so S3
+needs no storage integration and Snowflake needs no access to the bucket. With `SNOWFLAKE_STORAGE_INTEGRATION` also set, unloads go through an external stage on
 that integration straight into the bucket. `superheavy sync --help` lists every variable.
 
 ### Snowflake-managed Iceberg tables
