@@ -469,7 +469,7 @@ pub fn project(
     );
     block(
         &mut report,
-        "type: table\ntitle: Net savings a month\nby: [line]\nmetrics: [low_month, high_month]\nsort:\n  by: high_month\n  order: desc\n",
+        "type: table\ntitle: Net savings a month\nsubtitle: false\nby: [line]\nmetrics: [low_month, high_month]\nsort:\n  by: high_month\n  order: desc\n",
     );
     let _ = writeln!(
         report,
@@ -503,20 +503,20 @@ pub fn project(
     let _ = writeln!(report, "\n\n---\n\n## Detail");
     block(
         &mut report,
-        "type: pie\ntitle: Who answers the read spend\nby: answered_by\nmetric: spend_month\nheight: compact\n",
+        "type: pie\ntitle: Who answers the read spend\nsubtitle: Read spend a month\nby: answered_by\nmetric: spend_month\nheight: compact\n",
     );
     if !fallbacks.is_empty() {
         block(
             &mut report,
             &format!(
-                "type: bar_list\ntitle: Why the other reads stay on Snowflake\nmetric: fallback_spend\nby: reads\nlimit: {TOP}\n"
+                "type: bar_list\ntitle: Why the other reads stay on Snowflake\nsubtitle: Read spend a month\nmetric: fallback_spend\nby: reads\nlimit: {TOP}\n"
             ),
         );
     }
     if !recommended.is_empty() {
         block(
             &mut report,
-            "type: table\ntitle: Warehouses once the served reads move\nby: [warehouse, action]\nmetrics: [saved_low, saved_high]\nsort:\n  by: saved_high\n  order: desc\n",
+            "type: table\ntitle: Warehouses once the served reads move\nsubtitle: false\nby: [warehouse, action]\nmetrics: [saved_low, saved_high]\nsort:\n  by: saved_high\n  order: desc\n",
         );
     }
     files.push((format!("reports/{REPORT}.md"), report));

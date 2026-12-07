@@ -1870,6 +1870,17 @@ fn the_pdf_report_leads_with_net_savings_and_says_what_superheavy_is() {
     assert!(!fallbacks.is_empty());
     assert!(fallbacks.iter().all(|r| r[0] != "eligible and recommended"));
     assert!(report[detail..].contains("metric: fallback_spend\nby: reads\nlimit: 5\n"));
+    assert!(report.contains("title: Net savings a month\nsubtitle: false\n"));
+    assert!(report.contains("title: Who answers the read spend\nsubtitle: Read spend a month\n"));
+    assert!(
+        report.contains(
+            "title: Why the other reads stay on Snowflake\nsubtitle: Read spend a month\n"
+        )
+    );
+    assert_eq!(
+        report.matches("```hatchmark\n").count(),
+        report.matches("\nsubtitle: ").count()
+    );
 }
 
 #[test]
