@@ -523,8 +523,6 @@ async fn sign_in(ui: &Ui, settings: &Settings) -> Result<(Client, SourceId), Box
     Ok((client, source))
 }
 
-/// The inputs, plan and estimate for ARGS: from the inputs kept in DIR for KEY when they are
-/// fresh and --refresh is not given, else from ACCOUNT, keeping what it read.
 async fn figures(
     args: &EstimateArgs,
     ui: &Ui,
