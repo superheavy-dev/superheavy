@@ -20,11 +20,11 @@ the copy or from its metadata cache and forwards every query to Snowflake. The p
 running, open connections and sessions stay open, and clients keep their host, port and
 credentials. Because the switch lives in the configuration file, it persists across restarts,
 and any tool that can edit a file, such as a configuration manager, a remote command runner or a
-Kubernetes ConfigMap, can turn it on. Only the `bypass` key is read on a change: a mistake
-elsewhere in the file does not block it, and a file that cannot be read or parsed leaves the
-switch as it was and prints `bypass unchanged:` and the reason to standard error. A server
-started with the bypass on starts even when it cannot read the copy, as long as it can reach the
-copy's store.
+Kubernetes ConfigMap, can turn it on. Put `bypass` above the first `[table]`; a key after a table
+header belongs to that table. A change applies only when the whole file is a valid
+configuration: an empty, half-written or invalid file leaves the switch as it was and prints
+`bypass unchanged:` and the reason to standard error. A server started with the bypass on starts
+even when it cannot read the copy, as long as it can reach the copy's store.
 
 The bypass applies to Snowflake drivers. A [Postgres listener](/postgres) has no Snowflake
 session behind it, so it keeps answering from the copy.

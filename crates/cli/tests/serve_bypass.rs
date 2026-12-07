@@ -159,6 +159,17 @@ impl Connection {
 struct Server {
     child: Child,
     lines: mpsc::Receiver<String>,
+    errors: mpsc::Receiver<String>,
+}
+
+fn forward(output: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (send, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+    });
+    lines
 }
 
 impl Drop for Server {
@@ -179,17 +190,16 @@ impl Server {
             .env("HOME", home)
             .env("SUPERHEAVY_TELEMETRY", "off")
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("superheavy starts");
-        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
-        let (send, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in stdout.lines().map_while(Result::ok) {
-                let _ = send.send(line);
-            }
-        });
-        let server = Self { child, lines };
+        let lines = forward(child.stdout.take().expect("stdout"));
+        let errors = forward(child.stderr.take().expect("stderr"));
+        let server = Self {
+            child,
+            lines,
+            errors,
+        };
         let first = server.line();
         let addr = first
             .strip_prefix("superheavy listening on ")
@@ -319,4 +329,187 @@ fn a_server_started_with_the_bypass_on_says_so() {
         "bypass on: every Snowflake query goes live to Snowflake"
     );
     assert!(bypassed(Connection::open(&addr).source().as_deref()));
+}
+
+fn body(upstream: SocketAddr, bypass: &str, extra: &str) -> String {
+    format!(
+        "{bypass}\nlisten = \"127.0.0.1:0\"\nsnowflake = \"http://{upstream}\"\naudit_log = \"audit.jsonl\"\n\
+         [clients]\nallow = [\"127.0.0.1/32\"]\n\
+         [copy]\nsource = \"ACME\"\nstore = \"store\"\nwork_dir = \"worker\"\n{extra}"
+    )
+}
+
+#[test]
+fn an_empty_or_partly_written_configuration_leaves_the_bypass_on() {
+    let dir = tempfile::tempdir().expect("dir");
+    let home = dir.path();
+    std::fs::create_dir_all(home.join("store")).expect("store");
+    let upstream = snowflake();
+    let config = home.join("superheavy.toml");
+    let full = body(upstream, "bypass = true", "");
+    std::fs::write(&config, &full).expect("config");
+    let (server, addr) = Server::start(home, &config);
+    assert_eq!(
+        server.line(),
+        "bypass on: every Snowflake query goes live to Snowflake"
+    );
+    let mut connection = Connection::open(&addr);
+    assert!(bypassed(connection.source().as_deref()));
+
+    let mut file = std::fs::File::create(&config).expect("truncate in place");
+    thread::sleep(Duration::from_millis(1500));
+    let flipped = server.lines.recv_timeout(Duration::from_millis(100)).ok();
+    let during = connection.source();
+    file.write_all(full.as_bytes()).expect("write");
+    drop(file);
+
+    let mid = body(upstream, "", "").replacen("[clients]", "bypass = true\n[clients]", 1);
+    let cut = mid.find("bypass = true").expect("key");
+    std::fs::write(&config, &mid).expect("bypass key mid-file");
+    thread::sleep(Duration::from_millis(1500));
+    while server.lines.try_recv().is_ok() {}
+    assert!(
+        bypassed(connection.source().as_deref()),
+        "back on before the prefix case"
+    );
+    let mut file = std::fs::File::create(&config).expect("truncate in place");
+    file.write_all(&mid.as_bytes()[..cut]).expect("first lines");
+    file.flush().expect("flush");
+    thread::sleep(Duration::from_millis(1500));
+    let flipped_prefix = server.lines.recv_timeout(Duration::from_millis(100)).ok();
+    let during_prefix = connection.source();
+    file.write_all(&mid.as_bytes()[cut..]).expect("rest");
+    drop(file);
+    assert!(
+        flipped.is_none() && bypassed(during.as_deref()),
+        "an empty file turned the bypass off: {flipped:?} {during:?}"
+    );
+    assert!(
+        flipped_prefix.is_none() && bypassed(during_prefix.as_deref()),
+        "a partially written file turned the bypass off: {flipped_prefix:?} {during_prefix:?}"
+    );
+}
+
+fn exits_within(child: &mut Child, within: Duration) -> Option<std::process::ExitStatus> {
+    let started = Instant::now();
+    while started.elapsed() < within {
+        if let Some(status) = child.try_wait().expect("wait") {
+            return Some(status);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+#[cfg(unix)]
+#[test]
+fn with_the_bypass_on_every_listener_starts_when_the_copy_cannot_be_read() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let upstream = snowflake();
+    for (name, extra) in [
+        ("snowflake only", ""),
+        ("with [pgwire]", "[pgwire]\nlisten = \"127.0.0.1:0\"\n"),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let home = dir.path();
+        let store = home.join("store");
+        std::fs::create_dir_all(&store).expect("store");
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let config = home.join("superheavy.toml");
+        std::fs::write(&config, body(upstream, "bypass = true", extra)).expect("config");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_superheavy"))
+            .arg("serve")
+            .arg(&config)
+            .current_dir(home)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").expect("PATH is set"))
+            .env("HOME", home)
+            .env("SUPERHEAVY_TELEMETRY", "off")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("superheavy starts");
+        let status = exits_within(&mut child, Duration::from_secs(5));
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut out = String::new();
+        let mut err = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).ok();
+        child.stderr.take().unwrap().read_to_string(&mut err).ok();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            status.is_none(),
+            "{name}: the server exited with the bypass on: {err}"
+        );
+    }
+}
+
+#[test]
+fn sighup_does_not_stop_a_postgres_only_process() {
+    let dir = tempfile::tempdir().expect("dir");
+    let home = dir.path();
+    std::fs::create_dir_all(home.join("store")).expect("store");
+    let config = home.join("superheavy.toml");
+    std::fs::write(
+        &config,
+        "bypass = true\n[copy]\nsource = \"ACME\"\nstore = \"store\"\nwork_dir = \"worker\"\n[pgwire]\nlisten = \"127.0.0.1:0\"\n",
+    )
+    .expect("config");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_superheavy"))
+        .arg("serve")
+        .arg(&config)
+        .current_dir(home)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").expect("PATH is set"))
+        .env("HOME", home)
+        .env("SUPERHEAVY_TELEMETRY", "off")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("superheavy starts");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    assert!(first.starts_with("postgres listening on "), "{first}");
+    for _ in 0..3 {
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        thread::sleep(Duration::from_millis(300));
+    }
+    let alive = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(alive, "SIGHUP killed a pgwire-only process");
+}
+
+#[test]
+fn a_bypass_appended_inside_a_table_is_reported_and_changes_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let home = dir.path();
+    std::fs::create_dir_all(home.join("store")).expect("store");
+    let upstream = snowflake();
+    let config = home.join("superheavy.toml");
+    std::fs::write(&config, body(upstream, "", "")).expect("config");
+    let (server, addr) = Server::start(home, &config);
+    let mut connection = Connection::open(&addr);
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("bypass = true\n");
+    let staged = home.join("staged.toml");
+    std::fs::write(&staged, &text).unwrap();
+    std::fs::rename(&staged, &config).unwrap();
+    server.signal("-HUP");
+    let reported = server
+        .errors
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a line on stderr");
+    assert!(reported.starts_with("bypass unchanged: "), "{reported}");
+    assert!(reported.contains("bypass"), "{reported}");
+    assert!(!bypassed(connection.source().as_deref()));
+    assert!(server.lines.try_recv().is_err());
 }

@@ -362,20 +362,6 @@ fn on() -> bool {
     true
 }
 
-#[derive(Deserialize)]
-struct Live {
-    #[serde(default)]
-    bypass: bool,
-}
-
-/// The `bypass` key of the configuration file at `path`, false when absent. Only the TOML
-/// syntax and this key are checked, so a mistake elsewhere in the file never blocks the switch.
-pub fn bypass(path: &Path) -> Result<bool, Error> {
-    let text = std::fs::read_to_string(path).map_err(|e| Error::Read(path.to_owned(), e))?;
-    let live: Live = toml::from_str(&text).map_err(|e| Error::Parse(path.to_owned(), e))?;
-    Ok(live.bypass)
-}
-
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path).map_err(|e| Error::Read(path.to_owned(), e))?;
@@ -419,6 +405,12 @@ impl Config {
             ));
         }
         if let Some(pgwire) = &file.pgwire {
+            let most = tokio::sync::Semaphore::MAX_PERMITS;
+            if !(1..=most).contains(&pgwire.max_connections) {
+                return Err(invalid(&format!(
+                    "[pgwire] max_connections must be between 1 and {most}"
+                )));
+            }
             if file.copy.is_none() {
                 return Err(invalid(
                     "[pgwire] needs [copy]: Postgres clients are answered only from the copy",

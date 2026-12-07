@@ -2,6 +2,11 @@
 {{- if and (not $server.tls.secretName) (not $server.trustedProxies) -}}
 {{- fail "set server.tls.secretName, or list the TLS-terminating load balancer under server.trustedProxies" -}}
 {{- end -}}
+{{- range $key := list "bypass" "telemetry" }}
+{{- if not (kindIs "bool" (index $.Values $key)) }}
+{{- fail (printf "%s must be true or false" $key) }}
+{{- end }}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

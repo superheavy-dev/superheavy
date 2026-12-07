@@ -276,9 +276,14 @@ fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
                 }),
                 false => None,
             };
+            let first_read = if front_door.is_some() && bypass.is_on() {
+                superheavy_pgwire::FirstRead::Retried
+            } else {
+                superheavy_pgwire::FirstRead::Required
+            };
             let pgwire = match (pgwire, &reader) {
                 (Some(pgwire), Some(reader)) => Some(tokio::select! {
-                    bound = superheavy_pgwire::Server::bind_with(&pgwire, reader.clone()) => bound?,
+                    bound = superheavy_pgwire::Server::bind_with(&pgwire, reader.clone(), first_read) => bound?,
                     () = &mut stop => return Ok(()),
                 }),
                 _ => None,
@@ -301,8 +306,8 @@ fn run_server(path: PathBuf, role: Role) -> Result<(), Box<dyn Error>> {
                             () = tokio::time::sleep(REREAD_EVERY) => {}
                             _ = hangup.recv() => {}
                         }
-                        match superheavy_frontdoor::config::bypass(&path) {
-                            Ok(on) => {
+                        match Config::load(&path) {
+                            Ok(Config { bypass: on, .. }) => {
                                 failed = None;
                                 if switch.set(on) != on {
                                     let _ = writeln!(std::io::stdout(), "{}", bypass_line(on));

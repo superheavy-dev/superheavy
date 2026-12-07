@@ -48,7 +48,8 @@ reason key.
 | `listen needs ...` | `listen` is set without `snowflake`, `audit_log` or `[clients]`. |
 | `... applies to the Snowflake server, which runs only when listen is set` | A key for Snowflake drivers is set without `listen`. |
 | `[pgwire] needs [copy]: ...` | Postgres clients are answered only from the copy. |
-| `bypass unchanged: ...` | `superheavy.toml` could not be read or parsed after a change; the bypass stays as it was. |
+| `bypass unchanged: ...` | `superheavy.toml` is not a valid configuration after a change, for example empty, half-written, or with `bypass` under a table; the bypass stays as it was. |
+| `... is used by another Superheavy process; give each process its own work_dir` | Two processes share a `work_dir`. |
 
 Unknown keys in the configuration file are refused, with the line that holds them. HTTP 503 means
 Superheavy's request-body memory is full and the driver retries; HTTP 408 means a request body

@@ -82,6 +82,16 @@ fn every_configuration_mistake_is_refused_with_its_reason() {
             format!("{COPY}[pgwire]\nlisten = \"127.0.0.1:5433\"\nport = 1\n"),
             "unknown field",
         ),
+        (
+            format!("{COPY}[pgwire]\nlisten = \"127.0.0.1:5433\"\nmax_connections = 0\n"),
+            "max_connections must be between 1 and",
+        ),
+        (
+            format!(
+                "{COPY}[pgwire]\nlisten = \"127.0.0.1:5433\"\nmax_connections = 9223372036854775807\n"
+            ),
+            "max_connections must be between 1 and",
+        ),
     ] {
         let error = load(&text)
             .err()
@@ -143,21 +153,4 @@ fn an_acme_certificate_serves_only_snowflake_drivers() {
             .certificate
             .ends_with("pg.pem")
     );
-}
-
-#[test]
-fn the_bypass_is_read_from_its_key_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("superheavy.toml");
-    for (text, read) in [
-        ("bypass = true\nunknown = 1\n", Some(true)),
-        ("bypass = false\n", Some(false)),
-        ("listen = 1\n", Some(false)),
-        ("bypass = [\n", None),
-        ("bypass = \"on\"\n", None),
-    ] {
-        std::fs::write(&path, text).unwrap();
-        assert_eq!(config::bypass(&path).ok(), read, "{text}");
-    }
-    assert!(config::bypass(&dir.path().join("missing.toml")).is_err());
 }

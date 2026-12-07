@@ -56,7 +56,7 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 | `listen` | The address Snowflake drivers connect to. Optional when `[pgwire]` is set; `snowflake`, `audit_log` and `[clients]` are required with it. |
 | `snowflake` | The account URL every forwarded request goes to. |
 | `audit_log` | The audit log file, one JSON line per event. `/dev/stdout` hands it to a log pipeline. |
-| `bypass` | Optional. `true` sends every query from Snowflake drivers live to Snowflake. Reread every second and on `SIGHUP`, with no restart; see [Roll back to Snowflake](/rollback). `false` by default. |
+| `bypass` | Optional. `true` sends every query from Snowflake drivers live to Snowflake. Reread every second and on `SIGHUP`, with no restart, once the whole file is valid; see [Roll back to Snowflake](/rollback). `false` by default. |
 | `telemetry` | Optional. `false` turns off [telemetry](/telemetry) for this server. `true` by default. |
 | `session_store` | Optional. A directory shared by every server on this host that serves the same clients, so a session can move between them. |
 | `metrics` | Optional. The address for Prometheus metrics at `/metrics` and a health check at `/healthz`, over plain HTTP. |

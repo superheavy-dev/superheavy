@@ -2,15 +2,24 @@
 # into a directory holding:
 #
 #   superheavy/superheavy.toml    the servers' configuration, listening on 0.0.0.0:8085 and, with
-#                                 [pgwire], 0.0.0.0:5432
+#                                 [pgwire], 0.0.0.0:5432; give it its own work_dir under
+#                                 /var/lib/superheavy
 #   superheavy/tls.crt, tls.key   when superheavy.toml sets [tls]
+#   superheavy/aws.env            optional: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+#                                 AWS_SESSION_TOKEN for a role that can only read the copy
 #   sync/superheavy-plan.json     the approved plan
 #   sync/rsa_key.p8               the sync user's private key, mode 0600
+#   sync/aws.env                  optional: credentials for a role that can write the copy
 #   server-state/, sync-state/    empty directories the container's user can write
 #
-# then run:
+# Without an aws.env, each container uses the host's role, when the instance metadata service
+# answers containers. Then start it with the sync daemon's settings:
 #
-#   SUPERHEAVY_VERSION=0.1.0 SUPERHEAVY_UID="$(id -u)" SUPERHEAVY_GID="$(id -g)" docker compose up -d
+#   export SUPERHEAVY_VERSION=0.1.0 SUPERHEAVY_UID="$(id -u)" SUPERHEAVY_GID="$(id -g)" \
+#     AWS_REGION=us-east-1 SUPERHEAVY_S3_BUCKET=my-bucket SUPERHEAVY_S3_PREFIX=copy \
+#     SNOWFLAKE_ACCOUNT=myorg-myaccount SNOWFLAKE_USER=SUPERHEAVY_SYNC \
+#     SNOWFLAKE_ROLE=SUPERHEAVY_SYNC SNOWFLAKE_WAREHOUSE=SUPERHEAVY_WH SNOWFLAKE_DATABASE=SALES
+#   docker compose up -d
 #
 # The configuration directory is mounted rather than the file, so an edit to superheavy.toml
 # reaches the running server even when the editor replaces the file. Set bypass = true there to
@@ -29,6 +38,9 @@ services:
     restart: unless-stopped
     stop_signal: SIGTERM
     stop_grace_period: 30s
+    env_file:
+      - path: superheavy/aws.env
+        required: false
     environment:
       HOME: /var/lib/superheavy
       AWS_REGION: ${AWS_REGION:-us-east-1}
@@ -54,6 +66,9 @@ services:
     restart: unless-stopped
     stop_signal: SIGTERM
     stop_grace_period: 30s
+    env_file:
+      - path: sync/aws.env
+        required: false
     environment:
       HOME: /var/lib/superheavy
       AWS_REGION: ${AWS_REGION:-us-east-1}

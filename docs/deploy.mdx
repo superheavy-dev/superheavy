@@ -105,9 +105,11 @@ that aborts incomplete multipart uploads after a day, so a process stopped mid-u
 parts behind; the [Terraform](#terraform) module adds one.
 
 [`deploy/docker-compose.yml`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/docker-compose.yml)
-runs the same two containers with Docker Compose. It mounts the directory that holds
-`superheavy.toml` rather than the file, so an edit to the file, such as `bypass = true`, reaches
-the running server even when the editor replaces the file.
+runs the same two containers with Docker Compose; its header lists the files and settings it
+needs. It mounts the directory that holds `superheavy.toml` rather than the file, so an edit to
+the file, such as `bypass = true`, reaches the running server even when the editor replaces the
+file. Each container reads AWS credentials from its own optional `aws.env`, so the server can hold
+a role that only reads the copy while sync holds one that writes it.
 
 Both read S3 with the standard AWS credential chain: environment variables, a profile, or the
 role of the host or task. The state directories must be writable by the container's user, and sync

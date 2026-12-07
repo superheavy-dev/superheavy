@@ -79,6 +79,9 @@ pub enum Error {
     Avro(#[from] Box<apache_avro::Error>),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// Another worker, in this process or another, holds the local directory.
+    #[error("{0} is used by another Superheavy process; give each process its own work_dir")]
+    InUse(PathBuf),
 }
 
 /// The name a query uses to read `table`: an unquoted DuckDB identifier, the same for every
@@ -96,13 +99,29 @@ pub struct DuckDbEngine<C, S> {
     cache: Arc<FileCache>,
     objects: ObjectCache,
     resolved: Mutex<HashMap<(MirrorTable, ObjectPath), Arc<Resolved>>>,
+    _lock: std::fs::File,
 }
 
 impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
     /// Opens a worker that finds each table's files through `catalog` and reads them from
     /// `store`. Complete files cached below `resources.local_dir` by an earlier worker are
-    /// reused; anything else there is removed.
+    /// reused; anything else there is removed. The worker holds an exclusive lock on the
+    /// directory until it is dropped, so a second worker on the same directory is refused with
+    /// [`Error::InUse`] instead of removing the first one's files.
     pub fn open(catalog: C, store: S, resources: &Resources) -> Result<Self, Error> {
+        std::fs::create_dir_all(&resources.local_dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(resources.local_dir.join("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::InUse(resources.local_dir.clone()));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
         let cache = FileCache::open(resources.local_dir.join("files"), resources.cache_bytes)?;
         let spill = resources.local_dir.join("spill");
         std::fs::create_dir_all(&spill)?;
@@ -122,6 +141,7 @@ impl<C: Catalog + Sync, S: ObjectStore + Sync> DuckDbEngine<C, S> {
             cache,
             objects: ObjectCache::default(),
             resolved: Mutex::new(HashMap::new()),
+            _lock: lock,
         })
     }
 

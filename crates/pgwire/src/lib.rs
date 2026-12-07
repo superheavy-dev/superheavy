@@ -72,6 +72,15 @@ pub enum Error {
     Refresh(String),
 }
 
+/// What a listener does when its first read of the copy fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstRead {
+    /// Refuse to start.
+    Required,
+    /// Start, refuse statements that need the copy, and read it again every few seconds.
+    Retried,
+}
+
 pub struct Server {
     listener: TcpListener,
     connections: Arc<Semaphore>,
@@ -143,19 +152,27 @@ impl Server {
     /// Binds the listener of CONFIG with its own reader of the copy.
     pub async fn bind(config: Config) -> Result<Self, Error> {
         let reader = Reader::open(&config.copy).await?;
-        Self::bind_with(&config, reader).await
+        Self::bind_with(&config, reader, FirstRead::Required).await
     }
 
     /// Binds the listener of CONFIG, answering from READER's copy. Servers in one process share
     /// one reader, so they share its cache and memory limit.
-    pub async fn bind_with(config: &Config, reader: Reader) -> Result<Self, Error> {
+    pub async fn bind_with(
+        config: &Config,
+        reader: Reader,
+        first_read: FirstRead,
+    ) -> Result<Self, Error> {
         if !config.listen.ip().is_loopback() && (config.tls.is_none() || config.tenancy.is_none()) {
             return Err(Error::Exposed(config.listen));
         }
         let tls = config.tls.as_ref().map(acceptor).transpose()?;
         let tenancy = config.tenancy.as_ref().map(tenants).transpose()?;
         let router = Arc::new(router(reader)?);
-        router.refresh().await.map_err(Error::Refresh)?;
+        if let Err(e) = router.refresh().await
+            && first_read == FirstRead::Required
+        {
+            return Err(Error::Refresh(e));
+        }
         let refreshing = Arc::downgrade(&router);
         tokio::spawn(async move {
             loop {

@@ -30,7 +30,12 @@ the same copy through one local cache in `work_dir` and share one memory limit, 
 for one is cached for the other. Without a top-level `listen`, the process runs only the Postgres
 listener and `snowflake`, `audit_log` and `[clients]` are not needed. To run one server per
 process, for example to scale them separately in Kubernetes, start each with
-`superheavy serve --role serve superheavy.toml` or `superheavy serve --role pgwire superheavy.toml`.
+`superheavy serve --role serve` or `superheavy serve --role pgwire`. Each process needs its own
+`work_dir`, such as a separate pod or volume: a process refuses to start on a `work_dir` another
+process holds, since each one removes files in it that it did not cache.
+
+With `bypass = true`, a process running both servers starts even when it cannot read the copy.
+The Postgres listener then refuses statements and reads the copy again every few seconds.
 
 The [bypass](/rollback) applies to Snowflake drivers only. Postgres clients have no Snowflake
 session to send a query to, so they keep getting answers from the copy, or errors, while it is
