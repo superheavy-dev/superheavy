@@ -27,7 +27,8 @@ curl -fsSL https://raw.githubusercontent.com/superheavy-dev/superheavy/main/inst
 
 The script installs the latest release for macOS or Linux, arm64 or x86_64, to `~/.local/bin`
 after checking its SHA-256. Homebrew (`brew install superheavy-dev/tap/superheavy`) and Cargo
-(`cargo install --locked --git https://github.com/superheavy-dev/superheavy superheavy`) install
+(`cargo install --locked --git https://github.com/superheavy-dev/superheavy --tag v0.1.0 superheavy`,
+which builds the release from source with Rust 1.99 or later) install
 the same command. Run `superheavy sync run` and `superheavy front-door` under your process
 supervisor.
 

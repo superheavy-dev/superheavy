@@ -1,9 +1,68 @@
-# Superheavy
+<p align="center">
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/dark.svg">
+    <img alt="Superheavy" src="docs/logo/light.svg" width="270" height="48">
+  </picture>
+</p>
 
-Superheavy is an open-source read layer in front of Snowflake. It keeps Apache Iceberg copies of the
-tables your reads touch in an S3 bucket in your cloud, answers eligible read queries from those
-copies with DuckDB, and sends every other query to Snowflake. Clients keep their Snowflake drivers,
-account name and credentials; only the host and port change.
+<h3 align="center">A Snowflake cache in your own cloud.</h3>
+
+<p align="center">
+  Superheavy is an open-source read cache for Snowflake. It copies the tables your tools read most into object storage in your cloud and answers eligible queries there with DuckDB.
+  <br>
+  <br>
+  <a href="https://superheavy.dev/docs/quickstart">Quickstart</a>
+  ·
+  <a href="https://superheavy.dev/docs">Docs</a>
+  ·
+  <a href="#benchmarks">Benchmarks</a>
+  ·
+  <a href="https://superheavy.dev">Website</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/estimate-terminal-dark.png">
+    <img alt="superheavy estimate in a terminal, for a generated sample account: 30 days of usage at $3.00 a credit, net savings of $2,605 to $3,707 a month after sync and infrastructure costs" src="docs/assets/estimate-terminal-light.png" width="760">
+  </picture>
+</p>
+
+## Estimate your savings
+
+Superheavy provides an estimate command that reads your query history with read-only access, works
+out which queries it could answer, and prints the net saving after its own running cost:
+
+```sh
+uvx superheavy estimate
+```
+
+Want a report to share? Run this:
+
+```sh
+uvx superheavy estimate --pdf
+```
+
+It writes `superheavy-estimate.pdf` with the same figures.
+
+The estimate signs in with a connection from the Snowflake CLI's `~/.snowflake/connections.toml`
+and runs only `SELECT`s on `SNOWFLAKE.ACCOUNT_USAGE` and `SHOW WAREHOUSES`. Its role needs two
+database roles and a warehouse:
+
+```sql
+create role superheavy_estimate;
+grant database role snowflake.usage_viewer to role superheavy_estimate;
+grant database role snowflake.governance_viewer to role superheavy_estimate;
+grant usage on warehouse my_xsmall_wh to role superheavy_estimate;
+grant role superheavy_estimate to user my_user;
+```
+
+The newest 8 hours are left out, because the usage views have not filled them yet. Credits are
+priced at $3.00 unless `--credit-price` sets yours. Every figure and its formula go to
+`superheavy-estimate.csv`, and `--show-sql` prints each statement without connecting. See
+[Estimate your savings](https://superheavy.dev/docs/estimate) for every flag and how the numbers are built.
+
+## How it works
 
 ```mermaid
 flowchart LR
@@ -16,21 +75,47 @@ flowchart LR
   SYNC -- "polls changes and policies" --> SF
 ```
 
-The front door answers a statement from the mirror only when every construct in it is on an
-allowlist tested against Snowflake, every table it reads has a copy equal to Snowflake within the
-table's freshness tolerance, and its policies and session state are known. Otherwise, it goes to
-Snowflake. [How Superheavy works](docs/how-it-works.mdx) has the full rules.
+Superheavy keeps a copy of the tables those tools read most, stored as Iceberg in object storage in
+your cloud and kept in sync with Snowflake. Superheavy picks the tables to copy from your query
+history. Superheavy answers eligible queries on its own servers. Otherwise, including on an engine
+error, it forwards the query to Snowflake. Snowflake keeps every table and remains the source of
+truth.
+
+- `superheavy sync` picks the tables whose copies cost less than the reads they take off
+  Snowflake, copies them into an S3 bucket as Iceberg tables, and keeps them in sync.
+- `superheavy front-door` serves the Snowflake driver protocol. Clients keep their drivers,
+  account name and credentials, and change the host, port and protocol.
+- The front door answers a statement with DuckDB only when every construct in it is on an
+  allowlist tested against Snowflake, every table it reads has a copy equal to Snowflake within
+  the table's freshness tolerance, and its policies and session state are known.
+- `superheavy pgwire` answers Postgres clients from the same copies, scoped per tenant by signed
+  tokens.
+
+See [How Superheavy works](https://superheavy.dev/docs/how-it-works) for the full rules.
+
+## What stays on Snowflake
+
+The front door sends these to Snowflake and counts the reason:
+
+| Stays on Snowflake | Why |
+| --- | --- |
+| Writes, DDL, procedure calls and multi-statement requests | The mirror only serves reads. |
+| Tables not in the approved plan | They are not mirrored. |
+| SQL outside the allowlist | Its results are not tested against Snowflake's. The reason names the construct, such as `not_allowlisted:fn:FLOOR`. |
+| A table past its freshness tolerance, or written through the front door since its copy | Its copy is older than the answer may be. |
+| Columns under masking or projection policies, and row access policies that depend on more than the role | The mirror cannot reproduce the values or rows Snowflake returns. |
+| Sessions with an open transaction or unknown state | The mirror cannot see the transaction's writes. |
+
+`superheavy pgwire` has no Snowflake session behind it, so it fails these statements with a
+SQLSTATE. `superheavy bypass` sends every statement to Snowflake from the next one.
+
+Status: v0.1.0, the first release. CI runs Snowflake's Python connector and JDBC driver through a
+front door on every code change.
 
 ## Benchmarks
 
-[`bench/embedded-bi`](bench/embedded-bi/) loads a customer-facing dashboard of eight tiles over 20
-million orders and 500 tenants. Each viewer sees one tenant's rows and reloads the dashboard with no
-pause, from 10 to 200 concurrent viewers. Answers from `superheavy pgwire` matched Snowflake's value
-by value on all 48 checked tile queries.
-
-![Throughput, p95 latency and queries per dollar from 10 to 200 concurrent viewers for Superheavy pgwire, Snowflake XS and Snowflake Interactive XS](docs/assets/embedded-bi-benchmark.png)
-
-At 200 concurrent viewers:
+A customer-facing dashboard of eight tiles over 20 million orders and 500 tenants, with each viewer
+seeing one tenant's rows and reloading with no pause. At 200 concurrent viewers:
 
 | Target | Queries per second | p95 latency | Queries per dollar |
 | --- | ---: | ---: | ---: |
@@ -39,144 +124,55 @@ At 200 concurrent viewers:
 | Snowflake XS, warm (result cache) | 2,204 | 255 ms | 49,974 |
 | Snowflake Interactive XS, cold | 170 | 1,249 ms | 61,172 |
 
-At 10 viewers, pgwire's p95 is 28 ms, against 96 ms on Interactive XS and 244 ms on XS cold. pgwire
-ran on the load generator's host; Snowflake ran in AWS ap-northeast-2, 46 ms away for a constant
-`SELECT`.
-Queries per dollar use $3.00 a credit (Enterprise, US). The Snowflake rows include warehouse
-credits and 4.5 to 15 gross cloud-services credits per million queries, before Snowflake's daily
-cloud-services adjustment. The pgwire row includes a c8g.4xlarge at $0.638 an hour and the sync
-daemon's warehouse at 1.15 credits an hour.
-
-The server and the load generator shared one Mac mini (Apple M5 Pro, 18 cores, 64 GB), where pgwire
-was CPU-bound at 16 cores; the c8g.4xlarge price assumes the same throughput on its 16 vCPUs, which
-was not measured. Figures are medians of 3 runs for Snowflake and 4 for pgwire, 20 s each. pgwire
-refused 2.4% of statements with `0A000:no_common_instant` while the sync daemon re-copied a table;
-the 200-viewer row had no refusals.
+<p align="center">
+  <i>Cold statements carry a unique predicate, so no result cache answers them. pgwire matched Snowflake value by value on all 48 checked tile queries. The server and the load generator shared one Mac mini (Apple M5 Pro, 18 cores), where pgwire was CPU-bound at 16 cores; Snowflake ran in AWS ap-northeast-2, where a constant <code>SELECT</code> took 46 ms. Medians of 3 to 4 runs of 20 s. Queries per dollar use $3.00 a credit; the pgwire row prices a c8g.4xlarge at $0.638 an hour, at a throughput not measured on that instance, plus the sync warehouse at 1.15 credits an hour.<br><a href="bench/embedded-bi/">Run it yourself</a></i>
+</p>
 
 ## Install
-
-Superheavy is one command, `superheavy`, for macOS 11 or later and Linux, on arm64 and x86_64:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/superheavy-dev/superheavy/main/install.sh | sh
 ```
 
-The script installs the latest release to `~/.local/bin` after checking its SHA-256. The same
-binary is on Homebrew (`brew install superheavy-dev/tap/superheavy`) and PyPI, so
-`uvx superheavy estimate` runs it with nothing installed. Tagged releases also publish
+The script installs the latest release for macOS 11 or later and Linux, on arm64 and x86_64, to
+`~/.local/bin` after checking its SHA-256. The same command is on Homebrew
+(`brew install superheavy-dev/tap/superheavy`) and PyPI (`uvx superheavy`), and releases publish
 `ghcr.io/superheavy-dev/superheavy:<version>` for linux/amd64 and linux/arm64.
 
-| Command | What it does |
-| --- | --- |
-| `superheavy estimate` | Reads your account's usage logs and prints what Superheavy would save a month; `--html` also writes a report that opens offline. |
-| `superheavy sync plan`, `approve`, `run` | Picks the tables worth mirroring, records their approval, and keeps the mirror fresh. |
-| `superheavy front-door <config.toml>` | Serves the Snowflake driver protocol, answers eligible statements from the mirror and forwards the rest. |
-| `superheavy pgwire <config.toml>` | Answers Postgres clients from the mirror, scoped per tenant by signed tokens. |
-| `superheavy bypass on\|off\|status <config.toml>` | Sends every query live to Snowflake from the next statement, or serves from the mirror again. |
-| `superheavy telemetry status\|enable\|disable\|show` | Shows or changes whether anonymous usage data is sent. |
+## Serve reads from the mirror
 
-## Quickstart
-
-Estimate the savings with a read-only role ([setup SQL](docs/estimate.mdx)):
+With a key-pair role from the [quickstart's setup SQL](https://superheavy.dev/docs/quickstart#3-plan-and-approve-the-mirror)
+in the `SNOWFLAKE_*` variables, plan the mirror, approve its tables and keep them fresh:
 
 ```sh
-superheavy estimate --credit-price 2.60 --html superheavy-estimate.html
-```
-
-`--html` writes a report that opens offline. The top of it, for a sample account, shows net savings
-a month and a year and the reads the mirror answers; the rest lists why reads stay on Snowflake and
-what each warehouse saves once the served reads move.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/estimate-report-dark.png">
-  <img alt="Superheavy savings estimate HTML report for a sample account: net savings of $2,277 to $3,379 a month, 58% of read spend answered from the mirror" src="docs/assets/estimate-report.png" width="760">
-</picture>
-
-Plan and approve the tables to mirror, and keep them fresh, with the role from the
-[quickstart's setup SQL](docs/quickstart.mdx#3-plan-and-approve-the-mirror) and `SNOWFLAKE_ACCOUNT`,
-`SNOWFLAKE_USER`, `SNOWFLAKE_PRIVATE_KEY_PATH`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE`,
-`SNOWFLAKE_DATABASE` and `SNOWFLAKE_SCHEMA` set:
-
-```sh
-superheavy sync plan --credit-price 2.60
+superheavy sync plan
 superheavy sync approve --revision <revision> SALES.PUBLIC.ORDERS
 superheavy sync run --root sync
 ```
 
-Start a front door that reads the mirror, with a dashboard:
-
-```toml
-listen = "127.0.0.1:8085"
-snowflake = "https://myorg-myaccount.snowflakecomputing.com"
-audit_log = "audit.jsonl"
-
-[clients]
-allow = ["127.0.0.1/32", "::1/128"]
-
-[mirror]
-source = "MYORG-MYACCOUNT"
-store = "sync/store"
-work_dir = "worker"
-
-[ui]
-listen = "127.0.0.1:8086"
-estimate = "superheavy-estimate.csv"
-```
+Then start a front door on the mirror and point a driver's host, port and protocol at it:
 
 ```sh
 superheavy front-door front-door.toml
 ```
 
-Then point a driver's host, port and protocol at it, keeping the account name:
-
-```python
-import snowflake.connector
-
-conn = snowflake.connector.connect(
-    account="myorg-myaccount", user="analyst",
-    authenticator="SNOWFLAKE_JWT", private_key_file="/path/to/analyst.p8",
-    host="127.0.0.1", port=8085, protocol="http",
-)
-```
-
-[Quickstart](docs/quickstart.mdx) walks through each step.
+See the [quickstart](https://superheavy.dev/docs/quickstart) for the configuration file and a Python driver example.
 
 ## Documentation
 
-| Guide | What it covers |
-| --- | --- |
-| [Quickstart](docs/quickstart.mdx) | From an estimate to a driver reading from the mirror, on one machine. |
-| [Estimate your savings](docs/estimate.mdx) | The read-only role, every flag, how the numbers are built, and the HTML report. |
-| [How Superheavy works](docs/how-it-works.mdx) | The mirror, Snowflake-managed Iceberg tables served in place, and what stays on Snowflake. |
-| [Security model](docs/security.mdx) | Credentials, network access, the audit log and the fail-closed checks. |
-| [Policy-protected tables](docs/policies.mdx) | Masking, projection and row access policies, and the grants they need. |
-| [Deploy](docs/deploy.mdx) | The binary, Docker, Helm and Terraform. [`deploy/`](deploy/README.md) has the files. |
-| [Run a front door](docs/front-door.mdx) | Every configuration key, the audit log and request limits. |
-| [Connect clients](docs/connect.mdx) | Python, JDBC, dbt, Looker, Metabase, Sigma and Hex. |
-| [Serve Postgres clients](docs/postgres.mdx) | `superheavy pgwire` and JWT tenant isolation. |
-| [Monitoring](docs/monitoring.mdx) | The dashboard, `/metrics`, `/healthz`, Prometheus alerts and Grafana. |
-| [Roll back to Snowflake](docs/rollback.mdx) | The bypass switch and repointing clients. |
-| [Troubleshooting](docs/troubleshooting.mdx) | Why statements go to Snowflake, and common errors. |
-| [Development](docs/development.mdx) | Checks, live tests and driver tests. |
+- [Quickstart](https://superheavy.dev/docs/quickstart), [Estimate your savings](https://superheavy.dev/docs/estimate) and [How Superheavy works](https://superheavy.dev/docs/how-it-works)
+- Run: [Deploy](https://superheavy.dev/docs/deploy) (the binary, Docker, Helm and Terraform; files in [`deploy/`](deploy/README.md)), [Run a front door](https://superheavy.dev/docs/front-door), [Connect clients](https://superheavy.dev/docs/connect), [Serve Postgres clients](https://superheavy.dev/docs/postgres)
+- Operate: [Monitoring](https://superheavy.dev/docs/monitoring), [Roll back to Snowflake](https://superheavy.dev/docs/rollback), [Troubleshooting](https://superheavy.dev/docs/troubleshooting)
+- Concepts: [Security model](https://superheavy.dev/docs/security) and [Policy-protected tables](https://superheavy.dev/docs/policies)
+- [Development](https://superheavy.dev/docs/development): building, checks, live tests against Snowflake and driver tests
 
 ## Telemetry
 
-`superheavy estimate`, `superheavy sync` and `superheavy front-door` send anonymous usage data:
-commands, flag names, durations, error kinds, counts, the reasons statements went to Snowflake and
-the estimate's savings figures, never data, SQL, names or credentials. [TELEMETRY.md](TELEMETRY.md)
-lists every field. `DO_NOT_TRACK=1`, `SUPERHEAVY_TELEMETRY=off` or `superheavy telemetry disable`
-turns it off, and it is off in CI.
-
-## Development
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-[Development](docs/development.mdx) has the live checks against Snowflake and the driver tests.
+`superheavy estimate`, `sync` and `front-door` send anonymous usage data: commands, flag names,
+durations, error kinds, counts, the reasons statements went to Snowflake and the estimate's savings
+figures. [TELEMETRY.md](TELEMETRY.md) lists every field. `DO_NOT_TRACK=1`,
+`SUPERHEAVY_TELEMETRY=off` or `superheavy telemetry disable` turns it off, and it is off in CI.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Superheavy is licensed under the [Apache License 2.0](LICENSE).
