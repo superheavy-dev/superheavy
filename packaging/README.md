@@ -25,7 +25,9 @@ Pull requests that change the workflow, the install script, this directory, `cra
 
 `.github/workflows/container.yml` publishes the image `ghcr.io/superheavy-dev/superheavy:<version>`
 for the same tag, then the Helm chart `oci://ghcr.io/superheavy-dev/charts/superheavy` with
-version and appVersion `<version>`. The first push creates the chart package as private; make it
+version and appVersion `<version>`. `chart.sh` stamps every file with the tagged commit's time,
+so rerunning the job pushes the same bytes and the same manifest. Both jobs refuse a tag that
+does not match the workspace version. The first push creates the chart package as private; make it
 public once in the organization's package settings.
 
 ## Install script

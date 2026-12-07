@@ -11,6 +11,7 @@ on:
       - .dockerignore
       - rust-toolchain.toml
       - deploy/**
+      - packaging/chart.sh
       - packaging/compose.py
   workflow_dispatch:
 
@@ -46,9 +47,16 @@ jobs:
             echo "::error::The Dockerfile's Rust image does not match rust-toolchain.toml ($toolchain)."
             exit 1
           fi
-      - name: Check the chart's appVersion is the workspace version
+      - name: Check the chart's appVersion and a release tag name the workspace version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $REF_NAME does not match the workspace version $version; set version = \"${REF_NAME#v}\" in Cargo.toml first."
+            exit 1
+          fi
           app="$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' deploy/helm/superheavy/Chart.yaml)"
           if [ "$version" != "$app" ]; then
             echo "::error::deploy/helm/superheavy/Chart.yaml has appVersion $app; set it to the workspace version $version."
@@ -80,8 +88,15 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           image="ghcr.io/superheavy-dev/superheavy:$version"
-          mkdir -p kit
-          docker run --rm -v "$PWD:/w" -w /w "$HELM" package deploy/helm/superheavy --version "$version" --app-version "$version" -d kit
+          commit_time="$(git log -1 --format=%ct)"
+          package() {
+            docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/w" -w /w --entrypoint sh "$HELM" \
+              packaging/chart.sh "$version" "$commit_time" "$1"
+          }
+          package kit
+          find deploy/helm/superheavy -type f -exec touch {} +
+          package kit/again
+          cmp "kit/superheavy-$version.tgz" "kit/again/superheavy-$version.tgz"
           docker run --rm -v "$PWD:/w" -w /w "$HELM" show chart "kit/superheavy-$version.tgz" > kit/Chart.yaml
           grep -qx "version: $version" kit/Chart.yaml
           grep -qx "appVersion: $version" kit/Chart.yaml
@@ -197,8 +212,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          docker run --rm -v "$PWD:/w" -w /w -e GH_TOKEN -e GITHUB_ACTOR -e VERSION="${TAG#v}" \
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/w" -w /w -e HOME=/tmp -e GH_TOKEN -e GITHUB_ACTOR \
+            -e VERSION="${TAG#v}" -e COMMIT_TIME="$(git log -1 --format=%ct)" \
             -e CHARTS="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts" --entrypoint sh "$HELM" -euc '
-              helm package deploy/helm/superheavy --version "$VERSION" --app-version "$VERSION" -d /tmp/kit
+              packaging/chart.sh "$VERSION" "$COMMIT_TIME" /tmp/kit
               echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
               helm push "/tmp/kit/superheavy-$VERSION.tgz" "$CHARTS"'
