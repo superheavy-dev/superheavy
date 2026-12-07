@@ -17,6 +17,7 @@ serde_json.workspace = true
 superheavy-core.workspace = true
 superheavy-snowflake.workspace = true
 superheavy-telemetry.workspace = true
+tempfile = "3"
 tokio.workspace = true
 toml = "1.2.3"
 

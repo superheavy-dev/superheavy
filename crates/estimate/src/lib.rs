@@ -19,7 +19,7 @@ use superheavy_snowflake::account_usage::{
 
 pub mod cli;
 pub mod connection;
-pub mod html;
+pub mod pdf;
 pub mod report;
 pub mod telemetry;
 

@@ -100,7 +100,7 @@ alone they replace the file.
 | `--commitment <usd a year>` and `--commitment-end <YYYY-MM-DD>` | Adds what the savings do inside a prepaid capacity commitment and at renewal. |
 | `--out <file>` | Where to write every figure with its formula, default `superheavy-estimate.csv`. |
 | `--json` | Prints every figure with its formula as JSON on stdout instead of the report, and writes no CSV unless `--out` is given. |
-| `--html <file>` | Also writes the report as one HTML file that opens offline in any browser: net savings a month and a year, reads answered from the mirror and by Snowflake, the top reasons reads stay on Snowflake, and the warehouses that suspend, shrink or split once the served reads move. It loads no script, style sheet, font or image, and holds no SQL text or literal. |
+| `--pdf [file]` | Also writes a PDF report to share, default `superheavy-estimate.pdf`: net savings a month and a year with each line that adds up to them, reads answered from the mirror and by Snowflake, the top reasons reads stay on Snowflake, and the warehouses that suspend, shrink or split once the served reads move. It holds no SQL text or literal. The [Hatchmark](https://hatchmark.dev) CLI prints it (`npm install -g hatchmark`, Node.js 22.18 or later); the estimate checks for it before it connects. Hatchmark runs with its telemetry off and uses Chrome, Edge or Chromium, downloading a headless Chromium once if it finds none. |
 | `-y, --yes` | Asks nothing: no connection picker, no confirmation, no browser sign-in. The estimate also asks nothing with `--json` or when stdin or stderr is not a terminal. |
 | `--show-sql` | Prints every statement the estimate runs, with the figure it feeds, and exits without connecting. |
 
