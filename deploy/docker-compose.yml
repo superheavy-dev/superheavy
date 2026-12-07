@@ -9,7 +9,9 @@
 #                                 AWS_SESSION_TOKEN for a role that can only read the copy
 #   sync/superheavy-plan.json     the approved plan
 #   sync/rsa_key.p8               the sync user's private key, mode 0600
-#   sync/aws.env                  optional: credentials for a role that can write the copy
+#   sync/aws.env                  optional: credentials for a role that can write the copy, and
+#                                 SNOWFLAKE_STORAGE_INTEGRATION=<name> to have Snowflake write
+#                                 straight to the bucket instead of through an internal stage
 #   server-state/, sync-state/    empty directories the container's user can write
 #
 # Without an aws.env, each container uses the host's role, when the instance metadata service
@@ -74,7 +76,6 @@ services:
       AWS_REGION: ${AWS_REGION:-us-east-1}
       SUPERHEAVY_S3_BUCKET: ${SUPERHEAVY_S3_BUCKET:?set SUPERHEAVY_S3_BUCKET}
       SUPERHEAVY_S3_PREFIX: ${SUPERHEAVY_S3_PREFIX:-copy}
-      SNOWFLAKE_STORAGE_INTEGRATION: ${SNOWFLAKE_STORAGE_INTEGRATION:-SUPERHEAVY_COPY}
       SNOWFLAKE_ACCOUNT: ${SNOWFLAKE_ACCOUNT:?set SNOWFLAKE_ACCOUNT}
       SNOWFLAKE_USER: ${SNOWFLAKE_USER:?set SNOWFLAKE_USER}
       SNOWFLAKE_ROLE: ${SNOWFLAKE_ROLE:?set SNOWFLAKE_ROLE}
