@@ -51,7 +51,9 @@ fn hatchmark() -> Command {
     } else {
         "hatchmark"
     });
-    command.stdin(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .env("HATCHMARK_TELEMETRY_DISABLED", "1");
     command
 }
 
