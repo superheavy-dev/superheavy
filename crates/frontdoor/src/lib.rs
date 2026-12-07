@@ -116,7 +116,7 @@ pub enum Error {
     Client(std::io::Error),
     #[error(transparent)]
     Mirror(#[from] serving::Error),
-    #[error("reading the mirror: {0}")]
+    #[error("reading the copy: {0}")]
     Refresh(String),
 }
 
@@ -165,8 +165,8 @@ impl FrontDoor {
             ),
             None => None,
         };
-        let bypass = config.mirror.as_ref().map(config::Mirror::bypass_file);
-        let router = match &config.mirror {
+        let bypass = config.copy.as_ref().map(config::Mirror::bypass_file);
+        let router = match &config.copy {
             Some(mirror) => {
                 let router = Arc::new(serving::router(mirror).await?);
                 if let Err(e) = router.refresh().await
@@ -900,7 +900,7 @@ impl Shared {
                     };
                     if let Some(served) = served {
                         if let Event::Statement { source, .. } = &mut event {
-                            *source = audit::Source::Mirror;
+                            *source = audit::Source::Superheavy;
                         }
                         self.audit.write(&event).map_err(|_| audit_unavailable())?;
                         self.audit
@@ -923,7 +923,7 @@ impl Shared {
                             self.fallbacks.served();
                             self.metrics.served();
                         }
-                        return Err(answered(served.body.into(), "mirror"));
+                        return Err(answered(served.body.into(), "superheavy"));
                     }
                 }
                 if let Event::Statement { reason, .. } = &mut event {

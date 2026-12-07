@@ -2677,7 +2677,7 @@ impl Binder<'_> {
             match self.catalog.lookup(&path) {
                 Lookup::Absent => continue,
                 Lookup::Unknown | Lookup::Unmirrored => {
-                    self.refuse(format!("object not mirrored:{display}"));
+                    self.refuse(format!("object not copied:{display}"));
                     self.complete = false;
                     return self.placeholder_rel(alias);
                 }

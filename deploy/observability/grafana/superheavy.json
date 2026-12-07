@@ -24,7 +24,7 @@
       },
       {
         "name": "instance",
-        "label": "Front door",
+        "label": "Server",
         "type": "query",
         "datasource": {
           "type": "prometheus",
@@ -46,7 +46,7 @@
   "panels": [
     {
       "id": 1,
-      "title": "Answered from the mirror",
+      "title": "Hit rate",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -65,7 +65,7 @@
             "uid": "${datasource}"
           },
           "refId": "A",
-          "expr": "sum(rate(superheavy_frontdoor_statements_total{answered=\"mirror\",instance=~\"$instance\"}[$__range])) / sum(rate(superheavy_frontdoor_statements_total{instance=~\"$instance\"}[$__range]))",
+          "expr": "sum(rate(superheavy_statements_total{answered=\"superheavy\",instance=~\"$instance\"}[$__range])) / sum(rate(superheavy_statements_total{instance=~\"$instance\"}[$__range]))",
           "instant": true
         }
       ],
@@ -130,7 +130,7 @@
             "uid": "${datasource}"
           },
           "refId": "A",
-          "expr": "sum(increase(superheavy_frontdoor_statements_total{instance=~\"$instance\"}[$__range]))",
+          "expr": "sum(increase(superheavy_statements_total{instance=~\"$instance\"}[$__range]))",
           "instant": true
         }
       ],
@@ -177,7 +177,7 @@
             "uid": "${datasource}"
           },
           "refId": "A",
-          "expr": "max(superheavy_frontdoor_bypass{instance=~\"$instance\"})",
+          "expr": "max(superheavy_bypass{instance=~\"$instance\"})",
           "instant": true
         }
       ],
@@ -231,7 +231,7 @@
     },
     {
       "id": 4,
-      "title": "Front doors up",
+      "title": "Servers up",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -309,7 +309,7 @@
             "uid": "${datasource}"
           },
           "refId": "A",
-          "expr": "sum by (answered) (rate(superheavy_frontdoor_statements_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "sum by (answered) (rate(superheavy_statements_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{answered}}"
         }
       ],
@@ -340,7 +340,7 @@
     },
     {
       "id": 6,
-      "title": "Mirror share",
+      "title": "Hit rate over time",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -359,8 +359,8 @@
             "uid": "${datasource}"
           },
           "refId": "A",
-          "expr": "sum(rate(superheavy_frontdoor_statements_total{answered=\"mirror\",instance=~\"$instance\"}[$__rate_interval])) / sum(rate(superheavy_frontdoor_statements_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "mirror"
+          "expr": "sum(rate(superheavy_statements_total{answered=\"superheavy\",instance=~\"$instance\"}[$__rate_interval])) / sum(rate(superheavy_statements_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "hit rate"
         }
       ],
       "fieldConfig": {
@@ -404,7 +404,7 @@
             "uid": "${datasource}"
           },
           "refId": "A",
-          "expr": "topk(10, sum by (reason) (rate(superheavy_frontdoor_snowflake_statements_total{instance=~\"$instance\"}[$__rate_interval])))",
+          "expr": "topk(10, sum by (reason) (rate(superheavy_snowflake_statements_total{instance=~\"$instance\"}[$__rate_interval])))",
           "legendFormat": "{{reason}}"
         }
       ],
@@ -457,7 +457,7 @@
             "uid": "${datasource}"
           },
           "refId": "A",
-          "expr": "topk(20, sum by (reason) (increase(superheavy_frontdoor_snowflake_statements_total{instance=~\"$instance\"}[$__range])))",
+          "expr": "topk(20, sum by (reason) (increase(superheavy_snowflake_statements_total{instance=~\"$instance\"}[$__range])))",
           "instant": true,
           "format": "table"
         }
@@ -536,7 +536,7 @@
               "job": true
             },
             "renameByName": {
-              "instance": "Front door",
+              "instance": "Server",
               "version": "Version"
             }
           }

@@ -60,7 +60,7 @@
         "group": "Run",
         "pages": [
           "deploy",
-          "front-door",
+          "servers",
           "monitoring",
           "rollback",
           "troubleshooting"

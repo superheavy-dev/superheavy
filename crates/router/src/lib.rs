@@ -607,7 +607,7 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
             return Err("unsupported:row limit".into());
         }
         if second.resolved() != tables {
-            return Err("mirror_changed".into());
+            return Err("copy_changed".into());
         }
         if !matches!(translation.columns, ColumnSet::Complete(_)) {
             return Err("columns_incomplete".into());
@@ -868,15 +868,15 @@ impl<S: ObjectStore + Sync, W: Worker, C: SourceClock> Router<S, W, C> {
                         .map_err(|e| e.to_string())
                 })
                 .await
-                .map_err(|_| format!("mirror_unreadable:{name}"))?
-                .ok_or_else(|| format!("unmirrored:{name}"))?;
+                .map_err(|_| format!("copy_unreadable:{name}"))?
+                .ok_or_else(|| format!("not_copied:{name}"))?;
             let copy = reading
                 .state()
                 .copy
                 .clone()
-                .ok_or_else(|| format!("unmirrored:{name}"))?;
+                .ok_or_else(|| format!("not_copied:{name}"))?;
             if !mirror::holds_servable(&policies, &copy.columns) {
-                return Err(format!("mirror_columns:{name}"));
+                return Err(format!("copy_columns:{name}"));
             }
             fresh.push(Table {
                 table: table.clone(),

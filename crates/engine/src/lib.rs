@@ -38,7 +38,7 @@ pub struct Resources {
 pub enum Error {
     #[error("{0:?} has no committed copy")]
     NotMirrored(TableRef),
-    #[error("{table:?} is mirrored at {committed:?}, not at the pinned {pinned:?}")]
+    #[error("{table:?} is copied at {committed:?}, not at the pinned {pinned:?}")]
     Relocated {
         table: TableRef,
         committed: IcebergLocation,

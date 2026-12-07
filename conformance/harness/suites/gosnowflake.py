@@ -1,7 +1,7 @@
 """The Go driver's own test suite (github.com/snowflakedb/gosnowflake) at a pinned release.
 
 The test binaries are built and run in Linux containers, so a run direct to Snowflake and a run
-through a front door share one platform. Each container works on its own copy of the checkout. The
+through Superheavy share one platform. Each container works on its own copy of the checkout. The
 root package's tests run in SHARDS containers at once, each in its own throwaway schema, and the
 other packages run beside them. Not run: tests in EXCLUDED, tests that only talk to a local
 WireMock server, structured-type tests, which set session parameters that only Snowflake's own

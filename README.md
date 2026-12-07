@@ -66,9 +66,9 @@ priced at $3.00 unless `--credit-price` sets yours. Every figure and its formula
 
 ```mermaid
 flowchart LR
-  BI["Snowflake drivers, dbt and BI tools"] --> FD["superheavy front-door"]
+  BI["Snowflake drivers, dbt and BI tools"] --> FD["superheavy serve"]
   APP["Postgres clients"] --> PG["superheavy pgwire"]
-  FD -- "eligible reads" --> M[("Iceberg mirror in S3")]
+  FD -- "eligible reads" --> M[("Iceberg copy in S3")]
   FD -- "everything else" --> SF["Snowflake"]
   PG --> M
   SYNC["superheavy sync run"] -- "copies and commits" --> M
@@ -83,9 +83,9 @@ truth.
 
 - `superheavy sync` picks the tables whose copies cost less than the reads they take off
   Snowflake, copies them into an S3 bucket as Iceberg tables, and keeps them in sync.
-- `superheavy front-door` serves the Snowflake driver protocol. Clients keep their drivers,
+- `superheavy serve` serves the Snowflake driver protocol. Clients keep their drivers,
   account name and credentials, and change the host, port and protocol.
-- The front door answers a statement with DuckDB only when every construct in it is on an
+- Superheavy answers a statement with DuckDB only when every construct in it is on an
   allowlist tested against Snowflake, every table it reads has a copy equal to Snowflake within
   the table's freshness tolerance, and its policies and session state are known.
 - `superheavy pgwire` answers Postgres clients from the same copies, scoped per tenant by signed
@@ -95,22 +95,22 @@ See [How Superheavy works](https://superheavy.dev/docs/how-it-works) for the ful
 
 ## What stays on Snowflake
 
-The front door sends these to Snowflake and counts the reason:
+Superheavy sends these to Snowflake and counts the reason:
 
 | Stays on Snowflake | Why |
 | --- | --- |
-| Writes, DDL, procedure calls and multi-statement requests | The mirror only serves reads. |
-| Tables not in the approved plan | They are not mirrored. |
+| Writes, DDL, procedure calls and multi-statement requests | The copy only serves reads. |
+| Tables not in the approved plan | They are not copied. |
 | SQL outside the allowlist | Its results are not tested against Snowflake's. The reason names the construct, such as `not_allowlisted:fn:FLOOR`. |
-| A table past its freshness tolerance, or written through the front door since its copy | Its copy is older than the answer may be. |
-| Columns under masking or projection policies, and row access policies that depend on more than the role | The mirror cannot reproduce the values or rows Snowflake returns. |
-| Sessions with an open transaction or unknown state | The mirror cannot see the transaction's writes. |
+| A table past its freshness tolerance, or written through Superheavy since its copy | Its copy is older than the answer may be. |
+| Columns under masking or projection policies, and row access policies that depend on more than the role | The copy cannot reproduce the values or rows Snowflake returns. |
+| Sessions with an open transaction or unknown state | The copy cannot see the transaction's writes. |
 
 `superheavy pgwire` has no Snowflake session behind it, so it fails these statements with a
 SQLSTATE. `superheavy bypass` sends every statement to Snowflake from the next one.
 
-Status: v0.1.0, the first release. CI runs Snowflake's Python connector and JDBC driver through a
-front door on every code change.
+Status: v0.1.0, the first release. CI runs Snowflake's Python connector and JDBC driver through
+Superheavy on every code change.
 
 ## Benchmarks
 
@@ -139,10 +139,10 @@ The script installs the latest release for macOS 11 or later and Linux, on arm64
 (`brew install superheavy-dev/tap/superheavy`) and PyPI (`uvx superheavy`), and releases publish
 `ghcr.io/superheavy-dev/superheavy:<version>` for linux/amd64 and linux/arm64.
 
-## Serve reads from the mirror
+## Serve reads from the copy
 
-With a key-pair role from the [quickstart's setup SQL](https://superheavy.dev/docs/quickstart#3-plan-and-approve-the-mirror)
-in the `SNOWFLAKE_*` variables, plan the mirror, approve its tables and keep them fresh:
+With a key-pair role from the [quickstart's setup SQL](https://superheavy.dev/docs/quickstart#3-plan-and-approve-the-copy)
+in the `SNOWFLAKE_*` variables, plan the copy, approve its tables and keep them fresh:
 
 ```sh
 superheavy sync plan
@@ -150,10 +150,10 @@ superheavy sync approve --revision <revision> SALES.PUBLIC.ORDERS
 superheavy sync run --root sync
 ```
 
-Then start a front door on the mirror and point a driver's host, port and protocol at it:
+Then start a Superheavy server on the copy and point a driver's host, port and protocol at it:
 
 ```sh
-superheavy front-door front-door.toml
+superheavy serve superheavy.toml
 ```
 
 See the [quickstart](https://superheavy.dev/docs/quickstart) for the configuration file and a Python driver example.
@@ -161,14 +161,14 @@ See the [quickstart](https://superheavy.dev/docs/quickstart) for the configurati
 ## Documentation
 
 - [Quickstart](https://superheavy.dev/docs/quickstart), [Estimate your savings](https://superheavy.dev/docs/estimate) and [How Superheavy works](https://superheavy.dev/docs/how-it-works)
-- Run: [Deploy](https://superheavy.dev/docs/deploy) (the binary, Docker, Helm and Terraform; files in [`deploy/`](deploy/README.md)), [Run a front door](https://superheavy.dev/docs/front-door), [Connect clients](https://superheavy.dev/docs/connect), [Serve Postgres clients](https://superheavy.dev/docs/postgres)
+- Run: [Deploy](https://superheavy.dev/docs/deploy) (the binary, Docker, Helm and Terraform; files in [`deploy/`](deploy/README.md)), [Run Superheavy's servers](https://superheavy.dev/docs/servers), [Connect clients](https://superheavy.dev/docs/connect), [Serve Postgres clients](https://superheavy.dev/docs/postgres)
 - Operate: [Monitoring](https://superheavy.dev/docs/monitoring), [Roll back to Snowflake](https://superheavy.dev/docs/rollback), [Troubleshooting](https://superheavy.dev/docs/troubleshooting)
 - Concepts: [Security model](https://superheavy.dev/docs/security) and [Policy-protected tables](https://superheavy.dev/docs/policies)
 - [Development](https://superheavy.dev/docs/development): building, checks, live tests against Snowflake and driver tests
 
 ## Telemetry
 
-`superheavy estimate`, `sync` and `front-door` send anonymous usage data: commands, flag names,
+`superheavy estimate`, `sync` and `serve` send anonymous usage data: commands, flag names,
 durations, error kinds, counts, the reasons statements went to Snowflake and the estimate's savings
 figures. [TELEMETRY.md](TELEMETRY.md) lists every field. `DO_NOT_TRACK=1`,
 `SUPERHEAVY_TELEMETRY=off` or `superheavy telemetry disable` turns it off, and it is off in CI.

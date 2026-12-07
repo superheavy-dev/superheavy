@@ -47,7 +47,7 @@ Both systems receive identical SQL. Two cache modes make result caching explicit
 
 Prerequisites: [uv](https://docs.astral.sh/uv/), a Snowflake key-pair user whose role can create a
 schema, and for `pgwire` targets a running `superheavy sync run` and `superheavy pgwire` with
-`[tenancy]` (claim `tenant_id`, column `TENANT_ID`, algorithm `RS256`) mirroring the two
+`[tenancy]` (claim `tenant_id`, column `TENANT_ID`, algorithm `RS256`) covering the two
 tables. See [Serve Postgres clients](../../docs/postgres.mdx).
 
 ```sh
@@ -99,7 +99,7 @@ Queries per dollar divide completed queries by what the run would cost per hour.
 charge applies to every statement sent, failed ones included:
 
 - Superheavy: the machine that runs `pgwire`, plus the warehouse the sync daemon uses to confirm
-  and copy the mirror. The sync warehouse is a fixed cost that does not grow with viewers.
+  and refresh the copy. The sync warehouse is a fixed cost that does not grow with viewers.
 - Snowflake: the warehouse's credits per hour, plus cloud services. Snowflake bills cloud services
   (compilation, result-cache lookups) per statement and waives them only up to 10% of the day's
   warehouse credits, so at dashboard query rates they are most of the bill. Measure the per-query

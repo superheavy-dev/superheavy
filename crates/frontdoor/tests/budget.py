@@ -64,7 +64,7 @@ port = free_port()
     f'listen = "127.0.0.1:{port}"\nsnowflake = "http://127.0.0.1:{up.server_address[1]}"\n'
     'audit_log = "audit.jsonl"\nsession_store = "sessions"\n[clients]\nallow = ["10.0.0.0/8", "2001:db8::/32"]\n'
     'trusted_proxies = ["127.0.0.0/8"]\n')
-proc = subprocess.Popen([binary, "front-door", str(work / "fd.toml")], stdout=subprocess.DEVNULL,
+proc = subprocess.Popen([binary, "serve", str(work / "fd.toml")], stdout=subprocess.DEVNULL,
                         stderr=open(work / "front-door.stderr", "w"))
 for _ in range(100):
     try:

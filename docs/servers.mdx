@@ -1,9 +1,9 @@
 ---
-title: "Run a front door"
+title: "Run Superheavy's servers"
 ---
 
-The front door speaks the Snowflake driver protocol on its own address. With a `[mirror]` table, it
-answers eligible statements from the mirror the sync daemon keeps and forwards every other request
+Superheavy speaks the Snowflake driver protocol on its own address. With a `[copy]` table, it
+answers eligible statements from the copy the sync daemon keeps and forwards every other request
 to your Snowflake account unchanged. Without one, it forwards everything. Write a configuration
 file:
 
@@ -15,16 +15,16 @@ audit_log = "audit.jsonl"
 [clients]
 allow = ["127.0.0.1/32", "::1/128"]
 
-[mirror]
+[copy]
 source = "MYORG-MYACCOUNT"
-store = "s3://my-bucket/mirror"
+store = "s3://my-bucket/copy"
 work_dir = "worker"
 ```
 
 Start it, then point a driver's host, port and protocol at it, keeping your account name:
 
 ```sh
-superheavy front-door front-door.toml
+superheavy serve superheavy.toml
 ```
 
 ```python
@@ -48,23 +48,23 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 | `listen` | The address drivers connect to. |
 | `snowflake` | The account URL every forwarded request goes to. |
 | `audit_log` | The audit log file, one JSON line per event. `/dev/stdout` hands it to a log pipeline. |
-| `session_store` | Optional. A directory shared by every front door on this host that serves the same clients, so a session can move between them. |
+| `session_store` | Optional. A directory shared by every server on this host that serves the same clients, so a session can move between them. |
 | `metrics` | Optional. The address for Prometheus metrics at `/metrics` and a health check at `/healthz`, over plain HTTP. |
-| `clients.allow` | The client networks allowed through this front door. |
+| `clients.allow` | The client networks allowed through this server. |
 | `clients.trusted_proxies` | Optional. Load balancers whose `X-Forwarded-For` header names the client. |
-| `tls.certificate`, `tls.private_key` | PEM certificate chain (leaf first) and key for the front door's host name. |
-| `mirror.source` | The account the mirror was planned for: the `source` value in the plan file. |
-| `mirror.store` | The mirror's store: a directory, or `s3://bucket/prefix`. |
-| `mirror.work_dir` | Local disk for cached data files, DuckDB spill and the bypass switch; NVMe where the machine has it. |
-| `mirror.tolerance_seconds` | Optional. How far behind Snowflake an answer may be, in seconds: at least 60, 300 by default. |
-| `mirror.tolerances` | Optional. Tolerances in seconds by `DATABASE.SCHEMA.TABLE`. |
+| `tls.certificate`, `tls.private_key` | PEM certificate chain (leaf first) and key for Superheavy's host name. |
+| `copy.source` | The account the copy was planned for: the `source` value in the plan file. |
+| `copy.store` | The copy's store: a directory, or `s3://bucket/prefix`. |
+| `copy.work_dir` | Local disk for cached data files, DuckDB spill and the bypass switch; NVMe where the machine has it. |
+| `copy.tolerance_seconds` | Optional. How far behind Snowflake an answer may be, in seconds: at least 60, 300 by default. |
+| `copy.tolerances` | Optional. Tolerances in seconds by `DATABASE.SCHEMA.TABLE`. |
 | `ui.listen`, `ui.estimate` | Optional. The [dashboard](/monitoring#dashboard)'s address and the estimate CSV it shows. |
 
 Plain HTTP is accepted only on a loopback address. On any other address, add a `[tls]` table with
-the certificate and key for the front door's host name, or list the load balancer that terminates
+the certificate and key for Superheavy's host name, or list the load balancer that terminates
 TLS under `clients.trusted_proxies`. A request from a trusted proxy must name a client outside that
 list in `X-Forwarded-For`, or it is refused; the `Forwarded` header is not read. To send every
-query live, or to take the front door out of the path, see [Roll back to Snowflake](/rollback).
+query live, or to take Superheavy out of the path, see [Roll back to Snowflake](/rollback).
 
 ## Audit log
 

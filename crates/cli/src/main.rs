@@ -14,7 +14,7 @@ use superheavy_telemetry::{Event, Exit, Product, Telemetry};
 #[command(
     name = "superheavy",
     version,
-    about = "Superheavy, a read layer in front of Snowflake.",
+    about = "Superheavy is an open-source read cache for Snowflake.",
     propagate_version = true,
     subcommand_required = true,
     arg_required_else_help = true
@@ -28,35 +28,35 @@ struct Cli {
 enum Command {
     #[command(about = estimate::ABOUT, long_about = estimate::LONG_ABOUT)]
     Estimate(EstimateArgs),
-    /// Plan, approve and run the mirror of the Snowflake tables Superheavy serves
+    /// Plan, approve and run the copy of the Snowflake tables Superheavy serves
     #[command(subcommand, arg_required_else_help = true, long_about = superheavy_sync::LONG_ABOUT)]
     Sync(superheavy_sync::Command),
     /// Forward Snowflake driver traffic to the account in a configuration file
     #[command(
         long_about = "Forward Snowflake driver traffic to the account in a configuration file.\n\nPoint a driver's host and port at the address it prints."
     )]
-    FrontDoor {
-        /// The front door's configuration file
+    Serve {
+        /// Superheavy's configuration file
         #[arg(value_name = "CONFIG.TOML")]
         config: PathBuf,
     },
-    /// Answer Postgres clients from the mirror, scoped per tenant by signed tokens
+    /// Answer Postgres clients from the copy, scoped per tenant by signed tokens
     #[command(
-        long_about = "Answer Postgres clients from the mirror, scoped per tenant by signed tokens.\n\nPoint psql, an ORM or any Postgres driver at the address it prints. Statements are read-only\nSELECTs over mirrored tables; with [tenancy], each connection's password is a signed token\nand every statement reads only that tenant's rows."
+        long_about = "Answer Postgres clients from the copy, scoped per tenant by signed tokens.\n\nPoint psql, an ORM or any Postgres driver at the address it prints. Statements are read-only\nSELECTs over copied tables; with [tenancy], each connection's password is a signed token\nand every statement reads only that tenant's rows."
     )]
     Pgwire {
         /// The listener's configuration file
         #[arg(value_name = "CONFIG.TOML")]
         config: PathBuf,
     },
-    /// Send every query live to Snowflake, or serve from the mirror again
+    /// Send every query live to Snowflake, or answer from the copy again
     #[command(
-        long_about = "Send every query live to Snowflake, or serve from the mirror again.\n\non makes the front door with this configuration file send every query live to Snowflake from\nits next statement, off resumes serving from the mirror, and status says which is in effect.\nClients stay connected and need no change. The switch persists across restarts."
+        long_about = "Send every query live to Snowflake, or answer from the copy again.\n\non makes the server with this configuration file send every query live to Snowflake from\nits next statement, off resumes answering from the copy, and status says which is in effect.\nClients stay connected and need no change. The switch persists across restarts."
     )]
     Bypass {
         #[arg(value_parser = ["on", "off", "status"])]
         action: String,
-        /// The front door's configuration file
+        /// Superheavy's configuration file
         #[arg(value_name = "CONFIG.TOML")]
         config: PathBuf,
     },
@@ -116,7 +116,7 @@ fn main() -> ExitCode {
             let sending = telemetry.as_ref().unwrap_or(&off);
             (days, superheavy_sync::run(command, sending, &mut finished))
         }
-        Command::FrontDoor { config } => (None, front_door(config)),
+        Command::Serve { config } => (None, run_server(config)),
         Command::Pgwire { config } => (None, pgwire(config)),
         Command::Bypass { action, config } => (None, bypass(&action, &config)),
         Command::Telemetry { action } => {
@@ -220,11 +220,11 @@ fn run_estimate(
         .block_on(estimate::run(args, finished))
 }
 
-const FRONT_DOOR_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const SERVE_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
+fn run_server(config: PathBuf) -> Result<(), Box<dyn Error>> {
     let config = Config::load(&config)?;
-    let root = config.mirror.as_ref().map(|m| m.work_dir.clone());
+    let root = config.copy.as_ref().map(|m| m.work_dir.clone());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -238,7 +238,7 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
                         .map_err(|e| {
                             format!("listening for the dashboard on {}: {e}", ui.listen)
                         })?;
-                    let mirror = match &config.mirror {
+                    let mirror = match &config.copy {
                         Some(mirror) => Some(superheavy_dashboard::Mirror {
                             catalog: superheavy_core::FileCatalog::new(
                                 superheavy_frontdoor::serving::store(mirror).await?,
@@ -261,14 +261,14 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
                 bound = FrontDoor::bind(config) => bound?,
                 () = &mut stop => return Ok(()),
             };
-            println!("front door listening on {}", front_door.local_addr());
+            println!("superheavy listening on {}", front_door.local_addr());
             if let Some(addr) = front_door.metrics_addr() {
                 println!("metrics on http://{addr}/metrics");
             }
             let front_door_fallbacks = front_door.fallbacks();
             let telemetry = match &root {
-                Some(root) => Telemetry::start_in_root(Product::FrontDoor, root),
-                None => Telemetry::off(Product::FrontDoor),
+                Some(root) => Telemetry::start_in_root(Product::Serve, root),
+                None => Telemetry::off(Product::Serve),
             };
             front_door_fallbacks.set_counting(telemetry.sends());
             if let Some((listener, allow, mirror, estimate)) = dashboard {
@@ -291,8 +291,8 @@ fn front_door(config: PathBuf) -> Result<(), Box<dyn Error>> {
             };
             superheavy_telemetry::report_while(
                 &front_door_fallbacks,
-                FRONT_DOOR_REPORT_EVERY,
-                |statements| telemetry.send(&[Event::FrontDoorStatements(statements)]),
+                SERVE_REPORT_EVERY,
+                |statements| telemetry.send(&[Event::ServeStatements(statements)]),
                 serve,
             )
             .await;
@@ -337,9 +337,9 @@ fn shutdown() -> std::io::Result<impl Future<Output = ()>> {
 
 fn bypass(action: &str, config: &Path) -> Result<(), Box<dyn Error>> {
     let loaded = Config::load(config)?;
-    let Some(mirror) = &loaded.mirror else {
+    let Some(mirror) = &loaded.copy else {
         return Err(format!(
-            "{} has no [mirror] table, so this front door already sends every query live",
+            "{} has no [copy] table, so this server already sends every query live",
             config.display()
         )
         .into());
@@ -361,7 +361,7 @@ fn bypass(action: &str, config: &Path) -> Result<(), Box<dyn Error>> {
     if file.try_exists().map_err(at)? {
         println!("bypass on: every query goes live to Snowflake");
     } else {
-        println!("bypass off: eligible queries are served from the mirror");
+        println!("bypass off: Superheavy answers eligible queries from the copy");
     }
     Ok(())
 }
@@ -404,7 +404,7 @@ mod tests {
             flags("superheavy sync approve --revision 0f --plan p.json DB.S.T"),
             ["revision", "plan"]
         );
-        assert!(flags("superheavy front-door fd.toml").is_empty());
+        assert!(flags("superheavy serve superheavy.toml").is_empty());
     }
 
     #[test]
@@ -494,23 +494,23 @@ mod tests {
     #[test]
     fn bypass_takes_an_action_and_one_configuration_file() {
         assert!(matches!(
-            parse("superheavy bypass on front-door.toml"),
+            parse("superheavy bypass on superheavy.toml"),
             Ok(Command::Bypass { action, config })
-                if action == "on" && config.as_os_str() == "front-door.toml"
+                if action == "on" && config.as_os_str() == "superheavy.toml"
         ));
-        assert!(parse("superheavy bypass maybe front-door.toml").is_err());
+        assert!(parse("superheavy bypass maybe superheavy.toml").is_err());
         assert!(parse("superheavy bypass on").is_err());
     }
 
     #[test]
     fn bypass_on_and_off_create_and_remove_the_file_the_front_door_reads() {
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("front-door.toml");
+        let config = dir.path().join("superheavy.toml");
         std::fs::write(
             &config,
             "listen = \"127.0.0.1:0\"\nsnowflake = \"https://acme.snowflakecomputing.com\"\n\
              audit_log = \"audit.jsonl\"\n[clients]\nallow = []\n\
-             [mirror]\nsource = \"ACME\"\nstore = \"mirror\"\nwork_dir = \"worker\"\n",
+             [copy]\nsource = \"ACME\"\nstore = \"copy\"\nwork_dir = \"worker\"\n",
         )
         .unwrap();
         let file = dir.path().join("worker").join("bypass");
@@ -530,7 +530,7 @@ mod tests {
     #[test]
     fn bypass_without_a_mirror_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("front-door.toml");
+        let config = dir.path().join("superheavy.toml");
         std::fs::write(
             &config,
             "listen = \"127.0.0.1:0\"\nsnowflake = \"https://acme.snowflakecomputing.com\"\n\
@@ -541,13 +541,13 @@ mod tests {
     }
 
     #[test]
-    fn front_door_takes_one_configuration_file() {
+    fn serve_takes_one_configuration_file() {
         assert!(matches!(
-            parse("superheavy front-door front-door.toml"),
-            Ok(Command::FrontDoor { config }) if config.as_os_str() == "front-door.toml"
+            parse("superheavy serve superheavy.toml"),
+            Ok(Command::Serve { config }) if config.as_os_str() == "superheavy.toml"
         ));
-        assert!(parse("superheavy front-door").is_err());
-        assert!(parse("superheavy front-door a.toml b.toml").is_err());
+        assert!(parse("superheavy serve").is_err());
+        assert!(parse("superheavy serve a.toml b.toml").is_err());
     }
 
     #[test]
@@ -572,6 +572,7 @@ mod tests {
             "superheavy plan --credit-price 3",
             "superheavy run --root mirror",
             "superheavy sync mirror DB.S.T",
+            "superheavy front-door superheavy.toml",
             "superheavy superheavy-estimate",
             "superheavy superheavy-sync plan --credit-price 3",
         ] {

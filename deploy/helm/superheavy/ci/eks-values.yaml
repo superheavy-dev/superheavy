@@ -1,18 +1,18 @@
 snowflake:
   url: https://myorg-myaccount.snowflakecomputing.com
-mirror:
+copy:
   source: MYORG-MYACCOUNT
-  bucket: superheavy-mirror-example
+  bucket: superheavy-copy-example
   region: us-west-2
   tolerances:
     SALES.PUBLIC.ORDERS: 120
-frontDoor:
+server:
   allow: ["10.0.0.0/8"]
   tls:
-    secretName: superheavy-front-door-tls
+    secretName: superheavy-server-tls
   serviceAccount:
     annotations:
-      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/superheavy-mirror-reader
+      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/superheavy-copy-reader
 sync:
   plan: '{"source": "MYORG-MYACCOUNT"}'
   privateKeySecret: superheavy-snowflake-key
@@ -23,10 +23,10 @@ sync:
     SNOWFLAKE_WAREHOUSE: SUPERHEAVY_XS
     SNOWFLAKE_DATABASE: SALES
     SNOWFLAKE_SCHEMA: SUPERHEAVY
-    SNOWFLAKE_STORAGE_INTEGRATION: SUPERHEAVY_MIRROR
+    SNOWFLAKE_STORAGE_INTEGRATION: SUPERHEAVY_COPY
   serviceAccount:
     annotations:
-      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/superheavy-mirror-writer
+      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/superheavy-copy-writer
 metrics:
   serviceMonitor:
     enabled: true

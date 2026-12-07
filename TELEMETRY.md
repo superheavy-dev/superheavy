@@ -1,6 +1,6 @@
 # Telemetry
 
-`superheavy estimate`, `superheavy sync` and `superheavy front-door` send anonymous usage data to
+`superheavy estimate`, `superheavy sync` and `superheavy serve` send anonymous usage data to
 the Superheavy project: which commands run and with which flags, how long each stage takes, which
 kinds of error occur, counts of tables, query shapes and queries and why they can or cannot be
 served, and the savings each estimate finds. It shows which features are used, where runs are slow and what keeps queries on
@@ -23,16 +23,16 @@ Any one of these turns telemetry off:
   `~/.config/superheavy/telemetry.toml` when `XDG_CONFIG_HOME` is not set
   (`%APPDATA%\superheavy\telemetry.toml` on Windows).
 - For `superheavy sync run` only, put `enabled = false` in `telemetry.toml` in its `--root`
-  directory; for `superheavy front-door`, in its mirror's `work_dir`.
+  directory; for `superheavy serve`, in the `work_dir` of its `[copy]` table.
 
 Telemetry is also off in CI: when `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI`,
 `JENKINS_URL`, `TF_BUILD`, `TEAMCITY_VERSION`, `CODEBUILD_BUILD_ID`, `BITBUCKET_BUILD_NUMBER`,
 `TRAVIS` or `DRONE` is set to anything but an empty value. It is off when neither `HOME` nor
-`XDG_CONFIG_HOME` is set, except for `superheavy sync run` and `superheavy front-door`, and when
+`XDG_CONFIG_HOME` is set, except for `superheavy sync run` and `superheavy serve`, and when
 a settings file cannot be read or is not a regular file.
 
 `superheavy sync run` keeps its install id in `telemetry.toml` in its `--root` directory, and
-`superheavy front-door` in its mirror's `work_dir`, so a container whose home directory does not persist keeps one install id across restarts. The first
+`superheavy serve` in the `work_dir` of its `[copy]` table, so a container whose home directory does not persist keeps one install id across restarts. The first
 run in a root directory that exists prints the notice and sends nothing, unless the user's
 settings file shows the notice was already printed; its install id is then reused. A run whose
 root directory does not exist yet sends nothing and writes nothing.
@@ -49,7 +49,7 @@ nor written, and nothing is sent, not even a record that telemetry is off.
   run sends nothing.
 - `superheavy telemetry show` prints the last 10 batches the collector accepted from your
   user account. They are kept in `telemetry-sent.jsonl` next to the settings file, or in the
-  `--root` directory for `superheavy sync run` (the `work_dir` for `superheavy front-door`)
+  `--root` directory for `superheavy sync run` (the `work_dir` for `superheavy serve`)
   without a home directory.
 - `SUPERHEAVY_TELEMETRY_DEBUG=1` prints each batch to stderr instead of sending it.
 
@@ -58,7 +58,7 @@ nor written, and nothing is sent, not even a record that telemetry is off.
 - Each batch is one HTTPS POST of JSON to `https://tel.superheavy.dev/v1/batch`, at most
   16 KB and 64 events. `HTTPS_PROXY` is honoured. `SUPERHEAVY_TELEMETRY_ENDPOINT` sends to another
   URL instead, such as a collector of your own.
-- `superheavy front-door` with a `[mirror]` sends the counts of the queries it routed once a day and when it stops,
+- `superheavy serve` with a `[copy]` table sends the counts of the queries it routed once a day and when it stops,
   each in a batch of its own, and nothing for a day in which it routed none.
 - A command sends one batch when it ends. `superheavy sync run` also sends a heartbeat when it
   starts, once a day and when it stops, each in a batch of its own. A detached copy of the binary
@@ -88,7 +88,7 @@ for 3 months.
 | `schema` | the integer 1 | Version of this schema. Always 1. |
 | `install_id` | uuid | A random UUID v4 made on the first run and kept in telemetry.toml. It is not derived from anything about you, your machine or your account. |
 | `session_id` | uuid | A random UUID v4 made for each process, so the events of one run can be grouped. |
-| `product` | one of `estimate`, `sync`, `front_door` | Which command sent the batch: `superheavy estimate`, `superheavy sync` or `superheavy front-door`. |
+| `product` | one of `estimate`, `sync`, `serve` | Which command sent the batch: `superheavy estimate`, `superheavy sync` or `superheavy serve`. |
 | `version` | a version number such as 1.2.3 or 1.2.3-rc.1 | The Superheavy version of the CLI, such as 1.2.3 or 1.2.3-rc.1. |
 | `os` | one of `linux`, `macos`, `windows`, `other` | Operating system. |
 | `arch` | one of `x86_64`, `aarch64`, `other` | CPU architecture. |
@@ -130,7 +130,7 @@ One per estimate that finishes, with where its time went and what it found.
 | `warehouses` | integer | Number of warehouses that metered compute. |
 | `share_pct` | map from `policy`, `not_base_table`, `construct`, `unlisted`, `too_large`, `below_ratio`, `served` to number | Percent of read credits in each eligibility class. |
 | `constructs` | map from a fixed list of construct names (see `crates/telemetry/schema.json`) to integer | For the 20 SQL constructs outside the allowlist that cost the most credits, the number of query shapes that use each. A construct is a kind (such as window function or QUALIFY) or a built-in Snowflake function name, both from the fixed list; any other function name, such as a user-defined function, is sent as function other, and any other construct as other. |
-| `hot_set_bytes` | integer | Bytes of the tables Superheavy would mirror. |
+| `hot_set_bytes` | integer | Bytes of the tables Superheavy would copy. |
 | `spend_usd_per_month` | number | The account's Snowflake spend in US dollars a month, as the estimate computed it. |
 | `net_low_usd_per_month` | number | Low end of the estimated net saving, in US dollars a month. |
 | `net_high_usd_per_month` | number | High end of the estimated net saving, in US dollars a month. |
@@ -150,9 +150,9 @@ One per sync plan that finishes.
 |---|---|---|
 | `days` | integer | Days of access logs read. |
 | `tables_listed` | integer | Tables the plan looked at. |
-| `tables_selected` | integer | Tables selected for mirroring. |
-| `tables_not_selected` | integer | Tables not worth mirroring. |
-| `tables_blocked` | integer | Tables that cannot be mirrored. |
+| `tables_selected` | integer | Tables selected for copying. |
+| `tables_not_selected` | integer | Tables not worth copying. |
+| `tables_blocked` | integer | Tables that cannot be copied. |
 | `block_reasons` | map from a fixed list of reasons to integer | Number of blocked tables per reason, such as policy_protected, unsupported_type:geography or unsupported_object:view. Type and object names not in the fixed list are sent as other. |
 | `families` | integer | Distinct read query shapes. |
 | `family_outcomes` | map from `picked`, `below_ratio`, `blocked`, `unsupported` to integer | Query shapes per outcome. |
@@ -174,17 +174,17 @@ Sent by sync run when it starts, once a day while it runs, and when it stops.
 |---|---|---|
 | `reason` | one of `start`, `daily`, `stop` | Why the heartbeat was sent. |
 | `uptime_s` | integer | Seconds since the daemon started. |
-| `tables` | integer | Number of approved tables it mirrors. |
+| `tables` | integer | Number of approved tables it copies. |
 
-### `front_door_statements`
+### `serve_statements`
 
-Sent by front-door once a day while it runs and when it stops, when it routed at least one query in
+Sent by `superheavy serve` once a day while it runs and when it stops, when it routed at least one query in
 that time. The reasons show which SQL Superheavy should learn to serve next.
 
 | Field | Type | What it is |
 |---|---|---|
 | `period_s` | integer | Seconds the counts cover. |
-| `served` | integer | Queries answered from the mirror. |
+| `served` | integer | Queries Superheavy answered. |
 | `live` | integer | Queries sent to Snowflake. |
 | `fallbacks` | map from a fixed list of reasons (see `crates/telemetry/schema.json`) to integer | For the 32 most frequent reasons a query went to Snowflake, the number of queries sent for each. A reason is a kind from the fixed list, such as `bind_var`, `session:transaction`, `unsupported:clause:QUALIFY` or `not_allowlisted:fn:FLOOR`, with built-in Snowflake function names and SQL clauses from the fixed list. Any other function name, such as a user-defined function, is sent as `udf`, a statement that does not parse as `parse_error`, and any other reason as `other`. Table, column, policy and parameter names, literals and error text are never part of a reason. |
 

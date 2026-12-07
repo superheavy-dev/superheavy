@@ -30,15 +30,15 @@ use plan::{Inputs, Plan};
 use superheavy_telemetry::{Event, SyncHeartbeat, Telemetry};
 
 /// The full description of `superheavy sync` for --help.
-pub const LONG_ABOUT: &str = "Plan, approve and run the mirror of the Snowflake tables Superheavy serves.
+pub const LONG_ABOUT: &str = "Plan, approve and run the copy of the Snowflake tables Superheavy serves.
 
 plan reads the Snowflake account's access logs for the last <n> days (default 7), picks the
-tables worth mirroring and writes them to the plan file (superheavy-plan.json by default). A
+tables worth copying and writes them to the plan file (superheavy-plan.json by default). A
 re-plan keeps the include and exclude lists, and the approvals of tables that were not
 recreated and are still selected. plan and approve re-read the policies of each table they
 select or approve, so a policy set since the access logs were last refreshed blocks it. approve
-records the owner's approval of selected tables; nothing is mirrored until it is approved.
-run mirrors the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
+records the owner's approval of selected tables; nothing is copied until it is approved.
+run copies the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
 copy, row-count check and commit to <dir>/events.jsonl. On a stop it sends no new statement,
 abandons the poll and copy in flight, cancels the statements Snowflake is still running and logs
 each one, and exits within 20 s, or SUPERHEAVY_STOP_WITHIN_SECONDS (2 to 600); a second signal
@@ -47,7 +47,7 @@ every third of the tightest tolerance_seconds of an approved table in the plan f
 is shorter (300 by default, at least 60), and lists the account for cloned siblings every
 600 s; SUPERHEAVY_POLL_EVERY_SECONDS and SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers
 of seconds from 1 to 86400. Each poll and listing runs metadata statements that count as
-Snowflake cloud-services usage, so these intervals set the fixed cost of keeping the mirror
+Snowflake cloud-services usage, so these intervals set the fixed cost of keeping the copy
 fresh. plan prices copies at the interval run would poll at with the previous plan's approved
 tolerances.
 
@@ -62,7 +62,7 @@ role: Snowflake hides policies from a role without them, so without them every t
 It also needs USAGE on each database and schema and a privilege such as REFERENCES on each
 table it checks, or the read fails and the table is blocked. These privileges can also change policies, so keep them on a role used only for reading them.
 run reads the policies of every approved table in that role every 300 s, on SNOWFLAKE_WAREHOUSE,
-and stores them beside the mirror: the columns masking and projection policies reach, policies
+and stores them beside the copy: the columns masking and projection policies reach, policies
 that keep a table live, and each row access policy with a hash of its body and the role names
 of the tables the body reads, which the role needs SELECT on. A cycle that cannot prove the role
 sees every policy marks every table's policies unknown. SUPERHEAVY_POLICY_EVERY_SECONDS sets
@@ -73,7 +73,7 @@ OPERATE on the warehouse.
 
 For each selected table the plan lists the other tables, live or dropped, with the same
 created_on; tables created in the same millisecond count as well as tables cloned together. A
-dropped one stops the table from mirroring until it is purged, and so does a live one whose change
+dropped one stops the table from being copied until it is purged, and so does a live one whose change
 token equals the table's (a clone neither has written since) or cannot be read, until a write
 separates the two. With any other live one, only a copy the table is written to during is refused
 and retried. The list is read in the policy role and shows only the tables that role can see.
@@ -82,7 +82,7 @@ SNOWFLAKE_QUERY_TAG replaces the default query tag.
 run also needs SNOWFLAKE_SCHEMA, the schema of the internal stage SYNC_STAGE that copies unload
 to; run creates the stage when it is missing. Each copy round runs its unloads back to back and
 then suspends SNOWFLAKE_WAREHOUSE when no statement runs or waits on it, so the warehouse bills
-no idle time while the round writes the mirror; without OPERATE on the warehouse, run says so
+no idle time while the round writes the copy; without OPERATE on the warehouse, run says so
 once in the event log and leaves it to its AUTO_SUSPEND.
 
 With SUPERHEAVY_S3_BUCKET set, the copy is in S3 under SUPERHEAVY_S3_PREFIX, which must also be
@@ -108,24 +108,24 @@ at the two instants disagree with the copy and the inserted rows, or the last ap
 commit. Appends since the last full copy are rewritten by a full copy once they hold more than half
 of the table's rows or 64 data files.
 
-A Snowflake-managed Iceberg table whose files sit under the mirror's own S3 bucket and prefix is
+A Snowflake-managed Iceberg table whose files sit under the copy's own S3 bucket and prefix is
 served in place instead of unloaded: each copy reads the metadata file Snowflake writes for the
 table between two reads of its version, and commits it only when every file it names is in the
 store, the snapshot has no delete files, its schema never changed and holds the table's columns in
-the types the mirror would write, and its row count matches. Otherwise, and for an Iceberg table
+the types Superheavy would write, and its row count matches. Otherwise, and for an Iceberg table
 another catalog manages, one with a name mapping, one with a retention time of 0 days or one a
 policy hides a column of, the table is judged ineligible and stays live. Reading the metadata file
 location needs OWNERSHIP of the table, and SHOW ICEBERG TABLES needs SELECT on it.
 
 A table under a row access policy whose body depends only on role context is served from one
 copy per role class. SNOWFLAKE_SERVE_AS_ROLES lists, comma-separated and as Snowflake stores
-their names, the roles whose sessions may read such tables from the mirror, typically the role a
+their names, the roles whose sessions may read such tables from the copy, typically the role a
 BI tool connects with. Granting each to SNOWFLAKE_USER gives sync that role's read access, so
 list only roles meant for this; each also needs to write to the stage. run copies the table once
 per class of these roles, under the first role of the class with no secondary roles, and
 withdraws a class's copy once the policy, its mapping tables or the classes change. Without it,
 or for any other role, such tables stay live. plan and approve read the same variable and accept a
-policy-protected table only when the mirror can copy it under its policies: no policy keeps it
+policy-protected table only when Superheavy can copy it under its policies: no policy keeps it
 live, a masking or projection policy leaves a column, and a row access policy is role-only and has
 a serve-as role. Every other protected table stays blocked.
 
@@ -156,7 +156,7 @@ const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
 /// The subcommands of `superheavy sync`.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
-    /// Pick the tables worth mirroring from the access logs and write them to the plan file
+    /// Pick the tables worth copying from the access logs and write them to the plan file
     Plan {
         /// Your price per credit in US dollars
         #[arg(id = "credit_price", long = "credit-price", value_name = "USD", value_parser = positive)]
@@ -164,10 +164,10 @@ pub enum Command {
         /// Days of access logs to read
         #[arg(long, default_value_t = DEFAULT_DAYS, value_parser = clap::value_parser!(u32).range(1..))]
         days: u32,
-        /// Mirror this table whenever it is eligible, even when it does not pay for itself
+        /// Copy this table whenever it is eligible, even when it does not pay for itself
         #[arg(long, value_name = "TABLE")]
         include: Vec<String>,
-        /// Never mirror this table
+        /// Never copy this table
         #[arg(long, value_name = "TABLE")]
         exclude: Vec<String>,
         /// The plan file
@@ -186,9 +186,9 @@ pub enum Command {
         #[arg(value_name = "TABLE", required = true)]
         tables: Vec<String>,
     },
-    /// Mirror the approved tables into a directory until SIGTERM or SIGINT
+    /// Copy the approved tables into a directory until SIGTERM or SIGINT
     Run {
-        /// The directory the mirror and its event log live in
+        /// The directory the copy and its event log live in
         #[arg(long, value_name = "DIR")]
         root: PathBuf,
         /// The plan file

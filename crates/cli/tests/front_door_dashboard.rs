@@ -111,12 +111,12 @@ fn status_after_one_query(home: &Path, mirror: bool) -> (Value, Vec<String>) {
         std::fs::create_dir_all(home.join("store")).expect("store");
         std::fs::create_dir_all(home.join("worker")).expect("worker");
         std::fs::write(home.join("worker/bypass"), "").expect("bypass");
-        config.push_str("[mirror]\nsource = \"ACME\"\nstore = \"store\"\nwork_dir = \"worker\"\n");
+        config.push_str("[copy]\nsource = \"ACME\"\nstore = \"store\"\nwork_dir = \"worker\"\n");
     }
-    std::fs::write(home.join("front-door.toml"), config).expect("config");
+    std::fs::write(home.join("superheavy.toml"), config).expect("config");
     let mut child = Command::new(env!("CARGO_BIN_EXE_superheavy"))
-        .arg("front-door")
-        .arg(home.join("front-door.toml"))
+        .arg("serve")
+        .arg(home.join("superheavy.toml"))
         .current_dir(home)
         .env_clear()
         .env("PATH", std::env::var("PATH").expect("PATH is set"))
@@ -131,7 +131,7 @@ fn status_after_one_query(home: &Path, mirror: bool) -> (Value, Vec<String>) {
     let mut line = || lines.next().expect("a line").expect("stdout");
     let (door, ui) = (line(), line());
     let door = door
-        .strip_prefix("front door listening on ")
+        .strip_prefix("superheavy listening on ")
         .unwrap_or_else(|| panic!("{door}"))
         .to_owned();
     let ui = ui
@@ -170,7 +170,7 @@ fn a_bypassed_mirror_counts_the_statement_it_sent_to_snowflake() {
     assert_eq!(forwarded, ["SELECT 1"]);
     assert_eq!(
         status["statements"],
-        json!({"mirror": 0, "snowflake": 1, "hit_rate": 0.0})
+        json!({"superheavy": 0, "snowflake": 1, "hit_rate": 0.0})
     );
     assert_eq!(
         status["fallbacks"],

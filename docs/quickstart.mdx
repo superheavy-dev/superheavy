@@ -2,9 +2,9 @@
 title: "Quickstart"
 ---
 
-This page runs Superheavy on one machine: an estimate, a mirror kept in a local directory, and a
-front door that a Python driver reads through. [Deploy](/deploy) covers running it in a cluster
-with the mirror in S3.
+This page runs Superheavy on one machine: an estimate, a copy kept in a local directory, and a
+server that a Python driver reads through. [Deploy](/deploy) covers running it in a cluster
+with the copy in S3.
 
 ## 1. Install
 
@@ -32,7 +32,7 @@ It writes every figure and its formula to `superheavy-estimate.csv`. `--pdf` als
 share, `superheavy-estimate.pdf`. [Estimate your savings](/estimate) has the role's setup SQL and
 every flag.
 
-## 3. Plan and approve the mirror
+## 3. Plan and approve the copy
 
 `superheavy sync` signs in with a key pair, an unencrypted PKCS#8 PEM file. Its role reads the
 access logs, reads every policy on the tables it checks, and creates the stage that copies unload
@@ -75,7 +75,7 @@ superheavy sync plan --credit-price 2.60
 superheavy sync approve --revision <revision> SALES.PUBLIC.ORDERS SALES.PUBLIC.CUSTOMERS
 ```
 
-Nothing is mirrored until it is approved. `--include` and `--exclude` pin tables in or out of
+Nothing is copied until it is approved. `--include` and `--exclude` pin tables in or out of
 the plan.
 
 ## 4. Run sync
@@ -87,12 +87,12 @@ superheavy sync run --root sync
 `sync run` copies the approved tables, polls Snowflake for changes every 60 seconds, and copies a
 table again when it changes. Without `SUPERHEAVY_S3_BUCKET` it creates the internal stage
 `SYNC_STAGE` in `SNOWFLAKE_DATABASE.SNOWFLAKE_SCHEMA` when it is missing, unloads through it,
-and keeps the mirror in `sync/store`. Every poll, copy and commit is
+and keeps the copy in `sync/store`. Every poll, copy and commit is
 appended to `sync/events.jsonl`. Leave it running.
 
-## 5. Start a front door
+## 5. Start a Superheavy server
 
-Write `front-door.toml`, with `source` set to the `source` value in `superheavy-plan.json`:
+Write `superheavy.toml`, with `source` set to the `source` value in `superheavy-plan.json`:
 
 ```toml
 listen = "127.0.0.1:8085"
@@ -102,7 +102,7 @@ audit_log = "audit.jsonl"
 [clients]
 allow = ["127.0.0.1/32", "::1/128"]
 
-[mirror]
+[copy]
 source = "MYORG-MYACCOUNT"
 store = "sync/store"
 work_dir = "worker"
@@ -113,12 +113,12 @@ estimate = "superheavy-estimate.csv"
 ```
 
 ```sh
-superheavy front-door front-door.toml
+superheavy serve superheavy.toml
 ```
 
 ## 6. Connect a driver
 
-Point the driver's host, port and protocol at the front door and keep everything else:
+Point the driver's host, port and protocol at Superheavy and keep everything else:
 
 ```python
 import snowflake.connector
@@ -132,12 +132,12 @@ conn = snowflake.connector.connect(
 conn.cursor().execute("select count(*) from orders").fetchall()
 ```
 
-Open `http://127.0.0.1:8086/`. The dashboard counts the statements answered from the mirror and
-sent to Snowflake, with the reasons, and shows each mirrored table's freshness.
+Open `http://127.0.0.1:8086/`. The dashboard counts the statements answered from the copy and
+sent to Snowflake, with the reasons, and shows each copied table's freshness.
 [Troubleshooting](/troubleshooting) explains each reason.
 
 ## Next
 
 - [Connect clients](/connect): JDBC, dbt and BI tools.
-- [Deploy](/deploy): Docker, Kubernetes and Terraform, with the mirror in S3.
+- [Deploy](/deploy): Docker, Kubernetes and Terraform, with the copy in S3.
 - [Roll back to Snowflake](/rollback): the bypass switch and repointing clients.

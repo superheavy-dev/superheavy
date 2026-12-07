@@ -103,7 +103,7 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
     }
 
     /// The document `/api/status` answers with. `statements` and `fallbacks` count the driver
-    /// statements the mirror's router decided on since start, and are null without a mirror,
+    /// statements Superheavy routed since start, and are null without a `[copy]` table,
     /// when nothing is routed.
     pub async fn status(&self) -> Value {
         let totals = self.fallbacks.totals();
@@ -118,7 +118,7 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": self.started.elapsed().as_secs(),
             "statements": counted.then(|| json!({
-                "mirror": totals.served,
+                "superheavy": totals.served,
                 "snowflake": totals.live,
                 "hit_rate": (routed > 0).then(|| totals.served as f64 / routed as f64),
             })),
@@ -148,7 +148,7 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
             None => Ok(Vec::new()),
             Some(mirror) => tokio::time::timeout(READ_DEADLINE, tables(mirror))
                 .await
-                .unwrap_or(Err("reading the mirror's catalog took longer than 5 s")),
+                .unwrap_or(Err("reading the copy's catalog took longer than 5 s")),
         };
         let savings = match &self.estimate {
             None => Value::Null,
@@ -163,7 +163,7 @@ impl<S: ObjectStore + Send + Sync + 'static> Dashboard<S> {
 async fn tables<S: ObjectStore + Send + Sync>(
     mirror: &Mirror<S>,
 ) -> Result<Vec<Value>, &'static str> {
-    const UNREADABLE: &str = "the mirror's catalog cannot be read";
+    const UNREADABLE: &str = "the copy's catalog cannot be read";
     let entries = mirror.catalog.tables().await.map_err(|_| UNREADABLE)?;
     let mut tables: Vec<TableRef> = entries
         .into_iter()

@@ -1,29 +1,29 @@
-{{- $fd := .Values.frontDoor -}}
+{{- $server := .Values.server -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "superheavy.fullname" . }}-front-door
+  name: {{ include "superheavy.fullname" . }}-server
   labels:
     {{- include "superheavy.labels" . | nindent 4 }}
-    app.kubernetes.io/component: front-door
+    app.kubernetes.io/component: server
 spec:
-  replicas: {{ $fd.replicaCount }}
+  replicas: {{ $server.replicaCount }}
   selector:
     matchLabels:
       {{- include "superheavy.selector" . | nindent 6 }}
-      app.kubernetes.io/component: front-door
+      app.kubernetes.io/component: server
   template:
     metadata:
       labels:
         {{- include "superheavy.selector" . | nindent 8 }}
-        app.kubernetes.io/component: front-door
+        app.kubernetes.io/component: server
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with $fd.podAnnotations }}
+        {{- with $server.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "superheavy.fullname" . }}-front-door
+      serviceAccountName: {{ include "superheavy.fullname" . }}-server
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -32,13 +32,13 @@ spec:
       securityContext:
         {{- include "superheavy.podSecurityContext" . | nindent 8 }}
       containers:
-        - name: front-door
+        - name: server
           image: {{ include "superheavy.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: [front-door, /etc/superheavy/front-door.toml]
+          args: [serve, /etc/superheavy/superheavy.toml]
           env:
             - name: AWS_REGION
-              value: {{ .Values.mirror.region | quote }}
+              value: {{ .Values.copy.region | quote }}
             - name: HOME
               value: /var/lib/superheavy
           ports:
@@ -66,15 +66,15 @@ spec:
           securityContext:
             {{- include "superheavy.securityContext" . | nindent 12 }}
           resources:
-            {{- toYaml $fd.resources | nindent 12 }}
+            {{- toYaml $server.resources | nindent 12 }}
           volumeMounts:
             - name: config
-              mountPath: /etc/superheavy/front-door.toml
-              subPath: front-door.toml
+              mountPath: /etc/superheavy/superheavy.toml
+              subPath: superheavy.toml
               readOnly: true
             - name: work
               mountPath: /var/lib/superheavy
-            {{- if $fd.tls.secretName }}
+            {{- if $server.tls.secretName }}
             - name: tls
               mountPath: /etc/superheavy/tls
               readOnly: true
@@ -82,24 +82,24 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ include "superheavy.fullname" . }}-front-door
+            name: {{ include "superheavy.fullname" . }}-server
         - name: work
           emptyDir:
-            sizeLimit: {{ $fd.workDir.sizeLimit }}
-        {{- if $fd.tls.secretName }}
+            sizeLimit: {{ $server.workDir.sizeLimit }}
+        {{- if $server.tls.secretName }}
         - name: tls
           secret:
-            secretName: {{ $fd.tls.secretName }}
+            secretName: {{ $server.tls.secretName }}
         {{- end }}
-      {{- with $fd.nodeSelector }}
+      {{- with $server.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $fd.tolerations }}
+      {{- with $server.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $fd.affinity }}
+      {{- with $server.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -107,23 +107,23 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "superheavy.fullname" . }}-front-door
+  name: {{ include "superheavy.fullname" . }}-server
   labels:
     {{- include "superheavy.labels" . | nindent 4 }}
-    app.kubernetes.io/component: front-door
-  {{- with $fd.service.annotations }}
+    app.kubernetes.io/component: server
+  {{- with $server.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ $fd.service.type }}
+  type: {{ $server.service.type }}
   sessionAffinity: ClientIP
   selector:
     {{- include "superheavy.selector" . | nindent 4 }}
-    app.kubernetes.io/component: front-door
+    app.kubernetes.io/component: server
   ports:
     - name: snowflake
-      port: {{ $fd.service.port }}
+      port: {{ $server.service.port }}
       targetPort: snowflake
 ---
 apiVersion: v1
@@ -137,7 +137,7 @@ spec:
   type: ClusterIP
   selector:
     {{- include "superheavy.selector" . | nindent 4 }}
-    app.kubernetes.io/component: front-door
+    app.kubernetes.io/component: server
   ports:
     - name: metrics
       port: 9090

@@ -5,14 +5,14 @@ const REFRESH_MS = 5000;
 const OUTSIDE_ALLOWLIST = "The statement uses SQL outside the allowlist.";
 const POLICY = "A policy keeps the column or table on Snowflake, or its state is unknown.";
 const SESSION_PARAMETER =
-  "A session parameter has a value the mirror does not reproduce, or a value the front door has not seen Snowflake report.";
+  "A session parameter has a value the copy does not reproduce, or a value Superheavy has not seen Snowflake report.";
 const REQUEST_OPTION = "The client asked only for a description, or for asynchronous execution.";
 
 const MEANINGS = {
-  unmirrored: "A table the statement reads is not in the mirror.",
+  not_copied: "A table the statement reads is not in the copy.",
   stale: "A copy is older than the table's tolerance.",
   no_common_instant: "The tables the statement reads have no copies equal to Snowflake at one instant.",
-  write_fence: "A write through the front door touched the table after its copy.",
+  write_fence: "A write through Superheavy touched the table after its copy.",
   udf: "The statement calls a user-defined function.",
   parse_error: "The statement does not parse.",
   "policy:column": POLICY,
@@ -26,13 +26,8 @@ const MEANINGS = {
   async_exec: REQUEST_OPTION,
   snowflake_refused: "Snowflake rejected the statement's describe-only check.",
   source_clock_unknown: "Snowflake's current time is not bounded, as after a host suspend.",
-  mirror_unreadable: "The front door could not read the mirror's store.",
+  copy_unreadable: "Superheavy could not read the copy's store.",
   bypass: "The bypass is on.",
-};
-
-const KEY_LABELS = {
-  unmirrored: "uncopied",
-  mirror_unreadable: "copy_unreadable",
 };
 
 const MEANING_PREFIXES = [
@@ -66,10 +61,6 @@ function meaning(reason) {
     if (reason.startsWith(prefix)) return line;
   }
   return "";
-}
-
-function keyLabel(reason) {
-  return Object.hasOwn(KEY_LABELS, reason) ? KEY_LABELS[reason] : reason;
 }
 
 function number(value) {
@@ -167,7 +158,7 @@ function tableRow(table, now) {
 function reasonRow(fallback, top, sent) {
   const row = element("li", "row reason");
   const label = element("div", "reason-text");
-  label.append(element("code", "reason-key", keyLabel(fallback.reason)));
+  label.append(element("code", "reason-key", fallback.reason));
   const line = meaning(fallback.reason);
   if (line) label.append(element("p", "meaning", line));
   const track = element("div", "track");
@@ -180,7 +171,7 @@ function reasonRow(fallback, top, sent) {
 
 function renderStatements(status) {
   const statements = status.statements;
-  const answered = statements ? statements.mirror : null;
+  const answered = statements ? statements.superheavy : null;
   const sent = statements ? statements.snowflake : null;
   const routed = statements ? answered + sent : 0;
   text("hit-rate", percent(answered, routed));

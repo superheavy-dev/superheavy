@@ -244,7 +244,7 @@ fn unqualified_names_follow_the_search_path() {
         translation
             .outcome
             .unwrap_err()
-            .contains(&Refusal::Unsupported("object not mirrored:ORDERS".into()))
+            .contains(&Refusal::Unsupported("object not copied:ORDERS".into()))
     );
 
     let no_database = Session::new(None, None);

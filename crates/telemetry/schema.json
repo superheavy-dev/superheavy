@@ -23,7 +23,7 @@
       "enum": [
         "estimate",
         "sync",
-        "front_door"
+        "serve"
       ],
       "doc": "Which binary sent the batch."
     },
@@ -513,7 +513,7 @@
         },
         "hot_set_bytes": {
           "type": "integer",
-          "doc": "Bytes of the tables Superheavy would mirror."
+          "doc": "Bytes of the tables Superheavy would copy."
         },
         "spend_usd_per_month": {
           "type": "number",
@@ -630,15 +630,15 @@
         },
         "tables_selected": {
           "type": "integer",
-          "doc": "Tables selected for mirroring."
+          "doc": "Tables selected for copying."
         },
         "tables_not_selected": {
           "type": "integer",
-          "doc": "Tables not worth mirroring."
+          "doc": "Tables not worth copying."
         },
         "tables_blocked": {
           "type": "integer",
-          "doc": "Tables that cannot be mirrored."
+          "doc": "Tables that cannot be copied."
         },
         "block_reasons": {
           "map": {
@@ -743,12 +743,12 @@
         },
         "tables": {
           "type": "integer",
-          "doc": "Number of approved tables it mirrors."
+          "doc": "Number of approved tables it copies."
         }
       }
     },
-    "front_door_statements": {
-      "doc": "Sent by front-door once a day while it runs and when it stops, when it routed at least one query in that time.",
+    "serve_statements": {
+      "doc": "Sent by `superheavy serve` once a day while it runs and when it stops, when it routed at least one query in that time.",
       "fields": {
         "period_s": {
           "type": "integer",
@@ -756,7 +756,7 @@
         },
         "served": {
           "type": "integer",
-          "doc": "Queries answered from the mirror."
+          "doc": "Queries Superheavy answered."
         },
         "live": {
           "type": "integer",
@@ -772,14 +772,14 @@
               "class_database_scope",
               "columns_incomplete",
               "context_mismatch",
+              "copy_changed",
+              "copy_columns",
+              "copy_unreadable",
               "describe_lost",
               "describe_only",
               "encode_error",
               "engine_error",
               "limit_reached",
-              "mirror_changed",
-              "mirror_columns",
-              "mirror_unreadable",
               "no_common_instant",
               "not_allowlisted:cast",
               "not_allowlisted:clause:*",
@@ -1055,6 +1055,7 @@
               "not_allowlisted:try_cast",
               "not_allowlisted:type",
               "not_allowlisted:window frame",
+              "not_copied",
               "other",
               "parse_error",
               "policy:column",
@@ -1087,7 +1088,6 @@
               "temporal_text",
               "type_mismatch",
               "udf",
-              "unmirrored",
               "unsupported:* over a USING join",
               "unsupported:* without FROM",
               "unsupported:AT or BEFORE",
@@ -1425,7 +1425,7 @@
               "unsupported:nested SPLIT_PART",
               "unsupported:nested division",
               "unsupported:numeric literal over 38 digits",
-              "unsupported:object not mirrored",
+              "unsupported:object not copied",
               "unsupported:op",
               "unsupported:other",
               "unsupported:position out of range",

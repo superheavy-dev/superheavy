@@ -24,7 +24,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{- define "superheavy.storeUrl" -}}
-s3://{{ required "mirror.bucket is required" .Values.mirror.bucket }}/{{ .Values.mirror.prefix | trimAll "/" }}
+s3://{{ required "copy.bucket is required" .Values.copy.bucket }}/{{ .Values.copy.prefix | trimAll "/" }}
 {{- end -}}
 
 {{- define "superheavy.securityContext" -}}

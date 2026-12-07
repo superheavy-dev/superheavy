@@ -2,12 +2,12 @@
 title: "Monitoring"
 ---
 
-Superheavy reports through four channels: a dashboard built into the front door, Prometheus metrics
-and a health check, the front door's audit log, and the sync daemon's event log.
+Superheavy reports through four channels: a dashboard built into each server, Prometheus metrics
+and a health check, Superheavy's audit log, and the sync daemon's event log.
 
 ## Dashboard
 
-With a `[ui]` table, the front door serves a read-only dashboard over plain HTTP:
+With a `[ui]` table, Superheavy serves a read-only dashboard over plain HTTP:
 
 ```toml
 [ui]
@@ -16,58 +16,58 @@ listen = "127.0.0.1:8086"
 estimate = "superheavy-estimate.csv"
 ```
 
-The page at `/` shows, for the driver statements the router decided on since the front door
-started, how many were answered from the mirror and how many sent to Snowflake, the hit rate and
+The page at `/` shows, for the driver statements the router decided on since the server
+started, how many were answered from the copy and how many sent to Snowflake, the hit rate and
 the ten most frequent reasons they went to Snowflake. It also shows whether the bypass is on, the
-estimate's net savings range, and each mirrored table's state, row count, copy time and the latest
+estimate's net savings range, and each copied table's state, row count, copy time and the latest
 time it was confirmed equal to Snowflake. `/api/status` returns the same as JSON. SQL API requests
-are not counted, and a front door without a `[mirror]` table counts nothing.
+are not counted, and a Superheavy server without a `[copy]` table counts nothing.
 
 Reasons are keys from the fixed list in
 [TELEMETRY.md](https://github.com/superheavy-dev/superheavy/blob/main/TELEMETRY.md), so neither the
 page nor `/api/status` carries SQL text, literals, user-defined function names, credentials,
 client addresses or store locations; table names are shown. The page loads only its own script and
-style sheet from the front door.
+style sheet from Superheavy.
 
 The dashboard accepts loopback clients and the networks in `clients.allow`, and answers only
 requests whose `Host` is an IP address or `localhost`, so a web page under another name cannot
 read it through a browser; open it as `http://<address>:<port>/`. It serves one request per
 connection, closes any connection still open 10 seconds after it was accepted, and holds at most 64
-connections at once. It reads the mirror's catalog and the estimate file at most once every 10
+connections at once. It reads the copy's catalog and the estimate file at most once every 10
 seconds and gives up on the catalog after 5 seconds.
 
 ## Prometheus and Grafana
 
-With `metrics = "<address>:<port>"` set, the front door serves Prometheus metrics at `/metrics` and
+With `metrics = "<address>:<port>"` set, Superheavy serves Prometheus metrics at `/metrics` and
 a health check at `/healthz` on that address. `/healthz` answers `200 ok` while the process
 serves. The Helm chart sets `metrics = "0.0.0.0:9090"` and uses `/healthz` for its probes.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `superheavy_frontdoor_statements_total{answered}` | counter | Routed statements answered from the `mirror` or by `snowflake`. |
-| `superheavy_frontdoor_snowflake_statements_total{reason}` | counter | Routed statements sent to Snowflake, by reason. Reasons are keys from a fixed list. |
-| `superheavy_frontdoor_bypass` | gauge | 1 while the bypass sends every query live. |
+| `superheavy_statements_total{answered}` | counter | Routed statements answered by `superheavy` or by `snowflake`. |
+| `superheavy_snowflake_statements_total{reason}` | counter | Routed statements sent to Snowflake, by reason. Reasons are keys from a fixed list. |
+| `superheavy_bypass` | gauge | 1 while the bypass sends every query live. |
 | `superheavy_build_info{version}` | gauge | The running version. |
 
 [`deploy/observability`](https://github.com/superheavy-dev/superheavy/tree/main/deploy/observability)
 holds a scrape configuration, alert rules and a Grafana dashboard:
 
-- `prometheus/scrape.yml` scrapes the front doors as job `superheavy`. Keep that job name; the
+- `prometheus/scrape.yml` scrapes the servers as job `superheavy`. Keep that job name; the
   alerts select on it. With the Prometheus Operator, set `metrics.serviceMonitor.enabled` in the
   Helm chart instead.
-- `prometheus/rules.yml` alerts when a front door is down for 5 minutes
-  (`SuperheavyFrontDoorDown`), the bypass is on for an hour (`SuperheavyBypassOn`), and less than
-  20% of statements are answered from the mirror for two hours (`SuperheavyMirrorShareLow`). Tune
+- `prometheus/rules.yml` alerts when a Superheavy server is down for 5 minutes
+  (`SuperheavyServerDown`), the bypass is on for an hour (`SuperheavyBypassOn`), and less than
+  20% of statements are answered from the copy for two hours (`SuperheavyHitRateLow`). Tune
   the thresholds to your traffic.
-- `grafana/superheavy.json` charts statements by where they were answered, the mirror share, the
-  reasons statements went to Snowflake, the bypass, front doors up and running versions. Import it
+- `grafana/superheavy.json` charts statements by where they were answered, the hit rate, the
+  reasons statements went to Snowflake, the bypass, servers up and running versions. Import it
   and pick the Prometheus data source.
 
-{/* Benchmark and verification report figures for mirror share and latency go here once published. */}
+{/* Benchmark and verification report figures for hit rate and latency go here once published. */}
 
 ## Audit log
 
-The front door appends one JSON line to `audit_log` per login, refused request, statement, REST API
+Superheavy appends one JSON line to `audit_log` per login, refused request, statement, REST API
 request and result. Statements are recorded by SHA-256, never by text. A statement that went to
 Snowflake during the bypass has `"reason": "bypass"`. In Kubernetes the chart writes it to standard
 output for the cluster's log pipeline.

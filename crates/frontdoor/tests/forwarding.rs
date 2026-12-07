@@ -233,14 +233,14 @@ fn audited_text(door: &Door) -> Vec<(String, String)> {
         .iter()
         .flat_map(|record| record.as_object().unwrap())
         .filter(|(name, _)| {
-            !matches!(name.as_str(), "time" | "front_door") && !name.ends_with("_sha256")
+            !matches!(name.as_str(), "time" | "server") && !name.ends_with("_sha256")
         })
         .map(|(name, value)| (name.clone(), value.to_string()))
         .collect()
 }
 
 fn session(dir: &Path, id: &str) -> Option<Json> {
-    let path = dir.join(format!("sessions/objects/front-door/sessions/{id}.json"));
+    let path = dir.join(format!("sessions/objects/server/sessions/{id}.json"));
     std::fs::read(path)
         .ok()
         .map(|b| serde_json::from_slice(&b).unwrap())
@@ -456,7 +456,7 @@ async fn one_session_moves_between_front_doors() {
     post(&b, "/session?delete=true", Some("t2"), json!({})).await;
     assert!(session(dir.path(), "42").is_none());
     assert_eq!(
-        std::fs::read_dir(dir.path().join("sessions/objects/front-door/tokens"))
+        std::fs::read_dir(dir.path().join("sessions/objects/server/tokens"))
             .unwrap()
             .count(),
         0
@@ -574,13 +574,12 @@ async fn a_session_no_front_door_saw_log_in_is_pinned() {
         query("select 1"),
     )
     .await;
-    let sessions: Vec<_> =
-        std::fs::read_dir(dir.path().join("sessions/objects/front-door/sessions"))
-            .unwrap()
-            .map(|e| {
-                serde_json::from_slice::<Json>(&std::fs::read(e.unwrap().path()).unwrap()).unwrap()
-            })
-            .collect();
+    let sessions: Vec<_> = std::fs::read_dir(dir.path().join("sessions/objects/server/sessions"))
+        .unwrap()
+        .map(|e| {
+            serde_json::from_slice::<Json>(&std::fs::read(e.unwrap().path()).unwrap()).unwrap()
+        })
+        .collect();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["pins"], json!(["state_lost"]));
     assert_eq!(sessions[0]["context"]["schema"], "PUBLIC");
@@ -1704,7 +1703,7 @@ async fn a_rest_api_answer_the_session_cannot_record_is_audited_and_refused() {
     while upstream.received().len() < 2 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let sessions = dir.path().join("sessions/objects/front-door/sessions");
+    let sessions = dir.path().join("sessions/objects/server/sessions");
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
     let status = rest.await.unwrap();
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2093,7 +2092,7 @@ async fn a_statement_whose_effect_the_session_cannot_record_is_refused() {
     while upstream.received().len() < 2 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let sessions = dir.path().join("sessions/objects/front-door/sessions");
+    let sessions = dir.path().join("sessions/objects/server/sessions");
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
     let status = commit.await.unwrap();
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2360,7 +2359,7 @@ fn stored(dir: &Path) -> Vec<String> {
             }
         }
     }
-    let root = dir.join("sessions/objects/front-door");
+    let root = dir.join("sessions/objects/server");
     let mut found = Vec::new();
     walk(&root, &root, &mut found);
     found.sort();
@@ -2588,7 +2587,7 @@ async fn a_token_whose_session_record_is_gone_still_reaches_snowflake_and_closes
         .collect();
     store
         .put(
-            &ObjectPath(format!("front-door/tokens/{hash}")),
+            &ObjectPath(format!("server/tokens/{hash}")),
             b"42".to_vec(),
             PutMode::Overwrite,
         )

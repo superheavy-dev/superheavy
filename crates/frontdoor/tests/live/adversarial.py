@@ -47,7 +47,7 @@ with socket.socket() as s:
     'audit_log = "audit.jsonl"\nsession_store = "sessions"\n[clients]\nallow = ["127.0.0.1/32"]\n'
 )
 stderr = open(work / "front-door.stderr", "w")
-proc = subprocess.Popen([binary, "front-door", str(work / "fd.toml")], stdout=subprocess.DEVNULL, stderr=stderr)
+proc = subprocess.Popen([binary, "serve", str(work / "fd.toml")], stdout=subprocess.DEVNULL, stderr=stderr)
 for _ in range(100):
     try:
         socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
@@ -76,7 +76,7 @@ def connect():
 
 
 def session_map(conn):
-    p = work / "sessions/objects/front-door/sessions" / f"{conn.session_id}.json"
+    p = work / "sessions/objects/server/sessions" / f"{conn.session_id}.json"
     return json.loads(p.read_text()) if p.exists() else None
 
 

@@ -3,33 +3,33 @@ title: "How Superheavy works"
 ---
 
 Superheavy sits between your clients and Snowflake. `superheavy sync` keeps Apache Iceberg copies
-of approved tables in an object store, the front door answers each eligible statement from those
+of approved tables in an object store, Superheavy answers each eligible statement from those
 copies with DuckDB, and every other statement goes to Snowflake unchanged.
 
 ```mermaid
 flowchart LR
-  BI["Snowflake drivers, dbt and BI tools"] --> FD["superheavy front-door"]
+  BI["Snowflake drivers, dbt and BI tools"] --> FD["superheavy serve"]
   APP["Postgres clients"] --> PG["superheavy pgwire"]
-  FD -- "eligible reads" --> M[("Iceberg mirror (S3 or a directory)")]
+  FD -- "eligible reads" --> M[("Iceberg copy (S3 or a directory)")]
   FD -- "everything else" --> SF["Snowflake"]
   PG --> M
   SYNC["superheavy sync run"] -- "copies and commits" --> M
   SYNC -- "polls changes and policies" --> SF
 ```
 
-## The mirror
+## The copy
 
 `superheavy sync plan` reads the account's access logs, prices the copies each read shape needs
-against the warehouse credits those reads would stop using, and writes the tables worth mirroring to a plan file.
+against the warehouse credits those reads would stop using, and writes the tables worth copying to a plan file.
 `superheavy sync approve` records the owner's approval at a reviewed revision of that file.
-Nothing is mirrored until it is approved.
+Nothing is copied until it is approved.
 
 `superheavy sync run` copies each approved table by unloading it through a Snowflake stage, checks
-its row count, and commits it to the mirror's catalog with the Snowflake instant the copy is equal
+its row count, and commits it to the copy's catalog with the Snowflake instant the copy is equal
 at. It polls every 60 seconds, or every third of the tightest approved `tolerance_seconds` when
 that is shorter, and copies a table again when Snowflake reports a change. Each copy round and each
 policy read suspends the warehouse when nothing else runs on it, so the warehouse bills no idle
-time while the round writes the mirror or between policy reads.
+time while the round writes the copy or between policy reads.
 
 With `SUPERHEAVY_S3_BUCKET` and `SUPERHEAVY_S3_PREFIX` set, the copy is in S3; otherwise it is in
 `<root>/store`. Unloads go to an internal stage, and sync downloads each file into the copy, so S3
@@ -38,7 +38,7 @@ that integration straight into the bucket. `superheavy sync --help` lists every 
 
 ### Snowflake-managed Iceberg tables
 
-A Snowflake-managed Iceberg table whose files are under the mirror's own S3 bucket and prefix is
+A Snowflake-managed Iceberg table whose files are under the copy's own S3 bucket and prefix is
 served in place, with no unload. Each copy reads the metadata file Snowflake writes for the table
 and commits its current snapshot when:
 
@@ -46,7 +46,7 @@ and commits its current snapshot when:
   metadata file sits under,
 - every file it names is below that location and present in the store,
 - the table has had one schema in every version, holding its columns in order in the types the
-  mirror would write,
+  copy would hold,
 - every data file is Parquet, holds exactly those fields by name, field ID and Parquet type, in
   order, and has the size and row count its manifest records,
 - the snapshot has no delete files, and
@@ -57,38 +57,38 @@ name mapping, tables with a retention time of 0 days and tables a policy hides a
 the metadata file location needs OWNERSHIP of the table, and `SHOW ICEBERG TABLES` needs SELECT
 on it.
 
-## What serves from the mirror
+## What serves from the copy
 
-The front door answers a statement from the mirror only when all of these hold:
+Superheavy answers a statement from the copy only when all of these hold:
 
-- It is a single read statement over mirrored tables, and every construct in it is on the
+- It is a single read statement over copied tables, and every construct in it is on the
   allowlist of SQL whose results are tested against Snowflake.
 - Every table it reads has a copy equal to Snowflake at one common instant, within the table's
   freshness tolerance (`tolerance_seconds`, 300 by default and at least 60).
-- No write through the front door has touched a table since its copy.
-- The table's masking, projection and row access policies are known, and the mirror returns what
+- No write through Superheavy has touched a table since its copy.
+- The table's masking, projection and row access policies are known, and the copy returns what
   Snowflake returns to the session's role. [Policy-protected tables](/policies) has the details.
-- The session's state is known: no open transaction, and session parameters that the front door
+- The session's state is known: no open transaction, and session parameters that Superheavy
   has seen Snowflake report.
 - The bypass is off.
 
-Otherwise, the statement goes to Snowflake, and the front door counts the reason. Writes, DDL,
+Otherwise, the statement goes to Snowflake, and Superheavy counts the reason. Writes, DDL,
 procedure calls and multi-statement requests always go to Snowflake.
 
 ## What stays on Snowflake
 
 | Stays on Snowflake | Why |
 | --- | --- |
-| Tables not in the approved plan | They are not mirrored. |
+| Tables not in the approved plan | They are not copied. |
 | SQL outside the allowlist | Its results are not proven equal to Snowflake's. The reason names the construct, such as `not_allowlisted:fn:FLOOR`. |
 | A table past its tolerance | Its copy is older than the answer may be. |
-| A table written through the front door | It is held live until sync commits a newer copy. |
-| Columns under masking or projection policies, and row access policies that depend on more than the role | The mirror cannot reproduce the values or rows Snowflake would return. |
-| Sessions with an open transaction or unknown state | The mirror cannot see the transaction's writes. |
+| A table written through Superheavy | It is held live until sync commits a newer copy. |
+| Columns under masking or projection policies, and row access policies that depend on more than the role | The copy cannot reproduce the values or rows Snowflake would return. |
+| Sessions with an open transaction or unknown state | The copy cannot see the transaction's writes. |
 
 ## Postgres clients
 
-`superheavy pgwire` answers the Postgres wire protocol from the same mirror, under the same
+`superheavy pgwire` answers the Postgres wire protocol from the same copy, under the same
 allowlist and freshness rules. It has no Snowflake session behind it, so a statement it cannot
 answer fails with a SQLSTATE instead of going to Snowflake. With `[tenancy]`, every connection
 reads only its tenant's rows. [Serve Postgres clients](/postgres) has the details.

@@ -317,8 +317,8 @@ fn not_priced(model: &CostModel, unattributed_queries: u64) -> Vec<String> {
          minimums, so removing reads from a warehouse that stays up for other work can save \
          less, down to nothing."
             .into(),
-        "Every read of a family is assumed to be served from the mirror; the share that would \
-         find the mirror too stale for its tolerance is not modelled yet."
+        "Every read of a family is assumed to be answered by Superheavy; the share that would \
+         find the copy too stale for its tolerance is not modelled yet."
             .into(),
         "Cloud-services credits are billed only above 10% of the day's warehouse credits; they \
          are counted in full."
@@ -548,7 +548,7 @@ impl Plan {
             let _ = writeln!(
                 out,
                 "\nThe tables sharing each selected table's created_on are unknown, so a selected \
-                 table may never mirror: {reason}"
+                 table may never be copied: {reason}"
             );
         }
         let _ = writeln!(out, "\nSelected:");
@@ -629,7 +629,7 @@ impl Plan {
         }
         let _ = writeln!(
             out,
-            "\nNothing is mirrored until approved: superheavy sync approve --revision <revision> <table>..."
+            "\nNothing is copied until approved: superheavy sync approve --revision <revision> <table>..."
         );
         let _ = writeln!(
             out,
@@ -779,8 +779,8 @@ mod tests {
         let plan = plan("a0");
         let expected = [
             "DB.CLONE.A: a copy written to during its run is refused and retried",
-            "DB.TWIN.A: this table will not mirror until a write separates it from DB.TWIN.A",
-            "DB.OLD.A (dropped): this table will not mirror until the dropped table is purged",
+            "DB.TWIN.A: this table will not be copied until a write separates it from DB.TWIN.A",
+            "DB.OLD.A (dropped): this table will not be copied until the dropped table is purged",
         ];
         assert_eq!(table(&plan, "DB.S.A").shares_created_on_with, expected);
         assert!(table(&plan, "DB.S.B").shares_created_on_with.is_empty());
@@ -819,7 +819,7 @@ mod tests {
         assert!(
             plan.summary(&[]).contains(&format!(
                 "The tables sharing each selected table's created_on are unknown, so a selected \
-                 table may never mirror: {reason}"
+                 table may never be copied: {reason}"
             )),
             "{}",
             plan.summary(&[])

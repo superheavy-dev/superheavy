@@ -104,7 +104,7 @@
     "test.integ.test_large_result_set::test_multichunk_json_gzip_decompression_with_fix": {
       "outcome": "failed",
       "cause": "RetryRequest: Expecting value: line 1 column 1 \\(char 0\\)",
-      "reason": "the test strips gzip encoding from every response whose host is not under snowflakecomputing.com, including the front door's own"
+      "reason": "the test strips gzip encoding from every response whose host is not under snowflakecomputing.com, including Superheavy's own"
     }
   }
 }

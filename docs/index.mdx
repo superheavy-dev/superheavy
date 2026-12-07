@@ -11,19 +11,19 @@ Superheavy is one binary, `superheavy`, with four commands:
 | Command | What it does |
 | --- | --- |
 | `superheavy estimate` | Reads your account's usage logs and prints what Superheavy would save a month. |
-| `superheavy sync` | Picks the tables worth mirroring, records your approval, and keeps their copies fresh. |
-| `superheavy front-door` | Speaks the Snowflake driver protocol, answers eligible statements from the mirror and forwards the rest to Snowflake. |
-| `superheavy pgwire` | Answers Postgres clients from the mirror, scoped per tenant by signed tokens. |
+| `superheavy sync` | Picks the tables worth copying, records your approval, and keeps their copies fresh. |
+| `superheavy serve` | Speaks the Snowflake driver protocol, answers eligible statements from the copy and forwards the rest to Snowflake. |
+| `superheavy pgwire` | Answers Postgres clients from the copy, scoped per tenant by signed tokens. |
 
 `superheavy bypass` sends every query live from the next statement, and `superheavy telemetry`
 shows or changes whether anonymous usage data is sent.
 
 <CardGroup cols={2}>
   <Card title="Quickstart" href="/quickstart">
-    From an estimate to a driver reading from the mirror, on one machine.
+    From an estimate to a driver reading from the copy, on one machine.
   </Card>
   <Card title="How Superheavy works" href="/how-it-works">
-    What serves from the mirror, what stays on Snowflake, and how copies stay fresh.
+    What serves from the copy, what stays on Snowflake, and how copies stay fresh.
   </Card>
   <Card title="Deploy" href="/deploy">
     The binary, the container image, the Helm chart and the Terraform module.

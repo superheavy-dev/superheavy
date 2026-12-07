@@ -70,13 +70,13 @@ pub enum Error {
     Tls(String),
     #[error("tenancy: {0}")]
     Tenancy(#[from] jwt::Error),
-    #[error("mirror store {0}: {1}")]
+    #[error("the copy's store {0}: {1}")]
     Store(String, String),
-    #[error("mirror worker: {0}")]
+    #[error("the copy's worker: {0}")]
     Worker(String),
-    #[error("mirror: {0}")]
+    #[error("copy: {0}")]
     Config(String),
-    #[error("reading the mirror: {0}")]
+    #[error("reading the copy: {0}")]
     Refresh(String),
 }
 
@@ -154,7 +154,7 @@ impl Server {
         }
         let tls = config.tls.as_ref().map(acceptor).transpose()?;
         let tenancy = config.tenancy.as_ref().map(tenants).transpose()?;
-        let router = Arc::new(router(&config.mirror).await?);
+        let router = Arc::new(router(&config.copy).await?);
         router.refresh().await.map_err(Error::Refresh)?;
         let refreshing = Arc::downgrade(&router);
         tokio::spawn(async move {
@@ -1213,20 +1213,20 @@ fn refused(reason: String) -> Failure {
         "stale"
         | "write_fence"
         | "policy_unknown"
-        | "mirror_unreadable"
-        | "mirror_changed"
+        | "copy_unreadable"
+        | "copy_changed"
         | "state_changed"
         | "source_clock_unknown"
-        | "unmirrored" => "55000",
+        | "not_copied" => "55000",
         "tenant_column" | "tenant_unknown" | "policy_row_access" | "policy_live"
-        | "mirror_columns" => "42501",
+        | "copy_columns" => "42501",
         "bind" | "invalid bind value for type 0" => "22P02",
         "engine_error" | "encode" => "XX000",
         _ => "0A000",
     };
     (
         code,
-        format!("superheavy cannot answer this statement from the mirror: {reason}"),
+        format!("superheavy cannot answer this statement from the copy: {reason}"),
     )
 }
 

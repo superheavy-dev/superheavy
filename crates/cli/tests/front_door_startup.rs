@@ -100,16 +100,16 @@ fn front_door_waiting_on_a_hung_credential_process(profile: &str) -> Started {
         ),
     )
     .expect("the AWS config is written");
-    let config = dir.path().join("front-door.toml");
+    let config = dir.path().join("superheavy.toml");
     std::fs::write(
         &config,
         "listen = \"127.0.0.1:0\"\nsnowflake = \"http://127.0.0.1:9\"\naudit_log = \"audit.jsonl\"\n\
          [clients]\nallow = [\"127.0.0.1/32\"]\n\
-         [mirror]\nsource = \"ACME\"\nstore = \"s3://mirror-bucket/mirror\"\nwork_dir = \"worker\"\n",
+         [copy]\nsource = \"ACME\"\nstore = \"s3://mirror-bucket/mirror\"\nwork_dir = \"worker\"\n",
     )
     .expect("the front door configuration is written");
     let child = Command::new(env!("CARGO_BIN_EXE_superheavy"))
-        .arg("front-door")
+        .arg("serve")
         .arg(&config)
         .env_clear()
         .env("PATH", std::env::var("PATH").expect("PATH is set"))

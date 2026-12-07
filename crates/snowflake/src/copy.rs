@@ -406,7 +406,7 @@ impl<S: ObjectStore + Sync> SnowflakeSource<S> {
         if before.facts.table.retention_days == 0 {
             return judged(refused(
                 "its retention time is 0 days, so Snowflake may delete the files of a replaced \
-                 snapshot while the mirror serves it"
+                 snapshot while Superheavy serves it"
                     .into(),
             ))
             .await;

@@ -5,19 +5,19 @@ variable "name" {
 }
 
 variable "bucket_name" {
-  description = "Name of the mirror bucket. Empty picks a unique name starting with var.name."
+  description = "Name of the bucket that holds the copy. Empty picks a unique name starting with var.name."
   type        = string
   default     = ""
 }
 
-variable "mirror_prefix" {
-  description = "Key prefix the mirror lives under, the same as SUPERHEAVY_S3_PREFIX and the chart's mirror.prefix."
+variable "copy_prefix" {
+  description = "Key prefix the copy lives under, the same as SUPERHEAVY_S3_PREFIX and the chart's copy.prefix."
   type        = string
-  default     = "mirror"
+  default     = "copy"
 
   validation {
-    condition     = can(regex("^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$", var.mirror_prefix))
-    error_message = "mirror_prefix holds ASCII letters, digits, '_', '-' and '.' between slashes, with no segment empty or starting with '.', and no leading or trailing slash."
+    condition     = can(regex("^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$", var.copy_prefix))
+    error_message = "copy_prefix holds ASCII letters, digits, '_', '-' and '.' between slashes, with no segment empty or starting with '.', and no leading or trailing slash."
   }
 }
 
@@ -52,7 +52,7 @@ variable "kubernetes_namespace" {
 }
 
 variable "kubernetes_release" {
-  description = "Helm release name; the chart names its service accounts <release>-superheavy-front-door and <release>-superheavy-sync, or superheavy-front-door and superheavy-sync when the release name contains superheavy."
+  description = "Helm release name; the chart names its service accounts <release>-superheavy-server and <release>-superheavy-sync, or superheavy-server and superheavy-sync when the release name contains superheavy."
   type        = string
   default     = "superheavy"
 }

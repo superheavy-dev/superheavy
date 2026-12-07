@@ -1,5 +1,5 @@
-Point Snowflake drivers at the {{ include "superheavy.fullname" . }}-front-door Service on port {{ .Values.frontDoor.service.port }}, keeping your account name.
+Point Snowflake drivers at the {{ include "superheavy.fullname" . }}-server Service on port {{ .Values.server.service.port }}, keeping your account name.
 
 Metrics (inside the cluster): http://{{ include "superheavy.fullname" . }}-metrics.{{ .Release.Namespace }}:9090/metrics
-Send every query live to Snowflake (per front-door pod):
-  kubectl exec deploy/{{ include "superheavy.fullname" . }}-front-door -- /usr/local/bin/superheavy bypass on /etc/superheavy/front-door.toml
+Send every query live to Snowflake (per server pod):
+  kubectl exec deploy/{{ include "superheavy.fullname" . }}-server -- /usr/local/bin/superheavy bypass on /etc/superheavy/superheavy.toml

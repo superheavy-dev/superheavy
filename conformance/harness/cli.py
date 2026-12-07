@@ -130,8 +130,8 @@ def main(argv) -> int:
 
     suites = commands.add_parser("suite", help="run suites against an endpoint")
     suites.add_argument("suites", nargs="+", choices=SUITES)
-    suites.add_argument("--endpoint", default="direct", help="'direct' for Snowflake itself, or the front door as https://host:port")
-    suites.add_argument("--ca-file", help="PEM bundle that signs the front door's certificate, when it is not publicly trusted")
+    suites.add_argument("--endpoint", default="direct", help="'direct' for Snowflake itself, or a Superheavy server as https://host:port")
+    suites.add_argument("--ca-file", help="PEM bundle that signs the Superheavy server's certificate, when it is not publicly trusted")
     suites.add_argument("--out", help="directory for logs and summaries (default conformance-runs/<time>)")
     suites.add_argument("--compare", action="store_true", help="compare each summary with conformance/baseline/<suite>.json")
     suites.set_defaults(handler=run)
