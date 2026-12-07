@@ -768,6 +768,52 @@ async fn both_stages_copy_a_large_table_to_the_same_digest() {
 }
 
 #[tokio::test]
+async fn the_internal_stage_fills_an_s3_store_with_a_large_table_at_its_digest() {
+    let Ok(qualified) = std::env::var("SUPERHEAVY_LARGE_TABLE") else {
+        return;
+    };
+    let Some(live) = live().await else { return };
+    let external = live
+        .external
+        .as_ref()
+        .expect("SUPERHEAVY_S3_BUCKET is not set");
+    let bucket = std::env::var("SUPERHEAVY_S3_BUCKET").unwrap();
+    let prefix = std::env::var("SUPERHEAVY_S3_PREFIX").unwrap();
+    let store = S3Store::new(&bucket, &format!("{prefix}/internal"))
+        .await
+        .expect("S3 store");
+    let internal = SnowflakeSource::new(
+        connect().unwrap(),
+        SourceId("live".into()),
+        store,
+        Stage {
+            database: Ident(live.database.clone()),
+            schema: Ident(live.schema.clone()),
+            name: Ident("SYNC_STAGE".into()),
+            kind: StageKind::Internal,
+        },
+    );
+    let (schema, name) = qualified.split_once('.').expect("SCHEMA.TABLE");
+    let table = live.table(schema, name);
+    let staging = format!("staging/large/{name}");
+    for (path, source) in [("internal stage", &internal), ("external stage", external)] {
+        let started = std::time::Instant::now();
+        let staged = copy_staged(source, &table, &staging).await;
+        let elapsed = started.elapsed();
+        println!(
+            "{qualified} through the {path} into S3: {} rows, {} bytes in {} files, {elapsed:?}, {:.2} GB/min",
+            staged.rows,
+            staged.bytes,
+            staged.files.len(),
+            staged.bytes as f64 / 1e9 / elapsed.as_secs_f64() * 60.0
+        );
+        let copied = as_table(source.store(), name, &staged).await;
+        let oracle = live.oracle_in(schema, &copied, None).await;
+        assert_eq!(digest(&copied), oracle, "{qualified} through the {path}");
+    }
+}
+
+#[tokio::test]
 async fn semi_structured_values_stage_as_json_that_keeps_strings_numbers_and_nulls_apart() {
     let Some(live) = live().await else { return };
     live.run("CREATE OR REPLACE TABLE {s}.COPY_JSON (ID INT, V VARIANT, O OBJECT, A ARRAY)")

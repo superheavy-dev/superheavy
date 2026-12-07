@@ -10,7 +10,7 @@ locals {
     }
     writer = {
       service_account = "${local.service_account}-sync"
-      actions         = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+      actions         = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
     }
   }
   snowflake = var.snowflake_iam_user_arn != "" && var.snowflake_external_id != ""

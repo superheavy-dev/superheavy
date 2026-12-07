@@ -379,6 +379,10 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
         }
         self.source.round_staged().await;
     }
+
+    async fn tidy(&self) {
+        self.source.tidy().await;
+    }
 }
 
 impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {

@@ -19,6 +19,8 @@ pub(crate) const DOES_NOT_EXIST: [&str; 2] = ["002003", "002043"];
 const SERVER_NOW: &str = "DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())";
 // Snowflake: takes a statement timeout in whole seconds.
 const POLL_STATEMENT_LIMIT: Duration = Duration::from_secs(120);
+const STALE_UNLOADS: Duration = Duration::from_secs(24 * 60 * 60);
+const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -133,6 +135,8 @@ pub struct SnowflakeSource<S> {
     counts: Mutex<Counts>,
     pub(crate) policy_states: bool,
     pub(crate) landings: Mutex<Vec<(Landing, bool)>>,
+    uncleared: Mutex<Vec<String>>,
+    next_sweep: Mutex<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -195,11 +199,13 @@ impl<S> SnowflakeSource<S> {
             source,
             store,
             stage,
-            http: reqwest::Client::new(),
+            http: crate::stage::download_client(crate::stage::DOWNLOAD_STALL),
             sibling_check_every: Duration::from_secs(60),
             census: Mutex::new(None),
             counts: Mutex::default(),
             landings: Mutex::default(),
+            uncleared: Mutex::default(),
+            next_sweep: Mutex::new(std::time::Instant::now()),
             policy_states: false,
         }
     }
@@ -1183,10 +1189,40 @@ impl<S: ObjectStore + Send + Sync> SourceAdapter for SnowflakeSource<S> {
     async fn round_staged(&self) {
         let landings = std::mem::take(&mut *self.landings.lock().expect("landings lock"));
         for (landing, keep) in landings {
-            let _ = self
+            if keep {
+                let _ = self
+                    .stage
+                    .land(&self.client, &self.http, &self.store, &landing)
+                    .await;
+            }
+            if self
                 .stage
-                .land(&self.client, &self.http, &self.store, landing, keep)
-                .await;
+                .clear(&self.client, &landing.prefix)
+                .await
+                .is_err()
+            {
+                self.uncleared
+                    .lock()
+                    .expect("uncleared lock")
+                    .push(landing.prefix);
+            }
+        }
+    }
+
+    async fn tidy(&self) {
+        let now = std::time::Instant::now();
+        if now >= *self.next_sweep.lock().expect("sweep lock")
+            && self.stage.sweep(&self.client, STALE_UNLOADS).await.is_ok()
+        {
+            *self.next_sweep.lock().expect("sweep lock") = now + SWEEP_EVERY;
+        }
+        let queued = std::mem::take(&mut *self.landings.lock().expect("landings lock"));
+        let mut uncleared = std::mem::take(&mut *self.uncleared.lock().expect("uncleared lock"));
+        uncleared.extend(queued.into_iter().map(|(landing, _)| landing.prefix));
+        for prefix in uncleared {
+            if self.stage.clear(&self.client, &prefix).await.is_err() {
+                self.uncleared.lock().expect("uncleared lock").push(prefix);
+            }
         }
     }
 }
@@ -1640,6 +1676,113 @@ mod tests {
                 .map(|p| Ident(p.into()))
                 .to_vec(),
         }
+    }
+
+    #[tokio::test]
+    async fn tidy_sweeps_its_own_unloads_again_each_interval_and_clears_queued_landings_unread() {
+        const ORPHAN: &str = "9ef4cb5e-1da5-4d70-9ff2-691755206041";
+        const OTHER_APP: &str = "0b6f8c55-7a63-4c41-9a5e-3f1d2b8e4c10";
+        const QUEUED: &str = "5d2e9a40-1c7b-4f88-b3a6-0e9c4d7f2a51";
+        let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client, requests) = crate::fake::fake_account({
+            let lists = lists.clone();
+            move |sql| {
+                if sql.starts_with("LIST @") {
+                    let first = lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                    let orphan_modified = if first {
+                        "Fri, 1 Jan 2100 00:00:00 GMT"
+                    } else {
+                        "Sat, 15 Jun 2019 00:00:00 GMT"
+                    };
+                    Ok(Rows {
+                        columns: vec!["name".into(), "last_modified".into()],
+                        rows: vec![
+                            vec![
+                                Some(format!("stage/superheavy/{ORPHAN}/data_0.parquet")),
+                                Some(orphan_modified.into()),
+                            ],
+                            vec![
+                                Some(format!("stage/{OTHER_APP}/seed.csv")),
+                                Some("Sat, 15 Jun 2019 00:00:00 GMT".into()),
+                            ],
+                        ],
+                    })
+                } else if sql.starts_with("REMOVE @") {
+                    Ok(Rows {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    })
+                } else {
+                    Err(format!("unexpected {sql}"))
+                }
+            }
+        })
+        .await;
+        let stage = Stage {
+            database: Ident("D".into()),
+            schema: Ident("S".into()),
+            name: Ident("STAGE".into()),
+            kind: crate::StageKind::Internal,
+        };
+        let source = SnowflakeSource::new(
+            client,
+            SourceId("s".into()),
+            superheavy_store::MemoryStore::default(),
+            stage.clone(),
+        );
+        let unloaded = [crate::stage::Unloaded {
+            name: "data_0.parquet".into(),
+            size: 3,
+            rows: 1,
+        }];
+        let landing = stage
+            .locate(
+                &source.store,
+                QUEUED,
+                &unloaded,
+                &ObjectPath("staging/t".into()),
+            )
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        source.landings.lock().unwrap().push((landing, true));
+        let removes = || -> Vec<String> {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.starts_with("REMOVE @"))
+                .cloned()
+                .collect()
+        };
+        let remove = |prefix: &str| format!("REMOVE @\"D\".\"S\".\"STAGE\"/superheavy/{prefix}/");
+
+        source.tidy().await;
+        assert_eq!(lists.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(removes(), [remove(QUEUED)]);
+        source.tidy().await;
+        assert_eq!(lists.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        *source.next_sweep.lock().unwrap() = std::time::Instant::now();
+        source.tidy().await;
+        assert_eq!(lists.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(removes(), [remove(QUEUED), remove(ORPHAN)]);
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql.starts_with("SELECT GET_PRESIGNED_URL("))
+        );
+        assert!(
+            source
+                .store
+                .list(&ObjectPath("staging/".into()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

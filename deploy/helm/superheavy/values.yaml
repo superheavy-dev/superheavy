@@ -61,8 +61,8 @@ sync:
   # The approved plan file, from `superheavy sync plan` and `superheavy sync approve`.
   plan: ""
   # Environment variables for `superheavy sync run` (SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER,
-  # SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA,
-  # SNOWFLAKE_STORAGE_INTEGRATION and the optional ones `superheavy sync --help` lists).
+  # SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA and the optional
+  # ones `superheavy sync --help` lists, such as SNOWFLAKE_STORAGE_INTEGRATION).
   env: {}
   # A Secret holding the Snowflake private key under the key rsa_key.p8.
   privateKeySecret: ""

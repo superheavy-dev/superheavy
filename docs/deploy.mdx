@@ -75,13 +75,22 @@ docker run -d --name superheavy-sync --user "$(id -u):$(id -g)" \
   -v "$PWD/sync:/etc/superheavy:ro" -v "$PWD/sync-state:/var/lib/superheavy" \
   -e HOME=/var/lib/superheavy -e AWS_REGION=us-east-1 \
   -e SUPERHEAVY_S3_BUCKET=my-bucket -e SUPERHEAVY_S3_PREFIX=mirror \
-  -e SNOWFLAKE_STORAGE_INTEGRATION=SUPERHEAVY_MIRROR \
   -e SNOWFLAKE_ACCOUNT -e SNOWFLAKE_USER -e SNOWFLAKE_ROLE -e SNOWFLAKE_WAREHOUSE \
   -e SNOWFLAKE_DATABASE -e SNOWFLAKE_SCHEMA \
   -e SNOWFLAKE_PRIVATE_KEY_PATH=/etc/superheavy/rsa_key.p8 \
   ghcr.io/superheavy-dev/superheavy:<version> \
   sync run --root /var/lib/superheavy/sync --plan /etc/superheavy/superheavy-plan.json
 ```
+
+Sync unloads each table to an internal stage in Snowflake and downloads the files into your
+bucket, so Snowflake needs no access to the bucket. Run sync in the Snowflake account's region,
+where that transfer is free. To have Snowflake write straight to the bucket instead, which copies
+large tables faster, create a storage integration ([Terraform](#terraform) has the steps) and add
+`-e SNOWFLAKE_STORAGE_INTEGRATION=<name>`.
+
+Sync writes large files to S3 in parts. If you create the bucket yourself, add a lifecycle rule
+that aborts incomplete multipart uploads after a day, so a process stopped mid-upload leaves no
+parts behind; the [Terraform](#terraform) module adds one.
 
 Both read S3 with the standard AWS credential chain: environment variables, a profile, or the
 role of the host or task. The state directories must be writable by the container's user, and sync
@@ -91,7 +100,7 @@ refuses a private key that other users can read, so keep `rsa_key.p8` at mode 06
 
 [`deploy/terraform/aws`](https://github.com/superheavy-dev/superheavy/tree/main/deploy/terraform/aws)
 creates the mirror bucket, a read-only role for the front door, a read-write role for sync, and
-the role a Snowflake storage integration assumes:
+the role a Snowflake storage integration assumes if you use one:
 
 ```hcl
 module "superheavy" {
@@ -105,8 +114,8 @@ Use `eks_pod_identity_cluster_name` instead for EKS Pod Identity, or `ecs_tasks 
 task roles. The outputs are `bucket`, `bucket_arn`, `mirror_url`, `reader_role_arn`,
 `writer_role_arn` and `snowflake_role_arn`.
 
-The module is applied twice. The first apply creates the bucket and the front-door and sync roles.
-Then create the storage integration in Snowflake with the role ARN the second apply will create,
+Without a storage integration, one apply is enough. With one, the module is applied twice. The
+first apply creates the bucket and the roles. Then create the storage integration in Snowflake with the role ARN the second apply will create,
 `arn:aws:iam::<account>:role/<name>-snowflake-stage` (`name` defaults to `superheavy`), and the
 `mirror_url` output as its allowed location. The second apply, with `snowflake_iam_user_arn` and
 `snowflake_external_id` set from `DESC INTEGRATION`, creates the role Snowflake assumes. [`deploy/README.md`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/README.md)

@@ -1196,6 +1196,8 @@ mod tests {
         projected_column: Option<&'static str>,
         hold: Option<Hold>,
         arrivals: Option<PathBuf>,
+        presigned: Option<String>,
+        failed_removes: Arc<AtomicU64>,
     }
 
     #[derive(Clone)]
@@ -1452,6 +1454,8 @@ mod tests {
                 projected_column: None,
                 hold: None,
                 arrivals: None,
+                presigned: None,
+                failed_removes: Arc::default(),
             }
         }
     }
@@ -1709,6 +1713,15 @@ mod tests {
                 }));
                 let row: Vec<Option<&str>> = row.iter().map(|v| Some(v.as_str())).collect();
                 rows(&["NOW"], &[&row])
+            } else if sql.starts_with("REMOVE @")
+                && knobs
+                    .failed_removes
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return Err("000604".into());
+            } else if sql.starts_with("LIST @") {
+                rows(&["name", "size", "md5", "last_modified"], &[])
             } else if sql.starts_with("ALTER SESSION SET") || sql.starts_with("REMOVE @") {
                 rows(&["status"], &[])
             } else if let Some(target) = sql
@@ -1791,6 +1804,18 @@ mod tests {
                 rows(&["ACCOUNT"], &[&[Some("acct")]])
             } else if sql.starts_with("CREATE STAGE IF NOT EXISTS") {
                 rows(&["status"], &[&[Some("created")]])
+            } else if let (Some(base), Some(calls)) = (
+                &knobs.presigned,
+                sql.strip_prefix("SELECT GET_PRESIGNED_URL("),
+            ) {
+                let urls: Vec<String> = calls
+                    .split("GET_PRESIGNED_URL(")
+                    .map(|call| format!("{base}/{}", call.split('\'').nth(1).unwrap()))
+                    .collect();
+                let row: Vec<Option<&str>> = urls.iter().map(|url| Some(url.as_str())).collect();
+                let columns: Vec<String> = (0..urls.len()).map(|i| format!("URL{i}")).collect();
+                let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+                rows(&columns, &[&row])
             } else {
                 unexpected.lock().unwrap().push(sql.to_string());
                 return Err("000904".into());
@@ -3522,6 +3547,302 @@ mod tests {
                 .unwrap(),
             Vec::new()
         );
+    }
+
+    #[tokio::test]
+    async fn an_s3_copy_fills_through_the_internal_stage_and_clears_each_unload_once_it_lands() {
+        use futures_util::TryStreamExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let unloaded: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let fetched: Arc<Mutex<Vec<String>>> = Arc::default();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        tokio::spawn({
+            let (unloaded, fetched) = (unloaded.clone(), fetched.clone());
+            async move {
+                loop {
+                    let (mut stream, _) = http.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0u8; 1];
+                        stream.read_exact(&mut byte).await.unwrap();
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let key = request.split(' ').nth(1).unwrap().trim_start_matches('/');
+                    fetched.lock().unwrap().push(key.to_string());
+                    let body = unloaded.lock().unwrap().get(key).cloned();
+                    let head = match &body {
+                        Some(body) => format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        ),
+                        None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+                    };
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&body.unwrap_or_default()).await.unwrap();
+                }
+            }
+        });
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store = S3Store::with_client(bucket.clone(), "bucket", "mirror/dev").unwrap();
+        let knobs = Knobs {
+            unload_to: Some(Arc::new({
+                let unloaded = unloaded.clone();
+                move |key: &str, file: &[u8]| {
+                    unloaded
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_string(), file.to_vec());
+                }
+            })),
+            presigned: Some(base),
+            failed_removes: Arc::new(AtomicU64::new(1)),
+            ..Knobs::new()
+        };
+        let token = knobs.token.clone();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let (client, requests) = account_recording(PathBuf::new(), unexpected.clone(), knobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let internal = Stage {
+            kind: StageKind::Internal,
+            ..external_stage()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(
+                root,
+                approved_table(),
+                store.clone(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, internal)
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop::on(async {
+                    wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+                    token.store(8, Ordering::SeqCst);
+                    wait_for(root, |log| confirmed_after_commit(log, 2)).await;
+                    token.store(9, Ordering::SeqCst);
+                    wait_for(root, |log| confirmed_after_commit(log, 3)).await;
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        let unloads: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.starts_with("COPY INTO"))
+            .cloned()
+            .collect();
+        assert!(
+            !unloads.is_empty() && unloads.iter().all(|sql| sql.starts_with(TARGET)),
+            "{unloads:?}"
+        );
+        let unloaded_keys: Vec<String> = unloaded.lock().unwrap().keys().cloned().collect();
+        let mut fetched_keys = fetched.lock().unwrap().clone();
+        fetched_keys.sort();
+        fetched_keys.dedup();
+        let mut expected = unloaded_keys.clone();
+        expected.sort();
+        assert_eq!(fetched_keys, expected);
+        let sent = requests.lock().unwrap().clone();
+        let prefixes: Vec<&str> = unloads
+            .iter()
+            .map(|sql| sql[TARGET.len()..].split('/').nth(1).unwrap())
+            .collect();
+        let at = |wanted: &str| -> Vec<usize> {
+            sent.iter()
+                .enumerate()
+                .filter(|(_, sql)| *sql == wanted)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let unload_at = |prefix: &str| {
+            sent.iter()
+                .position(|sql| sql.starts_with(&format!("{TARGET}superheavy/{prefix}/")))
+                .unwrap()
+        };
+        let remove = |prefix: &str| format!("REMOVE @\"D\".\"S\".\"STAGE\"/superheavy/{prefix}/");
+        let signed_last = |prefix: &str| {
+            sent.iter()
+                .rposition(|sql| {
+                    sql.starts_with("SELECT GET_PRESIGNED_URL(")
+                        && sql.contains(&format!("'superheavy/{prefix}/"))
+                })
+                .unwrap()
+        };
+        assert_eq!(prefixes.len(), 3, "{sent:?}");
+        for (i, prefix) in prefixes.iter().enumerate() {
+            let removes = at(&remove(prefix));
+            assert_eq!(removes.len(), if i == 0 { 2 } else { 1 }, "{sent:?}");
+            assert!(removes[0] > signed_last(prefix), "{sent:?}");
+            if let Some(next) = prefixes.get(i + 1) {
+                assert!(removes.iter().all(|&r| r < unload_at(next)), "{sent:?}");
+            }
+        }
+
+        let log = events(root);
+        let committed = kind(&log, "commit").last().unwrap()["snapshot"]
+            .as_i64()
+            .unwrap();
+        let state = FileCatalog::new(store.clone())
+            .load(&table())
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(
+            state.copy.as_ref().map(|copy| copy.mirror.snapshot.0),
+            Some(committed)
+        );
+        assert_eq!(
+            store
+                .list(&ObjectPath("_superheavy/staging/".into()))
+                .await
+                .unwrap(),
+            Vec::new()
+        );
+        let written: Vec<String> = bucket
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            written.iter().all(|key| key.starts_with("mirror/dev/"))
+                && written.iter().any(|key| key.ends_with(".parquet")),
+            "{written:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_table_clears_its_last_unload_and_retries_a_failed_removal_while_idle() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let unloaded: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        tokio::spawn({
+            let unloaded = unloaded.clone();
+            async move {
+                loop {
+                    let (mut stream, _) = http.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0u8; 1];
+                        stream.read_exact(&mut byte).await.unwrap();
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let key = request.split(' ').nth(1).unwrap().trim_start_matches('/');
+                    let body = unloaded
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&body).await.unwrap();
+                }
+            }
+        });
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store = S3Store::with_client(bucket, "bucket", "mirror/dev").unwrap();
+        let knobs = Knobs {
+            unload_to: Some(Arc::new({
+                let unloaded = unloaded.clone();
+                move |key: &str, file: &[u8]| {
+                    unloaded
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_string(), file.to_vec());
+                }
+            })),
+            presigned: Some(base),
+            failed_removes: Arc::new(AtomicU64::new(1)),
+            ..Knobs::new()
+        };
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let (client, requests) = account_recording(PathBuf::new(), unexpected.clone(), knobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let internal = Stage {
+            kind: StageKind::Internal,
+            ..external_stage()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(
+                root,
+                approved_table(),
+                store,
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, internal)
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                Serving::default(),
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop::on(async {
+                    wait_for(root, |log| confirmed_after_commit(log, 1)).await;
+                    let polls = kind(&events(root), "poll").len();
+                    wait_for(root, |log| kind(log, "poll").len() >= polls + 15).await;
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        let sent = requests.lock().unwrap().clone();
+        let count = |start: &str| sent.iter().filter(|sql| sql.starts_with(start)).count();
+        assert_eq!(count("COPY INTO"), 1, "{sent:?}");
+        assert_eq!(kind(&events(root), "commit").len(), 1);
+        let prefix = sent
+            .iter()
+            .find_map(|sql| sql.strip_prefix(TARGET))
+            .unwrap()
+            .split('/')
+            .nth(1)
+            .unwrap();
+        let removes: Vec<usize> = sent
+            .iter()
+            .enumerate()
+            .filter(|(_, sql)| {
+                **sql == format!("REMOVE @\"D\".\"S\".\"STAGE\"/superheavy/{prefix}/")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let signed_last = sent
+            .iter()
+            .rposition(|sql| sql.starts_with("SELECT GET_PRESIGNED_URL("))
+            .unwrap();
+        assert_eq!(removes.len(), 2, "{sent:?}");
+        assert!(removes[0] > signed_last, "{sent:?}");
+        assert_eq!(count("REMOVE @"), 2, "{sent:?}");
+        assert_eq!(count("LIST @"), 1, "{sent:?}");
     }
 
     #[tokio::test]

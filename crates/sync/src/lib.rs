@@ -85,6 +85,18 @@ then suspends SNOWFLAKE_WAREHOUSE when no statement runs or waits on it, so the 
 no idle time while the round writes the mirror; without OPERATE on the warehouse, run says so
 once in the event log and leaves it to its AUTO_SUSPEND.
 
+With SUPERHEAVY_S3_BUCKET set, the copy is in S3 under SUPERHEAVY_S3_PREFIX, which must also be
+set, read and written with the standard AWS credential chain; otherwise it is in <dir>/store.
+Copies unload under superheavy/ in SYNC_STAGE, and run downloads each file into the copy, four at
+a time, through a URL it signs when the download starts. It removes each unload from the stage
+once its files are downloaded or its copy is abandoned, retries a removal that failed, and every
+hour removes unloads under superheavy/ that are over a day old, such as those of a run that
+stopped mid-copy.
+This needs USAGE on SNOWFLAKE_DATABASE and SNOWFLAKE_SCHEMA and CREATE STAGE on the schema, or
+READ and WRITE on an existing SYNC_STAGE. With SNOWFLAKE_STORAGE_INTEGRATION also set, copies
+unload through an external stage on that integration straight into the bucket, and the
+integration's role must be able to write to the prefix.
+
 A table with change tracking on (ALTER TABLE ... SET CHANGE_TRACKING = TRUE, run by its owner)
 and a retention time of at least a day is copied in full once; after that, when rows were only
 inserted, each copy unloads just the inserted rows, read with the CHANGES clause between the
@@ -755,9 +767,12 @@ async fn s3_mirror(
     };
     let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
     let store = S3Store::new(&bucket, &required("SUPERHEAVY_S3_PREFIX")?).await?;
-    let kind = StageKind::External {
-        url: store.url(),
-        integration: Ident(required("SNOWFLAKE_STORAGE_INTEGRATION")?),
+    let kind = match var("SNOWFLAKE_STORAGE_INTEGRATION") {
+        Some(integration) => StageKind::External {
+            url: store.url(),
+            integration: Ident(integration),
+        },
+        None => StageKind::Internal,
     };
     Ok(Some((store, kind)))
 }
@@ -1238,16 +1253,19 @@ mod tests {
         assert_eq!(stage_name(&StageKind::Internal), "SYNC_STAGE");
 
         assert!(s3_mirror(&|_: &str| None).await.unwrap().is_none());
-        let no_integration = |name: &str| {
-            (name != "SNOWFLAKE_STORAGE_INTEGRATION")
-                .then(|| var(name))
-                .flatten()
+    }
+
+    #[tokio::test]
+    async fn an_s3_bucket_without_a_storage_integration_unloads_through_the_internal_stage() {
+        let var = |name: &str| match name {
+            "SUPERHEAVY_S3_BUCKET" => Some("bucket".into()),
+            "SUPERHEAVY_S3_PREFIX" => Some("mirrors/sync-run".into()),
+            _ => None,
         };
-        let error = s3_mirror(&no_integration).await.err().unwrap().to_string();
-        assert!(
-            error.contains("SNOWFLAKE_STORAGE_INTEGRATION is not set"),
-            "{error}"
-        );
+        let (store, kind) = s3_mirror(&var).await.unwrap().unwrap();
+        assert_eq!(store.url(), "s3://bucket/mirrors/sync-run/");
+        assert_eq!(kind, StageKind::Internal);
+        assert_eq!(stage_name(&kind), "SYNC_STAGE");
     }
 
     #[tokio::test]
