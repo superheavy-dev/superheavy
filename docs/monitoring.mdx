@@ -54,8 +54,9 @@ first 64 is left out of the sums but still counted as found. Statements and reas
 summed, the bypass shows as on when it is on at any server, the uptime is the longest-running
 server's, and tables and savings are those of the server you opened, since every server reads the
 same copy and estimate. `servers` gives how many servers answered and how many were found, and the
-page shows it when there is more than one, such as "2 of 3 servers reporting". Every server must
-admit the others' addresses under `clients.allow`.
+page shows it when there is more than one, such as "2 of 3 servers reporting"; with more than 64
+other servers, the number found can be off by one. Every server must admit the others' addresses
+under `clients.allow`.
 
 ## Prometheus and Grafana
 
