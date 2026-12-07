@@ -180,8 +180,9 @@ reads run on (a bound on what their removal takes off before any it adds elsewhe
 are summed. Compute added on one day never
 offsets a rise on another. The high end takes the most avoided time, the
 cloud-services saving net of polling and the allowance, and the sync cost once. Infrastructure
-(two instances and a load balancer at AWS us-east-1 on-demand prices, plus S3 for the copies) is
-subtracted from both. A negative result is printed as negative, never rounded to zero.
+(one instance with no load balancer at AWS us-east-1 on-demand prices, plus S3 for the copies) is subtracted from both. The report also prints what the
+infrastructure would cost with high availability, two instances behind a load balancer; that line is
+for comparison and is not counted in the net. A negative result is printed as negative, never rounded to zero.
 
 **Sync metadata.** The sync daemon adds cloud services of its own: a poll every 60 seconds (its
 SHOW statements for the first schema, more for each further schema, and a change-token read per
@@ -219,9 +220,11 @@ An illustration with round numbers, not an account's real figures. Credits cost 
 4. **Minus sync.** Keeping the copies current costs 15 credits a month; the low end charges it at 3.9
    times, 59 credits. Snowflake saving: 320 - 59 = 261 credits ($783) to 360 + 10 - 15 = 355 credits
    ($1,065).
-5. **Minus infrastructure.** Two c8gd.xlarge instances and a load balancer cost
-   (2 x $0.196 + $0.0225) x 730 h = $303, plus 120 GB in S3 at $0.023, for $305 a month.
-6. **Net per month:** $783 - $305 = **$478** to $1,065 - $305 = **$760**.
+5. **Minus infrastructure.** One c8gd.xlarge instance costs $0.196 x 730 h = $143, plus 120 GB in
+   S3 at $0.023, for $146 a month. With high availability, two instances and a load balancer would
+   cost (2 x $0.196 + $0.0225) x 730 h + $3 = $305 a month; the estimate shows this but does not
+   subtract it.
+6. **Net per month:** $783 - $146 = **$637** to $1,065 - $146 = **$919**.
 
 The CSV holds every one of these steps with its formula, for example:
 

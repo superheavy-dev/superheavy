@@ -80,7 +80,8 @@ const SECONDS_PER_DAY: f64 = 86_400.0;
 pub const NLB_USD_PER_HOUR: f64 = 0.0225;
 pub const S3_USD_PER_GB_MONTH: f64 = 0.023;
 
-/// A worker sizing tier: two instances for availability behind a load balancer.
+/// A worker sizing tier, priced as one instance with no load balancer;
+/// [Tier::high_availability_usd_per_month] prices two behind a load balancer for comparison.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tier {
     pub name: &'static str,
@@ -106,9 +107,17 @@ pub const TIERS: [Tier; 2] = [
 
 impl Tier {
     pub fn usd_per_month(&self, hot_set_bytes: u64) -> f64 {
-        (2.0 * self.instance_usd_per_hour + NLB_USD_PER_HOUR) * HOURS_PER_MONTH
-            + hot_set_bytes as f64 / 1e9 * S3_USD_PER_GB_MONTH
+        self.instance_usd_per_hour * HOURS_PER_MONTH + s3_usd_per_month(hot_set_bytes)
     }
+
+    pub fn high_availability_usd_per_month(&self, hot_set_bytes: u64) -> f64 {
+        (2.0 * self.instance_usd_per_hour + NLB_USD_PER_HOUR) * HOURS_PER_MONTH
+            + s3_usd_per_month(hot_set_bytes)
+    }
+}
+
+fn s3_usd_per_month(hot_set_bytes: u64) -> f64 {
+    hot_set_bytes as f64 / 1e9 * S3_USD_PER_GB_MONTH
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -679,6 +688,9 @@ pub struct Estimate {
     pub cloud_services_increase_bound: f64,
     pub sync_credits_per_month: f64,
     pub infrastructure_usd_per_month: f64,
+    /// What the infrastructure would cost with two instances behind a load balancer; never
+    /// counted in net.
+    pub high_availability_usd_per_month: f64,
     pub commitment: Option<CommitmentEffect>,
 }
 
@@ -810,6 +822,9 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
     let infrastructure_usd_per_month = plan
         .tier
         .map_or(0.0, |t| t.usd_per_month(plan.hot_set_bytes));
+    let high_availability_usd_per_month = plan.tier.map_or(0.0, |t| {
+        t.high_availability_usd_per_month(plan.hot_set_bytes)
+    });
     let mut estimate = Estimate {
         months_per_window,
         spend,
@@ -824,6 +839,7 @@ pub fn estimate(inputs: &Inputs, plan: &Plan, warehouses: &[rightsizing::Warehou
         ),
         sync_credits_per_month,
         infrastructure_usd_per_month,
+        high_availability_usd_per_month,
         commitment: None,
     };
     estimate.commitment = inputs.commitment.as_ref().map(|c| {

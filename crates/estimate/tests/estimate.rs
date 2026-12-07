@@ -4,7 +4,7 @@ use superheavy_core::rightsizing::{AutoSuspend, Billing, Stretch, Verdict, Wareh
 use superheavy_core::selection::{Family, Policy};
 use superheavy_core::{Ident, SourceId, TableRef};
 use superheavy_estimate::pdf::{markdown, project};
-use superheavy_estimate::report::{csv, fixed, json, rows, statements, text};
+use superheavy_estimate::report::{csv, fixed, json, rows, statements, text, usd};
 use superheavy_estimate::{
     Commitment, CreditPrice, Inputs, Share, estimate, plan, solo_resume_factor,
 };
@@ -643,8 +643,12 @@ fn net_savings_follow_the_documented_formula() {
 
     let sync_per_month = sync_per_day * 30.4375;
     approx(e.sync_credits_per_month, sync_per_month);
-    let infrastructure = (2.0 * 0.196 + 0.0225) * 730.0 + 10.0 * 0.023;
+    let infrastructure = 0.196 * 730.0 + 10.0 * 0.023;
     approx(e.infrastructure_usd_per_month, infrastructure);
+    approx(
+        e.high_availability_usd_per_month,
+        (2.0 * 0.196 + 0.0225) * 730.0 + 10.0 * 0.023,
+    );
     let low = 70.0 * BI_RATE / 3600.0;
     let high = 100.0 * BI_RATE / 3600.0;
     approx(e.avoided_compute_range.low, low);
@@ -743,6 +747,44 @@ fn outputs_hold_no_sql_text_or_literals() {
         assert!(!output.to_lowercase().contains("from orders"), "{output}");
         assert!(!output.to_lowercase().contains("rank("), "{output}");
     }
+}
+
+#[test]
+fn high_availability_is_shown_for_comparison_and_left_out_of_net() {
+    let inputs = inputs(None);
+    let plan = plan(&inputs);
+    let e = estimate(&inputs, &plan, &warehouses());
+    let ha = e.high_availability_usd_per_month;
+    assert!(ha > e.infrastructure_usd_per_month);
+
+    let report = text(&inputs, &plan, &e);
+    let line = report
+        .lines()
+        .find(|l| l.contains("High availability (2 x c8gd.xlarge + load balancer), not in net"))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert!(line.ends_with(&format!("{}/month", usd(ha))), "{line}");
+    assert!(
+        report.contains("Minus infrastructure (1 x c8gd.xlarge,"),
+        "{report}"
+    );
+
+    let rows = rows(&inputs, &plan, &e);
+    let row = rows
+        .iter()
+        .find(|r| r.item == "high_availability_usd_per_month")
+        .expect("high availability row");
+    approx(row.value, ha);
+    assert!(row.formula.ends_with("not in net"));
+
+    let files: BTreeMap<String, String> = project(&inputs, &plan, &e, None).into_iter().collect();
+    assert!(files["reports/estimate.md"].contains(
+        "With high availability, two c8gd.xlarge servers behind a load balancer, the servers would cost {{high_availability}} a month instead.\n"
+    ));
+    let facts = csv_rows(&files["data/facts.csv"]);
+    assert!(facts[0].iter().any(|v| (number(v) - ha).abs() < 1e-9));
+    let savings = csv_rows(&files["data/savings.csv"]);
+    let total: f64 = savings.iter().map(|r| number(&r[1])).sum();
+    approx(total, e.net_usd_per_month(inputs.price.usd).low);
 }
 
 #[test]
@@ -1759,7 +1801,7 @@ fn the_pdf_report_leads_with_net_savings_and_says_what_superheavy_is() {
             "Snowflake warehouse time that stops",
             "Snowflake cloud services",
             "Snowflake credits to keep the copy in sync",
-            "Superheavy servers in your cloud (2 x c8gd.xlarge)",
+            "Superheavy server in your cloud (c8gd.xlarge)",
         ]
     );
     for (i, metric) in ["low_month", "high_month", "low_year", "high_year"]

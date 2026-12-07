@@ -290,8 +290,8 @@ pub fn project(
     let sync = estimate.sync_credits_per_month * price;
     let servers = plan
         .tier
-        .map_or("Superheavy servers in your cloud".to_string(), |t: Tier| {
-            format!("Superheavy servers in your cloud (2 x {})", t.instance)
+        .map_or("Superheavy server in your cloud".to_string(), |t: Tier| {
+            format!("Superheavy server in your cloud ({})", t.instance)
         });
     let lines = [
         (
@@ -405,8 +405,14 @@ pub fn project(
         ));
     }
 
-    let facts: [(&'static str, &'static str, Format, f64); 3] = [
+    let facts: [(&'static str, &'static str, Format, f64); 4] = [
         ("credit_price", "Credit price", Format::UsdCents, price),
+        (
+            "high_availability",
+            "Servers with high availability a month",
+            Format::Usd,
+            estimate.high_availability_usd_per_month,
+        ),
         (
             "lookback_days",
             "Days of usage logs",
@@ -474,6 +480,13 @@ pub fn project(
             "Priced at {{credit_price}} a credit."
         }
     );
+    if let Some(t) = plan.tier {
+        let _ = writeln!(
+            report,
+            "With high availability, two {} servers behind a load balancer, the servers would cost {{{{high_availability}}}} a month instead.\n",
+            t.instance
+        );
+    }
     if inputs.lookback.days < SHORT_LOOKBACK_DAYS {
         let _ = writeln!(
             report,
