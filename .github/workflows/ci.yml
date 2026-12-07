@@ -29,6 +29,7 @@ jobs:
       conformance: ${{ steps.paths.outputs.conformance }}
       bench: ${{ steps.paths.outputs.bench }}
       estimate: ${{ steps.paths.outputs.estimate }}
+      dashboard: ${{ steps.paths.outputs.dashboard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,7 +42,7 @@ jobs:
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           everything() {
-            printf '%s=true\n' rust conformance bench estimate >> "$GITHUB_OUTPUT"
+            printf '%s=true\n' rust conformance bench estimate dashboard >> "$GITHUB_OUTPUT"
           }
           case "$EVENT" in
             pull_request) base=HEAD^1 ;;
@@ -80,6 +81,7 @@ jobs:
             echo "conformance=$(touches '^(conformance/|crates/translate/sweep/|\.github/workflows/ci\.yml$)')"
             echo "bench=$(touches '^(bench/|\.github/workflows/ci\.yml$)')"
             echo "estimate=$(touches '^(crates/estimate/|Cargo\.lock$|\.github/workflows/ci\.yml$)')"
+            echo "dashboard=$(touches '^(crates/dashboard/src/page/|docs/troubleshooting\.mdx$|\.github/workflows/ci\.yml$)')"
           } >> "$GITHUB_OUTPUT"
 
   lint:
@@ -163,6 +165,21 @@ jobs:
         run: cargo test -p superheavy-estimate --test estimate --locked hatchmark -- --ignored
         env:
           HATCHMARK_TELEMETRY_DISABLED: 1
+
+  dashboard-page:
+    needs: [changes]
+    if: needs.changes.outputs.dashboard == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Test the dashboard page
+        run: node --test crates/dashboard/src/page/app.test.mjs
 
   test:
     name: test (${{ matrix.shard }})
