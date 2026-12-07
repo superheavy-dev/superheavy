@@ -51,8 +51,8 @@ lists what is served, the grants it needs and how long a change takes to reach S
   whose `Host` is an IP address or `localhost`.
 - `metrics` serves `/metrics` and `/healthz` over plain HTTP to any peer. Neither carries names,
   SQL, data or credentials; bind it to an address only your monitoring reaches.
-- The Postgres listener requires TLS (`[pgwire.tls]`, or the top-level `[tls]`) and
-  `[pgwire.tenancy]` off loopback.
+- The Postgres listener requires TLS (`[pgwire.tls]`, or the certificate files of the top-level
+  `[tls]`) and `[pgwire.tenancy]` off loopback.
 
 ## Audit log
 

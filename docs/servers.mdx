@@ -72,7 +72,7 @@ Relative paths are relative to the configuration file. Unknown keys are refused.
 | `copy.tolerance_seconds` | Optional. How far behind Snowflake an answer may be, in seconds: at least 60, 300 by default. |
 | `copy.tolerances` | Optional. Tolerances in seconds by `DATABASE.SCHEMA.TABLE`. |
 | `ui.listen`, `ui.estimate` | Optional. The [dashboard](/monitoring#dashboard)'s address and the estimate CSV it shows. |
-| `pgwire` | Optional. The [Postgres listener](/postgres): `listen`, `max_connections`, `authentication_timeout_seconds`, and `tls` and `tenancy` tables. Its TLS is the top-level `[tls]` unless `[pgwire.tls]` is set. |
+| `pgwire` | Optional. The [Postgres listener](/postgres): `listen`, `max_connections`, `authentication_timeout_seconds`, and `tls` and `tenancy` tables. Its TLS is `[pgwire.tls]`, or the certificate files of the top-level `[tls]`; with `tls.acme`, set `[pgwire.tls]`. |
 
 Plain HTTP is accepted only on a loopback address. On any other address, add a `[tls]` table, or
 list the load balancer that terminates TLS under `clients.trusted_proxies`. A request from a trusted

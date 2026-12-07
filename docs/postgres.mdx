@@ -72,8 +72,9 @@ the original statement with each placeholder replaced, so no value can change wh
 
 ## Tenant isolation
 
-Off loopback, the listener requires TLS and `[pgwire.tenancy]`. It uses the top-level `[tls]`
-unless `[pgwire.tls]` names another certificate. With tenancy, every connection sends a signed JWT
+Off loopback, the listener requires TLS and `[pgwire.tenancy]`. It uses the certificate files of
+the top-level `[tls]` unless `[pgwire.tls]` names another certificate. A `tls.acme` certificate
+serves only Snowflake drivers, so with `tls.acme` set `[pgwire.tls]`. With tenancy, every connection sends a signed JWT
 as its password, and every statement reads only the rows whose tenant column equals the token's
 tenant claim:
 
