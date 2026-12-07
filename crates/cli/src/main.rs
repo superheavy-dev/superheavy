@@ -561,13 +561,10 @@ mod tests {
 
     #[test]
     fn the_old_binary_names_and_bare_commands_are_not_commands() {
-        for line in ["superheavy"] {
-            assert_eq!(
-                parse(line).err(),
-                Some(ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand),
-                "{line}"
-            );
-        }
+        assert_eq!(
+            parse("superheavy").err(),
+            Some(ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand)
+        );
         for line in [
             "superheavy plan --credit-price 3",
             "superheavy run --root mirror",

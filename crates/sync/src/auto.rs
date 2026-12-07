@@ -378,8 +378,6 @@ fn state_path() -> ObjectPath {
 }
 
 impl CacheState {
-    /// The state in the copy's store and its entity tag, or an empty state and no tag when
-    /// the store holds none yet.
     pub async fn load<S: ObjectStore + Sync>(
         store: &S,
         source: &SourceId,
@@ -397,8 +395,6 @@ impl CacheState {
         Ok((state, Some(object.etag)))
     }
 
-    /// Writes the state over the one read or last written with `etag`, and refuses when
-    /// another writer changed it since.
     pub async fn save<S: ObjectStore + Sync>(
         &self,
         store: &S,
