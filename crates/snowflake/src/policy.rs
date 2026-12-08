@@ -212,7 +212,7 @@ impl PolicyPoller {
     }
 
     async fn privileges(&self) -> Result<BTreeSet<String>, String> {
-        let held = account_privileges(&self.client).await.map_err(|e| {
+        let held = account_privileges(&self.client, sweeps_every_kind).await.map_err(|e| {
             format!(
                 "the policy role's privileges could not be read: {}",
                 why(&e)

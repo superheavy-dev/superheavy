@@ -48,6 +48,28 @@ async fn faulty(fault: Fault) -> PolicyPoller {
                 vec![vec![Some("POLICY_READER".into())]],
             ));
         }
+        if statement == "show grants on account" {
+            let held: Vec<&str> = if revoked.load(Ordering::SeqCst) {
+                Vec::new()
+            } else {
+                PRIVILEGES.to_vec()
+            };
+            if matches!(fault, Fault::RevokeAfterGrantWalk) {
+                revoked.store(true, Ordering::SeqCst);
+            }
+            return Ok(rows(
+                &["privilege", "granted_to", "grantee_name"],
+                held.iter()
+                    .map(|p| {
+                        vec![
+                            Some(p.to_string()),
+                            Some("ROLE".into()),
+                            Some("POLICY_READER".into()),
+                        ]
+                    })
+                    .collect(),
+            ));
+        }
         if statement.ends_with(" POLICIES IN ACCOUNT") {
             return Ok(super::show_policies(!revoked.load(Ordering::SeqCst)));
         }

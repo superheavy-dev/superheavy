@@ -579,10 +579,15 @@ pub const POLICY_PRIVILEGES: [&str; 6] = [
 /// The privileges of POLICY_PRIVILEGES that the session's role does not hold on the account,
 /// directly or through the roles granted to it.
 pub async fn missing_policy_privileges(client: &Client) -> Result<Vec<String>, Error> {
-    Ok(missing(&account_privileges(client).await?))
+    Ok(missing(
+        &account_privileges(client, |held| missing(held).is_empty()).await?,
+    ))
 }
 
-pub(crate) async fn account_privileges(client: &Client) -> Result<BTreeSet<String>, Error> {
+pub(crate) async fn account_privileges(
+    client: &Client,
+    enough: impl Fn(&BTreeSet<String>) -> bool,
+) -> Result<BTreeSet<String>, Error> {
     let role = client.query("select current_role()", &[]).await?;
     let role = text(
         &role
@@ -592,6 +597,12 @@ pub(crate) async fn account_privileges(client: &Client) -> Result<BTreeSet<Strin
             .flatten(),
         "current_role",
     )?;
+    if let Ok(on_account) = client.query_rows("show grants on account", &[]).await
+        && let Ok(direct) = granted_directly(&on_account, &role)
+        && enough(&direct)
+    {
+        return Ok(direct);
+    }
     held_privileges(&role, async |role| {
         client
             .query_rows(&format!("show grants to role {}", quote(role)), &[])
@@ -606,6 +617,35 @@ pub(crate) fn missing(held: &BTreeSet<String>) -> Vec<String> {
         .filter(|privilege| !held.contains(**privilege))
         .map(|privilege| privilege.to_string())
         .collect()
+}
+
+fn granted_directly(on_account: &crate::Rows, role: &str) -> Result<BTreeSet<String>, Error> {
+    let column = |name: &str| {
+        on_account
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                malformed(
+                    "SHOW GRANTS ON ACCOUNT columns",
+                    &on_account.columns.join(", "),
+                )
+            })
+    };
+    let (privilege, granted_to, grantee) = (
+        column("privilege")?,
+        column("granted_to")?,
+        column("grantee_name")?,
+    );
+    Ok(on_account
+        .rows
+        .iter()
+        .filter(|row| {
+            row.get(granted_to).and_then(|c| c.as_deref()) == Some("ROLE")
+                && row.get(grantee).and_then(|c| c.as_deref()) == Some(role)
+        })
+        .filter_map(|row| row.get(privilege).and_then(|c| c.clone()))
+        .collect())
 }
 
 async fn held_privileges(
@@ -1278,10 +1318,109 @@ mod tests {
             *requests.lock().unwrap(),
             [
                 "select current_role()",
+                "show grants on account",
                 r#"show grants to role "POLICY_READER""#,
                 r#"show grants to role "APPLIER""#,
             ]
         );
+    }
+
+    fn on_account(rows: &[(&str, &str, &str)]) -> crate::Rows {
+        crate::Rows {
+            columns: SHOW_GRANTS_COLUMNS.map(String::from).to_vec(),
+            rows: rows
+                .iter()
+                .map(|(privilege, granted_to, grantee)| {
+                    [
+                        "2026-12-01 09:00:00.000 -0800",
+                        privilege,
+                        "ACCOUNT",
+                        "ACCT",
+                        granted_to,
+                        grantee,
+                        "false",
+                        "ACCOUNTADMIN",
+                    ]
+                    .map(|cell| Some(cell.to_string()))
+                    .to_vec()
+                })
+                .collect(),
+        }
+    }
+
+    async fn privileges_with(account: crate::Rows) -> (Result<Vec<String>, Error>, Vec<String>) {
+        let (client, requests) = crate::fake::fake_account(move |statement| match statement {
+            "select current_role()" => Ok(crate::Rows {
+                columns: vec!["CURRENT_ROLE()".into()],
+                rows: vec![vec![Some("POLICY_READER".into())]],
+            }),
+            "show grants on account" => Ok(account.clone()),
+            r#"show grants to role "POLICY_READER""# => Ok(crate::Rows {
+                columns: vec!["privilege".into(), "granted_on".into(), "name".into()],
+                rows: POLICY_PRIVILEGES
+                    .iter()
+                    .filter(|p| **p != "APPLY JOIN POLICY")
+                    .map(|p| {
+                        vec![
+                            Some(p.to_string()),
+                            Some("ACCOUNT".into()),
+                            Some("ACCT".into()),
+                        ]
+                    })
+                    .collect(),
+            }),
+            other => Err(format!("002003 unexpected statement {other}")),
+        })
+        .await;
+        let missing = missing_policy_privileges(&client).await;
+        let sent = requests.lock().unwrap().clone();
+        (missing, sent)
+    }
+
+    #[tokio::test]
+    async fn privileges_granted_directly_on_the_account_skip_the_role_walk() {
+        let mut rows: Vec<(&str, &str, &str)> = POLICY_PRIVILEGES
+            .iter()
+            .map(|p| (*p, "ROLE", "POLICY_READER"))
+            .collect();
+        rows.push(("CREATE DATABASE", "ROLE", "SYSADMIN"));
+        let (missing, sent) = privileges_with(on_account(&rows)).await;
+        assert_eq!(missing.unwrap(), Vec::<String>::new());
+        assert_eq!(sent, ["select current_role()", "show grants on account"]);
+    }
+
+    #[tokio::test]
+    async fn privileges_not_all_granted_directly_to_the_role_are_read_by_the_walk() {
+        let other_grantee: Vec<(&str, &str, &str)> = POLICY_PRIVILEGES
+            .iter()
+            .map(|p| (*p, "ROLE", "OTHER_ROLE"))
+            .collect();
+        let to_a_user: Vec<(&str, &str, &str)> = POLICY_PRIVILEGES
+            .iter()
+            .map(|p| (*p, "USER", "POLICY_READER"))
+            .collect();
+        let four: Vec<(&str, &str, &str)> = POLICY_PRIVILEGES
+            .iter()
+            .filter(|p| **p != "APPLY JOIN POLICY")
+            .map(|p| (*p, "ROLE", "POLICY_READER"))
+            .collect();
+        let malformed = crate::Rows {
+            columns: vec!["privilege".into()],
+            rows: vec![vec![Some("APPLY MASKING POLICY".into())]],
+        };
+        for account in [
+            on_account(&other_grantee),
+            on_account(&to_a_user),
+            on_account(&four),
+            malformed,
+        ] {
+            let (missing, sent) = privileges_with(account).await;
+            assert_eq!(missing.unwrap(), ["APPLY JOIN POLICY"]);
+            assert_eq!(
+                sent.last().unwrap(),
+                r#"show grants to role "POLICY_READER""#
+            );
+        }
     }
 
     #[tokio::test]

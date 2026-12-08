@@ -385,6 +385,23 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
                 vec![vec![Some("POLICY_READER".into())]],
             ));
         }
+        if statement == "show grants on account" {
+            walks.fetch_add(1, Ordering::SeqCst);
+            return Ok(rows(
+                &["privilege", "granted_to", "grantee_name"],
+                world
+                    .privileges
+                    .iter()
+                    .map(|p| {
+                        vec![
+                            Some(p.to_string()),
+                            Some("ROLE".into()),
+                            Some("POLICY_READER".into()),
+                        ]
+                    })
+                    .collect(),
+            ));
+        }
         if statement.starts_with("show grants to role") {
             walks.fetch_add(1, Ordering::SeqCst);
             let granted = world.privileges.iter().map(|p| {
