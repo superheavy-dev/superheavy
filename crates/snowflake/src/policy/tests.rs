@@ -1152,3 +1152,29 @@ async fn a_sweep_privilege_revoked_during_the_cycle_never_reads_as_no_policies()
         );
     }
 }
+
+#[tokio::test]
+async fn a_required_privilege_revoked_during_the_cycle_makes_the_table_unknown() {
+    for privilege in &PRIVILEGES[..6] {
+        for world in [
+            without_policies(),
+            World {
+                extra_table_policy: Some("PRIVACY_POLICY"),
+                ..without_policies()
+            },
+        ] {
+            let (cycle, _) = read_with(
+                World {
+                    revoked_after_first_walk: Some(privilege),
+                    ..world
+                },
+                &["REGION_MAP"],
+            )
+            .await;
+            let TablePolicies::Unknown { reason } = &cycle.states[0].policies else {
+                panic!("{privilege}: {:#?}", cycle.states[0].policies);
+            };
+            assert!(reason.contains(privilege), "{privilege}: {reason}");
+        }
+    }
+}
