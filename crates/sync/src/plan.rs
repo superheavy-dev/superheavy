@@ -10,6 +10,8 @@ use superheavy_core::selection::{
 use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
 use superheavy_snowflake::{CreatedOnSibling, ListedTable, Window, parse_table_name, table_name};
 
+use crate::scope::{Scope, ScopeApproval};
+
 pub const DEFAULT_TOLERANCE_SECONDS: u64 = 300;
 pub const TIGHTEST_TOLERANCE_SECONDS: u64 = 60;
 
@@ -25,6 +27,8 @@ pub struct Plan {
     pub cost_model: PlanCostModel,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
     pub not_priced: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_sibling_census: Option<String>,
@@ -140,6 +144,7 @@ pub struct Approval {
 pub enum FamilyOutcome {
     Picked,
     BelowRatio,
+    OverCap,
     Blocked,
     Unsupported,
 }
@@ -262,6 +267,16 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
                     Some(*remaining_sync_credits_per_day),
                     vec![],
                 ),
+                FamilyDecision::OverBudget {
+                    ratio,
+                    remaining_sync_credits_per_day,
+                } => (
+                    FamilyOutcome::OverCap,
+                    None,
+                    Some((*ratio).into()),
+                    Some(*remaining_sync_credits_per_day),
+                    vec![],
+                ),
                 FamilyDecision::Blocked { tables } => {
                     (FamilyOutcome::Blocked, None, None, None, names(tables))
                 }
@@ -303,6 +318,7 @@ pub fn build(selection: &Selection, inputs: &Inputs) -> Plan {
         },
         include: names(&inputs.lists.include),
         exclude: names(&inputs.lists.exclude),
+        scope: None,
         not_priced: not_priced(model, inputs.unattributed_queries),
         incomplete_sibling_census: inputs.siblings.as_ref().err().cloned(),
         tables,
@@ -342,9 +358,10 @@ fn not_priced(model: &CostModel, unattributed_queries: u64) -> Vec<String> {
     ]
 }
 
-fn describe_block(block: &Block) -> Vec<String> {
+pub(crate) fn describe_block(block: &Block) -> Vec<String> {
     match block {
         Block::Excluded => vec!["on the exclude list".into()],
+        Block::OutsideScope => vec!["outside the scope".into()],
         Block::Unlisted => vec!["not listed by SHOW TABLES for this role".into()],
         Block::Policy(Policy::Protected(names)) => {
             names.iter().map(|n| format!("protected by {n}")).collect()
@@ -486,6 +503,29 @@ impl Plan {
         Ok(())
     }
 
+    pub fn approve_scope(&mut self, at: &str, revision: &str) -> Result<Vec<String>, String> {
+        if self.scope.is_none() {
+            return Err(
+                "the plan has no scope; name the tables to approve, or plan again with --scope"
+                    .into(),
+            );
+        }
+        let selected: Vec<String> = self
+            .tables
+            .iter()
+            .filter(|t| t.decision == TableDecision::Selected)
+            .map(|t| t.table.clone())
+            .collect();
+        self.approve(&selected, at, revision)?;
+        if let Some(scope) = &mut self.scope {
+            scope.approved = Some(ScopeApproval {
+                at: at.to_string(),
+                revision: revision.to_string(),
+            });
+        }
+        Ok(selected)
+    }
+
     pub fn summary(&self, dropped_approvals: &[String]) -> String {
         use std::fmt::Write as _;
         let price = self.cost_model.credit_price_usd;
@@ -518,6 +558,17 @@ impl Plan {
             "Plan for {}: reads from {} to {} ({} days)",
             self.source, self.window.from, self.window.to, self.window.days
         );
+        if let Some(scope) = &self.scope {
+            let _ = writeln!(
+                out,
+                "Scope: {}. {}",
+                scope.describe(),
+                scope
+                    .approved
+                    .as_ref()
+                    .map_or("Not approved.".into(), |a| format!("Approved {}.", a.at)),
+            );
+        }
         let _ = writeln!(
             out,
             "{} tables selected, {} approved. Sync about {:.4} credits/day (USD {:.2}); removes up to {:.4} credits/day (USD {:.2}).",
@@ -530,10 +581,11 @@ impl Plan {
         );
         let _ = writeln!(
             out,
-            "Families: {} picked, {} below the ratio of {}, {} blocked, {} unsupported ({} with incomplete lineage).",
+            "Families: {} picked, {} below the ratio of {}, {} over the daily cap, {} blocked, {} unsupported ({} with incomplete lineage).",
             count(FamilyOutcome::Picked),
             count(FamilyOutcome::BelowRatio),
             self.cost_model.stop_ratio,
+            count(FamilyOutcome::OverCap),
             count(FamilyOutcome::Blocked),
             count(FamilyOutcome::Unsupported),
             self.families
@@ -627,10 +679,32 @@ impl Plan {
         for note in &self.not_priced {
             let _ = writeln!(out, "  - {note}");
         }
-        let _ = writeln!(
-            out,
-            "\nNothing is copied until approved: superheavy sync approve --revision <revision> <table>..."
-        );
+        let _ = match &self.scope {
+            None => writeln!(
+                out,
+                "\nNothing is mirrored until approved: superheavy sync approve --revision <revision> <table>..."
+            ),
+            Some(scope) if scope.approved.is_none() => writeln!(
+                out,
+                "\nNothing is copied until the scope is approved: superheavy sync approve --revision <revision>"
+            ),
+            Some(_) => {
+                let waiting: Vec<&str> = selected
+                    .iter()
+                    .filter(|t| t.approved.is_none())
+                    .map(|t| t.table.as_str())
+                    .collect();
+                if waiting.is_empty() {
+                    Ok(())
+                } else {
+                    writeln!(
+                        out,
+                        "\nSelected since the scope was approved; sync run copies them within the daily cap, and tables pinned with --include even past it: {}",
+                        waiting.join(", ")
+                    )
+                }
+            }
+        };
         let _ = writeln!(
             out,
             "A table's tolerance_seconds in the plan file sets how stale it may be and still be served, {DEFAULT_TOLERANCE_SECONDS} by default and at least {TIGHTEST_TOLERANCE_SECONDS}; run shortens the poll interval to a third of the tightest approved tolerance, and the next plan prices copies at that interval."
@@ -1225,5 +1299,27 @@ mod tests {
                 index: vec![Ident("ID".into())],
             }
         );
+    }
+
+    #[test]
+    fn a_scoped_plan_says_what_waits_on_the_scope_approval() {
+        let mut scoped = plan("a0");
+        scoped.scope = Some(Scope::new(&source(), &["DB.S".into()], &[], false, 2.5).unwrap());
+        let before = scoped.summary(&[]);
+        assert!(before.contains("Scope: DB.S; protected tables not copied; at most USD 2.50/day of sync. Not approved."), "{before}");
+        assert!(before.contains("Nothing is copied until the scope is approved: superheavy sync approve --revision <revision>"));
+
+        let selected: Vec<String> = scoped
+            .tables
+            .iter()
+            .filter(|t| t.decision == TableDecision::Selected)
+            .map(|t| t.table.clone())
+            .collect();
+        assert!(!selected.is_empty());
+        assert_eq!(scoped.approve_scope("t1", "r1").unwrap(), selected);
+        let after = scoped.summary(&[]);
+        assert!(after.contains("Approved t1."), "{after}");
+        assert!(!after.contains("Nothing is copied"));
+        assert_eq!(scoped.approved().unwrap().len(), selected.len());
     }
 }

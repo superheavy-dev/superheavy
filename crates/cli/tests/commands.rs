@@ -63,7 +63,7 @@ fn no_help_text_names_the_front_door_or_the_mirror() {
 fn a_usage_error_exits_2_and_a_failed_command_exits_1() {
     for args in [
         &["sync", "plan"][..],
-        &["sync", "approve", "--revision", "0f"],
+        &["sync", "approve"],
         &["sync", "run"],
         &["estimate", "--days", "0"],
         &["serve"],

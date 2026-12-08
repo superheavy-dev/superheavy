@@ -158,7 +158,7 @@ One per sync plan that finishes.
 | `tables_blocked` | integer | Tables that cannot be copied. |
 | `block_reasons` | map from a fixed list of reasons to integer | Number of blocked tables per reason, such as policy_protected, unsupported_type:geography or unsupported_object:view. Type and object names not in the fixed list are sent as other. |
 | `families` | integer | Distinct read query shapes. |
-| `family_outcomes` | map from `picked`, `below_ratio`, `blocked`, `unsupported` to integer | Query shapes per outcome. |
+| `family_outcomes` | map from `picked`, `below_ratio`, `over_cap`, `blocked`, `unsupported` to integer | Query shapes per outcome. |
 | `incomplete_sibling_census` | boolean | Whether the check for tables sharing a creation time could not finish. |
 
 ### `sync_approve`

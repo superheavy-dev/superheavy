@@ -447,7 +447,7 @@ mod tests {
         );
         assert_eq!(
             flags("superheavy sync plan --credit-price 1 --days 366 --plan --root"),
-            ["credit_price", "days", "plan"]
+            ["credit_price", "days", "root", "plan"]
         );
         assert_eq!(
             flags("superheavy estimate -c prod --yes --days 7 --json"),
@@ -511,6 +511,7 @@ mod tests {
             include,
             exclude,
             plan,
+            ..
         })) = parse(
             "superheavy sync plan --credit-price 3 --include DB.S.A --include DB.S.B --exclude DB.S.C",
         )
