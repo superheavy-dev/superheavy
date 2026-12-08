@@ -3457,6 +3457,42 @@ mod tests {
         assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_while_the_runner_reads_the_catalog_at_start_returns_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let main = account_with(root.join("store"), unexpected.clone(), Knobs::new()).await;
+        let policy = account_with(root.join("store"), unexpected, Knobs::new()).await;
+        let settings = daemon_settings(root, None).await;
+        let table = parse_table_name(&SourceId("ACCT".into()), "D.S.T").unwrap();
+        let fifo = root
+            .join("store")
+            .join("objects")
+            .join(format!("_superheavy/tables/{}.json", table.key()));
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let signalled = Mutex::new(None);
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            *signalled.lock().unwrap() = Some(std::time::Instant::now());
+        };
+        let daemon = crate::daemon(&settings, || Ok((main, policy)), stop, |_| {});
+        let ended = tokio::time::timeout(Duration::from_secs(10), daemon).await;
+        let took = signalled.lock().unwrap().map(|s| s.elapsed());
+        let _ = OpenOptions::new().write(true).open(&fifo);
+        assert!(
+            ended.is_ok(),
+            "the daemon still ran 10 s after it started; {took:?}"
+        );
+        let took = took.expect("stopped on the signal");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
     #[tokio::test]
     async fn a_stop_while_the_daemon_connects_cancels_the_statement_and_returns_promptly() {
         let dir = tempfile::tempdir().unwrap();
