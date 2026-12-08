@@ -13,7 +13,7 @@ fn help_lists_every_command_and_version_names_the_binary() {
     let help = superheavy(&["--help"]);
     assert!(help.status.success());
     let help = String::from_utf8_lossy(&help.stdout);
-    for command in ["estimate", "sync", "serve", "telemetry"] {
+    for command in ["estimate", "serve", "telemetry"] {
         assert!(help.contains(command), "{command} missing from:\n{help}");
     }
     let commands = help
@@ -23,10 +23,10 @@ fn help_lists_every_command_and_version_names_the_binary() {
         .take_while(|line| line.starts_with("  "))
         .filter_map(|line| line.split_whitespace().next())
         .collect::<Vec<_>>();
-    assert_eq!(commands, ["estimate", "sync", "serve", "telemetry", "help"]);
-    let sync = String::from_utf8_lossy(&superheavy(&["sync", "--help"]).stdout).into_owned();
-    for command in ["plan", "approve", "run"] {
-        assert!(sync.contains(command), "{command} missing from:\n{sync}");
+    assert_eq!(commands, ["estimate", "serve", "telemetry", "help"]);
+    let serve = String::from_utf8_lossy(&superheavy(&["serve", "--help"]).stdout).into_owned();
+    for option in ["--role", "--dry-run", "[sync]"] {
+        assert!(serve.contains(option), "{option} missing from:\n{serve}");
     }
     let version = superheavy(&["--version"]);
     assert_eq!(
@@ -40,10 +40,6 @@ fn no_help_text_names_the_front_door_or_the_mirror() {
     for args in [
         &["--help"][..],
         &["estimate", "--help"],
-        &["sync", "--help"],
-        &["sync", "plan", "--help"],
-        &["sync", "approve", "--help"],
-        &["sync", "run", "--help"],
         &["serve", "--help"],
         &["telemetry", "--help"],
     ] {
@@ -63,8 +59,9 @@ fn no_help_text_names_the_front_door_or_the_mirror() {
 fn a_usage_error_exits_2_and_a_failed_command_exits_1() {
     for args in [
         &["sync", "plan"][..],
-        &["sync", "approve", "--revision", "0f"],
+        &["sync", "approve"],
         &["sync", "run"],
+        &["sync"],
         &["estimate", "--days", "0"],
         &["serve"],
     ] {
@@ -76,21 +73,6 @@ fn a_usage_error_exits_2_and_a_failed_command_exits_1() {
     let output = superheavy(&["serve", missing.to_str().expect("utf-8 path")]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("error: "));
-    let plan = dir.join("plan.json");
-    let output = superheavy(&[
-        "sync",
-        "run",
-        "--root",
-        dir.to_str().expect("utf-8 path"),
-        "--plan",
-        plan.to_str().expect("utf-8 path"),
-    ]);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.starts_with("error: ") && stderr.contains("plan.json"),
-        "{stderr}"
-    );
 }
 
 #[test]

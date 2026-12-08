@@ -38,7 +38,7 @@ overwritten and deleted versions for `noncurrent_version_days` (7 by default) an
 incomplete uploads after a day. Lifecycle rules never expire current objects, because the copy
 removes the files it no longer needs itself.
 
-Without a storage integration, `superheavy sync run` unloads through an internal stage and
+Without a storage integration, the sync daemon unloads through an internal stage and
 downloads the files into the bucket, and one apply is enough. To unload straight into the bucket
 through an external stage instead, create the integration with the `snowflake_role_arn` output
 once the role exists, so apply twice:
@@ -58,10 +58,21 @@ once the role exists, so apply twice:
 2. Set `snowflake_iam_user_arn` and `snowflake_external_id` to `STORAGE_AWS_IAM_USER_ARN` and
    `STORAGE_AWS_EXTERNAL_ID` from `DESC INTEGRATION`, and apply again.
 
-## 3. Approve the plan
+## 3. Choose what sync copies
 
-Run `superheavy sync plan` and `superheavy sync approve` where you can review the result, as
-`superheavy sync --help` describes. The approved plan file goes into the chart's `sync.plan`.
+The chart's `sync` values become the `[sync]` table of the sync daemon's `superheavy.toml`:
+`sync.databases` and `sync.schemas` are the tables sync may copy, `sync.exclude` keeps tables,
+schemas or databases out, `sync.include` pins tables in, and `sync.maxUsdPerDay` caps what copies
+cost per day at `sync.creditPrice` per credit. Sync copies the tables whose reads save more than
+their copies cost, and stops copying a table once it no longer pays for itself. To see what it
+would copy and spend before you install, run the same file with `--dry-run` where the key is:
+
+```sh
+superheavy serve superheavy.toml --dry-run
+```
+
+It prints the copied tables, what the next pass would copy and stop copying and why, and the
+estimated daily cost, and changes nothing.
 
 ## 4. Install the chart
 
@@ -69,8 +80,7 @@ Run `superheavy sync plan` and `superheavy sync approve` where you can review th
 kubectl create namespace superheavy
 kubectl -n superheavy create secret generic superheavy-snowflake-key --from-file=rsa_key.p8=<key.p8>
 helm install superheavy oci://ghcr.io/superheavy-dev/charts/superheavy --version <version> \
-  -n superheavy -f values.yaml \
-  --set-file sync.plan=superheavy-plan.json
+  -n superheavy -f values.yaml
 ```
 
 [`helm/superheavy/ci/eks-values.yaml`](helm/superheavy/ci/eks-values.yaml) is a complete example.
@@ -84,8 +94,10 @@ Drivers keep their account name and point their host and port at Superheavy's Se
 
 Superheavy writes its audit log to standard output, one JSON line per event, for the
 cluster's log pipeline, and keeps cached data files and spill on an `emptyDir` sized by
-`server.workDir.sizeLimit`. Sync keeps its state on a persistent volume and runs as exactly
-one replica.
+`server.workDir.sizeLimit`. The sync Deployment runs `superheavy serve --role sync` as exactly
+one replica. It keeps its list of copied tables in the bucket, at `state/copied.json` under the
+copy's prefix, so its `emptyDir` holds only working files and a restarted pod picks up where the
+last one stopped.
 
 To send every query live to Snowflake, set `bypass`. Every server pod, including pods that start
 later, picks it up from the mounted ConfigMap once the kubelet delivers the change, with no

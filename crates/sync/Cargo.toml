@@ -1,6 +1,6 @@
 [package]
 name = "superheavy-sync"
-description = "Plans which Snowflake tables Superheavy mirrors, from the account's access logs, and records the owner's approval."
+description = "The sync daemon: picks the Snowflake tables worth copying from the access logs and keeps their copy."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,13 +9,14 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-clap.workspace = true
 humantime = "2.4.0"
+rustix = { version = "1.1.6", features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 superheavy-controller.workspace = true
 superheavy-core.workspace = true
+superheavy-frontdoor.workspace = true
 superheavy-mirror.workspace = true
 superheavy-snowflake.workspace = true
 superheavy-store.workspace = true

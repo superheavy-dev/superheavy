@@ -1,30 +1,18 @@
 {{- if .Values.sync.enabled -}}
 {{- $sync := .Values.sync -}}
+{{- if not (kindIs "bool" $sync.protected) }}
+{{- fail "sync.protected must be true or false" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
-metadata:
-  name: {{ include "superheavy.fullname" . }}-plan
-  labels:
-    {{- include "superheavy.labels" . | nindent 4 }}
-    app.kubernetes.io/component: sync
-data:
-  superheavy-plan.json: {{ required "sync.plan must hold the approved plan file" $sync.plan | quote }}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
 metadata:
   name: {{ include "superheavy.fullname" . }}-sync
   labels:
     {{- include "superheavy.labels" . | nindent 4 }}
     app.kubernetes.io/component: sync
-spec:
-  accessModes: [ReadWriteOnce]
-  {{- with $sync.persistence.storageClassName }}
-  storageClassName: {{ . }}
-  {{- end }}
-  resources:
-    requests:
-      storage: {{ $sync.persistence.size }}
+data:
+  superheavy.toml: |
+    {{- include "superheavy.syncConfig" . | nindent 4 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -47,7 +35,7 @@ spec:
         {{- include "superheavy.selector" . | nindent 8 }}
         app.kubernetes.io/component: sync
       annotations:
-        checksum/plan: {{ $sync.plan | sha256sum }}
+        checksum/config: {{ include "superheavy.syncConfig" . | sha256sum }}
         {{- with $sync.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -84,39 +72,29 @@ spec:
         - name: sync
           image: {{ include "superheavy.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: [sync, run, --root, /var/lib/superheavy/sync, --plan, /etc/superheavy/plan/superheavy-plan.json]
+          args: [serve, /etc/superheavy/config/superheavy.toml, --role, sync]
           env:
             - name: HOME
               value: /var/lib/superheavy
             - name: AWS_REGION
               value: {{ .Values.copy.region | quote }}
-            - name: SUPERHEAVY_S3_BUCKET
-              value: {{ required "copy.bucket is required" .Values.copy.bucket | quote }}
-            - name: SUPERHEAVY_S3_PREFIX
-              value: {{ .Values.copy.prefix | trimAll "/" | quote }}
-            - name: SNOWFLAKE_PRIVATE_KEY_PATH
-              value: /etc/superheavy/snowflake/rsa_key.p8
-            {{- range $name, $value := $sync.env }}
-            - name: {{ $name }}
-              value: {{ $value | quote }}
-            {{- end }}
           securityContext:
             {{- include "superheavy.securityContext" . | nindent 12 }}
           resources:
             {{- toYaml $sync.resources | nindent 12 }}
           volumeMounts:
-            - name: plan
-              mountPath: /etc/superheavy/plan
+            - name: config
+              mountPath: /etc/superheavy/config
               readOnly: true
             - name: snowflake-key
               mountPath: /etc/superheavy/snowflake
               readOnly: true
-            - name: state
+            - name: work
               mountPath: /var/lib/superheavy
       volumes:
-        - name: plan
+        - name: config
           configMap:
-            name: {{ include "superheavy.fullname" . }}-plan
+            name: {{ include "superheavy.fullname" . }}-sync
         - name: snowflake-key-secret
           secret:
             secretName: {{ required "sync.privateKeySecret is required" $sync.privateKeySecret }}
@@ -125,9 +103,9 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
-        - name: state
-          persistentVolumeClaim:
-            claimName: {{ include "superheavy.fullname" . }}-sync
+        - name: work
+          emptyDir:
+            sizeLimit: {{ $sync.workDir.sizeLimit }}
       {{- with $sync.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

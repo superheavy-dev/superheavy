@@ -1,146 +1,43 @@
-use std::collections::BTreeSet;
+//! The sync daemon: it keeps the copy of the Snowflake tables Superheavy serves, picking the
+//! tables in the `[sync]` scope of `superheavy.toml` whose reads save more than their copies
+//! cost, within the daily cap.
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use superheavy_core::policy::{LONGEST_POLL, PolicyState, TablePolicies};
 use superheavy_core::selection::{
-    CostModel, Decision, Family, Lists, Policy, Selection, TableFacts, select,
+    CostModel, Decision, Family, Limits, Lists, Policy, STOP_RATIO, Selection, TableFacts,
+    select_within,
 };
 use superheavy_core::{Ident, Ineligible, SourceId, TableRef};
+use superheavy_frontdoor::config::Config;
 use superheavy_snowflake::{
-    Client, Connection, KeyPair, PolicyPoller, SnowflakeSource, SourceError, Stage, StageKind,
-    Statements, connected_account, created_on_siblings, list_tables, live_policies,
-    missing_policy_privileges, parse_table_name, read_policies, read_usage, table_name,
-    warehouse_credits_per_hour,
+    Client, Connection, KeyPair, ListedTable, PolicyPoller, SnowflakeSource, Stage, StageKind,
+    Statements, UsageLog, connected_account, list_tables, live_policies, missing_policy_privileges,
+    parse_table_name, read_policies, read_usage, table_name, warehouse_credits_per_hour,
 };
-use superheavy_store::S3Store;
+use superheavy_store::{DirectoryStore, S3Store};
 
 #[cfg(test)]
 mod adversarial;
+mod auto;
 mod changes;
 mod classes;
-mod plan;
+mod describe;
 mod policies;
 mod run;
+mod scope;
 mod telemetry;
 
-use plan::{Inputs, Plan};
+pub use run::shutdown_or_exit;
+use scope::Scope;
 use superheavy_telemetry::{Event, SyncHeartbeat, Telemetry};
 
-/// The full description of `superheavy sync` for --help.
-pub const LONG_ABOUT: &str = "Plan, approve and run the copy of the Snowflake tables Superheavy serves.
-
-plan reads the Snowflake account's access logs for the last <n> days (default 7), picks the
-tables worth copying and writes them to the plan file (superheavy-plan.json by default). A
-re-plan keeps the include and exclude lists, and the approvals of tables that were not
-recreated and are still selected. plan and approve re-read the policies of each table they
-select or approve, so a policy set since the access logs were last refreshed blocks it. approve
-records the owner's approval of selected tables; nothing is copied until it is approved.
-run copies the approved tables into <dir> until SIGTERM or SIGINT, and appends every poll,
-copy, row-count check and commit to <dir>/events.jsonl. On a stop it sends no new statement,
-abandons the poll and copy in flight, cancels the statements Snowflake is still running and logs
-each one, and exits within 20 s, or SUPERHEAVY_STOP_WITHIN_SECONDS (2 to 600); a second signal
-exits at once. A run started on the same <dir> resumes from its state. It polls every 60 s, or
-every third of the tightest tolerance_seconds of an approved table in the plan file when that
-is shorter (300 by default, at least 60), and lists the account for cloned siblings every
-600 s; SUPERHEAVY_POLL_EVERY_SECONDS and SUPERHEAVY_CENSUS_EVERY_SECONDS set other whole numbers
-of seconds from 1 to 86400. Each poll and listing runs metadata statements that count as
-Snowflake cloud-services usage, so these intervals set the fixed cost of keeping the copy
-fresh. plan prices copies at the interval run would poll at with the previous plan's approved
-tolerances.
-
-Connection: SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE (also the
-warehouse sync is priced on), SNOWFLAKE_DATABASE and SNOWFLAKE_PRIVATE_KEY_PATH. Reading the
-logs needs the SNOWFLAKE.GOVERNANCE_VIEWER and SNOWFLAKE.USAGE_VIEWER database roles.
-
-Policies are read as the same user in SNOWFLAKE_POLICY_ROLE, or in SNOWFLAKE_ROLE when it is not
-set. That role needs APPLY MASKING POLICY, APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY,
-APPLY PROJECTION POLICY and APPLY JOIN POLICY on the account, held directly or through a granted
-role: Snowflake hides policies from a role without them, so without them every table is blocked.
-It also needs USAGE on each database and schema and a privilege such as REFERENCES on each
-table it checks, or the read fails and the table is blocked. These privileges can also change policies, so keep them on a role used only for reading them.
-run reads the policies of every approved table in that role every 300 s, on SNOWFLAKE_WAREHOUSE,
-and stores them beside the copy: the columns masking and projection policies reach, policies
-that keep a table live, and each row access policy with a hash of its body and the role names
-of the tables the body reads, which the role needs SELECT on. A cycle that cannot prove the role
-sees every policy marks every table's policies unknown. SUPERHEAVY_POLICY_EVERY_SECONDS sets
-another whole number of seconds from 60 to 3600; a table whose policies were last read more than
-two intervals and 30 s before goes to Snowflake. Right after each read, SNOWFLAKE_ROLE suspends
-SNOWFLAKE_WAREHOUSE unless a copy round or another statement is running on it, which needs
-OPERATE on the warehouse.
-
-For each selected table the plan lists the other tables, live or dropped, with the same
-created_on; tables created in the same millisecond count as well as tables cloned together. A
-dropped one stops the table from being copied until it is purged, and so does a live one whose change
-token equals the table's (a clone neither has written since) or cannot be read, until a write
-separates the two. With any other live one, only a copy the table is written to during is refused
-and retried. The list is read in the policy role and shows only the tables that role can see.
-SNOWFLAKE_QUERY_TAG replaces the default query tag.
-
-run also needs SNOWFLAKE_SCHEMA, the schema of the internal stage SYNC_STAGE that copies unload
-to; run creates the stage when it is missing. Each copy round runs its unloads back to back and
-then suspends SNOWFLAKE_WAREHOUSE when no statement runs or waits on it, so the warehouse bills
-no idle time while the round writes the copy; without OPERATE on the warehouse, run says so
-once in the event log and leaves it to its AUTO_SUSPEND.
-
-With SUPERHEAVY_S3_BUCKET set, the copy is in S3 under SUPERHEAVY_S3_PREFIX, which must also be
-set, read and written with the standard AWS credential chain; otherwise it is in <dir>/store.
-Copies unload under superheavy/ in SYNC_STAGE, and run downloads each file into the copy, four at
-a time, through a URL it signs when the download starts. It removes each unload from the stage
-once its files are downloaded or its copy is abandoned, retries a removal that failed, and every
-hour removes unloads under superheavy/ that are over a day old, such as those of a run that
-stopped mid-copy.
-This needs USAGE on SNOWFLAKE_DATABASE and SNOWFLAKE_SCHEMA and CREATE STAGE on the schema, or
-READ and WRITE on an existing SYNC_STAGE. With SNOWFLAKE_STORAGE_INTEGRATION also set, copies
-unload through an external stage on that integration straight into the bucket, and the
-integration's role must be able to write to the prefix.
-
-A table with change tracking on (ALTER TABLE ... SET CHANGE_TRACKING = TRUE, run by its owner)
-and a retention time of at least a day is copied in full once; after that, when rows were only
-inserted, each copy unloads just the inserted rows, read with the CHANGES clause between the
-instant of the committed copy and a new one, and commits them as an Iceberg append on top of it.
-A copy goes back to a full unload, and says why in a full_copy event, when the table was recreated
-or swapped, its columns, change tracking or policies changed, the committed copy is older than the
-retention time allows, any row was updated or deleted (including TRUNCATE), the table's row counts
-at the two instants disagree with the copy and the inserted rows, or the last append did not
-commit. Appends since the last full copy are rewritten by a full copy once they hold more than half
-of the table's rows or 64 data files.
-
-A Snowflake-managed Iceberg table whose files sit under the copy's own S3 bucket and prefix is
-served in place instead of unloaded: each copy reads the metadata file Snowflake writes for the
-table between two reads of its version, and commits it only when every file it names is in the
-store, the snapshot has no delete files, its schema never changed and holds the table's columns in
-the types Superheavy would write, and its row count matches. Otherwise, and for an Iceberg table
-another catalog manages, one with a name mapping, one with a retention time of 0 days or one a
-policy hides a column of, the table is judged ineligible and stays live. Reading the metadata file
-location needs OWNERSHIP of the table, and SHOW ICEBERG TABLES needs SELECT on it.
-
-A table under a row access policy whose body depends only on role context is served from one
-copy per role class. SNOWFLAKE_SERVE_AS_ROLES lists, comma-separated and as Snowflake stores
-their names, the roles whose sessions may read such tables from the copy, typically the role a
-BI tool connects with. Granting each to SNOWFLAKE_USER gives sync that role's read access, so
-list only roles meant for this; each also needs to write to the stage. run copies the table once
-per class of these roles, under the first role of the class with no secondary roles, and
-withdraws a class's copy once the policy, its mapping tables or the classes change. Without it,
-or for any other role, such tables stay live. plan and approve read the same variable and accept a
-policy-protected table only when Superheavy can copy it under its policies: no policy keeps it
-live, a masking or projection policy leaves a column, and a row access policy is role-only and has
-a serve-as role. Every other protected table stays blocked.
-
-superheavy sync sends anonymous usage telemetry to tel.superheavy.dev: the command and the
-names of its flags, durations, error kinds, and counts of tables and query shapes. run also sends
-a heartbeat with its uptime and the number of approved tables when it starts, once a day and when
-it stops, and keeps its anonymous install id in telemetry.toml in the root directory. It never
-sends names, SQL, data or credentials; every field is listed at
-https://superheavy.dev/docs/telemetry. superheavy telemetry disable, SUPERHEAVY_TELEMETRY=off or
-DO_NOT_TRACK=1 turns it off, and it is off in CI. superheavy telemetry disable also stops a run
-that is already running; the variables apply from the next start.";
-
-const DEFAULT_PLAN: &str = "superheavy-plan.json";
 const DEFAULT_DAYS: u32 = 7;
-const PLAN_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"plan"}"#;
 const SYNC_QUERY_TAG: &str = r#"{"app":"superheavy","purpose":"sync"}"#;
 const STAGE: &str = "SYNC_STAGE";
 const POLL_EVERY_SECONDS: u64 = 60;
@@ -152,137 +49,435 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const RESUME_MINIMUM_SECONDS: f64 = 60.0;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const UNLOAD_BYTES_PER_MINUTE: f64 = 22e9;
+const REPLAN_EVERY_SECONDS: u64 = 6 * 60 * 60;
+const MIN_DELETE_DELAY: Duration = Duration::from_secs(60 * 60);
+const RESTART_FIRST: Duration = Duration::from_secs(5);
+const RESTART_LONGEST: Duration = Duration::from_secs(5 * 60);
+const CACHE_DWELL_SECONDS: u64 = 24 * 60 * 60;
+const DEFAULT_TOLERANCE_SECONDS: u64 = 300;
+const TIGHTEST_TOLERANCE_SECONDS: u64 = 60;
 
-/// The subcommands of `superheavy sync`.
-#[derive(clap::Subcommand, Debug)]
-pub enum Command {
-    /// Pick the tables worth copying from the access logs and write them to the plan file
-    Plan {
-        /// Your price per credit in US dollars
-        #[arg(id = "credit_price", long = "credit-price", value_name = "USD", value_parser = positive)]
-        credit_price_usd: f64,
-        /// Days of access logs to read
-        #[arg(long, default_value_t = DEFAULT_DAYS, value_parser = clap::value_parser!(u32).range(1..))]
-        days: u32,
-        /// Copy this table whenever it is eligible, even when it does not pay for itself
-        #[arg(long, value_name = "TABLE")]
-        include: Vec<String>,
-        /// Never copy this table
-        #[arg(long, value_name = "TABLE")]
-        exclude: Vec<String>,
-        /// The plan file
-        #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
-        plan: PathBuf,
-    },
-    /// Record the owner's approval of selected tables at a reviewed revision of the plan
-    Approve {
-        /// The revision of the plan that was reviewed, as plan and approve print it
-        #[arg(long)]
-        revision: String,
-        /// The plan file
-        #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
-        plan: PathBuf,
-        /// The tables to approve
-        #[arg(value_name = "TABLE", required = true)]
-        tables: Vec<String>,
-    },
-    /// Copy the approved tables into a directory until SIGTERM or SIGINT
-    Run {
-        /// The directory the copy and its event log live in
-        #[arg(long, value_name = "DIR")]
-        root: PathBuf,
-        /// The plan file
-        #[arg(long, value_name = "FILE", default_value = DEFAULT_PLAN)]
-        plan: PathBuf,
-    },
+/// The `[sync]` and `[copy]` sections of a `superheavy.toml`, checked: everything the sync
+/// daemon needs before it connects to Snowflake.
+#[derive(Clone)]
+pub struct Settings {
+    source: SourceId,
+    store: String,
+    root: PathBuf,
+    scope: Scope,
+    lists: Lists,
+    credit_price_usd: f64,
+    connection: Connection,
+    stage_schema: String,
+    policy_role: Option<String>,
+    private_key: PathBuf,
+    storage_integration: Option<Ident>,
+    serve_as: Vec<Ident>,
+    tightest_tolerance: Duration,
+    every: Intervals,
+    stop_within: Duration,
+    selecting: Selecting,
 }
 
-fn positive(value: &str) -> Result<f64, String> {
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or_else(|| format!("{value} is not a positive number"))
+impl Settings {
+    /// The sync daemon's settings in CONFIG, or `None` when it has no `[sync]`. ENV reads
+    /// `SNOWFLAKE_PRIVATE_KEY_PATH` when `[sync]` sets no `private_key_path`, and the
+    /// `SUPERHEAVY_*_SECONDS` intervals.
+    pub fn of(
+        config: &Config,
+        env: impl Fn(&str) -> Result<String, std::env::VarError>,
+    ) -> Result<Option<Self>, String> {
+        let Some(sync) = &config.sync else {
+            return Ok(None);
+        };
+        let copy = config
+            .copy
+            .as_ref()
+            .ok_or("[sync] needs [copy]: sync writes the copy to its store")?;
+        let source = SourceId(copy.source.clone());
+        let parse = |key: &str, name: &String| {
+            parse_table_name(&source, name).map_err(|e| format!("[sync] {key}: {name}: {e}"))
+        };
+        let parts = |key: &str, names: &[String], want: usize, what: &str| {
+            names
+                .iter()
+                .map(|name| match parse(key, name)? {
+                    t if t.path.len() == want => Ok(name.clone()),
+                    _ => Err(format!("[sync] {key}: {name} is not {what}")),
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        let mut containers = parts("databases", &sync.databases, 1, "a database name")?;
+        containers.extend(parts(
+            "schemas",
+            &sync.schemas,
+            2,
+            "a schema; name it as DATABASE.SCHEMA",
+        )?);
+        let mut lists = Lists::default();
+        for name in &sync.include {
+            match parse("include", name)? {
+                t if t.path.len() == 3 => lists.include.insert(t),
+                _ => {
+                    return Err(format!(
+                        "[sync] include: {name} is not a table; name it as DATABASE.SCHEMA.TABLE"
+                    ));
+                }
+            };
+        }
+        let mut excluded = Vec::new();
+        for name in &sync.exclude {
+            match parse("exclude", name)? {
+                t if t.path.len() == 3 => {
+                    lists.exclude.insert(t);
+                }
+                _ => excluded.push(name.clone()),
+            }
+        }
+        if let Some(table) = lists.include.intersection(&lists.exclude).next() {
+            return Err(format!(
+                "[sync] {} is both included and excluded",
+                table_name(table)
+            ));
+        }
+        let scope = Scope::new(
+            &source,
+            &containers,
+            &excluded,
+            sync.protected,
+            sync.max_usd_per_day,
+        )?;
+        if let Some(table) = lists.include.iter().find(|t| !scope.contains(t)) {
+            return Err(format!(
+                "[sync] include: {} is outside databases and schemas, or inside exclude",
+                table_name(table)
+            ));
+        }
+        let tolerances = copy
+            .tolerance_seconds
+            .into_iter()
+            .chain(copy.tolerances.values().copied());
+        let tightest = tolerances.fold(DEFAULT_TOLERANCE_SECONDS, u64::min);
+        if tightest < TIGHTEST_TOLERANCE_SECONDS {
+            return Err(format!(
+                "[copy] a tolerance of {tightest}s is under the {TIGHTEST_TOLERANCE_SECONDS}s sync can keep"
+            ));
+        }
+        let private_key = match &sync.private_key_path {
+            Some(path) => path.clone(),
+            None => PathBuf::from(env("SNOWFLAKE_PRIVATE_KEY_PATH").ok().ok_or(
+                "[sync] needs private_key_path, or SNOWFLAKE_PRIVATE_KEY_PATH in the environment",
+            )?),
+        };
+        Ok(Some(Self {
+            source,
+            store: copy.store.clone(),
+            root: copy.work_dir.join("sync"),
+            scope,
+            lists,
+            credit_price_usd: sync.credit_price,
+            connection: Connection {
+                account: sync.account.clone(),
+                user: sync.user.clone(),
+                role: sync.role.clone(),
+                warehouse: sync.warehouse.clone(),
+                database: sync.database.clone(),
+                schema: None,
+            },
+            stage_schema: sync.schema.clone(),
+            policy_role: sync.policy_role.clone(),
+            private_key,
+            storage_integration: sync.storage_integration.clone().map(Ident),
+            serve_as: sync.serve_as_roles.iter().cloned().map(Ident).collect(),
+            tightest_tolerance: Duration::from_secs(tightest),
+            every: intervals(&env)?,
+            stop_within: stop_within(&env)?,
+            selecting: selecting(&env)?,
+        }))
+    }
+
+    /// The copy's store: a directory, or `s3://bucket/prefix`.
+    pub fn store(&self) -> &str {
+        &self.store
+    }
+
+    /// The directory the daemon keeps its local copies, lock and event log in.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn stage(&self, kind: StageKind) -> Stage {
+        Stage {
+            database: Ident(self.connection.database.clone()),
+            schema: Ident(self.stage_schema.clone()),
+            name: Ident(stage_name(&kind)),
+            kind,
+        }
+    }
+
+    /// Reads the private key, so that a missing or unreadable key stops Superheavy at start
+    /// rather than leaving sync to retry it.
+    pub fn check_key(&self) -> Result<(), Box<dyn Error>> {
+        KeyPair::from_pkcs8_pem_file(&self.private_key)?;
+        Ok(())
+    }
+
+    fn connect(&self) -> Result<(Client, Client), Box<dyn Error>> {
+        let client = |role: &str| -> Result<Client, Box<dyn Error>> {
+            Ok(Client::new(
+                Connection {
+                    role: role.to_string(),
+                    ..self.connection.clone()
+                },
+                KeyPair::from_pkcs8_pem_file(&self.private_key)?,
+            )?
+            .with_query_tag(SYNC_QUERY_TAG.to_string()))
+        };
+        let policy_role = self.policy_role.as_deref().unwrap_or(&self.connection.role);
+        Ok((client(&self.connection.role)?, client(policy_role)?))
+    }
+
+    async fn connected(&self, client: &Client) -> Result<SourceId, Box<dyn Error>> {
+        let account = connected_account(client).await?;
+        if account != self.source {
+            return Err(format!(
+                "[copy] source is {}, but [sync] connects to account {}",
+                self.source.0, account.0
+            )
+            .into());
+        }
+        Ok(account)
+    }
+
+    fn poll_every(&self, configured: Duration) -> Duration {
+        configured.min(self.tightest_tolerance / 3)
+    }
 }
 
-/// Runs one `superheavy sync` subcommand to completion. A finished plan or approval leaves its
-/// telemetry event in FINISHED; run sends its heartbeats through TELEMETRY.
-pub fn run(
-    command: Command,
-    telemetry: &Telemetry,
-    finished: &mut Option<Event>,
-) -> Result<(), Box<dyn Error>> {
-    match command {
-        Command::Plan {
-            credit_price_usd,
-            days,
-            include,
-            exclude,
-            plan,
-        } => runtime().block_on(plan_tables(
-            credit_price_usd,
-            days,
-            &include,
-            &exclude,
-            &plan,
-            finished,
-        )),
-        Command::Approve {
-            tables,
-            plan,
-            revision,
-        } => runtime().block_on(approve_tables(&tables, &plan, &revision, finished)),
-        Command::Run { plan, root } => {
-            let runtime = runtime();
-            let ran = runtime.block_on(run_daemon(&plan, &root, telemetry));
-            runtime.shutdown_timeout(run::EXIT_MARGIN / 2);
-            ran
+enum Store {
+    S3(S3Store),
+    Directory(DirectoryStore),
+}
+
+impl Store {
+    async fn copied(&self, source: &SourceId) -> Result<auto::CacheState, String> {
+        Ok(match self {
+            Store::S3(store) => auto::CacheState::load(store, source).await?.0,
+            Store::Directory(store) => auto::CacheState::load(store, source).await?.0,
+        })
+    }
+
+    fn stage_kind(&self, integration: Option<&Ident>) -> StageKind {
+        match (self, integration) {
+            (Store::S3(store), Some(integration)) => StageKind::External {
+                url: store.url(),
+                integration: integration.clone(),
+            },
+            _ => StageKind::Internal,
         }
     }
 }
 
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the Tokio runtime starts")
+async fn open_store(location: &str) -> Result<Store, Box<dyn Error>> {
+    Ok(match location.strip_prefix("s3://") {
+        Some(location) => {
+            let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
+            Store::S3(S3Store::new(bucket, prefix).await?)
+        }
+        None => Store::Directory(DirectoryStore::open(Path::new(location))?),
+    })
 }
 
-fn env(name: &str) -> Result<String, String> {
-    std::env::var(name).map_err(|_| format!("{name} is not set"))
+/// Prints what the sync daemon would copy, keep and stop copying under SETTINGS, and what the
+/// copied tables would cost per day, without writing to the store or changing Snowflake.
+pub async fn dry_run(settings: &Settings) -> Result<String, Box<dyn Error>> {
+    preview(settings, settings.connect()?).await
 }
 
-fn connections(var: impl Fn(&str) -> Option<String>) -> Result<(Connection, Connection), String> {
-    let get = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
-    let connection = |role: String| -> Result<Connection, String> {
-        Ok(Connection {
-            account: get("SNOWFLAKE_ACCOUNT")?,
-            user: get("SNOWFLAKE_USER")?,
-            role,
-            warehouse: get("SNOWFLAKE_WAREHOUSE")?,
-            database: get("SNOWFLAKE_DATABASE")?,
-            schema: None,
-        })
+async fn preview(
+    settings: &Settings,
+    (client, policy_client): (Client, Client),
+) -> Result<String, Box<dyn Error>> {
+    let (selecting, every) = (&settings.selecting, &settings.every);
+    let source = settings.connected(&client).await?;
+    let state = match settings.store.starts_with("s3://") || Path::new(&settings.store).exists() {
+        true => open_store(&settings.store).await?.copied(&source).await?,
+        false => auto::CacheState::default(),
     };
-    let role = get("SNOWFLAKE_ROLE")?;
-    let policy_role = var("SNOWFLAKE_POLICY_ROLE").unwrap_or_else(|| role.clone());
-    Ok((connection(role)?, connection(policy_role)?))
-}
-
-fn connect(default_query_tag: &str) -> Result<(Client, Client), Box<dyn Error>> {
-    let (main, policy) = connections(|name| std::env::var(name).ok())?;
-    let client = |connection| -> Result<Client, Box<dyn Error>> {
-        Ok(Client::new(
-            connection,
-            KeyPair::from_pkcs8_pem_file(env("SNOWFLAKE_PRIVATE_KEY_PATH")?.as_ref())?,
-        )?
-        .with_query_tag(std::env::var("SNOWFLAKE_QUERY_TAG").unwrap_or(default_query_tag.into())))
+    let copied: BTreeSet<TableRef> = state.tables(&source)?.into_keys().collect();
+    let replanner = Replanner {
+        client,
+        policy_client,
+        warehouse: settings.connection.warehouse.clone(),
+        source: source.clone(),
+        credit_price_usd: settings.credit_price_usd,
+        lists: settings.lists.clone(),
+        scope: settings.scope.clone(),
+        window: selecting.window,
+        poll_interval: settings.poll_every(every.poll),
+        serve_as: settings.serve_as.clone(),
     };
-    Ok((client(main)?, client(policy)?))
+    let proposal = replanner.propose(&copied).await?;
+    Ok(format!(
+        "Scope: {}\n{}Dry run: nothing was copied, removed or written.\n",
+        settings.scope.describe(),
+        auto::preview(&source, &state, &proposal, selecting.dwell)?
+    ))
 }
 
-async fn policy_blind_spot(client: &Client) -> Option<String> {
-    match missing_policy_privileges(client).await {
+/// Runs the sync daemon under SETTINGS until STOP resolves, sending its heartbeats through
+/// TELEMETRY. When the daemon fails, for example on a Snowflake login error or a change to
+/// `state/copied.json` it did not make, it is written to standard error and the daemon starts
+/// again from the store's state, 5 s later at first and up to 5 minutes later after repeated
+/// failures. On a stop it sends no new statement, cancels the statements Snowflake is still
+/// running and returns within `SUPERHEAVY_STOP_WITHIN_SECONDS` (20 s by default).
+pub async fn run(settings: &Settings, telemetry: &Telemetry, stop: impl Future<Output = ()>) {
+    let (stopping, stopped) = tokio::sync::watch::channel(false);
+    let stop = async {
+        stop.await;
+        stopping.send_replace(true);
+    };
+    let attempts = async {
+        let mut wait = RESTART_FIRST;
+        loop {
+            let started = tokio::time::Instant::now();
+            let mut until = stopped.clone();
+            let ran = daemon(
+                settings,
+                || settings.connect(),
+                async move {
+                    let _ = until.wait_for(|stopped| *stopped).await;
+                },
+                |beat| telemetry.send(&[Event::SyncHeartbeat(beat)]),
+            )
+            .await;
+            let Err(e) = ran else { return };
+            if *stopped.borrow() {
+                eprintln!("error: sync: {e}");
+                return;
+            }
+            if started.elapsed() >= RESTART_LONGEST {
+                wait = RESTART_FIRST;
+            }
+            eprintln!(
+                "error: sync: {e}; starting sync again in {} s",
+                wait.as_secs()
+            );
+            let mut until = stopped.clone();
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                _ = until.wait_for(|stopped| *stopped) => return,
+            }
+            wait = (wait * 2).min(RESTART_LONGEST);
+        }
+    };
+    tokio::join!(stop, attempts);
+}
+
+async fn daemon(
+    settings: &Settings,
+    connect: impl FnOnce() -> Result<(Client, Client), Box<dyn Error>>,
+    stop: impl Future<Output = ()>,
+    heartbeat: impl Fn(SyncHeartbeat),
+) -> Result<(), Box<dyn Error>> {
+    let (every, selecting) = (&settings.every, &settings.selecting);
+    let timing = run::Timing {
+        poll_every: settings.poll_every(every.poll),
+        poll_timeout: POLL_TIMEOUT,
+    };
+    let (client, policy_client) = connect()?;
+    let statements = Statements::default();
+    let (client, policy_client) = (
+        client.tracked_by(&statements),
+        policy_client.tracked_by(&statements),
+    );
+    let account = settings.connected(&client).await?;
+    let store = open_store(&settings.store).await?;
+    let copied = store.copied(&account).await?;
+    let stage = settings.stage(store.stage_kind(settings.storage_integration.as_ref()));
+    client.query(&stage.create_statement(), &[]).await?;
+    let replanner = Replanner {
+        client: client.clone(),
+        policy_client: policy_client.clone(),
+        warehouse: settings.connection.warehouse.clone(),
+        source: account.clone(),
+        credit_price_usd: settings.credit_price_usd,
+        lists: settings.lists.clone(),
+        scope: settings.scope.clone(),
+        window: selecting.window,
+        poll_interval: timing.poll_every,
+        serve_as: settings.serve_as.clone(),
+    };
+    let selector = run::Selector {
+        every: selecting.every,
+        dwell: selecting.dwell,
+        delete_delay: selecting.every.max(MIN_DELETE_DELAY),
+        replan: async move |copied| replanner.propose(&copied).await.map_err(|e| e.to_string()),
+    };
+    let poller = PolicyPoller::new(policy_client.clone(), account.clone(), every.policy);
+    let census_client = settings.policy_role.as_ref().map(|_| policy_client);
+    let serving = classes::Serving {
+        policies: Some(poller),
+        serve_as: settings.serve_as.clone(),
+        warehouse: Some(classes::Warehouse::new(
+            client.clone(),
+            settings.connection.warehouse.clone(),
+        )),
+    };
+    let stop = run::Stop {
+        signal: stop,
+        statements,
+        within: settings.stop_within,
+    };
+    let tables = copied.tables.len() as u64;
+    let root = settings.root.as_path();
+    let census_every = every.census;
+    let source_id = account.clone();
+    let copying = async move {
+        match store {
+            Store::S3(store) => {
+                let source = |store| {
+                    daemon_source(store, client, census_client, account, stage, census_every)
+                };
+                run::run_selecting(
+                    root,
+                    source_id,
+                    BTreeMap::new(),
+                    store,
+                    source,
+                    serving,
+                    timing,
+                    stop,
+                    Some(selector),
+                )
+                .await
+            }
+            Store::Directory(store) => {
+                let source = |store| {
+                    daemon_source(store, client, census_client, account, stage, census_every)
+                };
+                run::run_selecting(
+                    root,
+                    source_id,
+                    BTreeMap::new(),
+                    store,
+                    source,
+                    serving,
+                    timing,
+                    stop,
+                    Some(selector),
+                )
+                .await
+            }
+        }
+    };
+    telemetry::with_heartbeats(tables, HEARTBEAT_EVERY, heartbeat, Box::pin(copying)).await
+}
+
+fn policy_blind_spot(
+    privileges: Result<Vec<String>, superheavy_snowflake::Error>,
+) -> Option<String> {
+    match privileges {
         Ok(missing) if missing.is_empty() => None,
         Ok(missing) => Some(format!(
             "the role lacks {} on the account, so Snowflake would hide policies from it",
@@ -299,18 +494,30 @@ struct PolicyCheck {
     poller: PolicyPoller,
     account: SourceId,
     blind_spot: Option<String>,
+    privileges_unread: bool,
     serve_as: Vec<Ident>,
+    unread: std::sync::Mutex<BTreeSet<TableRef>>,
 }
 
 impl PolicyCheck {
-    async fn new(client: Client, account: SourceId) -> Self {
+    async fn new(client: Client, account: SourceId, serve_as: Vec<Ident>) -> Self {
+        let privileges = missing_policy_privileges(&client).await;
         Self {
             poller: PolicyPoller::new(client.clone(), account.clone(), POLICY_EVERY),
-            blind_spot: policy_blind_spot(&client).await,
-            serve_as: serve_as_roles(std::env::var("SNOWFLAKE_SERVE_AS_ROLES").ok()),
+            privileges_unread: privileges.is_err(),
+            blind_spot: policy_blind_spot(privileges),
+            serve_as,
             client,
             account,
+            unread: Default::default(),
         }
+    }
+
+    fn unread(&self, table: &TableRef) {
+        self.unread
+            .lock()
+            .expect("lock poisoned")
+            .insert(table.clone());
     }
 
     async fn now(&self, table: &TableRef, created_on: Option<&str>) -> Policy {
@@ -318,11 +525,17 @@ impl PolicyCheck {
             Some(_) => Ok(Vec::new()),
             None => live_policies(&self.client, &self.account, table).await,
         };
+        if self.privileges_unread || read.is_err() {
+            self.unread(table);
+        }
         let policy = policy_seen(self.blind_spot.as_deref(), read);
         let Policy::Protected(names) = policy else {
             return policy;
         };
         let read = self.poller.cycle(std::slice::from_ref(table)).await;
+        if read.is_err() {
+            self.unread(table);
+        }
         enforced(
             names,
             read.ok().and_then(|states| states.into_iter().next()),
@@ -372,70 +585,52 @@ fn policy_seen(
     }
 }
 
-async fn plan_tables(
-    credit_price_usd: f64,
-    days: u32,
-    include: &[String],
-    exclude: &[String],
-    path: &Path,
-    finished: &mut Option<Event>,
-) -> Result<(), Box<dyn Error>> {
-    plan_with(
-        credit_price_usd,
-        days,
-        include,
-        exclude,
-        path,
-        finished,
-        || {
-            let warehouse = env("SNOWFLAKE_WAREHOUSE")?;
-            let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
-            Ok((warehouse, client, policy_client))
-        },
-    )
-    .await
+struct Reading {
+    usage: UsageLog,
+    listed: BTreeMap<TableRef, ListedTable>,
+    unread: BTreeSet<TableRef>,
+    facts: Vec<TableFacts>,
+    model: CostModel,
+    outside: BTreeSet<TableRef>,
+    window_days: f64,
 }
 
-async fn plan_with(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one input of the planning read that plan and run share"
+)]
+async fn read_planning(
+    client: &Client,
+    warehouse: &str,
+    source: &SourceId,
     credit_price_usd: f64,
-    days: u32,
-    include: &[String],
-    exclude: &[String],
-    path: &Path,
-    finished: &mut Option<Event>,
-    open: impl FnOnce() -> Result<(String, Client, Client), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    let every = intervals(&|name: &str| std::env::var(name))?;
-    let _lock = Lock::take(path)?;
-    let (warehouse, client, policy_client) = open()?;
-    let source = connected_account(&client).await?;
-
-    let previous = if path.exists() {
-        Some(read_plan(path)?)
-    } else {
-        None
-    };
-    let mut lists = match &previous {
-        Some(previous) => previous.lists(&source)?,
-        None => Default::default(),
-    };
-    for (names, list) in [(include, &mut lists.include), (exclude, &mut lists.exclude)] {
-        for name in names {
-            list.insert(parse_table_name(&source, name)?);
-        }
-    }
-
-    let usage = read_usage(&client, &source, days).await?;
-    let wanted: BTreeSet<TableRef> = usage
+    seconds: u64,
+    lists: &Lists,
+    scope: Option<&Scope>,
+    copied: &BTreeSet<TableRef>,
+    poll_interval: Duration,
+) -> Result<Reading, Box<dyn Error>> {
+    let usage = read_usage(client, source, seconds).await?;
+    let read: BTreeSet<TableRef> = usage
         .families
         .iter()
         .flat_map(|f| f.tables.iter().cloned())
         .chain(lists.include.iter().cloned())
-        .filter(|t| !usage.other_objects.contains_key(t))
+        .chain(copied.iter().cloned())
         .collect();
-    let listed = list_tables(&client, &wanted).await?;
-    let policies = read_policies(&client).await;
-    let credits_per_hour = warehouse_credits_per_hour(&client, &warehouse).await?;
+    let in_scope = |table: &TableRef| scope.is_none_or(|s| s.contains(table));
+    let outside = read.iter().filter(|t| !in_scope(t)).cloned().collect();
+    let wanted: BTreeSet<TableRef> = read
+        .into_iter()
+        .filter(|t| !usage.other_objects.contains_key(t) && (in_scope(t) || copied.contains(t)))
+        .collect();
+    let listing = list_tables(client, &wanted).await?;
+    let (listed, mut unread) = (listing.tables, listing.unread);
+    let policies = read_policies(client).await;
+    if policies.is_err() {
+        unread.extend(listed.keys().cloned());
+    }
+    let credits_per_hour = warehouse_credits_per_hour(client, warehouse).await?;
 
     let facts: Vec<TableFacts> = listed
         .values()
@@ -464,61 +659,54 @@ async fn plan_with(
         credits_per_hour,
         unload_bytes_per_second: UNLOAD_BYTES_PER_MINUTE / 60.0,
         resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
-        poll_interval_seconds: previous
-            .as_ref()
-            .map_or(every.poll, |previous| {
-                previous.poll_every_ignoring_refused(every.poll)
-            })
-            .as_secs_f64(),
+        poll_interval_seconds: poll_interval.as_secs_f64(),
     };
-    let check = PolicyCheck::new(policy_client.clone(), source.clone()).await;
-    let selection = select_checked(
-        &usage.families,
+    Ok(Reading {
+        usage,
+        listed,
+        unread,
         facts,
-        &lists,
-        &model,
-        f64::from(days),
-        async |table| {
-            check
-                .now(table, listed.get(table).map(|l| l.created_on.as_str()))
-                .await
+        model,
+        outside,
+        window_days: seconds as f64 / 86_400.0,
+    })
+}
+
+async fn select_reading(
+    reading: &Reading,
+    lists: &Lists,
+    scope: Option<&Scope>,
+    check: &PolicyCheck,
+    stop_ratio: f64,
+    budgeted: bool,
+) -> Selection {
+    let limits = Limits {
+        stop_ratio,
+        sync_credits_per_day: scope
+            .filter(|_| budgeted)
+            .map(|s| s.max_usd_per_day / reading.model.credit_price_usd),
+        outside: reading.outside.clone(),
+    };
+    let protected_allowed = scope.is_none_or(|s| s.protected);
+    select_checked(
+        &reading.usage.families,
+        reading.facts.clone(),
+        lists,
+        &reading.model,
+        reading.window_days,
+        &limits,
+        async |table| match check
+            .now(
+                table,
+                reading.listed.get(table).map(|l| l.created_on.as_str()),
+            )
+            .await
+        {
+            Policy::Enforced(names) if !protected_allowed => Policy::Protected(names),
+            policy => policy,
         },
     )
-    .await;
-    let selected: BTreeSet<TableRef> = selection
-        .tables
-        .iter()
-        .filter(|(_, choice)| matches!(choice.decision, Decision::Selected(_)))
-        .map(|(table, _)| table.clone())
-        .collect();
-    let siblings = match created_on_siblings(&policy_client, &selected).await {
-        Err(e @ SourceError::IncompleteCensus { .. }) => Err(e.to_string()),
-        census => Ok(census?),
-    };
-    let mut plan = plan::build(
-        &selection,
-        &Inputs {
-            generated_at: now(),
-            source: &source,
-            window: &usage.window,
-            model: &model,
-            sync_warehouse: &warehouse,
-            lists: &lists,
-            listed: &listed,
-            siblings: &siblings,
-            unattributed_queries: usage.unattributed_queries,
-        },
-    );
-    let dropped = previous
-        .map(|previous| plan.carry_approvals(&previous))
-        .unwrap_or_default();
-    let revision = write_plan(path, &plan)?;
-    *finished = Some(Event::SyncPlan(telemetry::plan_event(
-        &selection, &plan, days,
-    )));
-    print!("{}", plan.summary(&dropped));
-    println!("Wrote {} at revision {revision}", path.display());
-    Ok(())
+    .await
 }
 
 async fn select_checked(
@@ -527,6 +715,7 @@ async fn select_checked(
     lists: &Lists,
     model: &CostModel,
     days: f64,
+    limits: &Limits,
     mut live: impl AsyncFnMut(&TableRef) -> Policy,
 ) -> Selection {
     let mut checked = BTreeSet::new();
@@ -539,7 +728,7 @@ async fn select_checked(
         }
     }
     loop {
-        let selection = select(families, &facts, lists, model, days);
+        let selection = select_within(families, &facts, lists, model, days, limits);
         let unchecked: Vec<&TableRef> = selection
             .tables
             .iter()
@@ -563,218 +752,109 @@ async fn select_checked(
     }
 }
 
-async fn approve_tables(
-    tables: &[String],
-    path: &Path,
-    revision: &str,
-    finished: &mut Option<Event>,
-) -> Result<(), Box<dyn Error>> {
-    let (client, policy_client) = connect(PLAN_QUERY_TAG)?;
-    let account = connected_account(&client).await?;
-    let check = PolicyCheck::new(policy_client, account.clone()).await;
-    approve(
-        tables,
-        path,
-        revision,
-        &account,
-        async |table, created_on| check.now(table, Some(created_on)).await,
-    )
-    .await?;
-    *finished = Some(Event::SyncApprove(superheavy_telemetry::SyncApprove {
-        tables: tables.len() as u64,
-    }));
-    Ok(())
+struct Replanner {
+    client: Client,
+    policy_client: Client,
+    warehouse: String,
+    source: SourceId,
+    credit_price_usd: f64,
+    lists: Lists,
+    scope: Scope,
+    window: Duration,
+    poll_interval: Duration,
+    serve_as: Vec<Ident>,
 }
 
-async fn approve(
-    tables: &[String],
-    path: &Path,
-    revision: &str,
-    account: &SourceId,
-    mut live: impl AsyncFnMut(&TableRef, &str) -> Policy,
-) -> Result<(), Box<dyn Error>> {
-    let _lock = Lock::take(path)?;
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if revision_of(&bytes) != revision {
-        return Err(format!(
-            "{} is no longer at revision {revision}; review the plan again and approve its current revision",
-            path.display()
+impl Replanner {
+    async fn propose(&self, copied: &BTreeSet<TableRef>) -> Result<auto::Proposal, Box<dyn Error>> {
+        let reading = read_planning(
+            &self.client,
+            &self.warehouse,
+            &self.source,
+            self.credit_price_usd,
+            self.window.as_secs(),
+            &self.lists,
+            Some(&self.scope),
+            copied,
+            self.poll_interval,
         )
-        .into());
-    }
-    let mut plan: Plan =
-        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    let at = now();
-    if plan.source != account.0 {
-        return Err(format!(
-            "{} plans account {}, but the connection is to account {}",
-            path.display(),
-            plan.source,
-            account.0
+        .await?;
+        let check = PolicyCheck::new(
+            self.policy_client.clone(),
+            self.source.clone(),
+            self.serve_as.clone(),
         )
-        .into());
-    }
-    let source = SourceId(plan.source.clone());
-    let tables = tables
-        .iter()
-        .map(|name| parse_table_name(&source, name).map(|table| table_name(&table)))
-        .collect::<Result<Vec<_>, _>>()?;
-    plan.approve(&tables, &at, revision)?;
-    for name in &tables {
-        let created_on = plan
-            .tables
+        .await;
+        let scope = Some(&self.scope);
+        let add = select_reading(&reading, &self.lists, scope, &check, STOP_RATIO, true).await;
+        let keep = select_reading(
+            &reading,
+            &self.lists,
+            scope,
+            &check,
+            auto::KEEP_RATIO,
+            false,
+        )
+        .await;
+        let bytes = reading
+            .listed
             .iter()
-            .find(|t| &t.table == name)
-            .and_then(|t| t.created_on.as_deref())
-            .ok_or_else(|| format!("{name} has no recorded identity"))?;
-        match live(&parse_table_name(&source, name)?, created_on).await {
-            Policy::None | Policy::Enforced(_) => {}
-            Policy::Protected(policies) => {
-                return Err(format!("{name} is protected by {}", policies.join(", ")).into());
-            }
-            Policy::Unreadable(e) => {
-                return Err(format!("the policies on {name} could not be read: {e}").into());
-            }
-        }
+            .map(|(table, listed)| (table.clone(), listed.bytes))
+            .collect();
+        let unread: BTreeSet<TableRef> = reading
+            .unread
+            .iter()
+            .cloned()
+            .chain(check.unread.into_inner().expect("lock poisoned"))
+            .collect();
+        Ok(auto::Proposal::from_selections(
+            (
+                reading.usage.window.from.clone(),
+                reading.usage.window.to.clone(),
+            ),
+            self.credit_price_usd,
+            self.scope.max_usd_per_day,
+            &add,
+            &keep,
+            &self.lists.include,
+            copied,
+            &unread,
+            &bytes,
+            describe::describe_block,
+        ))
     }
-    let revision = write_plan(path, &plan)?;
-    for table in &tables {
-        println!("approved {table} at {at}");
-    }
-    println!("{} is now at revision {revision}", path.display());
-    Ok(())
 }
 
-async fn run_daemon(path: &Path, root: &Path, telemetry: &Telemetry) -> Result<(), Box<dyn Error>> {
-    let every = intervals(&|name: &str| std::env::var(name))?;
-    let stop_within = stop_within(&|name: &str| std::env::var(name))?;
-    daemon(
-        path,
-        root,
-        |name| std::env::var(name).ok(),
-        || connect(SYNC_QUERY_TAG),
-        run::Timing {
-            poll_every: every.poll,
-            poll_timeout: POLL_TIMEOUT,
-        },
-        every.census,
-        every.policy,
-        stop_within,
-        run::shutdown_or_exit,
-        |beat| telemetry.send(&[Event::SyncHeartbeat(beat)]),
-    )
-    .await
+#[derive(Clone, Debug, PartialEq)]
+struct Selecting {
+    every: Duration,
+    dwell: Duration,
+    window: Duration,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each argument is one outside dependency that tests replace"
-)]
-async fn daemon<S: Future<Output = ()>>(
-    path: &Path,
-    root: &Path,
-    var: impl Fn(&str) -> Option<String>,
-    connect: impl FnOnce() -> Result<(Client, Client), Box<dyn Error>>,
-    timing: run::Timing,
-    census_every: Duration,
-    policy_every: Duration,
-    stop_within: Duration,
-    stop: impl FnOnce() -> std::io::Result<S>,
-    heartbeat: impl Fn(SyncHeartbeat),
-) -> Result<(), Box<dyn Error>> {
-    let plan = read_plan(path)?;
-    let approved = plan.approved()?;
-    let timing = run::Timing {
-        poll_every: plan.poll_every(timing.poll_every)?,
-        ..timing
+fn selecting(
+    var: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Selecting, String> {
+    let within = |name: &str, default: u64, range: std::ops::RangeInclusive<u64>| {
+        whole_seconds(var, name, default, range)
     };
-    let (client, policy_client) = connect()?;
-    let statements = Statements::default();
-    let (client, policy_client) = (
-        client.tracked_by(&statements),
-        policy_client.tracked_by(&statements),
-    );
-    let account = connected_account(&client).await?;
-    if plan.source != account.0 {
-        return Err(format!(
-            "{} plans account {}, but the connection is to account {}",
-            path.display(),
-            plan.source,
-            account.0
-        )
-        .into());
-    }
-    let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
-    let s3 = s3_mirror(&var).await?;
-    let kind = s3
-        .as_ref()
-        .map_or(StageKind::Internal, |(_, kind)| kind.clone());
-    let stage = Stage {
-        database: Ident(required("SNOWFLAKE_DATABASE")?),
-        schema: Ident(required("SNOWFLAKE_SCHEMA")?),
-        name: Ident(stage_name(&kind)),
-        kind,
-    };
-    client.query(&stage.create_statement(), &[]).await?;
-    let poller = PolicyPoller::new(policy_client.clone(), account.clone(), policy_every);
-    let census_client = var("SNOWFLAKE_POLICY_ROLE").map(|_| policy_client);
-    let serving = classes::Serving {
-        policies: Some(poller),
-        serve_as: serve_as_roles(var("SNOWFLAKE_SERVE_AS_ROLES")),
-        warehouse: var("SNOWFLAKE_WAREHOUSE")
-            .map(|name| classes::Warehouse::new(client.clone(), name)),
-    };
-    let stop = run::Stop {
-        signal: stop()?,
-        statements,
-        within: stop_within,
-    };
-    let tables = approved.len() as u64;
-    let mirror = async move {
-        match s3 {
-            Some((store, _)) => {
-                let source = |store| {
-                    daemon_source(store, client, census_client, account, stage, census_every)
-                };
-                run::run(root, approved, store, source, serving, timing, stop).await
-            }
-            None => {
-                let store = run::directory_store(root)?;
-                let source = |store| {
-                    daemon_source(store, client, census_client, account, stage, census_every)
-                };
-                run::run(root, approved, store, source, serving, timing, stop).await
-            }
-        }
-    };
-    telemetry::with_heartbeats(tables, HEARTBEAT_EVERY, heartbeat, Box::pin(mirror)).await
-}
-
-fn serve_as_roles(list: Option<String>) -> Vec<Ident> {
-    list.iter()
-        .flat_map(|list| list.split(','))
-        .map(str::trim)
-        .filter(|role| !role.is_empty())
-        .map(|role| Ident(role.to_string()))
-        .collect()
-}
-
-async fn s3_mirror(
-    var: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<(S3Store, StageKind)>, Box<dyn Error>> {
-    let Some(bucket) = var("SUPERHEAVY_S3_BUCKET") else {
-        return Ok(None);
-    };
-    let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
-    let store = S3Store::new(&bucket, &required("SUPERHEAVY_S3_PREFIX")?).await?;
-    let kind = match var("SNOWFLAKE_STORAGE_INTEGRATION") {
-        Some(integration) => StageKind::External {
-            url: store.url(),
-            integration: Ident(integration),
-        },
-        None => StageKind::Internal,
-    };
-    Ok(Some((store, kind)))
+    Ok(Selecting {
+        every: within(
+            "SUPERHEAVY_REPLAN_EVERY_SECONDS",
+            REPLAN_EVERY_SECONDS,
+            60..=7 * LONGEST_INTERVAL_SECONDS,
+        )?,
+        dwell: within(
+            "SUPERHEAVY_CACHE_DWELL_SECONDS",
+            CACHE_DWELL_SECONDS,
+            0..=30 * LONGEST_INTERVAL_SECONDS,
+        )?,
+        window: within(
+            "SUPERHEAVY_REPLAN_WINDOW_SECONDS",
+            u64::from(DEFAULT_DAYS) * LONGEST_INTERVAL_SECONDS,
+            3_600..=30 * LONGEST_INTERVAL_SECONDS,
+        )?,
+    })
 }
 
 fn stage_name(kind: &StageKind) -> String {
@@ -811,7 +891,7 @@ fn daemon_source<S>(
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Intervals {
     poll: Duration,
     census: Duration,
@@ -871,58 +951,22 @@ fn intervals(
     })
 }
 
-fn now() -> String {
-    humantime::format_rfc3339_seconds(SystemTime::now()).to_string()
+#[cfg(test)]
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the Tokio runtime starts")
 }
 
-fn read_plan(path: &Path) -> Result<Plan, Box<dyn Error>> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
-}
-
-fn write_plan(path: &Path, plan: &Plan) -> Result<String, Box<dyn Error>> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let text = serde_json::to_string_pretty(plan).expect("plans always serialize") + "\n";
-    std::fs::write(&temporary, &text)?;
-    std::fs::rename(&temporary, path)?;
-    Ok(revision_of(text.as_bytes()))
-}
-
-fn revision_of(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-struct Lock(PathBuf);
-
-impl Lock {
-    fn take(plan: &Path) -> Result<Lock, String> {
-        let mut path = plan.as_os_str().to_owned();
-        path.push(".lock");
-        let path = PathBuf::from(path);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => Ok(Lock(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
-                "{} exists: another plan or approve is updating {}; remove it if none is running",
-                path.display(),
-                plan.display()
-            )),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+#[cfg(test)]
+pub(crate) fn test_settings(text: &str) -> Result<Settings, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = dir.path().join("superheavy.toml");
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    let config = Config::load(&path).map_err(|e| e.to_string())?;
+    Settings::of(&config, |_| Err(std::env::VarError::NotPresent))
+        .map(|s| s.expect("[sync] is set"))
 }
 
 #[cfg(test)]
@@ -931,10 +975,6 @@ mod tests {
     use std::collections::BTreeMap;
     use superheavy_core::policy::{Classification, ReadPolicies, RowAccess};
     use superheavy_core::selection::{Block, Selected};
-
-    fn args(text: &str) -> Vec<String> {
-        text.split_whitespace().map(String::from).collect()
-    }
 
     fn t(name: &str) -> TableRef {
         parse_table_name(&SourceId("acct".into()), name).unwrap()
@@ -985,6 +1025,7 @@ mod tests {
             &lists,
             &model,
             1.0,
+            &Limits::default(),
             async |table: &TableRef| {
                 asked.push(table.clone());
                 protected_a(table)
@@ -999,45 +1040,13 @@ mod tests {
         assert_eq!(asked, [t("DB.S.A"), t("DB.S.B"), t("DB.S.C")]);
     }
 
-    fn plan_file(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "superheavy-sync-{}-{name}.json",
-            std::process::id()
-        ));
-        let tables = ["DB.S.A", "DB.S.B"].map(|table| {
-            serde_json::json!({
-                "table": table, "created_on": "c0", "decision": "selected",
-                "not_eligible_because": [], "families": [], "removed_credits_per_day": 0,
-                "layout": {"sort_by": [], "index_on": []}
-            })
-        });
-        let plan = serde_json::json!({
-            "generated_at": "2026-12-03T01:00:00Z", "source": "acct",
-            "window": {"from": "f", "to": "t", "days": 1},
-            "cost_model": {"credit_price_usd": 1, "sync_warehouse": "WH", "credits_per_hour": 1,
-                           "unload_bytes_per_second": 1, "resume_minimum_seconds": 60,
-                           "poll_interval_seconds": 20, "stop_ratio": 2},
-            "include": [], "exclude": [], "not_priced": [], "families": [],
-            "tables": tables
-        });
-        std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
-        path
-    }
-
-    #[tokio::test]
-    async fn replanning_with_the_suggested_exclude_recovers_from_a_refused_tolerance() {
+    async fn fake_clients() -> (Client, Client, superheavy_snowflake::fake::Requests) {
         use superheavy_snowflake::Rows;
 
-        let path = plan_file("exclude-recovery");
-        let mut plan = read_plan(&path).unwrap();
-        plan.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
-        plan.tables[0].tolerance_seconds = 0;
-        write_plan(&path, &plan).unwrap();
-
-        let (client, _) = superheavy_snowflake::fake::fake_account(|sql| {
+        let (client, sent) = superheavy_snowflake::fake::fake_account(|sql| {
             let rows: Vec<Vec<&str>> = if sql.starts_with("select current_organization_name()") {
                 vec![vec!["acct"]]
-            } else if sql.starts_with("select to_varchar(dateadd(day,") {
+            } else if sql.starts_with("select to_varchar(dateadd(second,") {
                 vec![vec!["2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"]]
             } else if sql.starts_with("show warehouses like") {
                 vec![vec!["X-Small"]]
@@ -1079,47 +1088,7 @@ mod tests {
             )
         })
         .await;
-        let result = plan_with(1.0, 1, &[], &["DB.S.A".into()], &path, &mut None, || {
-            Ok(("W".into(), client, policy_client))
-        })
-        .await;
-        let recovered = read_plan(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(recovered.exclude, ["DB.S.A"]);
-        assert!(recovered.approved().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn run_refuses_an_approved_tolerance_under_a_minute_before_connecting() {
-        let path = plan_file("tolerance");
-        let mut plan = read_plan(&path).unwrap();
-        plan.approve(&["DB.S.A".into()], "t1", "r1").unwrap();
-        plan.tables[0].tolerance_seconds = 59;
-        write_plan(&path, &plan).unwrap();
-        let error = daemon(
-            &path,
-            &std::env::temp_dir(),
-            |_| None,
-            || -> Result<(Client, Client), Box<dyn Error>> { panic!("connected") },
-            run::Timing {
-                poll_every: Duration::from_secs(60),
-                poll_timeout: POLL_TIMEOUT,
-            },
-            Duration::from_secs(600),
-            Duration::from_secs(300),
-            Duration::from_secs(20),
-            || -> std::io::Result<std::future::Pending<()>> { panic!("started") },
-            |_| panic!("heartbeat"),
-        )
-        .await
-        .unwrap_err();
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(
-            error.to_string(),
-            "DB.S.A: tolerance_seconds is 59; set it to at least 60, or plan again with --exclude DB.S.A to serve it from Snowflake only"
-        );
+        (client, policy_client, sent)
     }
 
     #[test]
@@ -1221,124 +1190,18 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_s3_bucket_puts_the_stage_on_the_store_root() {
-        let vars = std::collections::BTreeMap::from([
-            ("SUPERHEAVY_S3_BUCKET", "bucket"),
-            ("SUPERHEAVY_S3_PREFIX", "/mirrors/sync-run/"),
-            ("SNOWFLAKE_STORAGE_INTEGRATION", "S3_INT"),
-        ]);
-        let var = |name: &str| vars.get(name).map(|v| v.to_string());
-        let (store, kind) = s3_mirror(&var).await.unwrap().unwrap();
-        let url = "s3://bucket/mirrors/sync-run/";
-        assert_eq!(store.url(), url);
-        assert_eq!(
-            kind,
-            StageKind::External {
-                url: url.into(),
-                integration: Ident("S3_INT".into()),
-            }
-        );
-        let elsewhere = StageKind::External {
-            url: "s3://bucket/mirrors/other/".into(),
-            integration: Ident("S3_INT".into()),
-        };
-        assert!(stage_name(&kind).starts_with("SYNC_STAGE_"));
-        assert_ne!(stage_name(&kind), stage_name(&elsewhere));
-        let other_integration = StageKind::External {
-            url: url.into(),
-            integration: Ident("S3_INT_2".into()),
-        };
-        assert_ne!(stage_name(&kind), stage_name(&other_integration));
-        assert_eq!(stage_name(&StageKind::Internal), "SYNC_STAGE");
-
-        assert!(s3_mirror(&|_: &str| None).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn an_s3_bucket_without_a_storage_integration_unloads_through_the_internal_stage() {
-        let var = |name: &str| match name {
-            "SUPERHEAVY_S3_BUCKET" => Some("bucket".into()),
-            "SUPERHEAVY_S3_PREFIX" => Some("mirrors/sync-run".into()),
-            _ => None,
-        };
-        let (store, kind) = s3_mirror(&var).await.unwrap().unwrap();
-        assert_eq!(store.url(), "s3://bucket/mirrors/sync-run/");
-        assert_eq!(kind, StageKind::Internal);
-        assert_eq!(stage_name(&kind), "SYNC_STAGE");
-    }
-
-    #[tokio::test]
-    async fn a_prefix_a_stage_url_could_resolve_differently_fails_at_start_naming_it() {
-        for prefix in ["mirrors/sync run", "mirrors/a+b", "mirrors/caf\u{e9}"] {
-            let var = |name: &str| match name {
-                "SUPERHEAVY_S3_BUCKET" => Some("bucket".into()),
-                "SUPERHEAVY_S3_PREFIX" => Some(prefix.into()),
-                "SNOWFLAKE_STORAGE_INTEGRATION" => Some("S3_INT".into()),
-                _ => None,
-            };
-            let error = s3_mirror(&var).await.err().unwrap().to_string();
-            assert!(error.contains(&format!("{prefix:?}")), "{error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_changed_storage_integration_selects_a_different_stage() {
-        let stage = async |integration: &str| {
-            let var = |name: &str| match name {
-                "SUPERHEAVY_S3_BUCKET" => Some("bucket".into()),
-                "SUPERHEAVY_S3_PREFIX" => Some("/mirrors/sync-run/".into()),
-                "SNOWFLAKE_STORAGE_INTEGRATION" => Some(integration.into()),
-                _ => None,
-            };
-            let (_, kind) = s3_mirror(&var).await.unwrap().unwrap();
-            Stage {
-                database: Ident("D".into()),
-                schema: Ident("S".into()),
-                name: Ident(stage_name(&kind)),
-                kind,
-            }
-        };
-        let old = stage("S3_INT_OLD").await;
-        let new = stage("S3_INT_NEW").await;
-        assert_ne!(
-            old.name,
-            new.name,
-            "the second CREATE must not reuse the first stage: {} vs {}",
-            old.create_statement(),
-            new.create_statement()
-        );
-    }
-
     #[test]
     fn policies_are_read_in_the_policy_role_when_one_is_set() {
-        let env = |policy_role: Option<&'static str>| {
-            let mut vars = std::collections::BTreeMap::from([
-                ("SNOWFLAKE_ACCOUNT", "org-acct"),
-                ("SNOWFLAKE_USER", "SVC"),
-                ("SNOWFLAKE_ROLE", "PLANNER"),
-                ("SNOWFLAKE_WAREHOUSE", "WH"),
-                ("SNOWFLAKE_DATABASE", "DB"),
-            ]);
-            if let Some(role) = policy_role {
-                vars.insert("SNOWFLAKE_POLICY_ROLE", role);
-            }
-            move |name: &str| vars.get(name).map(|v| v.to_string())
+        let roles = |policy_role: &str| {
+            let settings = test_settings(&sync_config("", policy_role)).unwrap();
+            let policy = settings.policy_role.clone();
+            (settings.connection.role, policy)
         };
-        let (main, policy) = connections(env(Some("POLICY_READER"))).unwrap();
         assert_eq!(
-            (main.role.as_str(), policy.role.as_str()),
-            ("PLANNER", "POLICY_READER")
+            roles("policy_role = \"POLICY_READER\"\n"),
+            ("SYNC_ROLE".to_string(), Some("POLICY_READER".to_string()))
         );
-        assert_eq!(
-            (policy.user.as_str(), policy.warehouse.as_str()),
-            ("SVC", "WH")
-        );
-        let (main, policy) = connections(env(None)).unwrap();
-        assert_eq!(
-            (main.role.as_str(), policy.role.as_str()),
-            ("PLANNER", "PLANNER")
-        );
+        assert_eq!(roles(""), ("SYNC_ROLE".to_string(), None));
     }
 
     #[test]
@@ -1353,23 +1216,6 @@ mod tests {
             policy_seen(Some(blind), Ok(vec!["masking policy DB.S.MP".into()])),
             Policy::Protected(vec!["masking policy DB.S.MP".into()])
         );
-    }
-
-    #[test]
-    fn approve_refuses_every_table_when_one_has_a_policy_now() {
-        let path = plan_file("refuse");
-        let before = std::fs::read(&path).unwrap();
-        let refused = runtime().block_on(approve(
-            &["DB.S.B".into(), "DB.S.A".into()],
-            &path,
-            &revision_of(&before),
-            &SourceId("acct".into()),
-            async |table: &TableRef, _: &str| protected_a(table),
-        ));
-        let after = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(refused.unwrap_err().to_string().contains("DB.S.MP"));
-        assert_eq!(before, after);
     }
 
     fn read_as(table: &TableRef, policies: TablePolicies) -> PolicyState {
@@ -1442,7 +1288,7 @@ mod tests {
         }
     }
 
-    fn option_a_plan(name: &str, serve_as: &[Ident]) -> (Selection, PathBuf) {
+    fn option_a_selection(serve_as: &[Ident]) -> Selection {
         let facts: Vec<TableFacts> = OPTION_A
             .map(|name| TableFacts {
                 table: t(name),
@@ -1463,12 +1309,13 @@ mod tests {
             resume_minimum_seconds: RESUME_MINIMUM_SECONDS,
             poll_interval_seconds: 60.0,
         };
-        let selection = runtime().block_on(select_checked(
+        runtime().block_on(select_checked(
             &[],
             facts,
             &lists,
             &model,
             1.0,
+            &Limits::default(),
             async |table: &TableRef| {
                 enforced(
                     policy_names(table),
@@ -1478,52 +1325,13 @@ mod tests {
                     serve_as,
                 )
             },
-        ));
-        let listed: BTreeMap<TableRef, superheavy_snowflake::ListedTable> = OPTION_A
-            .map(|name| {
-                (
-                    t(name),
-                    superheavy_snowflake::ListedTable {
-                        table: t(name),
-                        created_on: CREATED_ON.into(),
-                        rows: 10,
-                        bytes: 1_000,
-                        retention_days: 1,
-                        ineligible: Vec::new(),
-                    },
-                )
-            })
-            .into();
-        let plan = plan::build(
-            &selection,
-            &Inputs {
-                generated_at: "2026-12-06T00:00:00Z".into(),
-                source: &SourceId("acct".into()),
-                window: &superheavy_snowflake::Window {
-                    from: "f".into(),
-                    to: "t".into(),
-                    days: 1,
-                },
-                model: &model,
-                sync_warehouse: "WH",
-                lists: &lists,
-                listed: &listed,
-                siblings: &Ok(Default::default()),
-                unattributed_queries: 0,
-            },
-        );
-        let path = std::env::temp_dir().join(format!(
-            "superheavy-sync-{}-{name}.json",
-            std::process::id()
-        ));
-        write_plan(&path, &plan).unwrap();
-        (selection, path)
+        ))
     }
 
     #[test]
-    fn tables_the_mirror_copies_under_their_policies_are_planned_and_approved() {
+    fn tables_the_copy_keeps_under_their_policies_are_selected() {
         let serve_as = [Ident("BI_READER".into())];
-        let (selection, path) = option_a_plan("option-a", &serve_as);
+        let selection = option_a_selection(&serve_as);
         let decision = |name: &str| selection.tables[&t(name)].decision.clone();
         for name in ["DB.S.MASKED", "DB.S.FILTERED"] {
             assert_eq!(
@@ -1541,37 +1349,11 @@ mod tests {
                 "{name}"
             );
         }
-        let revision = revision_of(&std::fs::read(&path).unwrap());
-        let approved = runtime().block_on(approve(
-            &["DB.S.MASKED".into(), "DB.S.FILTERED".into()],
-            &path,
-            &revision,
-            &SourceId("acct".into()),
-            async |table: &TableRef, created_on: &str| {
-                enforced(
-                    policy_names(table),
-                    Some(read_now(table)),
-                    table,
-                    Some(created_on),
-                    &serve_as,
-                )
-            },
-        ));
-        let plan = read_plan(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        approved.unwrap();
-        let approved: Vec<&str> = plan
-            .tables
-            .iter()
-            .filter(|t| t.approved.is_some())
-            .map(|t| t.table.as_str())
-            .collect();
-        assert_eq!(approved, ["DB.S.FILTERED", "DB.S.MASKED"]);
     }
 
     #[test]
-    fn row_access_without_serve_as_roles_or_unknown_policies_stay_blocked_and_unapprovable() {
-        let (selection, path) = option_a_plan("no-serve-as", &[]);
+    fn row_access_without_serve_as_roles_or_unknown_policies_stay_blocked() {
+        let selection = option_a_selection(&[]);
         let decision = |name: &str| selection.tables[&t(name)].decision.clone();
         assert_eq!(
             decision("DB.S.MASKED"),
@@ -1580,68 +1362,6 @@ mod tests {
         for name in ["DB.S.FILTERED", "DB.S.UNCLASSIFIED", "DB.S.UNKNOWN"] {
             assert!(matches!(decision(name), Decision::Blocked(_)), "{name}");
         }
-        let before = std::fs::read(&path).unwrap();
-        let revision = revision_of(&before);
-        for name in ["DB.S.FILTERED", "DB.S.UNKNOWN"] {
-            let refused = runtime().block_on(approve(
-                &[name.into()],
-                &path,
-                &revision,
-                &SourceId("acct".into()),
-                async |_: &TableRef, _: &str| Policy::None,
-            ));
-            assert!(
-                refused.unwrap_err().to_string().contains("is not selected"),
-                "{name}"
-            );
-        }
-        let serve_as = [Ident("BI_READER".into())];
-        let (_, selected_path) = option_a_plan("selected-then-changed", &serve_as);
-        let selected_before = std::fs::read(&selected_path).unwrap();
-        let selected_revision = revision_of(&selected_before);
-        for (name, serve_as, unknown) in [
-            ("DB.S.FILTERED", &[][..], false),
-            ("DB.S.MASKED", &serve_as[..], true),
-        ] {
-            let refused = runtime().block_on(approve(
-                &[name.into()],
-                &selected_path,
-                &selected_revision,
-                &SourceId("acct".into()),
-                async |table: &TableRef, created_on: &str| {
-                    let read = if unknown {
-                        read_as(
-                            table,
-                            TablePolicies::Unknown {
-                                reason: "the policy role lacks APPLY JOIN POLICY".into(),
-                            },
-                        )
-                    } else {
-                        read_now(table)
-                    };
-                    enforced(
-                        policy_names(table),
-                        Some(read),
-                        table,
-                        Some(created_on),
-                        serve_as,
-                    )
-                },
-            ));
-            assert_eq!(
-                refused.unwrap_err().to_string(),
-                format!(
-                    "{name} is protected by {}",
-                    policy_names(&t(name)).join(", ")
-                )
-            );
-        }
-        let after = std::fs::read(&path).unwrap();
-        let selected_after = std::fs::read(&selected_path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(&selected_path).unwrap();
-        assert_eq!(before, after);
-        assert_eq!(selected_before, selected_after);
     }
 
     #[test]
@@ -1691,149 +1411,319 @@ mod tests {
     }
 
     #[test]
-    fn approve_records_tables_without_a_policy() {
-        let path = plan_file("record");
-        let revision = revision_of(&std::fs::read(&path).unwrap());
-        runtime()
-            .block_on(approve(
-                &["DB.S.B".into()],
-                &path,
-                &revision,
-                &SourceId("acct".into()),
-                async |table: &TableRef, _: &str| protected_a(table),
-            ))
-            .unwrap();
-        let plan = read_plan(&path).unwrap();
-        let mut lock = path.clone().into_os_string();
-        lock.push(".lock");
-        let lock_left = PathBuf::from(lock).exists();
-        std::fs::remove_file(&path).unwrap();
-        assert!(plan.tables[1].approved.is_some());
-        assert!(plan.tables[0].approved.is_none());
-        assert!(!lock_left);
-    }
-
-    #[test]
-    fn approve_refuses_a_plan_replaced_since_its_revision_was_reviewed() {
-        let path = plan_file("replaced");
-        let reviewed = std::fs::read(&path).unwrap();
-        let reviewed_revision: String = Sha256::digest(&reviewed)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let mut replacement: serde_json::Value = serde_json::from_slice(&reviewed).unwrap();
-        replacement["tables"][0]["created_on"] = "replacement".into();
-        std::fs::write(&path, serde_json::to_vec(&replacement).unwrap()).unwrap();
-        let replaced = std::fs::read(&path).unwrap();
-        let refused = runtime().block_on(approve(
-            &["DB.S.A".into()],
-            &path,
-            &reviewed_revision,
-            &SourceId("acct".into()),
-            async |_: &TableRef, _: &str| Policy::None,
-        ));
-        let after = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(refused.is_err());
-        assert_eq!(after, replaced);
-    }
-
-    #[test]
-    fn approve_names_tables_the_way_snowflake_resolves_them() {
-        let path = plan_file("typed");
-        let revision = revision_of(&std::fs::read(&path).unwrap());
-        runtime()
-            .block_on(approve(
-                &["db.s.b".into()],
-                &path,
-                &revision,
-                &SourceId("acct".into()),
-                async |_: &TableRef, _: &str| Policy::None,
-            ))
-            .unwrap();
-        let plan = read_plan(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(plan.tables[1].approved.is_some());
-    }
-
-    #[test]
-    fn approve_refuses_a_plan_for_another_account() {
-        let path = plan_file("account");
-        let bytes = std::fs::read(&path).unwrap();
-        let refused = runtime().block_on(approve(
-            &["DB.S.A".into()],
-            &path,
-            &revision_of(&bytes),
-            &SourceId("OTHER".into()),
-            async |_: &TableRef, _: &str| Policy::None,
-        ));
-        let after = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(refused.unwrap_err().to_string().contains("account OTHER"));
-        assert_eq!(after, bytes);
-    }
-
-    #[test]
-    fn approve_refuses_while_another_update_holds_the_lock() {
-        let path = plan_file("locked");
-        let bytes = std::fs::read(&path).unwrap();
-        let mut lock = path.clone().into_os_string();
-        lock.push(".lock");
-        std::fs::write(&lock, "").unwrap();
-        let refused = runtime().block_on(approve(
-            &["DB.S.A".into()],
-            &path,
-            &revision_of(&bytes),
-            &SourceId("acct".into()),
-            async |_: &TableRef, _: &str| Policy::None,
-        ));
-        let after = std::fs::read(&path).unwrap();
-        let lock_kept = PathBuf::from(&lock).exists();
-        std::fs::remove_file(&lock).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(refused.unwrap_err().to_string().contains(".lock exists"));
-        assert_eq!(after, bytes);
-        assert!(lock_kept);
-    }
-
-    #[derive(clap::Parser)]
-    struct Sync {
-        #[command(subcommand)]
-        command: Command,
-    }
-
-    fn parse(args: &[String]) -> Option<Command> {
-        clap::Parser::try_parse_from(
-            std::iter::once("sync".to_string()).chain(args.iter().cloned()),
-        )
-        .ok()
-        .map(|sync: Sync| sync.command)
-    }
-
-    #[test]
-    fn plan_needs_a_positive_credit_price_and_approve_needs_tables() {
-        assert!(matches!(
-            parse(&args("plan --credit-price 4.05 --days 3 --include DB.S.T --plan p.json")),
-            Some(Command::Plan { days: 3, ref include, .. }) if include == &["DB.S.T"]
-        ));
-        for bad in [
-            "plan",
-            "plan --credit-price 0",
-            "plan --credit-price 2 --days 0",
-            "plan --credit-price 2 DB.S.T",
-            "approve",
-            "approve --days 3 DB.S.T",
-            "approve DB.S.T",
-            "approve --revision DB.S.T",
-            "mirror DB.S.T",
+    fn selection_re_plans_every_six_hours_over_seven_days_and_keeps_a_table_a_day_unless_set() {
+        assert_eq!(
+            selecting(&|_| Err(std::env::VarError::NotPresent)).unwrap(),
+            Selecting {
+                every: Duration::from_secs(6 * 3_600),
+                dwell: Duration::from_secs(24 * 3_600),
+                window: Duration::from_secs(7 * 86_400),
+            }
+        );
+        let set = |name: &str| {
+            match name {
+                "SUPERHEAVY_REPLAN_EVERY_SECONDS" => Some("600"),
+                "SUPERHEAVY_CACHE_DWELL_SECONDS" => Some("0"),
+                "SUPERHEAVY_REPLAN_WINDOW_SECONDS" => Some("7200"),
+                _ => None,
+            }
+            .map(String::from)
+            .ok_or(std::env::VarError::NotPresent)
+        };
+        assert_eq!(
+            selecting(&set).unwrap(),
+            Selecting {
+                every: Duration::from_secs(600),
+                dwell: Duration::ZERO,
+                window: Duration::from_secs(7_200),
+            }
+        );
+        for (name, value) in [
+            ("SUPERHEAVY_REPLAN_EVERY_SECONDS", "59"),
+            ("SUPERHEAVY_REPLAN_WINDOW_SECONDS", "3599"),
+            ("SUPERHEAVY_CACHE_DWELL_SECONDS", "1.5"),
         ] {
-            assert!(parse(&args(bad)).is_none(), "{bad}");
+            let refused = selecting(&|n| {
+                (n == name)
+                    .then(|| value.to_string())
+                    .ok_or(std::env::VarError::NotPresent)
+            });
+            assert!(refused.unwrap_err().contains(name));
         }
-        assert!(matches!(
-            parse(&args("approve --revision 0f DB.S.A DB.S.B")),
-            Some(Command::Approve { ref tables, ref revision, .. })
-                if tables.len() == 2 && revision == "0f"
-        ));
+    }
+
+    fn upper(name: &str) -> TableRef {
+        parse_table_name(&SourceId("ACCT".into()), name).unwrap()
+    }
+
+    fn sync_config(copy: &str, sync: &str) -> String {
+        format!(
+            "[copy]\nsource = \"ACCT\"\nstore = \"store\"\nwork_dir = \"/var/lib/superheavy/worker\"\n{copy}\
+             [sync]\ndatabases = [\"DB\"]\nmax_usd_per_day = 5.0\ncredit_price = 3.0\n\
+             account = \"myorg-acct\"\nuser = \"SYNC\"\nrole = \"SYNC_ROLE\"\nwarehouse = \"WH\"\n\
+             database = \"SUPERHEAVY\"\nschema = \"SYNC\"\nprivate_key_path = \"keys/rsa_key.p8\"\n{sync}"
+        )
+    }
+
+    #[test]
+    fn a_sync_section_becomes_a_scope_pins_and_a_connection() {
+        let settings = test_settings(&sync_config(
+            "tolerance_seconds = 600\n[copy.tolerances]\n\"DB.S.HOT\" = 90\n",
+            "schemas = [\"Other.Public\"]\ninclude = [\"DB.S.PIN\"]\nexclude = [\"DB.PII\", \"DB.S.NOPE\"]\n\
+             protected = true\nserve_as_roles = [\"BI\"]\npolicy_role = \"POLICY\"\n",
+        ))
+        .unwrap();
+        assert_eq!(settings.source, SourceId("ACCT".into()));
+        assert_eq!(settings.root, Path::new("/var/lib/superheavy/worker/sync"));
+        assert!(settings.store.ends_with("/store"));
+        assert!(settings.private_key.ends_with("keys/rsa_key.p8"));
+        assert!(settings.private_key.is_absolute());
+        assert_eq!(settings.scope.include, ["DB", "OTHER.PUBLIC"]);
+        assert_eq!(settings.scope.exclude, ["DB.PII"]);
+        assert!(settings.scope.protected);
+        assert_eq!(settings.scope.max_usd_per_day, 5.0);
+        assert_eq!(settings.lists.include, [upper("DB.S.PIN")].into());
+        assert_eq!(settings.lists.exclude, [upper("DB.S.NOPE")].into());
+        assert_eq!(settings.credit_price_usd, 3.0);
+        assert_eq!(settings.connection.role, "SYNC_ROLE");
+        assert_eq!(settings.connection.database, "SUPERHEAVY");
+        assert_eq!(settings.stage_schema, "SYNC");
+        assert_eq!(settings.policy_role.as_deref(), Some("POLICY"));
+        assert_eq!(settings.serve_as, [Ident("BI".into())]);
+        assert_eq!(settings.storage_integration, None);
+        assert_eq!(
+            settings.poll_every(Duration::from_secs(60)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            test_settings(&sync_config("", ""))
+                .unwrap()
+                .poll_every(Duration::from_secs(600)),
+            Duration::from_secs(100)
+        );
+    }
+
+    #[test]
+    fn every_sync_mistake_is_refused_before_connecting() {
+        for (copy, sync, reason) in [
+            ("", "include = [\"DB.S\"]\n", "include: DB.S is not a table"),
+            (
+                "",
+                "include = [\"OTHER.S.T\"]\n",
+                "OTHER.S.T is outside databases and schemas",
+            ),
+            (
+                "",
+                "include = [\"DB.S.T\"]\nexclude = [\"DB.S.T\"]\n",
+                "DB.S.T is both included and excluded",
+            ),
+            (
+                "",
+                "include = [\"DB.S.T\"]\nexclude = [\"DB.S\"]\n",
+                "DB.S.T is outside databases and schemas, or inside exclude",
+            ),
+            ("", "schemas = [\"DB\"]\n", "schemas: DB is not a schema"),
+            (
+                "",
+                "schemas = [\"DB.S.T\"]\n",
+                "schemas: DB.S.T is not a schema",
+            ),
+            ("", "include = [\"DB..T\"]\n", "[sync] include: DB..T"),
+            ("tolerance_seconds = 30\n", "", "a tolerance of 30s"),
+            (
+                "[copy.tolerances]\n\"DB.S.T\" = 59\n",
+                "",
+                "a tolerance of 59s",
+            ),
+        ] {
+            let error = test_settings(&sync_config(copy, sync))
+                .err()
+                .unwrap_or_default();
+            assert!(error.contains(reason), "{sync}: {error}");
+        }
+        let databases =
+            sync_config("", "").replace("databases = [\"DB\"]", "databases = [\"DB.S\"]");
+        let error = test_settings(&databases).err().unwrap_or_default();
+        assert!(
+            error.contains("databases: DB.S is not a database name"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_private_key_path_falls_back_to_the_environment_and_is_required() {
+        let text = sync_config("", "").replace("private_key_path = \"keys/rsa_key.p8\"\n", "");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("superheavy.toml");
+        std::fs::write(&path, text).unwrap();
+        let config = Config::load(&path).unwrap();
+        let error = Settings::of(&config, |_| Err(std::env::VarError::NotPresent))
+            .err()
+            .unwrap();
+        assert!(error.contains("SNOWFLAKE_PRIVATE_KEY_PATH"), "{error}");
+        let settings = Settings::of(&config, |name| {
+            (name == "SNOWFLAKE_PRIVATE_KEY_PATH")
+                .then(|| "/keys/sync.p8".to_string())
+                .ok_or(std::env::VarError::NotPresent)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.private_key, Path::new("/keys/sync.p8"));
+    }
+
+    #[tokio::test]
+    async fn an_s3_store_with_a_storage_integration_puts_the_stage_on_the_store_root() {
+        let store = open_store("s3://bucket/copies/sync-run/").await.unwrap();
+        let integration = Ident("S3_INT".into());
+        let kind = store.stage_kind(Some(&integration));
+        let url = "s3://bucket/copies/sync-run/";
+        assert_eq!(
+            kind,
+            StageKind::External {
+                url: url.into(),
+                integration: integration.clone(),
+            }
+        );
+        let elsewhere = StageKind::External {
+            url: "s3://bucket/copies/other/".into(),
+            integration: integration.clone(),
+        };
+        assert!(stage_name(&kind).starts_with("SYNC_STAGE_"));
+        assert_ne!(stage_name(&kind), stage_name(&elsewhere));
+        let other_integration = StageKind::External {
+            url: url.into(),
+            integration: Ident("S3_INT_2".into()),
+        };
+        assert_ne!(stage_name(&kind), stage_name(&other_integration));
+        assert_eq!(store.stage_kind(None), StageKind::Internal);
+        assert_eq!(stage_name(&StageKind::Internal), "SYNC_STAGE");
+        let directory = tempfile::tempdir().unwrap();
+        let local = open_store(directory.path().to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(local.stage_kind(Some(&integration)), StageKind::Internal);
+    }
+
+    #[tokio::test]
+    async fn a_prefix_a_stage_url_could_resolve_differently_fails_at_start_naming_it() {
+        for prefix in ["copies/sync run", "copies/a+b", "copies/caf\u{e9}"] {
+            let error = open_store(&format!("s3://bucket/{prefix}"))
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(&format!("{prefix:?}")), "{error}");
+        }
+    }
+
+    fn dry_run_settings(store: &Path) -> Settings {
+        let mut settings = test_settings(&sync_config("", "")).unwrap();
+        settings.store = store.to_string_lossy().into_owned();
+        settings
+    }
+
+    async fn state_with(store: &Path, names: &[&str]) -> superheavy_store::DirectoryStore {
+        let store = superheavy_store::DirectoryStore::open(store).unwrap();
+        let mut state = auto::CacheState::default();
+        for name in names {
+            state.add(
+                &parse_table_name(&SourceId("ACCT".into()), name).unwrap(),
+                &Default::default(),
+                std::time::SystemTime::now() - Duration::from_secs(3_600),
+            );
+        }
+        state.save(&store, &mut None).await.unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_stops_copying_tables_snowflake_no_longer_lists_and_writes_nothing() {
+        use superheavy_core::{ObjectPath, ObjectStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = state_with(dir.path(), &["DB.S.GONE", "DB.S.NOW_A_VIEW"]).await;
+        let before = store.get(&ObjectPath(auto::STATE.into())).await.unwrap();
+        let (client, policy_client, sent) = fake_clients().await;
+        let printed = preview(&dry_run_settings(dir.path()), (client, policy_client))
+            .await
+            .unwrap();
+        for table in ["DB.S.GONE", "DB.S.NOW_A_VIEW"] {
+            assert!(
+                printed.contains(&format!(
+                    "stop copying {table}: blocked: not listed by SHOW TABLES for this role"
+                )),
+                "{printed}"
+            );
+        }
+        assert!(printed.contains("Copied tables (2):"), "{printed}");
+        assert!(
+            printed.contains("Estimated sync cost: USD 0.00/day for 0 copied tables"),
+            "{printed}"
+        );
+        assert!(
+            printed.ends_with("Dry run: nothing was copied, removed or written.\n"),
+            "{printed}"
+        );
+        let after = store.get(&ObjectPath(auto::STATE.into())).await.unwrap();
+        assert_eq!(before, after);
+        let objects = store.list(&ObjectPath(String::new())).await.unwrap();
+        assert_eq!(objects, [ObjectPath(auto::STATE.into())]);
+        let changes: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| {
+                let sql = sql.trim_start().to_ascii_uppercase();
+                ["CREATE", "COPY", "ALTER", "DROP", "INSERT", "PUT", "REMOVE"]
+                    .iter()
+                    .any(|verb| sql.starts_with(verb))
+            })
+            .cloned()
+            .collect();
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_refuses_a_connection_to_another_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = dry_run_settings(dir.path());
+        settings.source = SourceId("MYORG-OTHER".into());
+        let (client, policy_client, _) = fake_clients().await;
+        let error = preview(&settings, (client, policy_client))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            error,
+            "[copy] source is MYORG-OTHER, but [sync] connects to account ACCT"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_names_an_unreadable_state() {
+        use superheavy_core::{ObjectPath, ObjectStore, PutMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = superheavy_store::DirectoryStore::open(dir.path()).unwrap();
+        store
+            .put(
+                &ObjectPath(auto::STATE.into()),
+                b"[]".to_vec(),
+                PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+        let (client, policy_client, _) = fake_clients().await;
+        let error = preview(&dry_run_settings(dir.path()), (client, policy_client))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.starts_with("state/copied.json in the copy's store is unreadable"),
+            "{error}"
+        );
     }
 
     mod fail_closed {
@@ -2071,6 +1961,7 @@ mod tests {
                 &include_all(&all),
                 &model(),
                 1.0,
+                &Limits::default(),
                 async |table: &TableRef| {
                     calls.borrow_mut().push(table.clone());
                     cases
@@ -2119,79 +2010,6 @@ mod tests {
         }
 
         #[test]
-        fn approve_refuses_every_regression_and_leaves_the_plan_untouched() {
-            let serve_as = [Ident("BI_READER".into())];
-            let (_, path) = option_a_plan("fail-closed", &serve_as);
-            let before = std::fs::read(&path).unwrap();
-            let revision = revision_of(&before);
-            let regressions: Vec<(&str, Policy, &str)> = vec![
-                (
-                    "DB.S.MASKED",
-                    Policy::Unreadable("cycle failed".into()),
-                    "could not be read",
-                ),
-                ("DB.S.MASKED", Policy::Protected(names()), "is protected by"),
-                (
-                    "DB.S.FILTERED",
-                    Policy::Protected(names()),
-                    "is protected by",
-                ),
-                (
-                    "DB.S.UNCLASSIFIED",
-                    Policy::Enforced(names()),
-                    "is not selected",
-                ),
-                ("DB.S.UNKNOWN", Policy::None, "is not selected"),
-            ];
-            for (bad, policy, message) in regressions {
-                let refused = runtime().block_on(approve(
-                    &["DB.S.MASKED".into(), "DB.S.FILTERED".into(), bad.into()],
-                    &path,
-                    &revision,
-                    &SourceId("acct".into()),
-                    async |table: &TableRef, _: &str| {
-                        if *table == t(bad) {
-                            policy.clone()
-                        } else {
-                            Policy::Enforced(names())
-                        }
-                    },
-                ));
-                let err = refused.unwrap_err().to_string();
-                assert!(err.contains(message), "{bad}: {err}");
-                assert_eq!(std::fs::read(&path).unwrap(), before, "{bad}");
-            }
-            for live in [
-                read(
-                    &["aggregation policy DB.GOV.A"],
-                    &["ID", "SSN"],
-                    &["SSN"],
-                    None,
-                ),
-                read(&[], &["SSN"], &["SSN"], None),
-            ] {
-                let refused = runtime().block_on(approve(
-                    &["DB.S.MASKED".into()],
-                    &path,
-                    &revision,
-                    &SourceId("acct".into()),
-                    async |table: &TableRef, created_on: &str| {
-                        enforced(
-                            names(),
-                            Some(read_as(table, live.clone())),
-                            table,
-                            Some(created_on),
-                            &serve_as,
-                        )
-                    },
-                ));
-                assert!(refused.unwrap_err().to_string().contains("is protected by"));
-                assert_eq!(std::fs::read(&path).unwrap(), before);
-            }
-            std::fs::remove_file(&path).unwrap();
-        }
-
-        #[test]
         fn created_on_must_match_to_the_nanosecond_in_utc() {
             let table = t("DB.S.T");
             let good = || Some(read_as(&table, read(&[], &["ID", "SSN"], &["SSN"], None)));
@@ -2224,6 +2042,120 @@ mod tests {
                     "{listed:?}"
                 );
             }
+        }
+    }
+
+    mod unread_tables {
+        use super::*;
+        use superheavy_snowflake::Rows;
+
+        fn rows(rows: Vec<Vec<&str>>) -> Rows {
+            Rows {
+                columns: (0..rows.first().map_or(0, Vec::len))
+                    .map(|i| i.to_string())
+                    .collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|r| r.into_iter().map(|v| Some(v.to_string())).collect())
+                    .collect(),
+            }
+        }
+
+        async fn clients(show_tables_fails: bool, policies_fail: bool) -> (Client, Client) {
+            let (client, _) = superheavy_snowflake::fake::fake_account(move |sql| {
+                let lower = sql.trim_start().to_ascii_lowercase();
+                if lower.starts_with("select current_organization_name()") {
+                    Ok(rows(vec![vec!["acct"]]))
+                } else if lower.starts_with("select to_varchar(dateadd(second,") {
+                    Ok(rows(vec![vec!["2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"]]))
+                } else if lower.starts_with("show warehouses like") {
+                    Ok(rows(vec![vec!["X-Small"]]))
+                } else if lower.starts_with("show databases") {
+                    Ok(rows(vec![vec!["DB", "STANDARD"]]))
+                } else if lower.starts_with("show tables in") {
+                    if show_tables_fails {
+                        Err("000630 Statement reached its statement or warehouse timeout of 30 second(s) and was canceled.".into())
+                    } else {
+                        Ok(rows(vec![vec![
+                            "S", "A", "2026-01-01T00:00:00.000000000+00:00", "TABLE", "10",
+                            "1000", "1", "N", "N", "N", "N", "N",
+                        ]]))
+                    }
+                } else if lower.contains("snowflake.account_usage.policy_references") && policies_fail {
+                    Err("000603 SQL execution internal error: Processing aborted due to error 300005:1234".into())
+                } else {
+                    Ok(rows(vec![]))
+                }
+            })
+            .await;
+            let (policy_client, _) = superheavy_snowflake::fake::fake_account(|sql| {
+                Ok(
+                    if sql == "SELECT DATE_PART(EPOCH_NANOSECOND, CURRENT_TIMESTAMP())" {
+                        Rows {
+                            columns: vec!["NOW".into()],
+                            rows: vec![vec![Some("1000".into())]],
+                        }
+                    } else {
+                        Rows {
+                            columns: [
+                                "created_on",
+                                "name",
+                                "database_name",
+                                "schema_name",
+                                "dropped_on",
+                            ]
+                            .map(String::from)
+                            .to_vec(),
+                            rows: vec![],
+                        }
+                    },
+                )
+            })
+            .await;
+            (client, policy_client)
+        }
+
+        async fn printed(show_tables_fails: bool, policies_fail: bool) -> String {
+            let dir = tempfile::tempdir().unwrap();
+            state_with(dir.path(), &["DB.S.A"]).await;
+            let pair = clients(show_tables_fails, policies_fail).await;
+            match preview(&dry_run_settings(dir.path()), pair).await {
+                Ok(s) => s,
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_listed_copied_table_in_its_dwell_is_kept() {
+            let out = printed(false, false).await;
+            eprintln!("{out}");
+            assert!(!out.contains("stop copying DB.S.A"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn a_show_tables_statement_error_must_not_evict_the_database() {
+            let out = printed(true, false).await;
+            eprintln!("{out}");
+            assert!(!out.contains("stop copying DB.S.A"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn a_failed_policy_read_must_not_evict_every_copied_table() {
+            let out = printed(false, true).await;
+            eprintln!("{out}");
+            assert!(!out.contains("stop copying DB.S.A"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn a_dry_run_on_a_missing_local_store_creates_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("never-made");
+            let pair = clients(false, false).await;
+            let out = preview(&dry_run_settings(&store), pair)
+                .await
+                .map_err(|e| e.to_string());
+            eprintln!("{out:?}");
+            assert!(!store.exists(), "the dry run created {}", store.display());
         }
     }
 }

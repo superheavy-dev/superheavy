@@ -65,6 +65,16 @@ certificate = "/etc/superheavy/tls/tls.crt"
 private_key = "/etc/superheavy/tls/tls.key"
 {{- end }}
 
+{{ include "superheavy.copyConfig" . }}
+{{- if $server.ui.enabled }}
+
+[ui]
+listen = "0.0.0.0:8086"
+peers_dns = "{{ include "superheavy.fullname" . }}-peers.{{ .Release.Namespace }}.svc:8086"
+{{- end }}
+{{- end }}
+
+{{- define "superheavy.copyConfig" -}}
 [copy]
 source = {{ required "copy.source is required" .Values.copy.source | quote }}
 store = {{ include "superheavy.storeUrl" . | quote }}
@@ -77,10 +87,37 @@ tolerance_seconds = {{ .Values.copy.toleranceSeconds | int }}
 {{ $table | quote }} = {{ $seconds | int }}
 {{- end }}
 {{- end }}
-{{- if $server.ui.enabled }}
-
-[ui]
-listen = "0.0.0.0:8086"
-peers_dns = "{{ include "superheavy.fullname" . }}-peers.{{ .Release.Namespace }}.svc:8086"
 {{- end }}
+
+{{/*
+The sync daemon's superheavy.toml: the copy it keeps and its [sync] table.
+*/}}
+{{- define "superheavy.syncConfig" -}}
+{{- $sync := .Values.sync -}}
+telemetry = {{ .Values.telemetry }}
+
+{{ include "superheavy.copyConfig" . }}
+
+[sync]
+databases = {{ $sync.databases | default list | toJson }}
+schemas = {{ $sync.schemas | default list | toJson }}
+include = {{ $sync.include | default list | toJson }}
+exclude = {{ $sync.exclude | default list | toJson }}
+protected = {{ $sync.protected }}
+max_usd_per_day = {{ printf "%f" (required "sync.maxUsdPerDay is required" $sync.maxUsdPerDay | float64) }}
+credit_price = {{ printf "%f" (required "sync.creditPrice is required" $sync.creditPrice | float64) }}
+account = {{ required "sync.account is required" $sync.account | quote }}
+user = {{ required "sync.user is required" $sync.user | quote }}
+role = {{ required "sync.role is required" $sync.role | quote }}
+warehouse = {{ required "sync.warehouse is required" $sync.warehouse | quote }}
+database = {{ required "sync.database is required" $sync.database | quote }}
+schema = {{ required "sync.schema is required" $sync.schema | quote }}
+private_key_path = "/etc/superheavy/snowflake/rsa_key.p8"
+{{- with $sync.storageIntegration }}
+storage_integration = {{ . | quote }}
+{{- end }}
+{{- with $sync.policyRole }}
+policy_role = {{ . | quote }}
+{{- end }}
+serve_as_roles = {{ $sync.serveAsRoles | default list | toJson }}
 {{- end }}

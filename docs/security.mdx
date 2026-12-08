@@ -12,7 +12,7 @@ credentials it holds, and the checks behind each answer.
 | Part | Holds | Reaches |
 | --- | --- | --- |
 | `superheavy estimate` | The connection from `connections.toml` or `SNOWFLAKE_*` variables | Your account's host and, unless telemetry is off, `tel.superheavy.dev` |
-| `superheavy sync` | A key pair for one Snowflake user; write access to the copy | Snowflake, the copy's store and, unless telemetry is off, `tel.superheavy.dev` |
+| `superheavy serve` with `[sync]` | A key pair for one Snowflake user; write access to the copy | Snowflake, the copy's store and, unless telemetry is off, `tel.superheavy.dev` |
 | `superheavy serve` | No Snowflake credentials; read access to the copy | Snowflake on each client's own session, the copy's store and, with `[copy]` and unless telemetry is off, `tel.superheavy.dev` |
 | `superheavy serve` with `[pgwire]` | The key that verifies tenant tokens; read access to the copy | The copy's store |
 
@@ -69,8 +69,9 @@ when its record cannot be written.
 | Snowflake's current time cannot be bounded from its responses, for example after the host was suspended | Statements go to Snowflake until a response bounds it again. |
 | A write through Superheavy touches a copied table | The table goes to Snowflake until sync commits a newer copy. |
 | An audit record cannot be written | The request is not forwarded. |
-| The plan's account differs from the connection's account | `sync run` stops. |
-| A table is not approved in the plan | It is not copied. |
+| The `[copy]` `source` differs from the account sync connects to | Sync does not start. |
+| A table is outside the `[sync]` databases and schemas, or excluded | It is not copied. |
+| `state/copied.json` in the store is unreadable, or another sync changed it since this one read it | Sync does not start, or does not apply the change and logs an error. |
 | A pgwire token's signature, algorithm, `exp`, `nbf`, issuer or audience does not verify | The connection is refused. |
 
 ## Tenant isolation for Postgres clients
@@ -82,5 +83,5 @@ runs. [Serve Postgres clients](/postgres#tenant-isolation) has the configuration
 
 ## Telemetry
 
-`superheavy estimate`, `superheavy sync` and `superheavy serve` send anonymous usage data,
+`superheavy estimate` and `superheavy serve` send anonymous usage data,
 never data, SQL, names or credentials. [Telemetry](/telemetry) lists how to turn it off.

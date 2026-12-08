@@ -70,6 +70,28 @@ pub struct Lists {
     pub exclude: BTreeSet<TableRef>,
 }
 
+/// Bounds the owner sets on a selection beyond the lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limits {
+    /// A family is picked only while its ratio reaches this.
+    pub stop_ratio: f64,
+    /// Families are picked only while the sync credits per day of every selected table stay
+    /// within this. Included tables count first, even past it.
+    pub sync_credits_per_day: Option<f64>,
+    /// Tables outside the configured scope. They are never selected, like excluded ones.
+    pub outside: BTreeSet<TableRef>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            stop_ratio: STOP_RATIO,
+            sync_credits_per_day: None,
+            outside: BTreeSet::new(),
+        }
+    }
+}
+
 /// What one copy of a table costs. Copies keep a sync warehouse up; those that arrive while it is
 /// still up share the resume it already billed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,10 +151,10 @@ impl Ratio {
         }
     }
 
-    fn pays(self) -> bool {
+    fn pays(self, stop_ratio: f64) -> bool {
         match self {
             Ratio::NoAddedCost => true,
-            Ratio::Finite(ratio) => ratio >= STOP_RATIO,
+            Ratio::Finite(ratio) => ratio >= stop_ratio,
         }
     }
 
@@ -149,6 +171,7 @@ impl Ratio {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Excluded,
+    OutsideScope,
     Policy(Policy),
     Ineligible(Vec<Ineligible>),
     /// A family reads the table but the source did not list it.
@@ -204,6 +227,11 @@ pub enum FamilyDecision {
         ratio: Ratio,
         remaining_sync_credits_per_day: f64,
     },
+    /// Worth the tables it still needs, but syncing them would pass the sync budget.
+    OverBudget {
+        ratio: Ratio,
+        remaining_sync_credits_per_day: f64,
+    },
     /// These tables can never be selected.
     Blocked { tables: Vec<TableRef> },
     /// The family cannot move off the source, for these reasons.
@@ -238,6 +266,27 @@ pub fn select(
     model: &CostModel,
     window_days: f64,
 ) -> Selection {
+    select_within(
+        families,
+        facts,
+        lists,
+        model,
+        window_days,
+        &Limits::default(),
+    )
+}
+
+/// As [`select`], stopping at `limits.stop_ratio` instead of [`STOP_RATIO`], skipping a family
+/// whose remaining sync cost would pass `limits.sync_credits_per_day` for the next best one, and
+/// blocking the tables in `limits.outside`.
+pub fn select_within(
+    families: &[Family],
+    facts: &[TableFacts],
+    lists: &Lists,
+    model: &CostModel,
+    window_days: f64,
+    limits: &Limits,
+) -> Selection {
     let facts: BTreeMap<&TableRef, &TableFacts> = facts.iter().map(|f| (&f.table, f)).collect();
     let tables: BTreeSet<&TableRef> = families
         .iter()
@@ -247,7 +296,12 @@ pub fn select(
         .collect();
     let blocks: BTreeMap<&TableRef, Vec<Block>> = tables
         .iter()
-        .map(|&table| (table, blocks(table, facts.get(table).copied(), lists)))
+        .map(|&table| {
+            (
+                table,
+                blocks(table, facts.get(table).copied(), lists, limits),
+            )
+        })
         .collect();
     let is_blocked = |table: &TableRef| !blocks[table].is_empty();
     let sync: BTreeMap<&TableRef, SyncEstimate> = facts
@@ -285,20 +339,34 @@ pub fn select(
     let is_open = |f: &Family| f.unsupported.is_empty() && !f.tables.iter().any(is_blocked);
     let open: Vec<&Family> = families.iter().filter(|f| is_open(f)).collect();
     let mut picked: BTreeMap<&str, (usize, Ratio, f64)> = BTreeMap::new();
+    let mut over_budget: BTreeSet<&str> = BTreeSet::new();
+    let mut spent: f64 = selected
+        .keys()
+        .map(|table| sync_credits(table))
+        .fold(0.0, |total, x| total + x);
     loop {
         let best = open
             .iter()
-            .filter(|f| !picked.contains_key(f.id.as_str()))
+            .filter(|f| !picked.contains_key(f.id.as_str()) && !over_budget.contains(f.id.as_str()))
             .map(|&f| (f, ratio_of(f, &selected)))
             .max_by(|(a, ra), (b, rb)| {
                 ra.rank(*rb)
                     .then(credits_per_day(a).total_cmp(&credits_per_day(b)))
                     .then(b.id.cmp(&a.id))
             });
-        let Some((family, ratio)) = best.filter(|(_, ratio)| ratio.pays()) else {
+        let Some((family, ratio)) = best.filter(|(_, ratio)| ratio.pays(limits.stop_ratio)) else {
             break;
         };
         let added = remaining_cost(family, &selected);
+        if limits
+            .sync_credits_per_day
+            .is_some_and(|budget| added > 0.0 && spent + added > budget)
+        {
+            over_budget.insert(&family.id);
+            continue;
+        }
+        spent += added;
+        over_budget.clear();
         for table in &family.tables {
             selected
                 .entry(table)
@@ -315,6 +383,13 @@ pub fn select(
                     order,
                     ratio,
                     added_sync_credits_per_day: added,
+                }
+            } else if over_budget.contains(family.id.as_str())
+                && ratio_of(family, &selected).pays(limits.stop_ratio)
+            {
+                FamilyDecision::OverBudget {
+                    ratio: ratio_of(family, &selected),
+                    remaining_sync_credits_per_day: remaining_cost(family, &selected),
                 }
             } else if !family.unsupported.is_empty() {
                 FamilyDecision::Unsupported {
@@ -388,7 +463,15 @@ pub fn select(
     }
 }
 
-fn blocks(table: &TableRef, facts: Option<&TableFacts>, lists: &Lists) -> Vec<Block> {
+fn blocks(
+    table: &TableRef,
+    facts: Option<&TableFacts>,
+    lists: &Lists,
+    limits: &Limits,
+) -> Vec<Block> {
+    if limits.outside.contains(table) {
+        return vec![Block::OutsideScope];
+    }
     let mut blocks = Vec::new();
     if lists.exclude.contains(table) {
         blocks.push(Block::Excluded);
@@ -590,6 +673,129 @@ mod tests {
         approx(finite(ratio), 1.975);
         approx(*remaining_sync_credits_per_day, 0.4);
         assert_eq!(selection.tables[&t("B")].decision, Decision::NotSelected);
+    }
+
+    #[test]
+    fn a_lower_stop_ratio_keeps_families_the_default_drops() {
+        let families = [
+            family("pays", &["A"], 7.0 * 0.8),
+            family("short", &["B"], 7.0 * 0.79),
+            family("idle", &["C"], 7.0 * 0.39),
+        ];
+        let tables = [
+            facts("A", GB, 24 * 7),
+            facts("B", GB, 24 * 7),
+            facts("C", GB, 24 * 7),
+        ];
+        let limits = Limits {
+            stop_ratio: 1.0,
+            ..Limits::default()
+        };
+        let selection = select_within(
+            &families,
+            &tables,
+            &Lists::default(),
+            &model(),
+            7.0,
+            &limits,
+        );
+        assert!(matches!(
+            decision(&selection, "short"),
+            FamilyDecision::Picked { order: 2, .. }
+        ));
+        assert!(matches!(
+            decision(&selection, "idle"),
+            FamilyDecision::BelowRatio { .. }
+        ));
+        assert_eq!(selection.tables[&t("C")].decision, Decision::NotSelected);
+    }
+
+    #[test]
+    fn families_past_the_budget_are_skipped_for_cheaper_ones_and_included_tables_count_first() {
+        let families = [
+            family("best", &["A"], 7.0 * 2.0),
+            family("next", &["B"], 7.0 * 1.6),
+            family("third", &["C"], 7.0 * 1.0),
+            family("big", &["L"], 7.0 * 100.0),
+        ];
+        let tables = [
+            facts("A", GB, 24 * 7),
+            facts("B", GB, 24 * 7),
+            facts("C", GB, 24 * 7),
+            facts("D", GB, 24 * 7),
+            facts("L", 110 * GB, 1_000 * 7),
+        ];
+        let limits = Limits {
+            sync_credits_per_day: Some(0.8),
+            ..Limits::default()
+        };
+        let selection = select_within(
+            &families,
+            &tables,
+            &Lists::default(),
+            &model(),
+            7.0,
+            &limits,
+        );
+        assert!(matches!(
+            decision(&selection, "best"),
+            FamilyDecision::Picked { order: 1, .. }
+        ));
+        assert!(matches!(
+            decision(&selection, "next"),
+            FamilyDecision::Picked { order: 2, .. }
+        ));
+        let FamilyDecision::OverBudget {
+            remaining_sync_credits_per_day,
+            ..
+        } = decision(&selection, "third")
+        else {
+            panic!("{selection:#?}");
+        };
+        approx(*remaining_sync_credits_per_day, 0.4);
+        assert!(matches!(
+            decision(&selection, "big"),
+            FamilyDecision::OverBudget { .. }
+        ));
+        assert_eq!(selection.tables[&t("C")].decision, Decision::NotSelected);
+        assert_eq!(selection.tables[&t("L")].decision, Decision::NotSelected);
+
+        let lists = Lists {
+            include: [t("D")].into(),
+            exclude: BTreeSet::new(),
+        };
+        let selection = select_within(&families, &tables, &lists, &model(), 7.0, &limits);
+        assert!(matches!(
+            decision(&selection, "best"),
+            FamilyDecision::Picked { order: 1, .. }
+        ));
+        assert!(matches!(
+            decision(&selection, "next"),
+            FamilyDecision::OverBudget { .. }
+        ));
+    }
+
+    #[test]
+    fn tables_outside_the_scope_block_their_families() {
+        let families = [family("reads_a", &["A"], 7.0 * 100.0)];
+        let tables = [facts("A", GB, 24 * 7)];
+        let limits = Limits {
+            outside: [t("A")].into(),
+            ..Limits::default()
+        };
+        let lists = Lists {
+            include: [t("A")].into(),
+            exclude: BTreeSet::new(),
+        };
+        let selection = select_within(&families, &tables, &lists, &model(), 7.0, &limits);
+        assert_eq!(
+            selection.tables[&t("A")].decision,
+            Decision::Blocked(vec![Block::OutsideScope])
+        );
+        assert!(matches!(
+            decision(&selection, "reads_a"),
+            FamilyDecision::Blocked { .. }
+        ));
     }
 
     #[test]

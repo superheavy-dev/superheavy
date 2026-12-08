@@ -70,12 +70,6 @@ jobs:
       - name: Check the Compose file
         env:
           SUPERHEAVY_VERSION: ci
-          SUPERHEAVY_S3_BUCKET: my-bucket
-          SNOWFLAKE_ACCOUNT: myorg-myaccount
-          SNOWFLAKE_USER: SUPERHEAVY_SYNC
-          SNOWFLAKE_ROLE: SUPERHEAVY_SYNC
-          SNOWFLAKE_WAREHOUSE: SUPERHEAVY_WH
-          SNOWFLAKE_DATABASE: SALES
         run: docker compose -f deploy/docker-compose.yml config --quiet
       - name: Package the chart and the Compose file for the workspace version
         env:

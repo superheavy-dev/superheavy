@@ -10,8 +10,8 @@ stays live.
 
 ## Reading policies
 
-`superheavy sync run` reads the policies of every approved table every 5 minutes, as
-`SNOWFLAKE_USER` in `SNOWFLAKE_POLICY_ROLE` (or in `SNOWFLAKE_ROLE` when that is not set), and
+Sync reads the policies of every copied table every 5 minutes, as the `[sync]` `user` in its
+`policy_role` (or in its `role` when that is not set), and
 stores one policy state per table beside the copy. Superheavy reads only that state.
 `SUPERHEAVY_POLICY_EVERY_SECONDS` sets another interval, in whole seconds from 60 to 3600: below
 a minute each cycle would pay Snowflake's 60-second resume minimum again.
@@ -23,7 +23,7 @@ The policy role needs:
   Snowflake returns an empty policy list, not an error, to a role without them, so Superheavy
   tests the privileges on every cycle and treats a cycle it cannot prove complete as unknown.
 - USAGE on each database and schema, and a privilege such as REFERENCES on each table it checks.
-- USAGE on `SNOWFLAKE_WAREHOUSE`, which the policy reads run on.
+- USAGE on the `[sync]` `warehouse`, which the policy reads run on.
 - SELECT on each mapping table a row access policy body reads.
 
 The APPLY privileges also let a role attach and detach policies, so grant them to a role used
@@ -34,7 +34,7 @@ only for reading policies.
 Two kinds of reads in a cycle need a running warehouse: `INFORMATION_SCHEMA.POLICY_REFERENCES`,
 and `SELECT DISTINCT` on the mapping tables of row access policies. Every other statement,
 including the privilege check, is cloud-services only. Snowflake bills at least 60 seconds each time a
-warehouse resumes, so right after the reads `SNOWFLAKE_ROLE` suspends `SNOWFLAKE_WAREHOUSE`,
+warehouse resumes, so right after the reads the `[sync]` `role` suspends its `warehouse`,
 unless a copy round is running, Snowflake lists any statement running or queued on it, or its
 `AUTO_RESUME` is off. That
 needs OPERATE on the warehouse; without it sync records that once in the
@@ -55,17 +55,17 @@ Each warehouse size up doubles the credits. Suspending also drops the warehouse'
 give sync a warehouse of its own rather than one other workloads share. A longer interval also lengthens the time a policy
 change takes to reach Superheavy; see [detection windows](#detection-windows).
 
-## Planning and approving protected tables
+## Selecting protected tables
 
-`superheavy sync plan` and `superheavy sync approve` read the policies of each protected table the
-same way and accept it only when the copy can hold a copy that keeps them: no aggregation or join
+With `protected = true` under `[sync]`, sync reads the policies of each protected table it would
+copy the same way and copies it only when the copy can keep them: no aggregation or join
 policy, inactive row access policy or unknown policy kind is attached, the policies were read for
-the table the plan lists and exclude only columns that read saw, a masking or projection policy
+the table Snowflake lists and exclude only columns that read saw, a masking or projection policy
 leaves at least one column,
 and a row access policy is role-only, keeps its database roles in the table's database, and has a
-serve-as role to copy under. Set `SNOWFLAKE_SERVE_AS_ROLES` for `plan` and `approve` as for
-`run`. Every other protected table, and every table whose policies cannot be read, stays blocked
-and `approve` refuses it.
+serve-as role to copy under. Every other protected table, and every table whose policies cannot
+be read, is not copied, and a copied table that gains such a policy stops being copied at the
+next pass. Without `protected = true`, no protected table is copied.
 
 ## Masking and projection policies
 
@@ -112,9 +112,9 @@ any mapping table its body reads is stored in a database other than the table's.
 
 ### The serve-as grant
 
-Superheavy copies a row-access table only for the roles you list in `SNOWFLAKE_SERVE_AS_ROLES`,
-comma-separated and spelled as Snowflake stores them, typically the role a BI tool connects with.
-Each listed role must be granted to `SNOWFLAKE_USER`, hold USAGE on `SNOWFLAKE_WAREHOUSE` and be
+Superheavy copies a row-access table only for the roles you list in `serve_as_roles` under
+`[sync]`, spelled as Snowflake stores them, typically the role a BI tool connects with.
+Each listed role must be granted to the `[sync]` `user`, hold USAGE on its `warehouse` and be
 able to write to the sync stage:
 
 ```sql
@@ -190,7 +190,7 @@ Superheavy sends a query to Snowflake, which answers it under its own policies, 
 - A table whose copy does not hold exactly the columns its policy state leaves servable.
 - A table whose policy state is older than two policy intervals plus 30 seconds (630 seconds at
   the default 5 minutes), which happens when two policy cycles in a row do not complete. Each
-  state records this age from the interval of the sync run that wrote it; a state written by an
+  state records this age from the interval of the sync that wrote it; a state written by an
   earlier version without it keeps 150 seconds. The age counts from the start of the cycle's
   reads, so a slow cycle or the S3 store's 5-second reuse delays when a change is seen but
   never extends this limit. A state that claims to be read after Superheavy's clock, or to
@@ -200,7 +200,7 @@ Superheavy sends a query to Snowflake, which answers it under its own policies, 
   statement to Snowflake if the state expired meanwhile or Snowflake's clock now reads earlier than
   the state's read time.
 
-Upgrade the servers before or together with `superheavy sync`. A server from before the
+Upgrade the servers before or together with sync. A server from before the
 policy interval setting ages every state by a fixed 150 seconds, so with a 5-minute interval it
 sends each table to Snowflake for about half of every cycle.
 - A table fenced by a write that the copy does not include yet.

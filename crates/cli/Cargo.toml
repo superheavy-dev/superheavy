@@ -1,6 +1,6 @@
 [package]
 name = "superheavy"
-description = "The superheavy command: estimate the savings, plan and run the mirror, and serve the front door."
+description = "The superheavy command: estimate the savings, and run Superheavy's servers and sync."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2,7 +2,7 @@
 title: "Telemetry"
 ---
 
-`superheavy estimate`, `superheavy sync` and `superheavy serve` send anonymous usage data to
+`superheavy estimate` and `superheavy serve` send anonymous usage data to
 the Superheavy project: which commands run and with which flags, how long each stage takes, which
 kinds of error occur, counts of tables, query shapes and queries and why they can or cannot be
 served, and the savings each estimate finds. It shows which features are used, where runs are slow and what keeps queries on
@@ -24,18 +24,17 @@ Any one of these turns telemetry off:
 - Put `enabled = false` in the settings file, `$XDG_CONFIG_HOME/superheavy/telemetry.toml`, or
   `~/.config/superheavy/telemetry.toml` when `XDG_CONFIG_HOME` is not set
   (`%APPDATA%\superheavy\telemetry.toml` on Windows).
-- For `superheavy sync run` only, put `enabled = false` in `telemetry.toml` in its `--root`
-  directory; for `superheavy serve`, in the `work_dir` of its `[copy]` table.
+- For `superheavy serve` only, put `enabled = false` in `telemetry.toml` in the `work_dir` of its
+  `[copy]` table.
 - For `superheavy serve`, put `telemetry = false` in its `superheavy.toml`.
 
 Telemetry is also off in CI: when `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `CIRCLECI`,
 `JENKINS_URL`, `TF_BUILD`, `TEAMCITY_VERSION`, `CODEBUILD_BUILD_ID`, `BITBUCKET_BUILD_NUMBER`,
 `TRAVIS` or `DRONE` is set to anything but an empty value. It is off when neither `HOME` nor
-`XDG_CONFIG_HOME` is set, except for `superheavy sync run` and `superheavy serve`, and when
+`XDG_CONFIG_HOME` is set, except for `superheavy serve`, and when
 a settings file cannot be read or is not a regular file.
 
-`superheavy sync run` keeps its install id in `telemetry.toml` in its `--root` directory, and
-`superheavy serve` in the `work_dir` of its `[copy]` table, so a container whose home directory does not persist keeps one install id across restarts. The first
+`superheavy serve` keeps its install id in `telemetry.toml` in the `work_dir` of its `[copy]` table, so a container whose home directory does not persist keeps one install id across restarts. The first
 run in a root directory that exists prints the notice and sends nothing, unless the user's
 settings file shows the notice was already printed; its install id is then reused. A run whose
 root directory does not exist yet sends nothing and writes nothing.
@@ -52,8 +51,7 @@ nor written, and nothing is sent, not even a record that telemetry is off.
   run sends nothing.
 - `superheavy telemetry show` prints the last 10 batches the collector accepted from your
   user account. They are kept in `telemetry-sent.jsonl` next to the settings file, or in the
-  `--root` directory for `superheavy sync run` (the `work_dir` for `superheavy serve`)
-  without a home directory.
+  `work_dir` for `superheavy serve` without a home directory.
 - `SUPERHEAVY_TELEMETRY_DEBUG=1` prints each batch to stderr instead of sending it.
 
 ## How it is sent
@@ -63,8 +61,8 @@ nor written, and nothing is sent, not even a record that telemetry is off.
   URL instead, such as a collector of your own.
 - `superheavy serve` with a `[copy]` table sends the counts of the queries it routed once a day and when it stops,
   each in a batch of its own, and nothing for a day in which it routed none.
-- A command sends one batch when it ends. `superheavy sync run` also sends a heartbeat when it
-  starts, once a day and when it stops, each in a batch of its own. A detached copy of the binary
+- A command sends one batch when it ends. `superheavy serve` with `[sync]` also sends a sync
+  heartbeat when it starts, once a day and when it stops, each in a batch of its own. A detached copy of the binary
   sends each batch, so no command waits for the network, not even while the daemon shuts down.
   Before each batch, and again in that copy just before it posts, the settings files are read
   again and the batch is checked against the schema, so nothing more is sent once
@@ -91,7 +89,7 @@ for 3 months.
 | `schema` | the integer 1 | Version of this schema. Always 1. |
 | `install_id` | uuid | A random UUID v4 made on the first run and kept in telemetry.toml. It is not derived from anything about you, your machine or your account. |
 | `session_id` | uuid | A random UUID v4 made for each process, so the events of one run can be grouped. |
-| `product` | one of `estimate`, `sync`, `serve` | Which command sent the batch: `superheavy estimate`, `superheavy sync` or `superheavy serve`. |
+| `product` | one of `estimate`, `sync`, `serve` | What sent the batch: `superheavy estimate`, the sync in `superheavy serve`, or the rest of `superheavy serve`. |
 | `version` | a version number such as 1.2.3 or 1.2.3-rc.1 | The Superheavy version of the CLI, such as 1.2.3 or 1.2.3-rc.1. |
 | `os` | one of `linux`, `macos`, `windows`, `other` | Operating system. |
 | `arch` | one of `x86_64`, `aarch64`, `other` | CPU architecture. |
@@ -112,7 +110,7 @@ One per command run, when it ends.
 
 | Field | Type | What it is |
 |---|---|---|
-| `command` | one of `estimate`, `sync_plan`, `sync_approve`, `sync_run` | The command. |
+| `command` | one of `estimate`, `sync_plan`, `sync_approve`, `sync_run` | The command. This version sends only `estimate`; the schema keeps the others for earlier versions. |
 | `flags` | list of `connection`, `credit_price`, `days`, `commitment`, `commitment_end`, `out`, `json`, `yes`, `show_sql`, `include`, `exclude`, `plan`, `revision`, `root` | Names of the flags given on the command line. Never their values. |
 | `days` | integer (optional) | The --days value, a whole number of days. |
 | `duration_ms` | integer | Wall time of the command in milliseconds. |
@@ -147,7 +145,7 @@ One per estimate that finishes, with where its time went and what it found.
 
 ### `sync_plan`
 
-One per sync plan that finishes.
+Not sent by this version; the schema keeps it for earlier versions.
 
 | Field | Type | What it is |
 |---|---|---|
@@ -158,12 +156,12 @@ One per sync plan that finishes.
 | `tables_blocked` | integer | Tables that cannot be copied. |
 | `block_reasons` | map from a fixed list of reasons to integer | Number of blocked tables per reason, such as policy_protected, unsupported_type:geography or unsupported_object:view. Type and object names not in the fixed list are sent as other. |
 | `families` | integer | Distinct read query shapes. |
-| `family_outcomes` | map from `picked`, `below_ratio`, `blocked`, `unsupported` to integer | Query shapes per outcome. |
+| `family_outcomes` | map from `picked`, `below_ratio`, `over_cap`, `blocked`, `unsupported` to integer | Query shapes per outcome. |
 | `incomplete_sibling_census` | boolean | Whether the check for tables sharing a creation time could not finish. |
 
 ### `sync_approve`
 
-One per approval that is recorded.
+Not sent by this version; the schema keeps it for earlier versions.
 
 | Field | Type | What it is |
 |---|---|---|
@@ -171,13 +169,13 @@ One per approval that is recorded.
 
 ### `sync_heartbeat`
 
-Sent by sync run when it starts, once a day while it runs, and when it stops.
+Sent by the sync in `superheavy serve` when it starts, once a day while it runs, and when it stops.
 
 | Field | Type | What it is |
 |---|---|---|
 | `reason` | one of `start`, `daily`, `stop` | Why the heartbeat was sent. |
 | `uptime_s` | integer | Seconds since the daemon started. |
-| `tables` | integer | Number of approved tables it copies. |
+| `tables` | integer | Number of tables it copies. |
 
 ### `serve_statements`
 

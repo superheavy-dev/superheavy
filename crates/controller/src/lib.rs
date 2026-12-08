@@ -307,7 +307,7 @@ impl Config {
 pub struct Controller<A, C, S, W> {
     source: SourceId,
     config: Config,
-    approved: BTreeMap<TableRef, Layout>,
+    approved: Mutex<BTreeMap<TableRef, Layout>>,
     adapter: A,
     catalog: C,
     store: S,
@@ -383,7 +383,7 @@ where
         Ok(Self {
             source,
             config,
-            approved,
+            approved: Mutex::new(approved),
             adapter,
             catalog,
             store,
@@ -429,15 +429,68 @@ where
     /// derived before: each derived table maps to the approved table whose layout its copies
     /// take. A table no longer derived keeps its stored state; [`Controller::withdraw`] takes
     /// its copy out of service.
-    pub fn derive(&self, derived: BTreeMap<TableRef, TableRef>) {
+    /// A derived table whose base is no longer tracked is left out.
+    pub fn derive(&self, mut derived: BTreeMap<TableRef, TableRef>) {
+        let approved = self.approved.lock().expect("lock poisoned");
         assert!(
             derived
-                .iter()
-                .all(|(table, base)| table.source == self.source
-                    && self.approved.contains_key(base)
-                    && !self.approved.contains_key(table))
+                .keys()
+                .all(|table| table.source == self.source && !approved.contains_key(table))
         );
+        derived.retain(|_, base| approved.contains_key(base));
         *self.derived.lock().expect("lock poisoned") = derived;
+    }
+
+    /// Polls and copies `table`, laid out as `layout`, from the next poll and copy round on.
+    pub fn track(&self, table: TableRef, layout: Layout) {
+        assert!(table.source == self.source);
+        self.approved
+            .lock()
+            .expect("lock poisoned")
+            .insert(table, layout);
+    }
+
+    /// Stops polling and copying `table` and the tables derived from it, then withdraws their
+    /// committed copies as [`Controller::withdraw`] does, all between two copy rounds, so no
+    /// round copies them again once withdrawn. Returns the tables whose copy it withdrew. When
+    /// another poller holds the epoch, or a withdrawal fails, the tables stay tracked and it
+    /// returns the error.
+    pub async fn untrack(&self, table: &TableRef) -> Result<Vec<TableRef>, ControllerError> {
+        let _copying = self.copier.lock().await;
+        if !self.holds_epoch().await? {
+            return Err(ControllerError::AnotherPoller);
+        }
+        let layout = self.approved.lock().expect("lock poisoned").remove(table);
+        let derived: Vec<(TableRef, TableRef)> = {
+            let mut derived = self.derived.lock().expect("lock poisoned");
+            let gone: Vec<(TableRef, TableRef)> = derived
+                .iter()
+                .filter(|(_, base)| *base == table)
+                .map(|(t, b)| (t.clone(), b.clone()))
+                .collect();
+            for (t, _) in &gone {
+                derived.remove(t);
+            }
+            gone
+        };
+        let mut withdrawn = Vec::new();
+        for each in std::iter::once(table).chain(derived.iter().map(|(t, _)| t)) {
+            match self.withdraw_between_rounds(each).await {
+                Ok(true) => withdrawn.push(each.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    if let Some(layout) = layout {
+                        self.approved
+                            .lock()
+                            .expect("lock poisoned")
+                            .insert(table.clone(), layout);
+                    }
+                    self.derived.lock().expect("lock poisoned").extend(derived);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(withdrawn)
     }
 
     /// Withdraws `table`'s committed copy, so no reader serves it and no poll confirms it
@@ -446,6 +499,10 @@ where
     /// round.
     pub async fn withdraw(&self, table: &TableRef) -> Result<bool, ControllerError> {
         let _copying = self.copier.lock().await;
+        self.withdraw_between_rounds(table).await
+    }
+
+    async fn withdraw_between_rounds(&self, table: &TableRef) -> Result<bool, ControllerError> {
         loop {
             if !self.holds_epoch().await? {
                 return Ok(false);
@@ -467,10 +524,13 @@ where
     }
 
     fn tables(&self) -> Vec<(TableRef, Layout)> {
+        let approved = self.approved.lock().expect("lock poisoned");
         let derived = self.derived.lock().expect("lock poisoned");
-        let mut tables: BTreeMap<TableRef, Layout> = self.approved.clone();
+        let mut tables: BTreeMap<TableRef, Layout> = approved.clone();
         for (table, base) in derived.iter() {
-            tables.insert(table.clone(), self.approved[base].clone());
+            if let Some(layout) = approved.get(base) {
+                tables.insert(table.clone(), layout.clone());
+            }
         }
         tables.into_iter().collect()
     }

@@ -6,6 +6,7 @@ mod fencing;
 mod late_polls;
 mod lost_poll_attacks;
 mod lost_since;
+mod membership;
 mod review;
 mod schedules;
 mod sim;

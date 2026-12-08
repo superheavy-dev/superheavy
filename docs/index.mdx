@@ -11,11 +11,11 @@ Superheavy is one binary, `superheavy`, with three commands:
 | Command | What it does |
 | --- | --- |
 | `superheavy estimate` | Reads your account's usage logs and prints what Superheavy would save a month. |
-| `superheavy sync` | Picks the tables worth copying, records your approval, and keeps their copies fresh. |
-| `superheavy serve` | Speaks the Snowflake driver protocol, answers eligible statements from the copy and forwards the rest to Snowflake. With `[pgwire]` in `superheavy.toml`, it also answers Postgres clients from the copy, scoped per tenant by signed tokens. |
+| `superheavy serve` | Speaks the Snowflake driver protocol, answers eligible statements from the copy and forwards the rest to Snowflake. With `[sync]` in `superheavy.toml`, it also picks the tables worth copying within a daily cap and keeps their copies fresh; with `[pgwire]`, it also answers Postgres clients from the copy, scoped per tenant by signed tokens. |
+| `superheavy telemetry` | Shows or changes whether anonymous usage data is sent. |
 
 `bypass = true` in `superheavy.toml` sends every query live from the next statement, with no
-restart, and `superheavy telemetry` shows or changes whether anonymous usage data is sent.
+restart.
 
 <CardGroup cols={2}>
   <Card title="Quickstart" href="/quickstart">

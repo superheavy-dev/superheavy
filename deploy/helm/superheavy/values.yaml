@@ -20,7 +20,8 @@ snowflake:
 
 # The S3 location the sync daemon writes and the servers read.
 copy:
-  # The account identifier the plan was made for, as `superheavy sync plan` prints it.
+  # The Snowflake account as ORGNAME-ACCOUNTNAME in capitals, as
+  # SELECT CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME() returns it.
   source: ""
   bucket: ""
   prefix: copy
@@ -68,22 +69,45 @@ server:
     # so allow above must include the pod network.
     enabled: false
 
+# The sync daemon, `superheavy serve --role sync`: it copies the tables in these databases and
+# schemas whose reads save more than their copies cost, within maxUsdPerDay, and keeps its list
+# of copied tables in the bucket, so it needs no volume of its own.
 sync:
   enabled: true
-  # The approved plan file, from `superheavy sync plan` and `superheavy sync approve`.
-  plan: ""
-  # Environment variables for `superheavy sync run` (SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER,
-  # SNOWFLAKE_ROLE, SNOWFLAKE_WAREHOUSE, SNOWFLAKE_DATABASE, SNOWFLAKE_SCHEMA and the optional
-  # ones `superheavy sync --help` lists, such as SNOWFLAKE_STORAGE_INTEGRATION).
-  env: {}
+  databases: []
+  # As DATABASE.SCHEMA.
+  schemas: []
+  # Tables always copied, even past the daily cap.
+  include: []
+  # Tables, schemas and databases never copied.
+  exclude: []
+  # Copy tables under masking or row access policies when the copy can keep their policies.
+  protected: false
+  # The most sync may spend on copies per day, in US dollars.
+  maxUsdPerDay: null
+  # Your price per Snowflake credit, in US dollars.
+  creditPrice: null
+  account: ""
+  user: ""
+  role: ""
+  warehouse: ""
+  # The database and schema of the stage copies unload to.
+  database: ""
+  schema: ""
+  # Optional: unload straight into the bucket instead of through an internal stage.
+  storageIntegration: ""
+  # Optional: the role policies and same-creation-time tables are read in.
+  policyRole: ""
+  # Optional: roles whose sessions may read tables under role-only row access policies.
+  serveAsRoles: []
   # A Secret holding the Snowflake private key under the key rsa_key.p8.
   privateKeySecret: ""
   serviceAccount:
     # IRSA: {eks.amazonaws.com/role-arn: <writer_role_arn from the Terraform module>}
     annotations: {}
-  persistence:
-    size: 10Gi
-    storageClassName: ""
+  # Local disk for building copies; the list of copied tables lives in the bucket.
+  workDir:
+    sizeLimit: 20Gi
   resources:
     requests:
       cpu: 500m

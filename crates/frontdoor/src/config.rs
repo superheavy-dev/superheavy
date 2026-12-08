@@ -73,6 +73,35 @@ use serde::Deserialize;
 /// [pgwire.tenancy.columns]
 /// "SALES.PUBLIC.ACCOUNTS" = "ACCOUNT_ID"
 ///
+/// # Optional: the sync daemon that keeps the copy. It picks the tables in these databases
+/// # and schemas whose reads save more than their copies cost, within the daily cap.
+/// [sync]
+/// databases = ["SALES"]
+/// schemas = ["ANALYTICS.PUBLIC"]
+/// # Tables always copied, and tables, schemas or databases never copied.
+/// include = ["SALES.PUBLIC.REGIONS"]
+/// exclude = ["SALES.PII"]
+/// # Copy tables under masking or row access policies when the copy can keep the policies.
+/// protected = false
+/// max_usd_per_day = 5.0
+/// # Your price per Snowflake credit in US dollars.
+/// credit_price = 3.0
+/// account = "myorg-myaccount"
+/// user = "SUPERHEAVY_SYNC"
+/// role = "SUPERHEAVY_SYNC"
+/// warehouse = "SUPERHEAVY_WH"
+/// # The database and schema of the stage copies unload to.
+/// database = "SUPERHEAVY"
+/// schema = "SYNC"
+/// # SNOWFLAKE_PRIVATE_KEY_PATH when unset.
+/// private_key_path = "rsa_key.p8"
+/// # Optional: unload straight to the s3:// store instead of through an internal stage.
+/// storage_integration = "SUPERHEAVY_S3"
+/// # Optional: a role that reads policies and the tables sharing a creation time.
+/// policy_role = "SUPERHEAVY_POLICY"
+/// # Optional: roles whose sessions may read tables under role-only row access policies.
+/// serve_as_roles = ["BI_READER"]
+///
 /// # Optional: a read-only dashboard over plain HTTP, for loopback and [clients] allow.
 /// [ui]
 /// listen = "127.0.0.1:8086"
@@ -91,6 +120,7 @@ pub struct Config {
     pub pgwire: Option<Pgwire>,
     pub tls: Option<Tls>,
     pub copy: Option<Mirror>,
+    pub sync: Option<Sync>,
     pub ui: Option<Ui>,
     /// While on, the Snowflake server sends every query live to Snowflake and records `bypass`
     /// as the reason. While on at startup, the server starts even when its first read of the
@@ -189,6 +219,51 @@ pub struct Mirror {
     /// Freshness tolerances in seconds by `DATABASE.SCHEMA.TABLE`.
     #[serde(default)]
     pub tolerances: BTreeMap<String, u64>,
+}
+
+/// `[sync]`: what the sync daemon copies and how it reaches Snowflake. Names are checked
+/// against Snowflake's rules when the daemon starts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sync {
+    /// Databases whose tables may be copied.
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// Schemas, as `DATABASE.SCHEMA`, whose tables may be copied.
+    #[serde(default)]
+    pub schemas: Vec<String>,
+    /// Tables copied whenever they are eligible, even past the daily cap.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Tables, schemas and databases never copied.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Whether tables under masking, projection or row access policies may be copied when the
+    /// copy can keep their policies.
+    #[serde(default)]
+    pub protected: bool,
+    /// The most sync may spend on copies per day, in US dollars.
+    pub max_usd_per_day: f64,
+    /// The price of one Snowflake credit, in US dollars.
+    pub credit_price: f64,
+    pub account: String,
+    pub user: String,
+    pub role: String,
+    pub warehouse: String,
+    /// The database of the stage copies unload to.
+    pub database: String,
+    /// The schema of the stage copies unload to.
+    pub schema: String,
+    /// The sync user's PKCS #8 private key; `SNOWFLAKE_PRIVATE_KEY_PATH` when unset.
+    pub private_key_path: Option<PathBuf>,
+    /// A storage integration for the `s3://` store: copies then unload straight into it
+    /// instead of through an internal stage.
+    pub storage_integration: Option<String>,
+    /// The role policies and same-creation-time tables are read in; `role` when unset.
+    pub policy_role: Option<String>,
+    /// Roles whose sessions may read tables under a role-only row access policy from the copy.
+    #[serde(default)]
+    pub serve_as_roles: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,6 +438,7 @@ struct File {
     tls: Option<Tls>,
     copy: Option<Mirror>,
     pgwire: Option<Pgwire>,
+    sync: Option<Sync>,
     ui: Option<Ui>,
 }
 
@@ -407,10 +483,54 @@ impl Config {
                 None
             }
         };
-        if serve.is_none() && file.pgwire.is_none() {
+        if serve.is_none() && file.pgwire.is_none() && file.sync.is_none() {
             return Err(invalid(
-                "nothing to serve: set listen for Snowflake drivers or [pgwire] for Postgres clients",
+                "nothing to run: set listen for Snowflake drivers, [pgwire] for Postgres clients or [sync] to keep the copy",
             ));
+        }
+        if let Some(sync) = &file.sync {
+            if file.copy.is_none() {
+                return Err(invalid(
+                    "[sync] needs [copy]: sync writes the copy to its store",
+                ));
+            }
+            if sync.databases.is_empty() && sync.schemas.is_empty() {
+                return Err(invalid(
+                    "[sync] needs databases or schemas: the tables sync may copy",
+                ));
+            }
+            for (key, value) in [
+                ("max_usd_per_day", sync.max_usd_per_day),
+                ("credit_price", sync.credit_price),
+            ] {
+                if !(value.is_finite() && value > 0.0) {
+                    return Err(invalid(&format!(
+                        "[sync] {key} must be a positive number of US dollars, not {value}"
+                    )));
+                }
+            }
+            for (key, value) in [
+                ("account", &sync.account),
+                ("user", &sync.user),
+                ("role", &sync.role),
+                ("warehouse", &sync.warehouse),
+                ("database", &sync.database),
+                ("schema", &sync.schema),
+            ] {
+                if value.trim().is_empty() {
+                    return Err(invalid(&format!("[sync] {key} is empty")));
+                }
+            }
+            if sync.storage_integration.is_some()
+                && !file
+                    .copy
+                    .as_ref()
+                    .is_some_and(|copy| copy.store.starts_with("s3://"))
+            {
+                return Err(invalid(
+                    "[sync] storage_integration needs an s3:// store in [copy]",
+                ));
+            }
         }
         if let Some(pgwire) = &file.pgwire {
             let most = tokio::sync::Semaphore::MAX_PERMITS;
@@ -449,6 +569,7 @@ impl Config {
             pgwire: file.pgwire,
             tls: file.tls,
             copy: file.copy,
+            sync: file.sync,
             ui: file.ui,
             bypass: file.bypass,
             telemetry: file.telemetry,
@@ -469,6 +590,9 @@ impl Config {
         }
         if let Some(ui) = &mut self.ui {
             ui.estimate.as_mut().map(resolve);
+        }
+        if let Some(sync) = &mut self.sync {
+            sync.private_key_path.as_mut().map(resolve);
         }
         match &mut self.tls {
             Some(Tls::Files(files)) => resolve_files(files),

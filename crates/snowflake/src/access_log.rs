@@ -8,6 +8,7 @@ use crate::{Client, Error};
 
 const SHOW_PAGE: usize = 10_000;
 const SCHEMA_DROPPED: &str = "002043";
+const DOES_NOT_EXIST: &str = "002003";
 pub(crate) const TIMESTAMP: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS.FF3TZH:TZM'"#;
 
 /// The period the access logs were read over. It ends at the newest entry both the access
@@ -31,6 +32,15 @@ pub struct UsageLog {
     pub writes: BTreeMap<TableRef, u64>,
     /// Base objects that are not tables, such as table functions, with the kind the log gives.
     pub other_objects: BTreeMap<TableRef, String>,
+}
+
+/// What SHOW TABLES returned for a set of wanted tables.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listing {
+    pub tables: BTreeMap<TableRef, ListedTable>,
+    /// Wanted tables in a database whose SHOW TABLES failed for a reason other than the
+    /// database being gone, so whether they still exist is unknown.
+    pub unread: BTreeSet<TableRef>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,10 +85,15 @@ impl Policies {
     }
 }
 
-/// Reads the reads and writes of the DAYS before the logs' newest entries.
-pub async fn read_usage(client: &Client, source: &SourceId, days: u32) -> Result<UsageLog, Error> {
+/// Reads the reads and writes of the SECONDS before the logs' newest entries. The window's
+/// `days` counts the whole days in it.
+pub async fn read_usage(
+    client: &Client,
+    source: &SourceId,
+    seconds: u64,
+) -> Result<UsageLog, Error> {
     let window_sql = format!(
-        "select to_varchar(dateadd(day, -(?::int), w.t), {TIMESTAMP}), to_varchar(w.t, {TIMESTAMP}) \
+        "select to_varchar(dateadd(second, -(?::int), w.t), {TIMESTAMP}), to_varchar(w.t, {TIMESTAMP}) \
          from (select coalesce(least( \
              (select max(query_start_time) from snowflake.account_usage.access_history \
               where query_start_time > dateadd(day, -2, current_timestamp())), \
@@ -86,12 +101,12 @@ pub async fn read_usage(client: &Client, source: &SourceId, days: u32) -> Result
               where start_time > dateadd(day, -2, current_timestamp()))), \
              current_timestamp()) as t) w"
     );
-    let rows = client.query(&window_sql, &[&days.to_string()]).await?;
+    let rows = client.query(&window_sql, &[&seconds.to_string()]).await?;
     let [from, to] = first_row(&rows, &window_sql)?;
     let window = Window {
         from: text(from, "window start")?,
         to: text(to, "window end")?,
-        days,
+        days: u32::try_from(seconds / 86_400).unwrap_or(u32::MAX),
     };
     let bounds = [window.from.as_str(), window.to.as_str()];
 
@@ -201,11 +216,9 @@ fn families(rows: &[Vec<Option<String>>], source: &SourceId) -> Result<Families,
     })
 }
 
-/// A table the role cannot list, or that no longer exists, is left out.
-pub async fn list_tables(
-    client: &Client,
-    tables: &BTreeSet<TableRef>,
-) -> Result<BTreeMap<TableRef, ListedTable>, Error> {
+/// A table the role cannot list, or that no longer exists, is left out of `tables`; a table
+/// whose database could not be listed is in `unread` instead.
+pub async fn list_tables(client: &Client, tables: &BTreeSet<TableRef>) -> Result<Listing, Error> {
     let mut database_kinds = BTreeMap::new();
     for row in &client
         .query(r#"show databases ->> select "name", "kind" from $1"#, &[])
@@ -226,10 +239,22 @@ pub async fn list_tables(
     }
 
     let mut listed = BTreeMap::new();
+    let mut unread = BTreeSet::new();
     for ((source, database), wanted) in databases {
         let rows = match show_tables(client, database, SHOW_PAGE).await {
             Ok(rows) => rows,
-            Err(Error::Statement { .. }) => continue,
+            Err(Error::Statement { code, .. }) if code == DOES_NOT_EXIST => continue,
+            Err(Error::Statement { .. }) => {
+                unread.extend(wanted.iter().map(|(schema, name)| {
+                    TableRef {
+                        source: source.clone(),
+                        path: [database, schema, name]
+                            .map(|part| Ident(part.to_string()))
+                            .to_vec(),
+                    }
+                }));
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let mut in_place = None;
@@ -308,7 +333,10 @@ pub async fn list_tables(
             );
         }
     }
-    Ok(listed)
+    Ok(Listing {
+        tables: listed,
+        unread,
+    })
 }
 
 type Rows = Vec<Vec<Option<String>>>;
@@ -1545,7 +1573,7 @@ mod tests {
             .into_iter()
             .map(table)
             .collect();
-        let listed = list_tables(&client, &wanted).await.unwrap();
+        let listed = list_tables(&client, &wanted).await.unwrap().tables;
         let in_place = |name: &str| {
             listed[&table(name)].ineligible.iter().any(|reason| {
                 matches!(reason, Ineligible::UnsupportedObject { kind }

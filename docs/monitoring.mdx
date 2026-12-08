@@ -96,8 +96,8 @@ output for the cluster's log pipeline.
 
 ## Sync event log
 
-`superheavy sync run` appends every poll, copy, row-count check and commit to
-`<root>/events.jsonl`. When it tries to suspend the warehouse, after a copy round that staged a
+Sync appends every poll, copy, row-count check, commit and change to the copied tables to
+`<work_dir>/sync/events.jsonl`. When it tries to suspend the warehouse, after a copy round that staged a
 copy or after a policy cycle, it records a `warehouse_suspend` line: whether it suspended the
 warehouse, or why not, such as a copy round in progress or a statement running on the warehouse.
 Without OPERATE on the warehouse, sync records that once there, stops trying until it restarts,
