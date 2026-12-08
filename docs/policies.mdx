@@ -31,7 +31,9 @@ The policy role needs:
 - SELECT on each mapping table a row access policy body reads.
 
 The APPLY privileges also let a role attach and detach policies, so grant them to a role used
-only for reading policies.
+only for reading policies. With all eight granted directly to the policy role, not through a
+granted role, Superheavy checks them with one `SHOW GRANTS ON ACCOUNT` instead of walking the
+role's grants.
 
 ### What the policy reads cost
 

@@ -3371,6 +3371,7 @@ mod tests {
         sql == CLOCK
             || [
                 "select current_role()",
+                "show grants on account",
                 "show grants to role",
                 "SHOW COLUMNS IN ",
                 "SELECT 0 AS T",

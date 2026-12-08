@@ -80,9 +80,18 @@ fn show_policies(listed: bool) -> Rows {
 
 const RAP_REGION_BODY: &str = "is_role_in_session('EXECUTIVE') or exists (select 1 from SUPERHEAVY_TEST.GOVERNED.REGION_MAP m where m.region = r and is_role_in_session(m.role_name))";
 
+#[derive(Clone, Copy, PartialEq)]
+enum Grants {
+    Direct,
+    ThroughRole,
+    RequiredDirectOptionalThroughRole,
+    AccountShowRefused,
+}
+
 #[derive(Clone)]
 struct World {
     privileges: Vec<&'static str>,
+    grants: Grants,
     reader: bool,
     rap_region_body: String,
     column_added: bool,
@@ -106,6 +115,7 @@ impl World {
     fn reader() -> Self {
         Self {
             privileges: PRIVILEGES.to_vec(),
+            grants: Grants::Direct,
             reader: true,
             rap_region_body: RAP_REGION_BODY.into(),
             column_added: false,
@@ -385,15 +395,57 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
                 vec![vec![Some("POLICY_READER".into())]],
             ));
         }
+        if statement == "show grants on account" {
+            walks.fetch_add(1, Ordering::SeqCst);
+            if world.grants == Grants::AccountShowRefused {
+                return Err("003001 Insufficient privileges to operate on account 'ACCT'".into());
+            }
+            let grantee = if world.grants == Grants::ThroughRole {
+                "APPLIER"
+            } else {
+                "POLICY_READER"
+            };
+            return Ok(rows(
+                &["privilege", "granted_to", "grantee_name"],
+                world
+                    .privileges
+                    .iter()
+                    .filter(|p| {
+                        world.grants != Grants::RequiredDirectOptionalThroughRole
+                            || !SWEEP_ONLY_PRIVILEGES.contains(p)
+                    })
+                    .map(|p| {
+                        vec![
+                            Some(p.to_string()),
+                            Some("ROLE".into()),
+                            Some(grantee.into()),
+                        ]
+                    })
+                    .collect(),
+            ));
+        }
         if statement.starts_with("show grants to role") {
             walks.fetch_add(1, Ordering::SeqCst);
-            let granted = world.privileges.iter().map(|p| {
-                vec![
-                    Some(p.to_string()),
-                    Some("ACCOUNT".into()),
-                    Some("ACCT".into()),
-                ]
-            });
+            let through_role = world.grants == Grants::ThroughRole;
+            let granted: Vec<_> = if through_role && statement.ends_with(r#""POLICY_READER""#) {
+                vec![vec![
+                    Some("USAGE".into()),
+                    Some("ROLE".into()),
+                    Some("APPLIER".into()),
+                ]]
+            } else {
+                world
+                    .privileges
+                    .iter()
+                    .map(|p| {
+                        vec![
+                            Some(p.to_string()),
+                            Some("ACCOUNT".into()),
+                            Some("ACCT".into()),
+                        ]
+                    })
+                    .collect()
+            };
             let select = vec![
                 Some("SELECT".into()),
                 Some("TABLE".into()),
@@ -401,7 +453,7 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
             ];
             return Ok(rows(
                 &["privilege", "granted_on", "name"],
-                granted.chain([select]).collect(),
+                granted.into_iter().chain([select]).collect(),
             ));
         }
         if let Some(rest) = statement.strip_prefix("SHOW COLUMNS IN ") {
@@ -1177,4 +1229,85 @@ async fn a_required_privilege_revoked_during_the_cycle_makes_the_table_unknown()
             assert!(reason.contains(privilege), "{privilege}: {reason}");
         }
     }
+}
+
+fn role_walks(sent: &[String]) -> usize {
+    sent.iter()
+        .filter(|s| s.starts_with("show grants to role"))
+        .count()
+}
+
+#[tokio::test]
+async fn privileges_granted_directly_are_read_from_show_grants_on_account_without_a_walk() {
+    let (cycle, sent) = read_with(without_policies(), &["REGION_MAP"]).await;
+    assert_eq!(role_walks(&sent), 0, "{sent:#?}");
+    assert!(sent.iter().any(|s| s == "show grants on account"));
+    assert!(!cycle.used_warehouse);
+    assert!(matches!(cycle.states[0].policies, TablePolicies::Read(_)));
+}
+
+#[tokio::test]
+async fn privileges_the_account_listing_does_not_show_are_read_by_the_role_walk() {
+    for grants in [Grants::ThroughRole, Grants::AccountShowRefused] {
+        let (cycle, sent) = read_with(
+            World {
+                grants,
+                ..without_policies()
+            },
+            &["REGION_MAP"],
+        )
+        .await;
+        assert!(role_walks(&sent) > 0, "{sent:#?}");
+        assert_eq!(references_read(&sent), 0, "{sent:#?}");
+        assert!(!cycle.used_warehouse);
+        assert!(
+            matches!(cycle.states[0].policies, TablePolicies::Read(_)),
+            "{:#?}",
+            cycle.states[0].policies
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_required_privilege_missing_from_both_reads_makes_every_table_unknown() {
+    for grants in [
+        Grants::Direct,
+        Grants::ThroughRole,
+        Grants::AccountShowRefused,
+    ] {
+        for missing in &PRIVILEGES[..6] {
+            let (cycle, sent) = read_with(
+                World {
+                    grants,
+                    privileges: PRIVILEGES.into_iter().filter(|p| p != missing).collect(),
+                    extra_table_policy: Some("PRIVACY_POLICY"),
+                    ..without_policies()
+                },
+                &["REGION_MAP"],
+            )
+            .await;
+            assert_eq!(references_read(&sent), 0, "{missing}: {sent:#?}");
+            let TablePolicies::Unknown { reason } = &cycle.states[0].policies else {
+                panic!("{missing}: {:#?}", cycle.states[0].policies);
+            };
+            assert!(reason.contains(missing), "{missing}: {reason}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn required_privileges_granted_directly_and_optional_ones_through_a_role_skip_the_warehouse()
+{
+    let (cycle, sent) = read_with(
+        World {
+            grants: Grants::RequiredDirectOptionalThroughRole,
+            ..without_policies()
+        },
+        &["REGION_MAP"],
+    )
+    .await;
+    assert!(role_walks(&sent) > 0, "{sent:#?}");
+    assert_eq!(references_read(&sent), 0, "{sent:#?}");
+    assert!(!cycle.used_warehouse);
+    assert!(matches!(cycle.states[0].policies, TablePolicies::Read(_)));
 }
