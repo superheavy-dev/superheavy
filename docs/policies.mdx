@@ -19,12 +19,13 @@ a minute each cycle would pay Snowflake's 60-second resume minimum again.
 The policy role needs:
 
 - APPLY MASKING POLICY, APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY, APPLY PROJECTION
-  POLICY and APPLY JOIN POLICY on the account, held directly or through a granted role.
+  POLICY, APPLY JOIN POLICY and APPLY PRIVACY POLICY on the account, held directly or through a
+  granted role.
   Snowflake returns an empty policy list, not an error, to a role without them, so Superheavy
   tests the privileges on every cycle and treats a cycle it cannot prove complete as unknown.
-- Optionally, APPLY PRIVACY POLICY, APPLY STORAGE LIFECYCLE POLICY and APPLY DATA MOVEMENT POLICY
-  on the account. With all eight APPLY privileges, a cycle in an account without policies runs
-  without a warehouse; see [what the policy reads cost](#what-the-policy-reads-cost).
+- Optionally, APPLY STORAGE LIFECYCLE POLICY and APPLY DATA MOVEMENT POLICY on the account. With
+  all eight APPLY privileges, a cycle in an account without policies runs without a warehouse;
+  see [what the policy reads cost](#what-the-policy-reads-cost).
 - USAGE on each database and schema, and a privilege such as REFERENCES on each table it checks.
 - USAGE on the `[sync]` `warehouse`, which the policy reads run on.
 - SELECT on each mapping table a row access policy body reads.

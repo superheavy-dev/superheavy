@@ -22,12 +22,13 @@ const SHOW_COLUMNS: &str =
     include_str!("../../snowflake/tests/recorded/show_columns_testdata.json");
 const BY_REGION: &str =
     "select s as region, sum(n10_2) as total from type_matrix group by s order by s";
-const PRIVILEGES: [&str; 5] = [
+const PRIVILEGES: [&str; 6] = [
     "APPLY MASKING POLICY",
     "APPLY ROW ACCESS POLICY",
     "APPLY AGGREGATION POLICY",
     "APPLY PROJECTION POLICY",
     "APPLY JOIN POLICY",
+    "APPLY PRIVACY POLICY",
 ];
 
 #[derive(Clone, Default)]
