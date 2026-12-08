@@ -13,6 +13,7 @@ use crate::Statements;
 const FIRST_POLL: Duration = Duration::from_millis(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TOKEN_LIFETIME_SECS: u64 = 3_540;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -186,6 +187,7 @@ impl Client {
             http: reqwest::Client::builder()
                 .user_agent(concat!("superheavy/", env!("CARGO_PKG_VERSION")))
                 .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
                 .build()?,
             base_url: account_url(&connection.account)?,
             connection,

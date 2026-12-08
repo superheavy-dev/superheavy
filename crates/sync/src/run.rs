@@ -3392,21 +3392,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_daemon_that_cannot_reach_snowflake_at_start_starts_again_and_copies_once_it_can() {
+    async fn a_daemon_whose_connections_to_snowflake_are_dropped_at_start_starts_again_once_it_can()
+    {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let unexpected = Arc::new(Mutex::new(Vec::new()));
-        let (unreachable, tried) = superheavy_snowflake::fake::fake_account(|_| {
-            Err("390114 the network path to Snowflake is down".into())
-        })
-        .await;
+        let blackholed = superheavy_snowflake::fake::blackholed_account();
         let main = account_with(root.join("store"), unexpected.clone(), Knobs::new()).await;
         let policy = account_with(root.join("store"), unexpected, Knobs::new()).await;
         let settings = daemon_settings(root, None).await;
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let connect = || {
             let clients = match attempts.fetch_add(1, Ordering::SeqCst) {
-                0 => (unreachable.clone(), unreachable.clone()),
+                0 => (blackholed.clone(), blackholed.clone()),
                 _ => (main.clone(), policy.clone()),
             };
             Ok(clients)
@@ -3414,7 +3412,7 @@ mod tests {
         let started = std::time::Instant::now();
         let stop = wait_for(root, |log| !kind(log, "census").is_empty());
         tokio::time::timeout(
-            Duration::from_secs(30),
+            Duration::from_secs(60),
             crate::restarting(
                 &settings,
                 connect,
@@ -3423,13 +3421,12 @@ mod tests {
             ),
         )
         .await
-        .expect("the daemon starts again and stops in time");
+        .expect("the daemon gives up on the dropped connection, starts again and stops in time");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(tried.lock().unwrap().as_slice(), [CONNECTED]);
+        let took = started.elapsed();
         assert!(
-            started.elapsed() >= crate::RESTART_FIRST,
-            "{:?}",
-            started.elapsed()
+            took >= Duration::from_secs(15) && took < Duration::from_secs(30),
+            "{took:?}"
         );
         assert!(!kind(&events(root), "census").is_empty());
     }

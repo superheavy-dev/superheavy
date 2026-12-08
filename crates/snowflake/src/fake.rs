@@ -137,6 +137,26 @@ pub async fn fake_account_before(
     }
 }
 
+/// A client for an account whose address drops every connection attempt, as a firewall that
+/// silently discards packets does. It uses an address from TEST-NET-1 (RFC 5737), which no host
+/// answers.
+pub fn blackholed_account() -> Client {
+    let private = rsa::PrivateKey::new(&mut rand::rng(), 1024).unwrap();
+    let key = KeyPair::from_pkcs8_pem(&private.to_pkcs8_pem(LineEnding::LF).unwrap()).unwrap();
+    let connection = Connection {
+        account: "fake".into(),
+        user: "U".into(),
+        role: "R".into(),
+        warehouse: "W".into(),
+        database: "D".into(),
+        schema: None,
+    };
+    Client::new(connection, key)
+        .unwrap()
+        .with_query_tag("test")
+        .with_base_url("http://192.0.2.1:9".into())
+}
+
 async fn serve(stream: TcpStream, state: Arc<State>) -> std::io::Result<()> {
     let mut stream = BufReader::new(stream);
     loop {
