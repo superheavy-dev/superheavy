@@ -317,7 +317,35 @@ pub async fn run(
             console::style(rerun_with_pdf(&args)).bold()
         );
     }
+    if let Some(footer) = contact_footer(
+        args.json,
+        std::io::stdout().is_terminal(),
+        hyperlinks(console::colors_enabled(), |name| std::env::var(name).ok()),
+    ) {
+        println!("\n{footer}");
+    }
     Ok(())
+}
+
+const CONTACT_URL: &str = "https://superheavy.dev/contact";
+
+fn hyperlinks(colors: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    colors
+        && env("NO_COLOR").is_none_or(|v| v.is_empty())
+        && env("CLICOLOR").as_deref() != Some("0")
+        && env("TERM").as_deref() != Some("dumb")
+}
+
+fn contact_footer(json: bool, terminal: bool, hyperlink: bool) -> Option<String> {
+    if json || !terminal {
+        return None;
+    }
+    let url = if hyperlink {
+        format!("\x1b]8;;{CONTACT_URL}\x1b\\{CONTACT_URL}\x1b]8;;\x1b\\")
+    } else {
+        CONTACT_URL.to_string()
+    };
+    Some(format!("Questions or want to review these numbers? {url}"))
 }
 
 #[derive(Debug)]
@@ -1091,6 +1119,66 @@ mod tests {
             Cli::try_parse_from(["estimate", "--no-open"]).is_err(),
             "--no-open needs --pdf"
         );
+    }
+
+    #[test]
+    fn a_terminal_gets_the_contact_link_as_a_hyperlink() {
+        assert_eq!(
+            contact_footer(false, true, true).as_deref(),
+            Some(
+                "Questions or want to review these numbers? \
+                 \x1b]8;;https://superheavy.dev/contact\x1b\\https://superheavy.dev/contact\x1b]8;;\x1b\\"
+            )
+        );
+        assert_eq!(
+            contact_footer(false, true, false).as_deref(),
+            Some("Questions or want to review these numbers? https://superheavy.dev/contact")
+        );
+    }
+
+    #[test]
+    fn explicit_opt_outs_turn_off_the_hyperlink_even_when_colors_are_forced() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(hyperlinks(true, env(&[("TERM", "xterm-256color")])));
+        assert!(!hyperlinks(false, env(&[("TERM", "xterm-256color")])));
+        assert!(!hyperlinks(
+            true,
+            env(&[
+                ("CLICOLOR", "0"),
+                ("CLICOLOR_FORCE", "1"),
+                ("TERM", "xterm-256color")
+            ])
+        ));
+        assert!(!hyperlinks(
+            true,
+            env(&[("CLICOLOR_FORCE", "1"), ("TERM", "dumb")])
+        ));
+        assert!(!hyperlinks(
+            true,
+            env(&[
+                ("NO_COLOR", "1"),
+                ("CLICOLOR_FORCE", "1"),
+                ("TERM", "xterm-256color")
+            ])
+        ));
+    }
+
+    #[test]
+    fn a_pipe_gets_no_contact_line() {
+        assert_eq!(contact_footer(false, false, true), None);
+        assert_eq!(contact_footer(false, false, false), None);
+    }
+
+    #[test]
+    fn json_output_gets_no_contact_line() {
+        assert_eq!(contact_footer(true, true, true), None);
+        assert_eq!(contact_footer(true, false, false), None);
     }
 
     #[test]
