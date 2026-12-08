@@ -17,13 +17,68 @@ const TEXT: &str =
     r#"{"type":"TEXT","length":16777216,"byteLength":67108864,"nullable":true,"fixed":false}"#;
 const INT: &str = r#"{"type":"FIXED","precision":38,"scale":0,"nullable":true}"#;
 const AMOUNT: &str = r#"{"type":"FIXED","precision":10,"scale":2,"nullable":true}"#;
-const PRIVILEGES: [&str; 5] = [
+const PRIVILEGES: [&str; 8] = [
     "APPLY MASKING POLICY",
     "APPLY ROW ACCESS POLICY",
     "APPLY AGGREGATION POLICY",
     "APPLY PROJECTION POLICY",
     "APPLY JOIN POLICY",
+    "APPLY PRIVACY POLICY",
+    "APPLY STORAGE LIFECYCLE POLICY",
+    "APPLY DATA MOVEMENT POLICY",
 ];
+const SWEEP_ONLY_PRIVILEGES: [&str; 3] = [
+    "APPLY PRIVACY POLICY",
+    "APPLY STORAGE LIFECYCLE POLICY",
+    "APPLY DATA MOVEMENT POLICY",
+];
+const POLICY_KINDS: [&str; 8] = [
+    "MASKING",
+    "ROW ACCESS",
+    "AGGREGATION",
+    "PROJECTION",
+    "JOIN",
+    "PRIVACY",
+    "STORAGE LIFECYCLE",
+    "DATA MOVEMENT",
+];
+const REFERENCE_KINDS: [&str; 8] = [
+    "MASKING_POLICY",
+    "ROW_ACCESS_POLICY",
+    "AGGREGATION_POLICY",
+    "PROJECTION_POLICY",
+    "JOIN_POLICY",
+    "PRIVACY_POLICY",
+    "STORAGE_LIFECYCLE_POLICY",
+    "DATA_MOVEMENT_POLICY",
+];
+
+fn show_policies(listed: bool) -> Rows {
+    let shown = &recorded()["show_row_access_policies"]["before"];
+    rows(
+        &[
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "kind",
+            "owner",
+            "comment",
+            "owner_role_type",
+        ],
+        if listed {
+            shown
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row.as_array().unwrap().iter().map(cell).collect())
+                .collect()
+        } else {
+            Vec::new()
+        },
+    )
+}
+
 const RAP_REGION_BODY: &str = "is_role_in_session('EXECUTIVE') or exists (select 1 from SUPERHEAVY_TEST.GOVERNED.REGION_MAP m where m.region = r and is_role_in_session(m.role_name))";
 
 #[derive(Clone)]
@@ -41,6 +96,11 @@ struct World {
     mapping_has_policy: bool,
     describe_refused: bool,
     replaced_while_read: bool,
+    listed_kinds: BTreeSet<&'static str>,
+    listed_from: usize,
+    extra_table_policy: Option<&'static str>,
+    show_error_at: Option<usize>,
+    revoked_after_first_walk: Option<&'static str>,
 }
 
 impl World {
@@ -59,6 +119,11 @@ impl World {
             mapping_has_policy: false,
             describe_refused: false,
             replaced_while_read: false,
+            listed_kinds: POLICY_KINDS.into(),
+            listed_from: 0,
+            extra_table_policy: None,
+            show_error_at: None,
+            revoked_after_first_walk: None,
         }
     }
 
@@ -272,8 +337,36 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
     let clock = Arc::new(AtomicI64::new(1_796_000_000_000_000_000));
     let tokens = Arc::new(AtomicI64::new(1_796_000_000_000));
     let listings = Arc::new(AtomicI64::new(0));
+    let shows = Arc::new(AtomicI64::new(0));
+    let walks = Arc::new(AtomicI64::new(0));
     let (client, requests) = fake_account(move |statement| {
-        let world = world.lock().unwrap().clone();
+        let mut world = world.lock().unwrap().clone();
+        if walks.load(Ordering::SeqCst) > 0
+            && let Some(revoked) = world.revoked_after_first_walk
+        {
+            world.privileges.retain(|p| *p != revoked);
+        }
+        if let Some(kind) = statement
+            .strip_prefix("SHOW ")
+            .and_then(|s| s.strip_suffix(" POLICIES IN ACCOUNT"))
+        {
+            let shown = shows.fetch_add(1, Ordering::SeqCst) as usize;
+            if world.show_error_at == Some(shown) {
+                return Err("000904".into());
+            }
+            let visible = world
+                .privileges
+                .contains(&format!("APPLY {kind} POLICY").as_str());
+            let attached = world
+                .extra_table_policy
+                .is_some_and(|k| k == format!("{}_POLICY", kind.replace(' ', "_")));
+            return Ok(show_policies(
+                visible
+                    && (shown >= world.listed_from
+                        || world.listed_kinds.contains(kind)
+                        || attached),
+            ));
+        }
         if statement.starts_with("SHOW TABLES IN SCHEMA ") {
             let listing = listings.fetch_add(1, Ordering::SeqCst);
             let replaced = world.replaced_while_read && listing > 0;
@@ -294,6 +387,7 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
             ));
         }
         if statement.starts_with("show grants to role") {
+            walks.fetch_add(1, Ordering::SeqCst);
             let granted = world.privileges.iter().map(|p| {
                 vec![
                     Some(p.to_string()),
@@ -357,6 +451,14 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
                 }
                 let attached = match table {
                     "REGION_MAP" if world.mapping_has_policy => references(&world, "ORD"),
+                    "REGION_MAP" if world.extra_table_policy.is_some() => vec![vec![
+                        Some(DATABASE.into()),
+                        Some(SCHEMA.into()),
+                        Some("TABLE_POLICY".into()),
+                        world.extra_table_policy.map(str::to_owned),
+                        None,
+                        Some("ACTIVE".into()),
+                    ]],
                     "REGION_MAP" => Vec::new(),
                     table => references(&world, table),
                 };
@@ -484,7 +586,7 @@ async fn a_mapping_token_read_that_fails_stores_only_the_error_code() {
         ..World::reader()
     })))
     .await;
-    let states = poller.cycle(&[table("ORD")]).await.unwrap();
+    let states = poller.cycle(&[table("ORD")]).await.unwrap().states;
     let classification = &read(&states[0].policies)
         .row_access
         .as_ref()
@@ -542,7 +644,7 @@ async fn a_mapping_table_write_changes_its_token_and_not_the_body_hash() {
     let (poller, _) = account(world.clone()).await;
     for (advance, expected_token) in [(0, "1796000000000"), (23, "1796000000023")] {
         world.lock().unwrap().mapping_token_advance = advance;
-        let states = poller.cycle(&[table("ORD")]).await.unwrap();
+        let states = poller.cycle(&[table("ORD")]).await.unwrap().states;
         let row = read(&states[0].policies).row_access.as_ref().unwrap();
         assert_eq!(
             row.body_hash,
@@ -564,7 +666,7 @@ fn idents(names: &[&str]) -> BTreeSet<Ident> {
 async fn cycle(world: World, names: &[&str]) -> BTreeMap<String, TablePolicies> {
     let (poller, _) = account(Arc::new(Mutex::new(world))).await;
     let tables: Vec<TableRef> = names.iter().map(|n| table(n)).collect();
-    let states = poller.cycle(&tables).await.unwrap();
+    let states = poller.cycle(&tables).await.unwrap().states;
     assert_eq!(
         states.iter().map(|s| s.table.clone()).collect::<Vec<_>>(),
         tables
@@ -703,12 +805,12 @@ async fn a_body_changed_in_place_changes_its_hash_and_is_classified_again() {
     let hash = |states: Vec<superheavy_core::policy::PolicyState>| {
         read(&states[0].policies).row_access.clone().unwrap()
     };
-    let first = hash(poller.cycle(&[table("ORD")]).await.unwrap());
-    let again = hash(poller.cycle(&[table("ORD")]).await.unwrap());
+    let first = hash(poller.cycle(&[table("ORD")]).await.unwrap().states);
+    let again = hash(poller.cycle(&[table("ORD")]).await.unwrap().states);
     assert_eq!(first.body_hash, again.body_hash);
     let after: Json = recorded()["describe"]["RAP_REGION_AFTER_SET_BODY"]["rows"][0][3].clone();
     world.lock().unwrap().rap_region_body = after.as_str().unwrap().into();
-    let changed = hash(poller.cycle(&[table("ORD")]).await.unwrap());
+    let changed = hash(poller.cycle(&[table("ORD")]).await.unwrap().states);
     assert_ne!(changed.body_hash, first.body_hash);
     assert!(matches!(
         first.classification,
@@ -797,4 +899,213 @@ async fn a_table_replaced_while_its_policies_are_read_is_unknown() {
 async fn each_state_records_the_created_on_of_the_table_it_read() {
     let states = cycle(World::reader(), &["ORD"]).await;
     assert_eq!(read(&states["ORD"]).created_on, 1_796_000_000_000_000_000);
+}
+
+fn without_policies() -> World {
+    World {
+        listed_kinds: BTreeSet::new(),
+        listed_from: usize::MAX,
+        ..World::reader()
+    }
+}
+
+async fn read_with(world: World, names: &[&str]) -> (super::PolicyCycle, Vec<String>) {
+    let (poller, requests) = account(Arc::new(Mutex::new(world))).await;
+    let tables: Vec<TableRef> = names.iter().map(|n| table(n)).collect();
+    let cycle = poller.cycle(&tables).await.unwrap();
+    let sent = requests.lock().unwrap().clone();
+    (cycle, sent)
+}
+
+fn references_read(sent: &[String]) -> usize {
+    sent.iter()
+        .filter(|s| s.contains("POLICY_REFERENCES"))
+        .count()
+}
+
+#[tokio::test]
+async fn other_table_policy_kinds_still_keep_the_table_live() {
+    let mut accepted = Vec::new();
+    for kind in ["PRIVACY_POLICY", "STORAGE_LIFECYCLE_POLICY"] {
+        for listed_kinds in [["JOIN"].into(), BTreeSet::new()] {
+            let listed = !listed_kinds.is_empty();
+            let (cycle, _) = read_with(
+                World {
+                    listed_kinds,
+                    extra_table_policy: Some(kind),
+                    ..without_policies()
+                },
+                &["REGION_MAP"],
+            )
+            .await;
+            let state = &cycle.states[0];
+            let mirrorable = match &state.policies {
+                TablePolicies::Unknown { .. } => false,
+                TablePolicies::Read(read) => read.mirrorable(&state.table, &[]).is_ok(),
+            };
+            if listed {
+                assert!(
+                    !mirrorable,
+                    "attachment-read control for {kind}: {state:#?}"
+                );
+            } else if mirrorable {
+                accepted.push(kind);
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "nonenumerated attached policies accepted as unprotected: {accepted:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_show_uses_attachment_reads_on_either_pass() {
+    for at in [2, POLICY_KINDS.len() + 3] {
+        let (cycle, sent) = read_with(
+            World {
+                show_error_at: Some(at),
+                ..without_policies()
+            },
+            &["CUST"],
+        )
+        .await;
+        assert!(references_read(&sent) > 0 && cycle.used_warehouse);
+        assert_eq!(
+            read(&cycle.states[0].policies).excluded,
+            idents(&["EMAIL", "PHONE"])
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_account_without_policies_reads_tables_as_snowflake_does_without_policy_references() {
+    let names = ["REGION_MAP", "ORD", "CUST2"];
+    let (gated, sent) = read_with(without_policies(), &names).await;
+    assert_eq!(references_read(&sent), 0, "{sent:#?}");
+    assert!(!gated.used_warehouse);
+    let listings: Vec<&String> = sent
+        .iter()
+        .filter(|s| s.ends_with(" POLICIES IN ACCOUNT"))
+        .collect();
+    assert_eq!(listings.len(), 2 * POLICY_KINDS.len(), "{sent:#?}");
+    let (full, sent) = read_with(World::reader(), &["REGION_MAP"]).await;
+    assert!(references_read(&sent) > 0);
+    assert!(full.used_warehouse);
+    let oracle = read(&full.states[0].policies);
+    assert!(oracle.excluded.is_empty() && oracle.live.is_empty() && oracle.row_access.is_none());
+    for state in &gated.states {
+        let gated = read(&state.policies);
+        assert!(gated.excluded.is_empty(), "{state:?}");
+        assert!(gated.live.is_empty(), "{state:?}");
+        assert!(gated.row_access.is_none(), "{state:?}");
+    }
+    let region_map = read(&gated.states[0].policies);
+    assert_eq!(region_map.columns, oracle.columns);
+    assert_eq!(region_map.created_on, oracle.created_on);
+}
+
+#[tokio::test]
+async fn a_listed_policy_of_any_kind_reads_policy_references() {
+    for kind in POLICY_KINDS {
+        let (cycle, sent) = read_with(
+            World {
+                listed_kinds: [kind].into(),
+                ..without_policies()
+            },
+            &["CUST"],
+        )
+        .await;
+        assert!(references_read(&sent) > 0, "{kind}: {sent:#?}");
+        assert!(cycle.used_warehouse, "{kind}");
+        assert_eq!(
+            read(&cycle.states[0].policies).excluded,
+            idents(&["EMAIL", "PHONE"]),
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_policy_created_while_the_cycle_reads_is_read_through_policy_references() {
+    let (cycle, sent) = read_with(
+        World {
+            listed_from: POLICY_KINDS.len(),
+            ..without_policies()
+        },
+        &["CUST"],
+    )
+    .await;
+    assert!(references_read(&sent) > 0, "{sent:#?}");
+    assert!(cycle.used_warehouse);
+    assert_eq!(
+        read(&cycle.states[0].policies).excluded,
+        idents(&["EMAIL", "PHONE"])
+    );
+}
+
+#[tokio::test]
+async fn every_kind_policy_references_returns_closes_the_gate() {
+    for kind in REFERENCE_KINDS {
+        let (cycle, sent) = read_with(
+            World {
+                extra_table_policy: Some(kind),
+                ..without_policies()
+            },
+            &["REGION_MAP"],
+        )
+        .await;
+        assert!(references_read(&sent) > 0, "{kind}: {sent:#?}");
+        assert!(cycle.used_warehouse, "{kind}");
+        let state = &cycle.states[0];
+        let mirrorable = match &state.policies {
+            TablePolicies::Unknown { .. } => false,
+            TablePolicies::Read(read) => read.mirrorable(&state.table, &[]).is_ok(),
+        };
+        assert!(!mirrorable, "{kind}: {state:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_role_without_a_sweep_privilege_reads_policy_references() {
+    for (privilege, kind) in [
+        ("APPLY PRIVACY POLICY", "PRIVACY_POLICY"),
+        ("APPLY STORAGE LIFECYCLE POLICY", "STORAGE_LIFECYCLE_POLICY"),
+        ("APPLY DATA MOVEMENT POLICY", "DATA_MOVEMENT_POLICY"),
+    ] {
+        let (cycle, sent) = read_with(
+            World {
+                privileges: PRIVILEGES.into_iter().filter(|p| *p != privilege).collect(),
+                extra_table_policy: Some(kind),
+                ..without_policies()
+            },
+            &["REGION_MAP"],
+        )
+        .await;
+        assert!(references_read(&sent) > 0, "{privilege}: {sent:#?}");
+        assert!(
+            !read(&cycle.states[0].policies).live.is_empty(),
+            "{privilege}: {:#?}",
+            cycle.states[0].policies
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_privilege_revoked_during_the_cycle_never_reads_as_no_policies() {
+    for privilege in SWEEP_ONLY_PRIVILEGES {
+        let (cycle, _) = read_with(
+            World {
+                revoked_after_first_walk: Some(privilege),
+                ..without_policies()
+            },
+            &["REGION_MAP"],
+        )
+        .await;
+        assert!(
+            matches!(cycle.states[0].policies, TablePolicies::Unknown { .. }),
+            "{privilege}: {:#?}",
+            cycle.states[0].policies
+        );
+    }
 }

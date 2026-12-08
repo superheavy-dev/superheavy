@@ -3,14 +3,26 @@ use superheavy_core::policy::{PolicyStates, TablePolicies};
 use superheavy_core::{ObjectStore, TableRef};
 use superheavy_snowflake::PolicyPoller;
 
+pub(crate) struct Poll {
+    pub line: Json,
+    pub used_warehouse: bool,
+    pub published: bool,
+}
+
 pub(crate) async fn poll<S: ObjectStore + Sync>(
     poller: &PolicyPoller,
     states: &PolicyStates<'_, S>,
     tables: &[TableRef],
-) -> Json {
-    let read = match poller.cycle(tables).await {
-        Ok(read) => read,
-        Err(e) => return json!({ "event": "policies", "error": e }),
+) -> Poll {
+    let (read, used_warehouse) = match poller.cycle(tables).await {
+        Ok(cycle) => (cycle.states, cycle.used_warehouse),
+        Err(e) => {
+            return Poll {
+                line: json!({ "event": "policies", "error": e }),
+                used_warehouse: true,
+                published: false,
+            };
+        }
     };
     let unknown = read
         .iter()
@@ -22,10 +34,15 @@ pub(crate) async fn poll<S: ObjectStore + Sync>(
             failed.get_or_insert(e.to_string());
         }
     }
-    json!({
-        "event": "policies",
-        "tables": read.len(),
-        "unknown": unknown,
-        "error": failed,
-    })
+    Poll {
+        published: failed.is_none(),
+        line: json!({
+            "event": "policies",
+            "tables": read.len(),
+            "unknown": unknown,
+            "warehouse": used_warehouse,
+            "error": failed,
+        }),
+        used_warehouse,
+    }
 }

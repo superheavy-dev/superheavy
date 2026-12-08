@@ -538,7 +538,7 @@ impl PolicyCheck {
         }
         enforced(
             names,
-            read.ok().and_then(|states| states.into_iter().next()),
+            read.ok().and_then(|cycle| cycle.states.into_iter().next()),
             table,
             created_on,
             &self.serve_as,

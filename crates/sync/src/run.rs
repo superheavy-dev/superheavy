@@ -248,6 +248,16 @@ pub(crate) async fn run_selecting<
     })
     .serving_in_place(url.clone(), adopted.clone())
     .syncing_changes(pending.clone());
+    let (source, mut round_reads) = match &policies {
+        Some(_) => {
+            let (requests, received) = tokio::sync::mpsc::channel(1);
+            (
+                source.reading_policies_in_copy_rounds(requests),
+                Some(received),
+            )
+        }
+        None => (source, None),
+    };
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let tracked: Arc<Mutex<BTreeMap<TableRef, Layout>>> = Arc::new(Mutex::new(approved.clone()));
     let snapshot = || tracked.lock().expect("lock poisoned").clone();
@@ -455,16 +465,22 @@ pub(crate) async fn run_selecting<
 
     let policy_states = PolicyStates::new(&store);
     let policies = async {
-        let Some(poller) = &policies else {
+        let (Some(poller), Some(round_reads)) = (&policies, &mut round_reads) else {
             return std::future::pending().await;
         };
-        loop {
-            let next = Instant::now() + poller.every();
+        let read = async |in_copy_round: bool| {
             let tables: Vec<TableRef> = snapshot().into_keys().collect();
-            log.write(crate::policies::poll(poller, &policy_states, &tables).await);
-            source.policies_read().await;
-            tokio::time::sleep_until(next).await;
-        }
+            let mut poll = crate::policies::poll(poller, &policy_states, &tables).await;
+            if in_copy_round {
+                poll.line["copy_round"] = json!(true);
+            }
+            log.write(poll.line.take());
+            poll
+        };
+        read_policies_on_schedule(poller.every(), round_reads, read, async || {
+            source.policies_read().await
+        })
+        .await
     };
     let census = async { tokio::join!(census, policies).0 };
 
@@ -1326,6 +1342,50 @@ async fn delete_prefix<St: ObjectStore + Sync>(
 fn free_bytes(dir: &Path) -> Option<u64> {
     let stat = rustix::fs::statvfs(dir).ok()?;
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+async fn read_policies_on_schedule(
+    every: Duration,
+    round_reads: &mut tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+    read: impl AsyncFn(bool) -> crate::policies::Poll,
+    policies_read: impl AsyncFn(),
+) {
+    let mut next = Instant::now();
+    loop {
+        let mut rounds = Vec::new();
+        let in_copy_round = tokio::select! {
+            () = tokio::time::sleep_until(next) => false,
+            Some(done) = round_reads.recv() => {
+                if Instant::now() + every / 2 < next {
+                    let _ = done.send(());
+                    continue;
+                }
+                rounds.push(done);
+                true
+            }
+        };
+        let started = Instant::now();
+        let cycle = read(in_copy_round);
+        tokio::pin!(cycle);
+        let poll = loop {
+            tokio::select! {
+                poll = &mut cycle => break poll,
+                Some(done) = round_reads.recv() => rounds.push(done),
+            }
+        };
+        while let Ok(done) = round_reads.try_recv() {
+            rounds.push(done);
+        }
+        if poll.published || !in_copy_round {
+            next = started + every;
+        }
+        for done in rounds {
+            let _ = done.send(());
+        }
+        if !in_copy_round && poll.used_warehouse {
+            policies_read().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5276,6 +5336,345 @@ mod tests {
         assert_eq!(events[0]["suspended"], false);
         assert_eq!(events[0]["state"], "SUSPENDED");
         assert!(events[0].get("error").is_none(), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_round_reads_policies_due_within_half_an_interval_before_it_suspends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let trace = Trace::default();
+        let mut knobs = Knobs::new();
+        knobs.suspend = Some(Ok(()));
+        knobs.trace = Some(trace.clone());
+        let token = knobs.token.clone();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+        let every = Duration::from_secs(6);
+        let serving = Serving {
+            policies: Some(superheavy_snowflake::PolicyPoller::new(
+                client.clone(),
+                SourceId("acct".into()),
+                every,
+            )),
+            serve_as: Vec::new(),
+            warehouse: Some(crate::classes::Warehouse::new(
+                client.clone(),
+                "SYNC_WH".into(),
+            )),
+        };
+        let store = Traced {
+            store: directory_store(root).unwrap(),
+            trace: trace.clone(),
+        };
+        let started = Instant::now();
+        let stop = {
+            let root = root.to_path_buf();
+            async move {
+                wait_for(&root, |log| !kind(log, "commit").is_empty()).await;
+                tokio::time::sleep_until(started + every / 2 + Duration::from_millis(500)).await;
+                token.fetch_add(1, Ordering::SeqCst);
+                wait_for(&root, |log| {
+                    kind(log, "policies")
+                        .iter()
+                        .any(|e| e["copy_round"] == true)
+                })
+                .await;
+                tokio::time::sleep_until(started + every + Duration::from_secs(1)).await;
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(
+                root,
+                approved_tables(&["T"]),
+                store,
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                serving,
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop::on(stop),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            unexpected
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|sql| policy_poller(sql)),
+            "{unexpected:?}"
+        );
+        let log = events(root);
+        assert!(kind(&log, "commit").len() >= 2, "{log:#?}");
+        let reads: Vec<bool> = kind(&log, "policies")
+            .iter()
+            .map(|e| e["copy_round"] == true)
+            .collect();
+        assert_eq!(reads, [false, true], "{log:#?}");
+        let folded = log
+            .iter()
+            .position(|e| e["event"] == "policies" && e["copy_round"] == true)
+            .unwrap();
+        let suspends_after: Vec<&Json> = log[folded..]
+            .iter()
+            .filter(|e| e["event"] == "warehouse_suspend")
+            .collect();
+        assert_eq!(suspends_after[0]["after"], "copy_round", "{log:#?}");
+        assert!(
+            suspends_after.iter().all(|e| e["after"] != "policies"),
+            "{log:#?}"
+        );
+        let trace = trace.lock().unwrap().clone();
+        let references: Vec<usize> = trace
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| *t == "sql:select current_role()")
+            .map(|(i, _)| i)
+            .collect();
+        let (first, last) = (references[0], *references.last().unwrap());
+        let unloaded = trace[first..last]
+            .iter()
+            .rposition(|t| t.starts_with("sql:COPY INTO"))
+            .expect("the folded read follows an unload of its round");
+        let suspended = trace[last..]
+            .iter()
+            .position(|t| t == "sql:ALTER WAREHOUSE \"SYNC_WH\" SUSPEND")
+            .expect("the round suspends after the folded read");
+        let written = trace[first + unloaded..]
+            .iter()
+            .position(|t| t.starts_with("put:mirror/"))
+            .expect("the round writes its snapshot");
+        assert!(last - first - unloaded < written, "{trace:#?}");
+        assert!(
+            trace[last..last + suspended]
+                .iter()
+                .all(|t| !t.starts_with("put:mirror/")),
+            "{trace:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_early_policy_read_does_not_postpone_the_scheduled_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut knobs = Knobs::new();
+        knobs.suspend = Some(Ok(()));
+        let token = knobs.token.clone();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected, knobs).await;
+        let clocks = Arc::new(AtomicU64::new(0));
+        let (policy_client, _) = superheavy_snowflake::fake::fake_account(move |sql| match sql {
+            CLOCK if clocks.fetch_add(1, Ordering::SeqCst) == 2 => Err("000904".into()),
+            CLOCK => Ok(rows(&["NOW"], &[&[Some("1750000000000000000")]])),
+            "select current_role()" => Err("000904".into()),
+            other => panic!("unexpected policy SQL: {other}"),
+        })
+        .await;
+        let every = Duration::from_secs(6);
+        let serving = Serving {
+            policies: Some(superheavy_snowflake::PolicyPoller::new(
+                policy_client,
+                SourceId("acct".into()),
+                every,
+            )),
+            serve_as: Vec::new(),
+            warehouse: Some(crate::classes::Warehouse::new(
+                client.clone(),
+                "SYNC_WH".into(),
+            )),
+        };
+        let stop = async {
+            wait_for(root, |events| !kind(events, "policies").is_empty()).await;
+            let original = Instant::now();
+            wait_for(root, |events| !kind(events, "commit").is_empty()).await;
+            tokio::time::sleep_until(original + every / 2 + Duration::from_millis(250)).await;
+            token.fetch_add(1, Ordering::SeqCst);
+            wait_for(root, |events| {
+                kind(events, "policies")
+                    .iter()
+                    .any(|e| e["copy_round"] == true && e["error"].is_string())
+            })
+            .await;
+            tokio::time::sleep_until(original + every + Duration::from_secs(1)).await;
+        };
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            run(
+                root,
+                approved_tables(&["T"]),
+                directory_store(root).unwrap(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                serving,
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop::on(stop),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = events(root);
+        let reads = kind(&log, "policies");
+        assert!(
+            reads
+                .iter()
+                .any(|e| e["copy_round"] == true && e["error"].is_string()),
+            "{reads:#?}"
+        );
+        assert!(
+            reads.iter().skip(1).any(|e| e["copy_round"].is_null()),
+            "the scheduled read did not run after the failed early attempt: {reads:#?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_queued_as_its_cycle_finishes_is_answered_by_that_cycle() {
+        let every = Duration::from_secs(6);
+        for _ in 0..64 {
+            let (requests, mut round_reads) = tokio::sync::mpsc::channel(1);
+            let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+            let finished = Mutex::new(Some(finished));
+            let started = AtomicU64::new(0);
+            let read = async |in_copy_round: bool| {
+                if started.fetch_add(1, Ordering::SeqCst) > 0 {
+                    assert!(in_copy_round);
+                    return std::future::pending().await;
+                }
+                let finished = finished.lock().unwrap().take().unwrap();
+                finished.await.unwrap();
+                crate::policies::Poll {
+                    line: Json::Null,
+                    used_warehouse: false,
+                    published: true,
+                }
+            };
+            let mut schedule = std::pin::pin!(read_policies_on_schedule(
+                every,
+                &mut round_reads,
+                read,
+                async || {}
+            ));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(schedule.as_mut().poll(&mut context).is_pending());
+            assert_eq!(started.load(Ordering::SeqCst), 1);
+            tokio::time::advance(Duration::from_secs(4)).await;
+            let (done, mut answered) = tokio::sync::oneshot::channel();
+            requests.try_send(done).unwrap();
+            finish.send(()).unwrap();
+            assert!(schedule.as_mut().poll(&mut context).is_pending());
+            assert_eq!(started.load(Ordering::SeqCst), 1);
+            assert_eq!(answered.try_recv(), Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_round_does_not_wait_for_two_policy_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let trace = Trace::default();
+        let mut knobs = Knobs::new();
+        knobs.suspend = Some(Ok(()));
+        knobs.trace = Some(trace.clone());
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let client = account_with(root.join("store"), unexpected, knobs).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let policy = superheavy_snowflake::fake::fake_account_before(
+            |sql, _| match sql {
+                CLOCK => Ok(rows(&["NOW"], &[&[Some("1750000000000000000")]])),
+                "select current_role()" => Err("000904".into()),
+                other => panic!("unexpected policy SQL: {other}"),
+            },
+            {
+                let started = started.clone();
+                let release = release.clone();
+                let first = AtomicBool::new(true);
+                move |sql| {
+                    let started = started.clone();
+                    let release = release.clone();
+                    let hold = sql == CLOCK && first.swap(false, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if hold {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                    })
+                }
+            },
+        )
+        .await;
+        let every = Duration::from_secs(8);
+        let serving = Serving {
+            policies: Some(superheavy_snowflake::PolicyPoller::new(
+                policy.client,
+                SourceId("acct".into()),
+                every,
+            )),
+            serve_as: Vec::new(),
+            warehouse: Some(crate::classes::Warehouse::new(
+                client.clone(),
+                "SYNC_WH".into(),
+            )),
+        };
+        let stop = async {
+            started.notified().await;
+            let original = Instant::now();
+            tokio::time::timeout(every / 2, async {
+                while !trace
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.starts_with("sql:COPY INTO"))
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the copy staged before the half-interval deadline");
+            tokio::time::sleep_until(original + every / 2 + Duration::from_millis(500)).await;
+            release.notify_one();
+            wait_for(root, |events| !kind(events, "commit").is_empty()).await;
+        };
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            run(
+                root,
+                approved_tables(&["T"]),
+                directory_store(root).unwrap(),
+                |store| {
+                    SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                        .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                        .unwrap()
+                },
+                serving,
+                Timing {
+                    poll_every: Duration::from_millis(200),
+                    poll_timeout: Duration::from_secs(2),
+                },
+                Stop::on(stop),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = events(root);
+        let committed = log.iter().position(|e| e["event"] == "commit").unwrap();
+        let reads = kind(&log[..committed], "policies");
+        assert_eq!(reads.len(), 1, "copy waited for two reads: {reads:#?}");
     }
 
     #[tokio::test]

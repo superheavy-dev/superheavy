@@ -387,7 +387,7 @@ async fn policies_read_from_recorded_show_columns_keep_every_type_servable() {
         type_matrix().source,
         std::time::Duration::from_secs(60),
     );
-    let states = poller.cycle(&[type_matrix()]).await.unwrap();
+    let states = poller.cycle(&[type_matrix()]).await.unwrap().states;
     let [state] = states.as_slice() else {
         panic!("{states:?}")
     };
@@ -443,7 +443,7 @@ async fn publish_changed_s(store: &Store, replacement: &'static str) -> TablePol
         type_matrix().source,
         std::time::Duration::from_secs(60),
     );
-    let states = poller.cycle(&[type_matrix()]).await.unwrap();
+    let states = poller.cycle(&[type_matrix()]).await.unwrap().states;
     let [state] = states.as_slice() else {
         panic!("{states:?}")
     };

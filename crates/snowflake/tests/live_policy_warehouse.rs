@@ -61,7 +61,8 @@ async fn the_policy_privilege_check_runs_without_a_warehouse() {
     let states = PolicyPoller::new(reader, SourceId("live".into()), Duration::from_secs(300))
         .cycle(std::slice::from_ref(&table))
         .await
-        .unwrap();
+        .unwrap()
+        .states;
     println!("cycle without a warehouse: {:?}", states[0].policies);
     assert!(matches!(states[0].policies, TablePolicies::Unknown { .. }));
 

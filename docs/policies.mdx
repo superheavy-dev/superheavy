@@ -22,6 +22,9 @@ The policy role needs:
   POLICY and APPLY JOIN POLICY on the account, held directly or through a granted role.
   Snowflake returns an empty policy list, not an error, to a role without them, so Superheavy
   tests the privileges on every cycle and treats a cycle it cannot prove complete as unknown.
+- Optionally, APPLY PRIVACY POLICY, APPLY STORAGE LIFECYCLE POLICY and APPLY DATA MOVEMENT POLICY
+  on the account. With all eight APPLY privileges, a cycle in an account without policies runs
+  without a warehouse; see [what the policy reads cost](#what-the-policy-reads-cost).
 - USAGE on each database and schema, and a privilege such as REFERENCES on each table it checks.
 - USAGE on the `[sync]` `warehouse`, which the policy reads run on.
 - SELECT on each mapping table a row access policy body reads.
@@ -40,9 +43,22 @@ unless a copy round is running, Snowflake lists any statement running or queued 
 needs OPERATE on the warehouse; without it sync records that once in the
 [event log](/monitoring#sync-event-log) and leaves the warehouse to its `AUTO_SUSPEND`.
 
-When no table changes, the policy reads are then the only warehouse time sync uses. The table
-below assumes each cycle resumes the warehouse once, finishes its reads within the 60-second
-minimum, and the warehouse suspends before the next cycle.
+Two cases need no resume of their own:
+
+- When the policy role holds all eight APPLY privileges and the account has no masking, row
+  access, aggregation, projection, join, privacy, storage lifecycle, or data movement policy, a
+  cycle finds that through `SHOW ... POLICIES IN ACCOUNT`, which needs no warehouse, and skips
+  `POLICY_REFERENCES`. Such a cycle resumes nothing. Without one of the eight privileges, or when
+  a listing fails, the cycle reads `POLICY_REFERENCES`.
+- When a copy round has the warehouse running and the next cycle is due within half an interval,
+  sync runs that cycle in the round before the round suspends the warehouse. If a cycle is
+  already running, the round waits for that cycle instead of starting another. A cycle run early
+  that stores its states makes the next cycle due one interval after it began; one that fails
+  leaves the next cycle due when it was.
+
+Otherwise, when no table changes, the policy reads are the only warehouse time sync uses. The
+table below assumes each cycle resumes the warehouse once, finishes its reads within the
+60-second minimum, and the warehouse suspends before the next cycle.
 
 | Policy interval | Resumes per day | X-Small credits per day | At $3.00 per credit |
 | --- | --- | --- | --- |
@@ -58,8 +74,8 @@ change takes to reach Superheavy; see [detection windows](#detection-windows).
 ## Selecting protected tables
 
 With `protected = true` under `[sync]`, sync reads the policies of each protected table it would
-copy the same way and copies it only when the copy can keep them: no aggregation or join
-policy, inactive row access policy or unknown policy kind is attached, the policies were read for
+copy the same way and copies it only when the copy can keep them: no aggregation, join, privacy, storage lifecycle
+or data movement policy, inactive row access policy or other policy kind is attached, the policies were read for
 the table Snowflake lists and exclude only columns that read saw, a masking or projection policy
 leaves at least one column,
 and a row access policy is role-only, keeps its database roles in the table's database, and has a
@@ -173,8 +189,11 @@ statement.
 
 Superheavy sends a query to Snowflake, which answers it under its own policies, when it reaches:
 
-- An aggregation policy, a join policy, an inactive row access policy or a policy kind the poller
-  does not know.
+- An aggregation, join, privacy, storage lifecycle or data movement policy, or an inactive row
+  access policy.
+- A policy kind the poller does not know, when the cycle read `POLICY_REFERENCES`. A cycle that
+  skips it, in an account where none of the eight listed kinds has a policy, does not see such
+  a kind.
 - A row access body outside the list above, including `CURRENT_USER`, `CURRENT_ACCOUNT`,
   `SYS_CONTEXT`, `SYSTEM$GET_TAG_ON_CURRENT_*`, `INVOKER_ROLE`, `IS_GRANTED_TO_INVOKER_ROLE`,
   qualified database role names, user-defined and memoizable functions, session variables, time
