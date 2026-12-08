@@ -189,6 +189,17 @@ pub(crate) async fn run_selecting<
     stop: Stop<impl Future<Output = ()>>,
     selector: Option<Selector<R>>,
 ) -> Result<(), Box<dyn Error>> {
+    let Stop {
+        signal,
+        statements,
+        within,
+    } = stop;
+    let mut signal = std::pin::pin!(signal);
+    let stopped_starting = async || {
+        statements.stop();
+        statements.cancel(stop_deadline(within)).await;
+        Ok(())
+    };
     std::fs::create_dir_all(root)?;
     let dirs = Dirs::new(&root.canonicalize()?);
     let mut cache = CacheState::default();
@@ -196,14 +207,20 @@ pub(crate) async fn run_selecting<
     let approved = match &selector {
         None => approved,
         Some(_) => {
-            let (state, read) = CacheState::load(&store, &source_id).await?;
+            let (state, read) = tokio::select! {
+                loaded = CacheState::load(&store, &source_id) => loaded?,
+                () = &mut signal => return stopped_starting().await,
+            };
             (cache, etag) = (state, read);
             if etag.is_none() && !approved.is_empty() {
                 let at = SystemTime::now();
                 for (table, layout) in &approved {
                     cache.add(table, layout, at);
                 }
-                cache.save(&store, &mut etag).await?;
+                tokio::select! {
+                    saved = cache.save(&store, &mut etag) => saved?,
+                    () = &mut signal => return stopped_starting().await,
+                }
             }
             cache
                 .tables(&source_id)?
@@ -227,7 +244,11 @@ pub(crate) async fn run_selecting<
 
     let catalog = FileCatalog::new(store.clone());
     for table in approved.keys() {
-        let Some(copy) = catalog.load(table).await?.and_then(|(state, _)| state.copy) else {
+        let loaded = tokio::select! {
+            loaded = catalog.load(table) => loaded?,
+            () = &mut signal => return stopped_starting().await,
+        };
+        let Some(copy) = loaded.and_then(|(state, _)| state.copy) else {
             continue;
         };
         if copy.mirror.iceberg != location(&url, &history(&copy.metadata)) {
@@ -255,10 +276,11 @@ pub(crate) async fn run_selecting<
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let tracked: Arc<Mutex<BTreeMap<TableRef, Layout>>> = Arc::new(Mutex::new(approved.clone()));
     let snapshot = || tracked.lock().expect("lock poisoned").clone();
-    let resumed_from = catalog
-        .latest_poll(&source_id)
-        .await?
-        .map(|(record, _)| record.requested_at.0);
+    let resumed_from = tokio::select! {
+        latest = catalog.latest_poll(&source_id) => latest?,
+        () = &mut signal => return stopped_starting().await,
+    }
+    .map(|(record, _)| record.requested_at.0);
     log.write(json!({
         "event": "started",
         "source": source_id.0,
@@ -281,16 +303,18 @@ pub(crate) async fn run_selecting<
     };
     let mut config = Config::new(ELIGIBILITY_RULES.into());
     config.poll_timeout = timing.poll_timeout;
-    let controller = Controller::start(
-        source_id.clone(),
-        config,
-        approved,
-        &source,
-        catalog,
-        store.clone(),
-        writer,
-    )
-    .await?
+    let controller = tokio::select! {
+        started = Controller::start(
+            source_id.clone(),
+            config,
+            approved,
+            &source,
+            catalog,
+            store.clone(),
+            writer,
+        ) => started?,
+        () = &mut signal => return stopped_starting().await,
+    }
     .with_events({
         let (log, written, committed, latest) = (
             log.clone(),
@@ -540,11 +564,6 @@ pub(crate) async fn run_selecting<
         }
     });
     let mut census = Box::pin(census);
-    let Stop {
-        signal,
-        statements,
-        within,
-    } = stop;
     let signal = async {
         tokio::select! {
             () = signal => {}
@@ -3328,6 +3347,27 @@ mod tests {
     }
 
     async fn daemon_settings(root: &Path, policy_role: Option<&'static str>) -> crate::Settings {
+        let settings = sync_settings(root, policy_role);
+        let mut copied = CacheState::default();
+        copied.add(
+            &parse_table_name(&SourceId("ACCT".into()), "D.S.T").unwrap(),
+            &Layout {
+                sort: vec![superheavy_core::Ident("ID".into())],
+                index: vec![superheavy_core::Ident("ID".into())],
+            },
+            SystemTime::now(),
+        );
+        copied
+            .save(
+                &DirectoryStore::open(&root.join("store")).unwrap(),
+                &mut None,
+            )
+            .await
+            .unwrap();
+        settings
+    }
+
+    fn sync_settings(root: &Path, policy_role: Option<&'static str>) -> crate::Settings {
         let store = root.join("store");
         let mut settings = crate::test_settings(&format!(
             "[copy]\nsource = \"ACCT\"\nstore = {:?}\nwork_dir = \"work\"\n\
@@ -3342,23 +3382,80 @@ mod tests {
         settings.every.poll = Duration::from_secs(1);
         settings.every.census = Duration::from_secs(60);
         settings.every.policy = Duration::from_secs(60);
-        let mut copied = CacheState::default();
-        copied.add(
-            &parse_table_name(&SourceId("ACCT".into()), "D.S.T").unwrap(),
-            &Layout {
-                sort: vec![superheavy_core::Ident("ID".into())],
-                index: vec![superheavy_core::Ident("ID".into())],
-            },
-            SystemTime::now(),
-        );
-        copied
-            .save(&DirectoryStore::open(&store).unwrap(), &mut None)
-            .await
-            .unwrap();
         settings
     }
 
     const CONNECTED: &str = "select current_organization_name() || '-' || current_account_name()";
+
+    #[test]
+    fn a_stop_while_the_runner_reads_the_copied_state_returns_within_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut settings = sync_settings(&root, None);
+        settings.stop_within = Duration::from_secs(2);
+        let state = root.join("store").join("objects").join(crate::auto::STATE);
+        let reading = Arc::new(Notify::new());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(Some(released));
+        let answer = {
+            let (state, reading) = (state.clone(), reading.clone());
+            move |sql: &str, _: &str| {
+                if sql == CONNECTED {
+                    return Ok(Rows {
+                        columns: vec!["ACCOUNT".into()],
+                        rows: vec![vec![Some("ACCT".into())]],
+                    });
+                }
+                assert!(sql.starts_with("CREATE STAGE IF NOT EXISTS"), "{sql}");
+                assert!(!state.exists());
+                std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+                let made = std::process::Command::new("mkfifo")
+                    .arg(&state)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                let (path, reading) = (state.clone(), reading.clone());
+                let released = released.lock().unwrap().take().unwrap();
+                std::thread::spawn(move || {
+                    let _writer = OpenOptions::new().write(true).open(path).unwrap();
+                    reading.notify_one();
+                    let _ = released.recv_timeout(Duration::from_secs(60));
+                });
+                Ok(Rows::default())
+            }
+        };
+        let took = crate::block_on(async {
+            let client = superheavy_snowflake::fake::fake_account_handled(answer)
+                .await
+                .0;
+            let signalled = Arc::new(Mutex::new(None));
+            let stop = {
+                let signalled = signalled.clone();
+                async move {
+                    reading.notified().await;
+                    *signalled.lock().unwrap() = Some(std::time::Instant::now());
+                }
+            };
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                crate::restarting(
+                    &settings,
+                    || Ok((client.clone(), client.clone())),
+                    &superheavy_telemetry::Telemetry::off(superheavy_telemetry::Product::Sync),
+                    stop,
+                ),
+            )
+            .await
+            .expect("the daemon stops while it reads the copied state");
+            signalled
+                .lock()
+                .unwrap()
+                .expect("stopped on the signal")
+                .elapsed()
+        });
+        drop(release);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
 
     #[tokio::test]
     async fn a_stop_while_the_daemon_connects_cancels_the_statement_and_returns_promptly() {
@@ -3392,19 +3489,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_daemon_whose_connections_to_snowflake_are_dropped_at_start_starts_again_once_it_can()
-    {
+    async fn a_daemon_whose_connections_to_snowflake_stall_at_start_starts_again_once_it_can() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let unexpected = Arc::new(Mutex::new(Vec::new()));
-        let blackholed = superheavy_snowflake::fake::blackholed_account();
+        let stalled = superheavy_snowflake::fake::stalled_account();
         let main = account_with(root.join("store"), unexpected.clone(), Knobs::new()).await;
         let policy = account_with(root.join("store"), unexpected, Knobs::new()).await;
         let settings = daemon_settings(root, None).await;
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let connect = || {
             let clients = match attempts.fetch_add(1, Ordering::SeqCst) {
-                0 => (blackholed.clone(), blackholed.clone()),
+                0 => (stalled.clone(), stalled.clone()),
                 _ => (main.clone(), policy.clone()),
             };
             Ok(clients)
@@ -3421,7 +3517,7 @@ mod tests {
             ),
         )
         .await
-        .expect("the daemon gives up on the dropped connection, starts again and stops in time");
+        .expect("the daemon gives up on the stalled connection, starts again and stops in time");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         let took = started.elapsed();
         assert!(
