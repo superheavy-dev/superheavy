@@ -175,7 +175,7 @@ settings.
 
 `superheavy estimate`, `sync` and `serve` send anonymous usage data: commands, flag names,
 durations, error kinds, counts, the reasons statements went to Snowflake and the estimate's savings
-figures. [TELEMETRY.md](TELEMETRY.md) lists every field. `DO_NOT_TRACK=1`,
+figures. [superheavy.dev/docs/telemetry](https://superheavy.dev/docs/telemetry) lists every field. `DO_NOT_TRACK=1`,
 `SUPERHEAVY_TELEMETRY=off` or `superheavy telemetry disable` turns it off, and it is off in CI.
 
 ## License

@@ -1,7 +1,7 @@
 //! Anonymous usage telemetry for Superheavy's command-line tools.
 //!
 //! Every field that can leave the machine is declared in `crates/telemetry/schema.json`, which the
-//! collector enforces and TELEMETRY.md lists. A batch that does not match it is dropped before it
+//! collector enforces and docs/telemetry.mdx lists. A batch that does not match it is dropped before it
 //! is sent. Telemetry is off when SUPERHEAVY_TELEMETRY is off, 0 or false, when DO_NOT_TRACK is
 //! set, in CI, or when `enabled = false` is in the settings file; the environment is read before
 //! the file, so an opt-out in the environment never reads or writes it.
@@ -24,7 +24,7 @@ pub use names::{FLAGS, construct, fallback, fallback_key, object_kind, region, s
 /// Where batches go unless SUPERHEAVY_TELEMETRY_ENDPOINT names another URL.
 pub const ENDPOINT: &str = "https://tel.superheavy.dev/v1/batch";
 /// The page that lists every field and how to turn telemetry off.
-pub const DOCS: &str = "https://github.com/superheavy-dev/superheavy/blob/main/TELEMETRY.md";
+pub const DOCS: &str = "https://superheavy.dev/docs/telemetry";
 /// The schema every batch must match, shared with the collector.
 pub const SCHEMA: &str = include_str!("../schema.json");
 

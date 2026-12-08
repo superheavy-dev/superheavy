@@ -10,7 +10,7 @@ imagePullSecrets: []
 # ConfigMap, with no restart and no dropped connection.
 bypass: false
 
-# Send anonymous usage telemetry from the servers (see TELEMETRY.md).
+# Send anonymous usage telemetry from the servers (see https://superheavy.dev/docs/telemetry).
 telemetry: true
 
 # The Snowflake account every request is forwarded to and the copy is made from.

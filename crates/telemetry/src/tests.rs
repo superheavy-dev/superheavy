@@ -792,14 +792,15 @@ fn the_client_and_the_collector_agree_on_the_shared_fixtures() {
 }
 
 #[test]
-fn telemetry_md_lists_every_field_under_its_event() {
-    let doc =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../TELEMETRY.md"))
-            .expect("TELEMETRY.md");
+fn telemetry_docs_list_every_field_under_its_event() {
+    let doc = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/telemetry.mdx"),
+    )
+    .expect("docs/telemetry.mdx");
     let section = |heading: &str| -> String {
         let start = doc
             .find(heading)
-            .unwrap_or_else(|| panic!("TELEMETRY.md has no {heading}"));
+            .unwrap_or_else(|| panic!("docs/telemetry.mdx has no {heading}"));
         let rest = &doc[start + heading.len()..];
         rest[..rest.find("\n#").unwrap_or(rest.len())].to_string()
     };
@@ -812,7 +813,7 @@ fn telemetry_md_lists_every_field_under_its_event() {
         for field in spec["fields"].as_object().expect("fields").keys() {
             assert!(
                 text.contains(&format!("| `{field}` |")),
-                "TELEMETRY.md does not list {name}.{field}"
+                "docs/telemetry.mdx does not list {name}.{field}"
             );
         }
     }
