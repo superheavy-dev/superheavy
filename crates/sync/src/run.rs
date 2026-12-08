@@ -477,39 +477,10 @@ pub(crate) async fn run_selecting<
             log.write(poll.line.take());
             poll
         };
-        let mut next = Instant::now();
-        loop {
-            let mut rounds = Vec::new();
-            let in_copy_round = tokio::select! {
-                () = tokio::time::sleep_until(next) => false,
-                Some(done) = round_reads.recv() => {
-                    if Instant::now() + poller.every() / 2 < next {
-                        let _ = done.send(());
-                        continue;
-                    }
-                    rounds.push(done);
-                    true
-                }
-            };
-            let started = Instant::now();
-            let cycle = read(in_copy_round);
-            tokio::pin!(cycle);
-            let poll = loop {
-                tokio::select! {
-                    poll = &mut cycle => break poll,
-                    Some(done) = round_reads.recv() => rounds.push(done),
-                }
-            };
-            if poll.published || !in_copy_round {
-                next = started + poller.every();
-            }
-            for done in rounds {
-                let _ = done.send(());
-            }
-            if !in_copy_round && poll.used_warehouse {
-                source.policies_read().await;
-            }
-        }
+        read_policies_on_schedule(poller.every(), round_reads, read, async || {
+            source.policies_read().await
+        })
+        .await
     };
     let census = async { tokio::join!(census, policies).0 };
 
@@ -1371,6 +1342,50 @@ async fn delete_prefix<St: ObjectStore + Sync>(
 fn free_bytes(dir: &Path) -> Option<u64> {
     let stat = rustix::fs::statvfs(dir).ok()?;
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+async fn read_policies_on_schedule(
+    every: Duration,
+    round_reads: &mut tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+    read: impl AsyncFn(bool) -> crate::policies::Poll,
+    policies_read: impl AsyncFn(),
+) {
+    let mut next = Instant::now();
+    loop {
+        let mut rounds = Vec::new();
+        let in_copy_round = tokio::select! {
+            () = tokio::time::sleep_until(next) => false,
+            Some(done) = round_reads.recv() => {
+                if Instant::now() + every / 2 < next {
+                    let _ = done.send(());
+                    continue;
+                }
+                rounds.push(done);
+                true
+            }
+        };
+        let started = Instant::now();
+        let cycle = read(in_copy_round);
+        tokio::pin!(cycle);
+        let poll = loop {
+            tokio::select! {
+                poll = &mut cycle => break poll,
+                Some(done) = round_reads.recv() => rounds.push(done),
+            }
+        };
+        while let Ok(done) = round_reads.try_recv() {
+            rounds.push(done);
+        }
+        if poll.published || !in_copy_round {
+            next = started + every;
+        }
+        for done in rounds {
+            let _ = done.send(());
+        }
+        if !in_copy_round && poll.used_warehouse {
+            policies_read().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5524,6 +5539,46 @@ mod tests {
             reads.iter().skip(1).any(|e| e["copy_round"].is_null()),
             "the scheduled read did not run after the failed early attempt: {reads:#?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_queued_as_its_cycle_finishes_is_answered_by_that_cycle() {
+        let every = Duration::from_secs(6);
+        for _ in 0..64 {
+            let (requests, mut round_reads) = tokio::sync::mpsc::channel(1);
+            let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+            let finished = Mutex::new(Some(finished));
+            let started = AtomicU64::new(0);
+            let read = async |in_copy_round: bool| {
+                if started.fetch_add(1, Ordering::SeqCst) > 0 {
+                    assert!(in_copy_round);
+                    return std::future::pending().await;
+                }
+                let finished = finished.lock().unwrap().take().unwrap();
+                finished.await.unwrap();
+                crate::policies::Poll {
+                    line: Json::Null,
+                    used_warehouse: false,
+                    published: true,
+                }
+            };
+            let mut schedule = std::pin::pin!(read_policies_on_schedule(
+                every,
+                &mut round_reads,
+                read,
+                async || {}
+            ));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(schedule.as_mut().poll(&mut context).is_pending());
+            assert_eq!(started.load(Ordering::SeqCst), 1);
+            tokio::time::advance(Duration::from_secs(4)).await;
+            let (done, mut answered) = tokio::sync::oneshot::channel();
+            requests.try_send(done).unwrap();
+            finish.send(()).unwrap();
+            assert!(schedule.as_mut().poll(&mut context).is_pending());
+            assert_eq!(started.load(Ordering::SeqCst), 1);
+            assert_eq!(answered.try_recv(), Ok(()));
+        }
     }
 
     #[tokio::test]
