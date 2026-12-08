@@ -145,10 +145,10 @@ struct Mappings {
 
 impl PolicyPoller {
     /// Reads the tables of `source` through `client`, whose role holds APPLY MASKING POLICY,
-    /// APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY, APPLY PROJECTION POLICY and APPLY JOIN
-    /// POLICY on the account, REFERENCES on each mirrored table, SELECT on each mapping table,
-    /// and a warehouse: POLICY_REFERENCES and the mapping-table reads need one. A role that also
-    /// holds APPLY PRIVACY POLICY, APPLY STORAGE LIFECYCLE POLICY and APPLY DATA MOVEMENT POLICY
+    /// APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY, APPLY PROJECTION POLICY, APPLY JOIN
+    /// POLICY and APPLY PRIVACY POLICY on the account, REFERENCES on each mirrored table, SELECT
+    /// on each mapping table, and a warehouse: POLICY_REFERENCES and the mapping-table reads need
+    /// one. A role that also holds APPLY STORAGE LIFECYCLE POLICY and APPLY DATA MOVEMENT POLICY
     /// on the account skips both while the account has no policy of any kind. A cycle starts
     /// every `every`, and each state it writes serves for [`PolicyState::max_age_for`] that
     /// interval.

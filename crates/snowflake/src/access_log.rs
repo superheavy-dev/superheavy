@@ -567,12 +567,13 @@ pub async fn connected_account(client: &Client) -> Result<SourceId, Error> {
     ))
 }
 
-pub const POLICY_PRIVILEGES: [&str; 5] = [
+pub const POLICY_PRIVILEGES: [&str; 6] = [
     "APPLY MASKING POLICY",
     "APPLY ROW ACCESS POLICY",
     "APPLY AGGREGATION POLICY",
     "APPLY PROJECTION POLICY",
     "APPLY JOIN POLICY",
+    "APPLY PRIVACY POLICY",
 ];
 
 /// The privileges of POLICY_PRIVILEGES that the session's role does not hold on the account,
@@ -1132,6 +1133,7 @@ mod tests {
                     grant("APPLY AGGREGATION POLICY", "ACCOUNT", "ACCT"),
                     grant("APPLY PROJECTION POLICY", "ACCOUNT", "ACCT"),
                     grant("APPLY JOIN POLICY", "ACCOUNT", "ACCT"),
+                    grant("APPLY PRIVACY POLICY", "ACCOUNT", "ACCT"),
                 ],
             ),
         ]);
@@ -1151,7 +1153,11 @@ mod tests {
         };
         assert_eq!(
             missing("SYNC"),
-            ["APPLY ROW ACCESS POLICY", "APPLY PROJECTION POLICY"]
+            [
+                "APPLY ROW ACCESS POLICY",
+                "APPLY PROJECTION POLICY",
+                "APPLY PRIVACY POLICY"
+            ]
         );
         assert_eq!(missing("FULL"), Vec::<String>::new());
         assert_eq!(missing("SELECT_ONLY"), POLICY_PRIVILEGES);
@@ -1254,6 +1260,7 @@ mod tests {
                 r#"show grants to role "APPLIER""# => vec![
                     row("APPLY AGGREGATION POLICY", "ACCOUNT", "ACCT"),
                     row("APPLY PROJECTION POLICY", "ACCOUNT", "ACCT"),
+                    row("APPLY PRIVACY POLICY", "ACCOUNT", "ACCT"),
                 ],
                 other => return Err(format!("002003 unexpected statement {other}")),
             };

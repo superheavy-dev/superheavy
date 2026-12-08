@@ -27,8 +27,7 @@ const PRIVILEGES: [&str; 8] = [
     "APPLY STORAGE LIFECYCLE POLICY",
     "APPLY DATA MOVEMENT POLICY",
 ];
-const SWEEP_ONLY_PRIVILEGES: [&str; 3] = [
-    "APPLY PRIVACY POLICY",
+const SWEEP_ONLY_PRIVILEGES: [&str; 2] = [
     "APPLY STORAGE LIFECYCLE POLICY",
     "APPLY DATA MOVEMENT POLICY",
 ];
@@ -1069,7 +1068,6 @@ async fn every_kind_policy_references_returns_closes_the_gate() {
 #[tokio::test]
 async fn a_role_without_a_sweep_privilege_reads_policy_references() {
     for (privilege, kind) in [
-        ("APPLY PRIVACY POLICY", "PRIVACY_POLICY"),
         ("APPLY STORAGE LIFECYCLE POLICY", "STORAGE_LIFECYCLE_POLICY"),
         ("APPLY DATA MOVEMENT POLICY", "DATA_MOVEMENT_POLICY"),
     ] {
@@ -1092,6 +1090,51 @@ async fn a_role_without_a_sweep_privilege_reads_policy_references() {
 }
 
 #[tokio::test]
+async fn a_role_with_only_the_required_privileges_reads_policy_references() {
+    let (cycle, sent) = read_with(
+        World {
+            privileges: PRIVILEGES
+                .into_iter()
+                .filter(|p| !SWEEP_ONLY_PRIVILEGES.contains(p))
+                .collect(),
+            extra_table_policy: Some("PRIVACY_POLICY"),
+            ..without_policies()
+        },
+        &["REGION_MAP"],
+    )
+    .await;
+    assert!(references_read(&sent) > 0, "{sent:#?}");
+    assert!(cycle.used_warehouse);
+    assert!(
+        !read(&cycle.states[0].policies).live.is_empty(),
+        "{:#?}",
+        cycle.states[0].policies
+    );
+}
+
+#[tokio::test]
+async fn a_role_without_a_required_privilege_makes_every_table_unknown() {
+    for missing in &PRIVILEGES[..6] {
+        let (cycle, sent) = read_with(
+            World {
+                privileges: PRIVILEGES.into_iter().filter(|p| p != missing).collect(),
+                extra_table_policy: Some("PRIVACY_POLICY"),
+                ..without_policies()
+            },
+            &["REGION_MAP", "ORD"],
+        )
+        .await;
+        assert_eq!(references_read(&sent), 0, "{missing}: {sent:#?}");
+        for state in &cycle.states {
+            let TablePolicies::Unknown { reason } = &state.policies else {
+                panic!("{missing}: {state:#?}");
+            };
+            assert!(reason.contains(missing), "{missing}: {reason}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_sweep_privilege_revoked_during_the_cycle_never_reads_as_no_policies() {
     for privilege in SWEEP_ONLY_PRIVILEGES {
         let (cycle, _) = read_with(
@@ -1107,5 +1150,31 @@ async fn a_sweep_privilege_revoked_during_the_cycle_never_reads_as_no_policies()
             "{privilege}: {:#?}",
             cycle.states[0].policies
         );
+    }
+}
+
+#[tokio::test]
+async fn a_required_privilege_revoked_during_the_cycle_makes_the_table_unknown() {
+    for privilege in &PRIVILEGES[..6] {
+        for world in [
+            without_policies(),
+            World {
+                extra_table_policy: Some("PRIVACY_POLICY"),
+                ..without_policies()
+            },
+        ] {
+            let (cycle, _) = read_with(
+                World {
+                    revoked_after_first_walk: Some(privilege),
+                    ..world
+                },
+                &["REGION_MAP"],
+            )
+            .await;
+            let TablePolicies::Unknown { reason } = &cycle.states[0].policies else {
+                panic!("{privilege}: {:#?}", cycle.states[0].policies);
+            };
+            assert!(reason.contains(privilege), "{privilege}: {reason}");
+        }
     }
 }
