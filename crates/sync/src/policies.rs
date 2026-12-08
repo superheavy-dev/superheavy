@@ -3,8 +3,6 @@ use superheavy_core::policy::{PolicyStates, TablePolicies};
 use superheavy_core::{ObjectStore, TableRef};
 use superheavy_snowflake::PolicyPoller;
 
-/// Reads and stores the policies of `tables`, and reports whether the read may have resumed
-/// the warehouse.
 pub(crate) async fn poll<S: ObjectStore + Sync>(
     poller: &PolicyPoller,
     states: &PolicyStates<'_, S>,

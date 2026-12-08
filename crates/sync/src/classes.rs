@@ -49,8 +49,6 @@ pub(crate) struct DaemonSource<S> {
     policy_reads: Option<PolicyReadRequests>,
 }
 
-/// Asks the policy loop to read policies while a copy round holds the warehouse, and receives
-/// the answer once the loop has read them or found them read recently enough.
 pub(crate) type PolicyReadRequests = tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
 
 #[derive(Default)]
