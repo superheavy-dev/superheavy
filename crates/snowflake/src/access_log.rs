@@ -578,6 +578,10 @@ pub const POLICY_PRIVILEGES: [&str; 5] = [
 /// The privileges of POLICY_PRIVILEGES that the session's role does not hold on the account,
 /// directly or through the roles granted to it.
 pub async fn missing_policy_privileges(client: &Client) -> Result<Vec<String>, Error> {
+    Ok(missing(&account_privileges(client).await?))
+}
+
+pub(crate) async fn account_privileges(client: &Client) -> Result<BTreeSet<String>, Error> {
     let role = client.query("select current_role()", &[]).await?;
     let role = text(
         &role
@@ -587,7 +591,7 @@ pub async fn missing_policy_privileges(client: &Client) -> Result<Vec<String>, E
             .flatten(),
         "current_role",
     )?;
-    missing_privileges(&role, async |role| {
+    held_privileges(&role, async |role| {
         client
             .query_rows(&format!("show grants to role {}", quote(role)), &[])
             .await
@@ -595,10 +599,18 @@ pub async fn missing_policy_privileges(client: &Client) -> Result<Vec<String>, E
     .await
 }
 
-async fn missing_privileges(
+pub(crate) fn missing(held: &BTreeSet<String>) -> Vec<String> {
+    POLICY_PRIVILEGES
+        .iter()
+        .filter(|privilege| !held.contains(**privilege))
+        .map(|privilege| privilege.to_string())
+        .collect()
+}
+
+async fn held_privileges(
     role: &str,
     mut grants: impl AsyncFnMut(&str) -> Result<crate::Rows, Error>,
-) -> Result<Vec<String>, Error> {
+) -> Result<BTreeSet<String>, Error> {
     let mut held = BTreeSet::new();
     let mut seen = BTreeSet::from([role.to_string()]);
     let mut pending = vec![role.to_string()];
@@ -637,11 +649,7 @@ async fn missing_privileges(
             }
         }
     }
-    Ok(POLICY_PRIVILEGES
-        .iter()
-        .filter(|privilege| !held.contains(**privilege))
-        .map(|privilege| privilege.to_string())
-        .collect())
+    Ok(held)
 }
 
 fn policy_label(kind: &Option<String>, name: &Option<String>) -> Result<String, Error> {
@@ -1132,12 +1140,13 @@ mod tests {
             .unwrap();
         let missing = |role: &str| {
             runtime
-                .block_on(missing_privileges(role, async |role| {
+                .block_on(held_privileges(role, async |role| {
                     Ok(crate::Rows {
                         columns: SHOW_GRANTS_COLUMNS.map(String::from).to_vec(),
                         rows: grants.get(role).cloned().unwrap_or_default(),
                     })
                 }))
+                .map(|held| super::missing(&held))
                 .unwrap()
         };
         assert_eq!(

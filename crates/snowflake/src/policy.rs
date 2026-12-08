@@ -7,10 +7,11 @@ use superheavy_core::policy::{
 };
 use superheavy_core::{Ident, SourceId, TableRef};
 
+use crate::access_log::{account_privileges, missing};
 use crate::metadata;
 use crate::row_access::{MappingColumn, Rejection, TableColumns, classify};
 use crate::source::{SourceError, quote, read_tokens, server_now};
-use crate::{Client, Rows, missing_policy_privileges};
+use crate::{Client, Rows};
 
 const SHOW_LIMIT: usize = 10_000;
 const TABLES_PER_REFERENCES_READ: usize = 50;
@@ -25,7 +26,48 @@ const REFERENCE_COLUMNS: [&str; 7] = [
     "POLICY_STATUS",
 ];
 const ACTIVE: &str = "ACTIVE";
-const POLICY_KINDS: [&str; 5] = ["MASKING", "ROW ACCESS", "AGGREGATION", "PROJECTION", "JOIN"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Masking,
+    RowAccess,
+    Aggregation,
+    Projection,
+    Join,
+    Privacy,
+    StorageLifecycle,
+    DataMovement,
+}
+
+impl Kind {
+    const ALL: [Kind; 8] = [
+        Kind::Masking,
+        Kind::RowAccess,
+        Kind::Aggregation,
+        Kind::Projection,
+        Kind::Join,
+        Kind::Privacy,
+        Kind::StorageLifecycle,
+        Kind::DataMovement,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Masking => "MASKING",
+            Kind::RowAccess => "ROW ACCESS",
+            Kind::Aggregation => "AGGREGATION",
+            Kind::Projection => "PROJECTION",
+            Kind::Join => "JOIN",
+            Kind::Privacy => "PRIVACY",
+            Kind::StorageLifecycle => "STORAGE LIFECYCLE",
+            Kind::DataMovement => "DATA MOVEMENT",
+        }
+    }
+
+    fn apply(self) -> String {
+        format!("APPLY {} POLICY", self.name())
+    }
+}
 
 /// The states one [`PolicyPoller::cycle`] read.
 #[derive(Debug)]
@@ -105,7 +147,9 @@ impl PolicyPoller {
     /// Reads the tables of `source` through `client`, whose role holds APPLY MASKING POLICY,
     /// APPLY ROW ACCESS POLICY, APPLY AGGREGATION POLICY, APPLY PROJECTION POLICY and APPLY JOIN
     /// POLICY on the account, REFERENCES on each mirrored table, SELECT on each mapping table,
-    /// and a warehouse: POLICY_REFERENCES and the mapping-table reads need one. A cycle starts
+    /// and a warehouse: POLICY_REFERENCES and the mapping-table reads need one. A role that also
+    /// holds APPLY PRIVACY POLICY, APPLY STORAGE LIFECYCLE POLICY and APPLY DATA MOVEMENT POLICY
+    /// on the account skips both while the account has no policy of any kind. A cycle starts
     /// every `every`, and each state it writes serves for [`PolicyState::max_age_for`] that
     /// interval.
     pub fn new(client: Client, source: SourceId, every: Duration) -> Self {
@@ -156,31 +200,38 @@ impl PolicyPoller {
     }
 
     async fn read(&self, tables: &[TableRef]) -> Result<(Vec<TablePolicies>, Warehouse), String> {
-        self.privileges().await?;
-        let read = self.read_attached(tables).await?;
-        self.privileges().await?;
+        let sweep = sweeps_every_kind(&self.privileges().await?);
+        let read = self.read_attached(tables, sweep).await?;
+        let swept = sweeps_every_kind(&self.privileges().await?);
+        if matches!(read, (_, Warehouse::Unused)) && !swept {
+            return Err(
+                "the policy role lost an APPLY privilege while its policies were listed".into(),
+            );
+        }
         Ok(read)
     }
 
-    async fn privileges(&self) -> Result<(), String> {
-        let missing = missing_policy_privileges(&self.client).await.map_err(|e| {
+    async fn privileges(&self) -> Result<BTreeSet<String>, String> {
+        let held = account_privileges(&self.client).await.map_err(|e| {
             format!(
                 "the policy role's privileges could not be read: {}",
                 why(&e)
             )
         })?;
+        let missing = missing(&held);
         if !missing.is_empty() {
             return Err(format!(
                 "the policy role lacks {} on the account, so Snowflake hides policies from it",
                 missing.join(", ")
             ));
         }
-        Ok(())
+        Ok(held)
     }
 
     async fn read_attached(
         &self,
         tables: &[TableRef],
+        sweep: bool,
     ) -> Result<(Vec<TablePolicies>, Warehouse), String> {
         let paths: Vec<Result<[Ident; 3], String>> = tables
             .iter()
@@ -193,7 +244,7 @@ impl PolicyPoller {
             })
             .collect();
         let valid: Vec<&[Ident; 3]> = paths.iter().filter_map(|p| p.as_ref().ok()).collect();
-        if self.account_has_no_policies().await {
+        if sweep && self.account_has_no_policies().await {
             let read = self.read_listed(&paths, &valid, Warehouse::Unused).await?;
             if self.account_has_no_policies().await {
                 return Ok((read, Warehouse::Unused));
@@ -203,15 +254,16 @@ impl PolicyPoller {
         Ok((read, Warehouse::Used))
     }
 
-    // Snowflake: SHOW <kind> POLICIES IN ACCOUNT needs no warehouse, unlike POLICY_REFERENCES.
-    // A role holding the account-level APPLY privilege of a kind is listed every policy of that
-    // kind, including those in databases and schemas it has no privilege on, so five empty
-    // lists mean no table can carry a policy, directly or through a tag.
+    // Snowflake: SHOW <kind> POLICIES IN ACCOUNT needs no warehouse, unlike POLICY_REFERENCES,
+    // and lists only the policies the role may see. A role holding the account-level APPLY
+    // privilege of a kind sees every policy of that kind, including those in databases and
+    // schemas it has no privilege on, so empty lists for every kind POLICY_REFERENCES can return
+    // mean no table carries a policy, directly or through a tag.
     async fn account_has_no_policies(&self) -> bool {
-        for kind in POLICY_KINDS {
+        for kind in Kind::ALL {
             match self
                 .client
-                .query_rows(&format!("SHOW {kind} POLICIES IN ACCOUNT"), &[])
+                .query_rows(&format!("SHOW {} POLICIES IN ACCOUNT", kind.name()), &[])
                 .await
             {
                 Ok(rows) if rows.rows.is_empty() => {}
@@ -655,6 +707,10 @@ impl PolicyPoller {
             versions,
         })
     }
+}
+
+fn sweeps_every_kind(held: &BTreeSet<String>) -> bool {
+    Kind::ALL.iter().all(|kind| held.contains(&kind.apply()))
 }
 
 fn attach(rows: &[Vec<Option<String>>]) -> Result<Attached, String> {
