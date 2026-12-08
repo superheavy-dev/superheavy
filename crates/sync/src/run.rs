@@ -127,6 +127,10 @@ impl<F: Future<Output = ()>> Stop<F> {
 
 pub(crate) const EXIT_MARGIN: Duration = Duration::from_secs(1);
 
+pub(crate) fn stop_deadline(within: Duration) -> Instant {
+    Instant::now() + within.saturating_sub(EXIT_MARGIN).max(within / 2)
+}
+
 #[cfg(test)]
 type NoReplan = fn(BTreeSet<TableRef>) -> std::future::Ready<Result<Proposal, String>>;
 
@@ -185,6 +189,17 @@ pub(crate) async fn run_selecting<
     stop: Stop<impl Future<Output = ()>>,
     selector: Option<Selector<R>>,
 ) -> Result<(), Box<dyn Error>> {
+    let Stop {
+        signal,
+        statements,
+        within,
+    } = stop;
+    let mut signal = std::pin::pin!(signal);
+    let stopped_starting = async || {
+        statements.stop();
+        statements.cancel(stop_deadline(within)).await;
+        Ok(())
+    };
     std::fs::create_dir_all(root)?;
     let dirs = Dirs::new(&root.canonicalize()?);
     let mut cache = CacheState::default();
@@ -192,14 +207,20 @@ pub(crate) async fn run_selecting<
     let approved = match &selector {
         None => approved,
         Some(_) => {
-            let (state, read) = CacheState::load(&store, &source_id).await?;
+            let (state, read) = tokio::select! {
+                loaded = CacheState::load(&store, &source_id) => loaded?,
+                () = &mut signal => return stopped_starting().await,
+            };
             (cache, etag) = (state, read);
             if etag.is_none() && !approved.is_empty() {
                 let at = SystemTime::now();
                 for (table, layout) in &approved {
                     cache.add(table, layout, at);
                 }
-                cache.save(&store, &mut etag).await?;
+                tokio::select! {
+                    saved = cache.save(&store, &mut etag) => saved?,
+                    () = &mut signal => return stopped_starting().await,
+                }
             }
             cache
                 .tables(&source_id)?
@@ -223,7 +244,11 @@ pub(crate) async fn run_selecting<
 
     let catalog = FileCatalog::new(store.clone());
     for table in approved.keys() {
-        let Some(copy) = catalog.load(table).await?.and_then(|(state, _)| state.copy) else {
+        let loaded = tokio::select! {
+            loaded = catalog.load(table) => loaded?,
+            () = &mut signal => return stopped_starting().await,
+        };
+        let Some(copy) = loaded.and_then(|(state, _)| state.copy) else {
             continue;
         };
         if copy.mirror.iceberg != location(&url, &history(&copy.metadata)) {
@@ -261,10 +286,11 @@ pub(crate) async fn run_selecting<
     let tables: Vec<TableRef> = approved.keys().cloned().collect();
     let tracked: Arc<Mutex<BTreeMap<TableRef, Layout>>> = Arc::new(Mutex::new(approved.clone()));
     let snapshot = || tracked.lock().expect("lock poisoned").clone();
-    let resumed_from = catalog
-        .latest_poll(&source_id)
-        .await?
-        .map(|(record, _)| record.requested_at.0);
+    let resumed_from = tokio::select! {
+        latest = catalog.latest_poll(&source_id) => latest?,
+        () = &mut signal => return stopped_starting().await,
+    }
+    .map(|(record, _)| record.requested_at.0);
     log.write(json!({
         "event": "started",
         "source": source_id.0,
@@ -287,16 +313,18 @@ pub(crate) async fn run_selecting<
     };
     let mut config = Config::new(ELIGIBILITY_RULES.into());
     config.poll_timeout = timing.poll_timeout;
-    let controller = Controller::start(
-        source_id.clone(),
-        config,
-        approved,
-        &source,
-        catalog,
-        store.clone(),
-        writer,
-    )
-    .await?
+    let controller = tokio::select! {
+        started = Controller::start(
+            source_id.clone(),
+            config,
+            approved,
+            &source,
+            catalog,
+            store.clone(),
+            writer,
+        ) => started?,
+        () = &mut signal => return stopped_starting().await,
+    }
     .with_events({
         let (log, written, committed, latest) = (
             log.clone(),
@@ -552,11 +580,6 @@ pub(crate) async fn run_selecting<
         }
     });
     let mut census = Box::pin(census);
-    let Stop {
-        signal,
-        statements,
-        within,
-    } = stop;
     let signal = async {
         tokio::select! {
             () = signal => {}
@@ -571,7 +594,7 @@ pub(crate) async fn run_selecting<
     let outcome = match ended {
         Some(outcome) => outcome,
         None => {
-            let deadline = Instant::now() + within.saturating_sub(EXIT_MARGIN).max(within / 2);
+            let deadline = stop_deadline(within);
             log.write(json!({ "event": "stopping", "within_seconds": within.as_secs_f64() }));
             statements.stop();
             drop(work);
@@ -3375,6 +3398,36 @@ mod tests {
         policy: superheavy_snowflake::Client,
         stop: impl Future<Output = ()>,
     ) {
+        let settings = daemon_settings(root, policy_role).await;
+        let daemon = crate::daemon(&settings, || Ok((main, policy)), stop, |_| {});
+        tokio::time::timeout(Duration::from_secs(20), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn daemon_settings(root: &Path, policy_role: Option<&'static str>) -> crate::Settings {
+        let settings = sync_settings(root, policy_role);
+        let mut copied = CacheState::default();
+        copied.add(
+            &parse_table_name(&SourceId("ACCT".into()), "D.S.T").unwrap(),
+            &Layout {
+                sort: vec![superheavy_core::Ident("ID".into())],
+                index: vec![superheavy_core::Ident("ID".into())],
+            },
+            SystemTime::now(),
+        );
+        copied
+            .save(
+                &DirectoryStore::open(&root.join("store")).unwrap(),
+                &mut None,
+            )
+            .await
+            .unwrap();
+        settings
+    }
+
+    fn sync_settings(root: &Path, policy_role: Option<&'static str>) -> crate::Settings {
         let store = root.join("store");
         let mut settings = crate::test_settings(&format!(
             "[copy]\nsource = \"ACCT\"\nstore = {:?}\nwork_dir = \"work\"\n\
@@ -3389,24 +3442,191 @@ mod tests {
         settings.every.poll = Duration::from_secs(1);
         settings.every.census = Duration::from_secs(60);
         settings.every.policy = Duration::from_secs(60);
-        let mut copied = CacheState::default();
-        copied.add(
-            &parse_table_name(&SourceId("ACCT".into()), "D.S.T").unwrap(),
-            &Layout {
-                sort: vec![superheavy_core::Ident("ID".into())],
-                index: vec![superheavy_core::Ident("ID".into())],
-            },
-            SystemTime::now(),
-        );
-        copied
-            .save(&DirectoryStore::open(&store).unwrap(), &mut None)
+        settings
+    }
+
+    const CONNECTED: &str = "select current_organization_name() || '-' || current_account_name()";
+
+    #[test]
+    fn a_stop_while_the_runner_reads_the_copied_state_returns_within_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut settings = sync_settings(&root, None);
+        settings.stop_within = Duration::from_secs(2);
+        let state = root.join("store").join("objects").join(crate::auto::STATE);
+        let reading = Arc::new(Notify::new());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(Some(released));
+        let answer = {
+            let (state, reading) = (state.clone(), reading.clone());
+            move |sql: &str, _: &str| {
+                if sql == CONNECTED {
+                    return Ok(Rows {
+                        columns: vec!["ACCOUNT".into()],
+                        rows: vec![vec![Some("ACCT".into())]],
+                    });
+                }
+                assert!(sql.starts_with("CREATE STAGE IF NOT EXISTS"), "{sql}");
+                assert!(!state.exists());
+                std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+                let made = std::process::Command::new("mkfifo")
+                    .arg(&state)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                let (path, reading) = (state.clone(), reading.clone());
+                let released = released.lock().unwrap().take().unwrap();
+                std::thread::spawn(move || {
+                    let _writer = OpenOptions::new().write(true).open(path).unwrap();
+                    reading.notify_one();
+                    let _ = released.recv_timeout(Duration::from_secs(60));
+                });
+                Ok(Rows::default())
+            }
+        };
+        let took = crate::block_on(async {
+            let client = superheavy_snowflake::fake::fake_account_handled(answer)
+                .await
+                .0;
+            let signalled = Arc::new(Mutex::new(None));
+            let stop = {
+                let signalled = signalled.clone();
+                async move {
+                    reading.notified().await;
+                    *signalled.lock().unwrap() = Some(std::time::Instant::now());
+                }
+            };
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                crate::restarting(
+                    &settings,
+                    || Ok((client.clone(), client.clone())),
+                    &superheavy_telemetry::Telemetry::off(superheavy_telemetry::Product::Sync),
+                    stop,
+                ),
+            )
             .await
+            .expect("the daemon stops while it reads the copied state");
+            signalled
+                .lock()
+                .unwrap()
+                .expect("stopped on the signal")
+                .elapsed()
+        });
+        drop(release);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_while_the_runner_reads_the_catalog_at_start_returns_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let main = account_with(root.join("store"), unexpected.clone(), Knobs::new()).await;
+        let policy = account_with(root.join("store"), unexpected, Knobs::new()).await;
+        let settings = daemon_settings(root, None).await;
+        let table = parse_table_name(&SourceId("ACCT".into()), "D.S.T").unwrap();
+        let fifo = root
+            .join("store")
+            .join("objects")
+            .join(format!("_superheavy/tables/{}.json", table.key()));
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
             .unwrap();
+        assert!(made.success());
+        let (reached, reading) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _writer = OpenOptions::new().write(true).open(fifo).unwrap();
+            let _ = reached.send(());
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        });
+        let signalled = Mutex::new(None);
+        let stop = async {
+            if reading.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            *signalled.lock().unwrap() = Some(std::time::Instant::now());
+        };
         let daemon = crate::daemon(&settings, || Ok((main, policy)), stop, |_| {});
-        tokio::time::timeout(Duration::from_secs(20), daemon)
+        let ended = tokio::time::timeout(Duration::from_secs(10), daemon).await;
+        let took = signalled.lock().unwrap().map(|s| s.elapsed());
+        drop(release);
+        assert!(ended.is_ok(), "the daemon still ran 10 s after it started");
+        let took = took.expect("the daemon returned before the runner opened the catalog entry");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_daemon_connects_cancels_the_statement_and_returns_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut knobs = Knobs::new();
+        let held = holding(&mut knobs, |sql| sql == CONNECTED);
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let main = fake_account(root.join("store"), unexpected.clone(), knobs).await;
+        let policy = account_with(root.join("store"), unexpected, Knobs::new()).await;
+        let settings = daemon_settings(root, None).await;
+        let signalled = Mutex::new(None);
+        let stop = async {
+            held.notified().await;
+            *signalled.lock().unwrap() = Some(std::time::Instant::now());
+        };
+        let daemon = crate::daemon(
+            &settings,
+            || Ok((main.client.clone(), policy)),
+            stop,
+            |_| {},
+        );
+        tokio::time::timeout(Duration::from_secs(30), daemon)
             .await
-            .unwrap()
+            .expect("the daemon stops while it connects")
             .unwrap();
+        let took = signalled.lock().unwrap().unwrap().elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(main.cancels.lock().unwrap().len(), 1);
+        assert!(events(root).is_empty(), "{:#?}", events(root));
+    }
+
+    #[tokio::test]
+    async fn a_daemon_whose_connections_to_snowflake_stall_at_start_starts_again_once_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unexpected = Arc::new(Mutex::new(Vec::new()));
+        let stalled = superheavy_snowflake::fake::stalled_account();
+        let main = account_with(root.join("store"), unexpected.clone(), Knobs::new()).await;
+        let policy = account_with(root.join("store"), unexpected, Knobs::new()).await;
+        let settings = daemon_settings(root, None).await;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let connect = || {
+            let clients = match attempts.fetch_add(1, Ordering::SeqCst) {
+                0 => (stalled.clone(), stalled.clone()),
+                _ => (main.clone(), policy.clone()),
+            };
+            Ok(clients)
+        };
+        let started = std::time::Instant::now();
+        let stop = wait_for(root, |log| !kind(log, "census").is_empty());
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            crate::restarting(
+                &settings,
+                connect,
+                &superheavy_telemetry::Telemetry::off(superheavy_telemetry::Product::Sync),
+                stop,
+            ),
+        )
+        .await
+        .expect("the daemon gives up on the stalled connection, starts again and stops in time");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(15) && took < Duration::from_secs(30),
+            "{took:?}"
+        );
+        assert!(!kind(&events(root), "census").is_empty());
     }
 
     fn replan_read(sql: &str) -> bool {
@@ -9075,6 +9295,134 @@ mod tests {
             assert!(took < Duration::from_secs(2), "{second} {took:?}");
             assert!(kind(&events(root), "stopped").is_empty());
         }
+    }
+
+    fn selecting_daemon(
+        root: &Path,
+        client: superheavy_snowflake::Client,
+        stop: impl Future<Output = ()>,
+    ) -> impl Future<Output = Result<(), Box<dyn Error>>> {
+        let statements = Statements::default();
+        let client = client.tracked_by(&statements);
+        run_selecting(
+            root,
+            SourceId("acct".into()),
+            BTreeMap::new(),
+            directory_store(root).unwrap(),
+            |store| {
+                SnowflakeSource::new(client, SourceId("acct".into()), store, external_stage())
+                    .check_siblings_every(Duration::from_millis(500), Duration::from_secs(1))
+                    .unwrap()
+            },
+            Serving::default(),
+            Timing {
+                poll_every: Duration::from_millis(200),
+                poll_timeout: Duration::from_secs(2),
+            },
+            Stop {
+                signal: stop,
+                statements,
+                within: Duration::from_secs(20),
+            },
+            Some(Selector {
+                every: Duration::from_secs(60),
+                dwell: Duration::ZERO,
+                delete_delay: Duration::from_secs(60),
+                replan: async |_| Err::<Proposal, String>("no access logs in this test".into()),
+            }),
+        )
+    }
+
+    #[test]
+    fn a_stop_while_a_copy_reads_its_unload_ends_promptly_and_leaves_nothing_a_later_run_trusts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let reading = Arc::new(Notify::new());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(Some(released)));
+        let unload_to = {
+            let (objects, reading) = (root.join("store").join("objects"), reading.clone());
+            move |key: &str, file: &[u8]| {
+                let path = objects.join(key);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let made = std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                let (reading, file) = (reading.clone(), file.to_vec());
+                let released = released.lock().unwrap().take().unwrap();
+                std::thread::spawn(move || {
+                    let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
+                    reading.notify_one();
+                    let _ = released.recv_timeout(Duration::from_secs(60));
+                    let _ = writer.write_all(&file);
+                });
+            }
+        };
+        let knobs = Knobs {
+            unload_to: Some(Arc::new(unload_to)),
+            ..Knobs::new()
+        };
+        let (cache, signalled) = crate::block_on(async {
+            let mut cache = CacheState::default();
+            let (t, layout) = approved_table().into_iter().next().unwrap();
+            cache.add(&t, &layout, SystemTime::now());
+            write_copied_state(&root, &cache).await;
+            let store = DirectoryStore::open(&root.join("store")).unwrap();
+            let cache = CacheState::load(&store, &SourceId("acct".into()))
+                .await
+                .unwrap();
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account_with(root.join("store"), unexpected.clone(), knobs).await;
+            let signalled = Arc::new(Mutex::new(None));
+            let stop = {
+                let signalled = signalled.clone();
+                async move {
+                    reading.notified().await;
+                    *signalled.lock().unwrap() = Some(std::time::Instant::now());
+                }
+            };
+            selecting_daemon(&root, client, stop).await.unwrap();
+            assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+            (cache, signalled)
+        });
+        let took = signalled
+            .lock()
+            .unwrap()
+            .expect("stopped on the signal")
+            .elapsed();
+        drop(release);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        let stopped = events(&root);
+        assert_eq!(kind(&stopped, "stopped").len(), 1, "{stopped:#?}");
+        assert!(kind(&stopped, "commit").is_empty(), "{stopped:#?}");
+        assert!(local_copies(&root.join("local").join(table().key())).is_empty());
+        let after = crate::block_on(async {
+            assert_eq!(committed_copy(&root).await, None);
+            let store = DirectoryStore::open(&root.join("store")).unwrap();
+            CacheState::load(&store, &SourceId("acct".into()))
+                .await
+                .unwrap()
+        });
+        assert_eq!(after.1, cache.1);
+        assert_eq!(
+            after.0.tables.keys().collect::<Vec<_>>(),
+            cache.0.tables.keys().collect::<Vec<_>>()
+        );
+        crate::block_on(async {
+            let unexpected = Arc::new(Mutex::new(Vec::new()));
+            let client = account_with(root.join("store"), unexpected.clone(), Knobs::new()).await;
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                selecting_daemon(&root, client, committed_locally(&root, 1)),
+            )
+            .await
+            .expect("the next run copies in time")
+            .unwrap();
+            assert!(unexpected.lock().unwrap().is_empty(), "{unexpected:?}");
+        });
+        assert_eq!(served_rows(&root, false), expected(&ROWS));
     }
 
     mod adversarial_local_rebuild {

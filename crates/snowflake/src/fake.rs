@@ -137,6 +137,31 @@ pub async fn fake_account_before(
     }
 }
 
+/// A client for an account that accepts each connection and never answers on it, so the TLS
+/// handshake never completes, as with a network path that silently stops carrying packets.
+pub fn stalled_account() -> Client {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let held: Vec<_> = listener.incoming().collect();
+        drop(held);
+    });
+    let private = rsa::PrivateKey::new(&mut rand::rng(), 1024).unwrap();
+    let key = KeyPair::from_pkcs8_pem(&private.to_pkcs8_pem(LineEnding::LF).unwrap()).unwrap();
+    let connection = Connection {
+        account: "fake".into(),
+        user: "U".into(),
+        role: "R".into(),
+        warehouse: "W".into(),
+        database: "D".into(),
+        schema: None,
+    };
+    Client::new(connection, key)
+        .unwrap()
+        .with_query_tag("test")
+        .with_base_url(url)
+}
+
 async fn serve(stream: TcpStream, state: Arc<State>) -> std::io::Result<()> {
     let mut stream = BufReader::new(stream);
     loop {

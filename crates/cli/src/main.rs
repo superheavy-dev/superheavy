@@ -251,198 +251,188 @@ fn run_server(path: PathBuf, role: Role, dry_run: bool) -> Result<(), Box<dyn Er
         return Err(format!("{}: --role sync needs [sync]", path.display()).into());
     }
     let root = config.copy.as_ref().map(|m| m.work_dir.clone());
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("the Tokio runtime starts")
-        .block_on(async {
-            let mut stop = std::pin::pin!(superheavy_sync::shutdown_or_exit()?);
-            let mut hangup = signal(SignalKind::hangup())?;
-            let reader = match &config.copy {
-                Some(mirror) if runs_serve || pgwire.is_some() => {
-                    Some(superheavy_frontdoor::serving::Reader::open(mirror).await?)
-                }
-                _ => None,
-            };
-            let bypass = Bypass::new(config.bypass);
-            let dashboard = match (&config.ui, &config.serve) {
-                (Some(ui), Some(serve)) if runs_serve => {
-                    let peers = match ui.peers_dns.as_deref() {
-                        None | Some("") => None,
-                        Some(name) => Some(
-                            name.parse::<superheavy_dashboard::Peers>()
-                                .map_err(|e| format!("[ui] peers_dns = {name:?}: {e}"))?,
-                        ),
-                    };
-                    let listener = tokio::net::TcpListener::bind(ui.listen)
-                        .await
-                        .map_err(|e| {
-                            format!("listening for the dashboard on {}: {e}", ui.listen)
-                        })?;
-                    let mirror = reader.as_ref().map(|reader| superheavy_dashboard::Mirror {
-                        catalog: superheavy_core::FileCatalog::new(reader.store.clone()),
-                        source: superheavy_core::SourceId(reader.mirror.source.clone()),
-                        bypass: bypass.clone(),
-                    });
-                    Some((
-                        listener,
-                        serve.clients.allow.clone(),
-                        mirror,
-                        ui.estimate.clone(),
-                        peers,
-                    ))
-                }
-                _ => None,
-            };
-            let front_door = match runs_serve {
-                true => Some(tokio::select! {
-                    bound = FrontDoor::bind_with(&config, reader.clone(), bypass.clone()) => bound?,
-                    () = &mut stop => return Ok(()),
-                }),
-                false => None,
-            };
-            let first_read = if front_door.is_some() && bypass.is_on() {
-                superheavy_pgwire::FirstRead::Retried
-            } else {
-                superheavy_pgwire::FirstRead::Required
-            };
-            let pgwire = match (pgwire, &reader) {
-                (Some(pgwire), Some(reader)) => Some(tokio::select! {
-                    bound = superheavy_pgwire::Server::bind_with(&pgwire, reader.clone(), first_read) => bound?,
-                    () = &mut stop => return Ok(()),
-                }),
-                _ => None,
-            };
-            if let Some(front_door) = &front_door {
-                println!("superheavy listening on {}", front_door.local_addr());
-                if let Some(addr) = front_door.metrics_addr() {
-                    println!("metrics on http://{addr}/metrics");
-                }
+    superheavy_sync::block_on(async {
+        let mut stop = std::pin::pin!(superheavy_sync::shutdown_or_exit()?);
+        let mut hangup = signal(SignalKind::hangup())?;
+        let reader = match &config.copy {
+            Some(mirror) if runs_serve || pgwire.is_some() => {
+                Some(superheavy_frontdoor::serving::Reader::open(mirror).await?)
             }
-            if let Some(pgwire) = &pgwire {
-                println!("postgres listening on {}", pgwire.local_addr());
-            }
-            let switch = front_door.as_ref().and_then(FrontDoor::bypass);
-            if let Some(switch) = switch.clone() {
-                tokio::spawn(async move {
-                    let mut failed = None;
-                    loop {
-                        tokio::select! {
-                            () = tokio::time::sleep(REREAD_EVERY) => {}
-                            _ = hangup.recv() => {}
-                        }
-                        match Config::load(&path) {
-                            Ok(Config { bypass: on, .. }) => {
-                                failed = None;
-                                if switch.set(on) != on {
-                                    let _ = writeln!(std::io::stdout(), "{}", bypass_line(on));
-                                }
-                            }
-                            Err(e) => {
-                                let e = e.to_string();
-                                if failed.as_ref() != Some(&e) {
-                                    let _ = writeln!(std::io::stderr(), "bypass unchanged: {e}");
-                                    failed = Some(e);
-                                }
-                            }
-                        }
-                    }
+            _ => None,
+        };
+        let bypass = Bypass::new(config.bypass);
+        let dashboard = match (&config.ui, &config.serve) {
+            (Some(ui), Some(serve)) if runs_serve => {
+                let peers = match ui.peers_dns.as_deref() {
+                    None | Some("") => None,
+                    Some(name) => Some(
+                        name.parse::<superheavy_dashboard::Peers>()
+                            .map_err(|e| format!("[ui] peers_dns = {name:?}: {e}"))?,
+                    ),
+                };
+                let listener = tokio::net::TcpListener::bind(ui.listen)
+                    .await
+                    .map_err(|e| format!("listening for the dashboard on {}: {e}", ui.listen))?;
+                let mirror = reader.as_ref().map(|reader| superheavy_dashboard::Mirror {
+                    catalog: superheavy_core::FileCatalog::new(reader.store.clone()),
+                    source: superheavy_core::SourceId(reader.mirror.source.clone()),
+                    bypass: bypass.clone(),
                 });
-            }
-            let fallbacks = front_door.as_ref().map(FrontDoor::fallbacks);
-            let telemetry = match (&root, &fallbacks) {
-                (Some(root), Some(_)) if config.telemetry => {
-                    Telemetry::start_in_root(Product::Serve, root)
-                }
-                _ => Telemetry::off(Product::Serve),
-            };
-            if let Some(fallbacks) = &fallbacks {
-                fallbacks.set_counting(telemetry.sends());
-            }
-            if let (Some((listener, allow, mirror, estimate, peers)), Some(fallbacks)) =
-                (dashboard, &fallbacks)
-            {
-                println!("dashboard on http://{}", listener.local_addr()?);
-                let dashboard = superheavy_dashboard::Dashboard::new(
-                    fallbacks.clone(),
-                    allow,
-                    mirror,
-                    estimate,
-                );
-                tokio::spawn(superheavy_dashboard::serve(
+                Some((
                     listener,
-                    Arc::new(match peers {
-                        Some(peers) => dashboard.with_peers(peers),
-                        None => dashboard,
-                    }),
-                ));
+                    serve.clients.allow.clone(),
+                    mirror,
+                    ui.estimate.clone(),
+                    peers,
+                ))
             }
-            if switch.is_some_and(|s| s.is_on()) {
-                let _ = writeln!(std::io::stdout(), "{}", bypass_line(true));
+            _ => None,
+        };
+        let front_door = match runs_serve {
+            true => Some(tokio::select! {
+                bound = FrontDoor::bind_with(&config, reader.clone(), bypass.clone()) => bound?,
+                () = &mut stop => return Ok(()),
+            }),
+            false => None,
+        };
+        let first_read = if front_door.is_some() && bypass.is_on() {
+            superheavy_pgwire::FirstRead::Retried
+        } else {
+            superheavy_pgwire::FirstRead::Required
+        };
+        let pgwire = match (pgwire, &reader) {
+            (Some(pgwire), Some(reader)) => Some(tokio::select! {
+                bound = superheavy_pgwire::Server::bind_with(&pgwire, reader.clone(), first_read) => bound?,
+                () = &mut stop => return Ok(()),
+            }),
+            _ => None,
+        };
+        if let Some(front_door) = &front_door {
+            println!("superheavy listening on {}", front_door.local_addr());
+            if let Some(addr) = front_door.metrics_addr() {
+                println!("metrics on http://{addr}/metrics");
             }
-            let sync_telemetry = match (&sync, &root) {
-                (Some(_), Some(root)) if config.telemetry => {
-                    std::fs::create_dir_all(root)?;
-                    Telemetry::start_in_root(Product::Sync, root)
+        }
+        if let Some(pgwire) = &pgwire {
+            println!("postgres listening on {}", pgwire.local_addr());
+        }
+        let switch = front_door.as_ref().and_then(FrontDoor::bypass);
+        if let Some(switch) = switch.clone() {
+            tokio::spawn(async move {
+                let mut failed = None;
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(REREAD_EVERY) => {}
+                        _ = hangup.recv() => {}
+                    }
+                    match Config::load(&path) {
+                        Ok(Config { bypass: on, .. }) => {
+                            failed = None;
+                            if switch.set(on) != on {
+                                let _ = writeln!(std::io::stdout(), "{}", bypass_line(on));
+                            }
+                        }
+                        Err(e) => {
+                            let e = e.to_string();
+                            if failed.as_ref() != Some(&e) {
+                                let _ = writeln!(std::io::stderr(), "bypass unchanged: {e}");
+                                failed = Some(e);
+                            }
+                        }
+                    }
                 }
-                _ => Telemetry::off(Product::Sync),
+            });
+        }
+        let fallbacks = front_door.as_ref().map(FrontDoor::fallbacks);
+        let telemetry = match (&root, &fallbacks) {
+            (Some(root), Some(_)) if config.telemetry => {
+                Telemetry::start_in_root(Product::Serve, root)
+            }
+            _ => Telemetry::off(Product::Serve),
+        };
+        if let Some(fallbacks) = &fallbacks {
+            fallbacks.set_counting(telemetry.sends());
+        }
+        if let (Some((listener, allow, mirror, estimate, peers)), Some(fallbacks)) =
+            (dashboard, &fallbacks)
+        {
+            println!("dashboard on http://{}", listener.local_addr()?);
+            let dashboard =
+                superheavy_dashboard::Dashboard::new(fallbacks.clone(), allow, mirror, estimate);
+            tokio::spawn(superheavy_dashboard::serve(
+                listener,
+                Arc::new(match peers {
+                    Some(peers) => dashboard.with_peers(peers),
+                    None => dashboard,
+                }),
+            ));
+        }
+        if switch.is_some_and(|s| s.is_on()) {
+            let _ = writeln!(std::io::stdout(), "{}", bypass_line(true));
+        }
+        let sync_telemetry = match (&sync, &root) {
+            (Some(_), Some(root)) if config.telemetry => {
+                std::fs::create_dir_all(root)?;
+                Telemetry::start_in_root(Product::Sync, root)
+            }
+            _ => Telemetry::off(Product::Sync),
+        };
+        let (stopping, stopped) = tokio::sync::watch::channel(false);
+        let syncing = async {
+            let Some(sync) = &sync else {
+                return std::future::pending().await;
             };
-            let (stopping, stopped) = tokio::sync::watch::channel(false);
-            let syncing = async {
-                let Some(sync) = &sync else {
-                    return std::future::pending().await;
-                };
-                println!("sync keeping the copy in {}", sync.store());
-                let mut stopped = stopped.clone();
-                let stop = async move {
-                    let _ = stopped.wait_for(|stopped| *stopped).await;
-                };
-                superheavy_sync::run(sync, &sync_telemetry, stop).await;
+            println!("sync keeping the copy in {}", sync.store());
+            let mut stopped = stopped.clone();
+            let stop = async move {
+                let _ = stopped.wait_for(|stopped| *stopped).await;
             };
-            let mut syncing = std::pin::pin!(syncing);
-            let serve = async {
-                let front_door = async {
-                    match front_door {
-                        Some(front_door) => front_door.serve().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                let pgwire = async {
-                    match pgwire {
-                        Some(pgwire) => pgwire.serve().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    () = front_door => {}
-                    () = pgwire => {}
-                    () = stop => {}
+            superheavy_sync::run(sync, &sync_telemetry, stop).await;
+        };
+        let mut syncing = std::pin::pin!(syncing);
+        let serve = async {
+            let front_door = async {
+                match front_door {
+                    Some(front_door) => front_door.serve().await,
+                    None => std::future::pending().await,
                 }
             };
-            let serving = async {
-                match &fallbacks {
-                    Some(fallbacks) => {
-                        superheavy_telemetry::report_while(
-                            fallbacks,
-                            SERVE_REPORT_EVERY,
-                            |statements| telemetry.send(&[Event::ServeStatements(statements)]),
-                            serve,
-                        )
-                        .await;
-                    }
-                    None => serve.await,
+            let pgwire = async {
+                match pgwire {
+                    Some(pgwire) => pgwire.serve().await,
+                    None => std::future::pending().await,
                 }
             };
             tokio::select! {
-                () = serving => {}
-                () = &mut syncing => {}
+                () = front_door => {}
+                () = pgwire => {}
+                () = stop => {}
             }
-            stopping.send_replace(true);
-            if sync.is_some() {
-                syncing.await;
+        };
+        let serving = async {
+            match &fallbacks {
+                Some(fallbacks) => {
+                    superheavy_telemetry::report_while(
+                        fallbacks,
+                        SERVE_REPORT_EVERY,
+                        |statements| telemetry.send(&[Event::ServeStatements(statements)]),
+                        serve,
+                    )
+                    .await;
+                }
+                None => serve.await,
             }
-            Ok(())
-        })
+        };
+        tokio::select! {
+            () = serving => {}
+            () = &mut syncing => {}
+        }
+        stopping.send_replace(true);
+        if sync.is_some() {
+            syncing.await;
+        }
+        Ok(())
+    })
 }
 
 fn bypass_line(on: bool) -> &'static str {

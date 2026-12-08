@@ -243,6 +243,24 @@ fn a_sync_that_fails_after_start_leaves_the_servers_running_and_starts_again() {
         .expect("address")
         .to_string();
     std::net::TcpStream::connect(&address).expect("the server still accepts connections");
+    let terminated = Command::new("kill")
+        .args(["-TERM", &running.0.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(terminated.success());
+    let signalled = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = running.0.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            signalled.elapsed() < std::time::Duration::from_secs(5),
+            "serve still ran 5 s after SIGTERM"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status}");
+    assert!(std::net::TcpStream::connect(&address).is_err());
 }
 
 #[test]
