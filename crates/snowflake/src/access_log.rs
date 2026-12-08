@@ -1882,3 +1882,246 @@ mod tests {
         assert_eq!(iceberg_listings, 1);
     }
 }
+
+#[cfg(test)]
+mod account_listing {
+    use super::*;
+
+    const GRANT_COLUMNS: [&str; 8] = [
+        "created_on",
+        "privilege",
+        "granted_on",
+        "name",
+        "granted_to",
+        "grantee_name",
+        "grant_option",
+        "granted_by",
+    ];
+
+    fn listing(columns: &[&str], rows: Vec<Vec<Option<&str>>>) -> crate::Rows {
+        crate::Rows {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().map(|c| c.map(String::from)).collect())
+                .collect(),
+        }
+    }
+
+    fn all_six(
+        grant_option: &'static str,
+        granted_to: &'static str,
+        grantee: &'static str,
+    ) -> Vec<Vec<Option<&'static str>>> {
+        POLICY_PRIVILEGES
+            .iter()
+            .map(|p| {
+                vec![
+                    Some("2026-12-01 09:00:00.000 -0800"),
+                    Some(*p),
+                    Some("ACCOUNT"),
+                    Some("ACCT"),
+                    Some(granted_to),
+                    Some(grantee),
+                    Some(grant_option),
+                    Some("ACCOUNTADMIN"),
+                ]
+            })
+            .collect()
+    }
+
+    async fn check(
+        role: &'static str,
+        on_account: Result<crate::Rows, String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let walk = format!("show grants to role {}", quote(role));
+        let (client, requests) = crate::fake::fake_account(move |statement| {
+            if statement == "select current_role()" {
+                return Ok(crate::Rows {
+                    columns: vec!["CURRENT_ROLE()".into()],
+                    rows: vec![vec![Some(role.into())]],
+                });
+            }
+            if statement == "show grants on account" {
+                return on_account.clone();
+            }
+            if statement == walk {
+                return Ok(crate::Rows {
+                    columns: vec!["privilege".into(), "granted_on".into(), "name".into()],
+                    rows: POLICY_PRIVILEGES
+                        .iter()
+                        .filter(|p| **p != "APPLY PRIVACY POLICY")
+                        .map(|p| {
+                            vec![
+                                Some(p.to_string()),
+                                Some("ACCOUNT".into()),
+                                Some("ACCT".into()),
+                            ]
+                        })
+                        .collect(),
+                });
+            }
+            Err(format!("002003 unexpected statement {statement}"))
+        })
+        .await;
+        let missing = missing_policy_privileges(&client).await.unwrap();
+        let sent = requests.lock().unwrap().clone();
+        (missing, sent)
+    }
+
+    async fn walks_and_lacks_privacy(role: &'static str, on_account: Result<crate::Rows, String>) {
+        let (missing, sent) = check(role, on_account).await;
+        assert_eq!(missing, ["APPLY PRIVACY POLICY"], "{sent:#?}");
+        assert!(
+            sent.iter().any(|s| s.starts_with("show grants to role")),
+            "{sent:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grants_to_a_differently_cased_role_are_not_the_current_roles() {
+        walks_and_lacks_privacy(
+            "policy_reader",
+            Ok(listing(
+                &GRANT_COLUMNS,
+                all_six("false", "ROLE", "POLICY_READER"),
+            )),
+        )
+        .await;
+        walks_and_lacks_privacy(
+            "POLICY_READER",
+            Ok(listing(
+                &GRANT_COLUMNS,
+                all_six("false", "ROLE", "policy_reader"),
+            )),
+        )
+        .await;
+        walks_and_lacks_privacy(
+            "POLICY_READER",
+            Ok(listing(
+                &GRANT_COLUMNS,
+                all_six("false", "ROLE", "POLICY_READER "),
+            )),
+        )
+        .await;
+        walks_and_lacks_privacy(
+            "POLICY_READER",
+            Ok(listing(
+                &GRANT_COLUMNS,
+                all_six("false", "ROLE", "\"POLICY_READER\""),
+            )),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn grants_to_other_grantee_kinds_with_the_roles_name_walk() {
+        for granted_to in [
+            "DATABASE_ROLE",
+            "APPLICATION_ROLE",
+            "APPLICATION",
+            "SHARE",
+            "USER",
+            "role",
+            "",
+            "ROLE ",
+        ] {
+            walks_and_lacks_privacy(
+                "POLICY_READER",
+                Ok(listing(
+                    &GRANT_COLUMNS,
+                    all_six("false", granted_to, "POLICY_READER"),
+                )),
+            )
+            .await;
+        }
+        walks_and_lacks_privacy(
+            "POLICY_READER",
+            Ok(listing(
+                &GRANT_COLUMNS,
+                all_six("false", "DATABASE_ROLE", "DB.POLICY_READER"),
+            )),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn grant_option_rows_count_once_either_way() {
+        let mut rows = all_six("true", "ROLE", "POLICY_READER");
+        rows.extend(all_six("false", "ROLE", "POLICY_READER"));
+        let (missing, sent) = check("POLICY_READER", Ok(listing(&GRANT_COLUMNS, rows))).await;
+        assert!(missing.is_empty());
+        assert_eq!(sent, ["select current_role()", "show grants on account"]);
+    }
+
+    #[tokio::test]
+    async fn lowercase_privilege_names_walk() {
+        let rows = all_six("false", "ROLE", "POLICY_READER")
+            .into_iter()
+            .map(|mut r| {
+                r[1] = r[1].map(|p| Box::leak(p.to_lowercase().into_boxed_str()) as &str);
+                r
+            })
+            .collect();
+        walks_and_lacks_privacy("POLICY_READER", Ok(listing(&GRANT_COLUMNS, rows))).await;
+    }
+
+    #[tokio::test]
+    async fn null_or_short_cells_walk() {
+        let nulls = all_six("false", "ROLE", "POLICY_READER")
+            .into_iter()
+            .map(|mut r| {
+                r[5] = None;
+                r
+            })
+            .collect();
+        walks_and_lacks_privacy("POLICY_READER", Ok(listing(&GRANT_COLUMNS, nulls))).await;
+        let short = all_six("false", "ROLE", "POLICY_READER")
+            .into_iter()
+            .map(|mut r| {
+                r.truncate(5);
+                r
+            })
+            .collect();
+        walks_and_lacks_privacy("POLICY_READER", Ok(listing(&GRANT_COLUMNS, short))).await;
+    }
+
+    #[tokio::test]
+    async fn listing_without_a_needed_column_walks() {
+        for drop in ["privilege", "granted_to", "grantee_name"] {
+            let keep: Vec<usize> = (0..8).filter(|i| GRANT_COLUMNS[*i] != drop).collect();
+            let columns: Vec<&str> = keep.iter().map(|i| GRANT_COLUMNS[*i]).collect();
+            let rows = all_six("false", "ROLE", "POLICY_READER")
+                .into_iter()
+                .map(|r| keep.iter().map(|i| r[*i]).collect())
+                .collect();
+            walks_and_lacks_privacy("POLICY_READER", Ok(listing(&columns, rows))).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_or_failing_listing_walks() {
+        for error in [
+            "003001 Insufficient privileges to operate on account 'ACCT'",
+            "390114 Authentication token has expired",
+            "000604 SQL execution canceled",
+        ] {
+            walks_and_lacks_privacy("POLICY_READER", Err(error.into())).await;
+        }
+        walks_and_lacks_privacy("POLICY_READER", Ok(listing(&GRANT_COLUMNS, vec![]))).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_grantee_column_walks() {
+        let mut columns = GRANT_COLUMNS.to_vec();
+        columns.push("grantee_name");
+        let rows = all_six("false", "ROLE", "POLICY_READER")
+            .into_iter()
+            .map(|mut r| {
+                r.push(Some("OTHER_ROLE"));
+                r
+            })
+            .collect();
+        walks_and_lacks_privacy("POLICY_READER", Ok(listing(&columns, rows))).await;
+    }
+}

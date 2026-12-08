@@ -84,6 +84,7 @@ const RAP_REGION_BODY: &str = "is_role_in_session('EXECUTIVE') or exists (select
 enum Grants {
     Direct,
     ThroughRole,
+    RequiredDirectOptionalThroughRole,
     AccountShowRefused,
 }
 
@@ -409,6 +410,10 @@ async fn account(world: Arc<Mutex<World>>) -> (PolicyPoller, crate::fake::Reques
                 world
                     .privileges
                     .iter()
+                    .filter(|p| {
+                        world.grants != Grants::RequiredDirectOptionalThroughRole
+                            || !SWEEP_ONLY_PRIVILEGES.contains(p)
+                    })
                     .map(|p| {
                         vec![
                             Some(p.to_string()),
@@ -1288,4 +1293,21 @@ async fn a_required_privilege_missing_from_both_reads_makes_every_table_unknown(
             assert!(reason.contains(missing), "{missing}: {reason}");
         }
     }
+}
+
+#[tokio::test]
+async fn required_privileges_granted_directly_and_optional_ones_through_a_role_skip_the_warehouse()
+{
+    let (cycle, sent) = read_with(
+        World {
+            grants: Grants::RequiredDirectOptionalThroughRole,
+            ..without_policies()
+        },
+        &["REGION_MAP"],
+    )
+    .await;
+    assert!(role_walks(&sent) > 0, "{sent:#?}");
+    assert_eq!(references_read(&sent), 0, "{sent:#?}");
+    assert!(!cycle.used_warehouse);
+    assert!(matches!(cycle.states[0].policies, TablePolicies::Read(_)));
 }
