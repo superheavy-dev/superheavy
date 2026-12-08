@@ -40,9 +40,18 @@ unless a copy round is running, Snowflake lists any statement running or queued 
 needs OPERATE on the warehouse; without it sync records that once in the
 [event log](/monitoring#sync-event-log) and leaves the warehouse to its `AUTO_SUSPEND`.
 
-When no table changes, the policy reads are then the only warehouse time sync uses. The table
-below assumes each cycle resumes the warehouse once, finishes its reads within the 60-second
-minimum, and the warehouse suspends before the next cycle.
+Two cases need no resume of their own:
+
+- When the account has no masking, row access, aggregation, projection, or join policy, a cycle
+  finds that through `SHOW ... POLICIES IN ACCOUNT`, which needs no warehouse, and skips
+  `POLICY_REFERENCES`. Such a cycle resumes nothing.
+- When a copy round has the warehouse running and the last cycle began at least half an interval
+  ago, sync runs the cycle in that round before the round suspends the warehouse. The next cycle
+  is then due one interval after it.
+
+Otherwise, when no table changes, the policy reads are the only warehouse time sync uses. The
+table below assumes each cycle resumes the warehouse once, finishes its reads within the
+60-second minimum, and the warehouse suspends before the next cycle.
 
 | Policy interval | Resumes per day | X-Small credits per day | At $3.00 per credit |
 | --- | --- | --- | --- |

@@ -48,6 +48,9 @@ async fn faulty(fault: Fault) -> PolicyPoller {
                 vec![vec![Some("POLICY_READER".into())]],
             ));
         }
+        if statement.ends_with(" POLICIES IN ACCOUNT") {
+            return Ok(super::show_policies(!revoked.load(Ordering::SeqCst)));
+        }
         if statement.starts_with("show grants to role") {
             let held: Vec<&str> = if revoked.load(Ordering::SeqCst) {
                 Vec::new()
@@ -196,7 +199,8 @@ async fn adversarial_control_the_faultless_account_reads_ord_as_role_only() {
         .await
         .cycle(&[table("ORD")])
         .await
-        .unwrap();
+        .unwrap()
+        .states;
     let row_access = read(&states[0].policies).row_access.clone().unwrap();
     assert!(
         matches!(row_access.classification, Classification::RoleOnly { .. }),
@@ -210,7 +214,8 @@ async fn adversarial_apply_revoked_after_the_grant_walk_never_reads_as_no_polici
         .await
         .cycle(&[table("ORD")])
         .await
-        .unwrap();
+        .unwrap()
+        .states;
     assert!(
         matches!(states[0].policies, TablePolicies::Unknown { .. }),
         "ORD carries RAP_REGION, but the cycle stored {:#?}",
@@ -221,7 +226,12 @@ async fn adversarial_apply_revoked_after_the_grant_walk_never_reads_as_no_polici
 #[tokio::test]
 async fn adversarial_a_failed_mapping_read_keeps_only_snowflake_s_code() {
     for fault in [Fault::MappingClock, Fault::MappingToken] {
-        let states = faulty(fault).await.cycle(&[table("ORD")]).await.unwrap();
+        let states = faulty(fault)
+            .await
+            .cycle(&[table("ORD")])
+            .await
+            .unwrap()
+            .states;
         let stored = serde_json::to_string(&states[0]).unwrap();
         assert!(stored.contains("390189"), "{stored}");
         assert!(

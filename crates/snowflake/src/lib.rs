@@ -32,7 +32,7 @@ pub use constructs::unsupported_constructs;
 pub use delta::{Anchor, Base, DeltaCopy, Fallback, Lineage, Statement, Synced};
 pub use iceberg::{Copied, IcebergCopy};
 pub use oauth::sign_in_with_browser;
-pub use policy::PolicyPoller;
+pub use policy::{PolicyCycle, PolicyPoller};
 pub use predicates::{BaseColumns, predicate_columns};
 pub use result::{ResultError, RowType, arrow_rowset, json_rowset};
 pub use row_access::{MappingColumn, Rejection, RoleOnly, RoleOnlyBody, TableColumns, classify};

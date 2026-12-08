@@ -25,6 +25,23 @@ const REFERENCE_COLUMNS: [&str; 7] = [
     "POLICY_STATUS",
 ];
 const ACTIVE: &str = "ACTIVE";
+const POLICY_KINDS: [&str; 5] = ["MASKING", "ROW ACCESS", "AGGREGATION", "PROJECTION", "JOIN"];
+
+/// The states one [`PolicyPoller::cycle`] read.
+#[derive(Debug)]
+pub struct PolicyCycle {
+    /// The state of each table, in the order the cycle was given them.
+    pub states: Vec<PolicyState>,
+    /// Whether the cycle may have resumed the warehouse. A cycle that found no policy in the
+    /// account read only statements that need none.
+    pub used_warehouse: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Warehouse {
+    Used,
+    Unused,
+}
 
 /// Reads the policies on mirrored tables through a role that holds every APPLY privilege on
 /// the account, which Snowflake requires before it shows any policy attachment. That role can
@@ -107,7 +124,7 @@ impl PolicyPoller {
     /// One cycle: the state of each of `tables`, in order. Fails only when the source clock
     /// cannot be read, so the cycle has no instants to stamp; the states written before then
     /// age out instead. Errors never carry Snowflake's message, which can name the role.
-    pub async fn cycle(&self, tables: &[TableRef]) -> Result<Vec<PolicyState>, String> {
+    pub async fn cycle(&self, tables: &[TableRef]) -> Result<PolicyCycle, String> {
         let clock = |e: SourceError| match e {
             SourceError::Snowflake(e) => format!("the source clock could not be read: {}", why(&e)),
             other => format!("the source clock could not be read: {other}"),
@@ -115,7 +132,8 @@ impl PolicyPoller {
         let read_from = server_now(&self.client).await.map_err(clock)?;
         let read = self.read(tables).await;
         let read_until = server_now(&self.client).await.map_err(clock)?;
-        Ok(tables
+        let used_warehouse = !matches!(read, Ok((_, Warehouse::Unused)));
+        let states = tables
             .iter()
             .enumerate()
             .map(|(i, table)| PolicyState {
@@ -124,16 +142,20 @@ impl PolicyPoller {
                 read_until,
                 max_age_seconds: PolicyState::max_age_for(self.every).as_secs(),
                 policies: match &read {
-                    Ok(policies) => policies[i].clone(),
+                    Ok((policies, _)) => policies[i].clone(),
                     Err(reason) => TablePolicies::Unknown {
                         reason: reason.clone(),
                     },
                 },
             })
-            .collect())
+            .collect();
+        Ok(PolicyCycle {
+            states,
+            used_warehouse,
+        })
     }
 
-    async fn read(&self, tables: &[TableRef]) -> Result<Vec<TablePolicies>, String> {
+    async fn read(&self, tables: &[TableRef]) -> Result<(Vec<TablePolicies>, Warehouse), String> {
         self.privileges().await?;
         let read = self.read_attached(tables).await?;
         self.privileges().await?;
@@ -156,7 +178,10 @@ impl PolicyPoller {
         Ok(())
     }
 
-    async fn read_attached(&self, tables: &[TableRef]) -> Result<Vec<TablePolicies>, String> {
+    async fn read_attached(
+        &self,
+        tables: &[TableRef],
+    ) -> Result<(Vec<TablePolicies>, Warehouse), String> {
         let paths: Vec<Result<[Ident; 3], String>> = tables
             .iter()
             .map(|t| match t.path.as_slice() {
@@ -168,9 +193,49 @@ impl PolicyPoller {
             })
             .collect();
         let valid: Vec<&[Ident; 3]> = paths.iter().filter_map(|p| p.as_ref().ok()).collect();
-        let created = self.created(&valid).await;
-        let columns = self.columns(&valid).await;
-        let attached = self.attachments(&valid).await?;
+        if self.account_has_no_policies().await {
+            let read = self.read_listed(&paths, &valid, Warehouse::Unused).await?;
+            if self.account_has_no_policies().await {
+                return Ok((read, Warehouse::Unused));
+            }
+        }
+        let read = self.read_listed(&paths, &valid, Warehouse::Used).await?;
+        Ok((read, Warehouse::Used))
+    }
+
+    // Snowflake: SHOW <kind> POLICIES IN ACCOUNT needs no warehouse, unlike POLICY_REFERENCES.
+    // A role holding the account-level APPLY privilege of a kind is listed every policy of that
+    // kind, including those in databases and schemas it has no privilege on, so five empty
+    // lists mean no table can carry a policy, directly or through a tag.
+    async fn account_has_no_policies(&self) -> bool {
+        for kind in POLICY_KINDS {
+            match self
+                .client
+                .query_rows(&format!("SHOW {kind} POLICIES IN ACCOUNT"), &[])
+                .await
+            {
+                Ok(rows) if rows.rows.is_empty() => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    async fn read_listed(
+        &self,
+        paths: &[Result<[Ident; 3], String>],
+        valid: &[&[Ident; 3]],
+        warehouse: Warehouse,
+    ) -> Result<Vec<TablePolicies>, String> {
+        let created = self.created(valid).await;
+        let columns = self.columns(valid).await;
+        let attached = match warehouse {
+            Warehouse::Used => self.attachments(valid).await?,
+            Warehouse::Unused => valid
+                .iter()
+                .map(|path| ((*path).clone(), Ok(Attached::default())))
+                .collect(),
+        };
         let mut described: HashMap<Policy, Vec<Option<String>>> = HashMap::new();
         for policy in attached
             .values()
@@ -190,7 +255,7 @@ impl PolicyPoller {
                 row_access.insert(policy.clone(), self.row_access(policy, row).await?);
             }
         }
-        let created_after = self.created(&valid).await;
+        let created_after = self.created(valid).await;
         Ok(paths
             .iter()
             .map(|path| {

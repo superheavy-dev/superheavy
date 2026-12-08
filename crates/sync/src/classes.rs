@@ -46,7 +46,12 @@ pub(crate) struct DaemonSource<S> {
     report: Box<dyn Fn(Json) + Send + Sync>,
     in_place: Option<InPlace>,
     changes: Option<Changes>,
+    policy_reads: Option<PolicyReadRequests>,
 }
+
+/// Asks the policy loop to read policies while a copy round holds the warehouse, and receives
+/// the answer once the loop has read them or found them read recently enough.
+pub(crate) type PolicyReadRequests = tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
 
 #[derive(Default)]
 struct Losses {
@@ -87,6 +92,22 @@ impl<S: ObjectStore + Clone + Send + Sync> DaemonSource<S> {
             report: Box::new(report),
             in_place: None,
             changes: None,
+            policy_reads: None,
+        }
+    }
+
+    pub(crate) fn reading_policies_in_copy_rounds(mut self, requests: PolicyReadRequests) -> Self {
+        self.policy_reads = Some(requests);
+        self
+    }
+
+    async fn read_policies_before_suspending(&self) {
+        let Some(requests) = &self.policy_reads else {
+            return;
+        };
+        let (done, read) = tokio::sync::oneshot::channel();
+        if requests.send(done).await.is_ok() {
+            let _ = read.await;
         }
     }
 
@@ -372,6 +393,7 @@ impl<S: ObjectStore + Clone + Send + Sync> SourceAdapter for DaemonSource<S> {
     }
 
     async fn round_staged(&self) {
+        self.read_policies_before_suspending().await;
         if let Some(warehouse) = &self.warehouse
             && let Some(event) = warehouse.suspend("copy_round").await
         {
