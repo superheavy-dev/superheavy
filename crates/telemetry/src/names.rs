@@ -776,6 +776,11 @@ fn known(key: &str) -> &'static str {
         .expect("other is a key")
 }
 
+/// KEY when it is one of the keys [fallback] gives, such as a key another server reports.
+pub fn fallback_key(key: &str) -> Option<&'static str> {
+    fallback_keys().get(key).map(String::as_str)
+}
+
 pub(crate) fn fallback_index(reason: &str) -> usize {
     static SORTED: OnceLock<Vec<&'static str>> = OnceLock::new();
     let sorted = SORTED.get_or_init(|| fallback_keys().iter().map(String::as_str).collect());

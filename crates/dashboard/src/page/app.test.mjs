@@ -313,6 +313,27 @@ test("bypass, no copy and an unanswered fetch each say so", async () => {
   assert.ok(!p.shown("no-answer"));
 });
 
+test("the servers line appears only when more than one server is counted or one is missing", async () => {
+  let p = await loaded(live());
+  assert.ok(!p.shown("servers"), "one server says nothing about servers");
+
+  p = await loaded(live({ servers: { reporting: 1, total: 1 } }));
+  assert.ok(!p.shown("servers"));
+
+  p = await loaded(live({ servers: { reporting: 3, total: 3 } }));
+  assert.ok(p.shown("servers"));
+  assert.equal(p.text("servers"), "3 servers");
+
+  p = await loaded(live({ servers: { reporting: 2, total: 3 } }));
+  assert.equal(p.text("servers"), "2 of 3 servers reporting");
+
+  p = await loaded(live({ servers: { reporting: 1, total: null } }));
+  assert.equal(p.text("servers"), "Other servers not found");
+
+  await p.load(live());
+  assert.ok(!p.shown("servers"), "the line goes when the answer drops it");
+});
+
 function documentedMeanings() {
   const section = troubleshooting.split("## Why statements go to Snowflake")[1].split("\n## ")[0];
   const meanings = new Map();

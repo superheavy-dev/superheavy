@@ -36,6 +36,28 @@ connection, closes any connection still open 10 seconds after it was accepted, a
 connections at once. It reads the copy's catalog and the estimate file at most once every 10
 seconds and gives up on the catalog after 5 seconds.
 
+### Several servers
+
+With more than one server, set `peers_dns` under `[ui]` to a DNS name that resolves to every
+server's address, such as a Kubernetes headless Service's, and the dashboard port:
+
+```toml
+[ui]
+listen = "0.0.0.0:8086"
+peers_dns = "superheavy-peers.superheavy.svc:8086"
+```
+
+Each `/api/status` then asks the other addresses the name resolves to, up to 64 at once, for
+`/api/status?local=1`, which answers from memory with that server's counts alone, and adds up the
+answers that arrive within 800 milliseconds; a server that answers later, not at all, or past the
+first 64 is left out of the sums but still counted as found. Statements and reasons are
+summed, the bypass shows as on when it is on at any server, the uptime is the longest-running
+server's, and tables and savings are those of the server you opened, since every server reads the
+same copy and estimate. `servers` gives how many servers answered and how many were found, and the
+page shows it when there is more than one, such as "2 of 3 servers reporting"; with more than 64
+other servers, the number found can be off by one. Every server must admit the others' addresses
+under `clients.allow`.
+
 ## Prometheus and Grafana
 
 With `metrics = "<address>:<port>"` set, Superheavy serves Prometheus metrics at `/metrics` and

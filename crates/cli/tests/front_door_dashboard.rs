@@ -92,6 +92,8 @@ fn post(addr: &str, path: &str, body: &Value) -> u16 {
     .0
 }
 
+const LOCAL_UI: &str = "listen = \"127.0.0.1:0\"\n";
+
 struct Door(Child);
 
 impl Drop for Door {
@@ -101,11 +103,11 @@ impl Drop for Door {
     }
 }
 
-fn status_after_one_query(home: &Path, mirror: bool) -> (Value, Vec<String>) {
+fn status_after_one_query(home: &Path, mirror: bool, ui: &str) -> (Value, Vec<String>) {
     let (upstream, statements) = snowflake();
     let mut config = format!(
         "listen = \"127.0.0.1:0\"\nsnowflake = \"http://{upstream}\"\naudit_log = \"audit.jsonl\"\n\
-         [clients]\nallow = [\"127.0.0.1/32\"]\n[ui]\nlisten = \"127.0.0.1:0\"\n"
+         [clients]\nallow = [\"127.0.0.1/32\"]\n[ui]\n{ui}"
     );
     if mirror {
         std::fs::create_dir_all(home.join("store")).expect("store");
@@ -166,7 +168,7 @@ fn status_after_one_query(home: &Path, mirror: bool) -> (Value, Vec<String>) {
 #[test]
 fn a_bypassed_mirror_counts_the_statement_it_sent_to_snowflake() {
     let home = tempfile::tempdir().expect("home");
-    let (status, forwarded) = status_after_one_query(home.path(), true);
+    let (status, forwarded) = status_after_one_query(home.path(), true, LOCAL_UI);
     assert_eq!(forwarded, ["SELECT 1"]);
     assert_eq!(
         status["statements"],
@@ -182,9 +184,55 @@ fn a_bypassed_mirror_counts_the_statement_it_sent_to_snowflake() {
 #[test]
 fn without_a_mirror_the_dashboard_shows_no_count_rather_than_zero() {
     let home = tempfile::tempdir().expect("home");
-    let (status, forwarded) = status_after_one_query(home.path(), false);
+    let (status, forwarded) = status_after_one_query(home.path(), false, LOCAL_UI);
     assert_eq!(forwarded, ["SELECT 1"]);
     assert_eq!(status["statements"], Value::Null);
     assert_eq!(status["fallbacks"], Value::Null);
     assert_eq!(status["bypass"], Value::Null);
+}
+
+#[test]
+fn a_dashboard_with_peers_counts_the_servers_its_dns_name_resolves_to() {
+    let home = tempfile::tempdir().expect("home");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("address")
+        .port();
+    let ui = format!("listen = \"127.0.0.1:{port}\"\npeers_dns = \"localhost:{port}\"\n");
+    let (status, _) = status_after_one_query(home.path(), true, &ui);
+    assert_eq!(status["servers"], json!({"reporting": 1, "total": 1}));
+    assert_eq!(
+        status["statements"],
+        json!({"superheavy": 0, "snowflake": 1, "hit_rate": 0.0})
+    );
+}
+
+#[test]
+fn a_peers_dns_that_is_not_a_dns_name_and_port_stops_startup() {
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(
+        home.path().join("superheavy.toml"),
+        "listen = \"127.0.0.1:0\"\nsnowflake = \"http://127.0.0.1:9\"\naudit_log = \"audit.jsonl\"\n\
+         [clients]\nallow = [\"127.0.0.1/32\"]\n[ui]\nlisten = \"127.0.0.1:0\"\n\
+         peers_dns = \"http://169.254.169.254:80\"\n",
+    )
+    .expect("config");
+    let output = Command::new(env!("CARGO_BIN_EXE_superheavy"))
+        .arg("serve")
+        .arg(home.path().join("superheavy.toml"))
+        .current_dir(home.path())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").expect("PATH is set"))
+        .env("HOME", home.path())
+        .env("SUPERHEAVY_TELEMETRY", "off")
+        .output()
+        .expect("superheavy runs");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("peers_dns"), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).is_empty(),
+        "nothing is served"
+    );
 }

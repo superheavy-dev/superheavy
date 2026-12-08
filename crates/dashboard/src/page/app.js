@@ -260,9 +260,18 @@ function renderTables(status, now) {
   note.textContent = status.tables_error ? "The table list cannot be read right now." : "No table is copied yet.";
 }
 
+function servers(counted) {
+  if (!counted) return "";
+  if (counted.total === null) return "Other servers not found";
+  if (counted.reporting < counted.total) return counted.reporting + " of " + counted.total + " servers reporting";
+  return counted.total > 1 ? counted.total + " servers" : "";
+}
+
 function render(status, now) {
   text("version", "superheavy " + status.version);
   text("uptime", "Up " + duration(status.uptime_seconds));
+  text("servers", servers(status.servers));
+  byId("servers").hidden = !servers(status.servers);
   text("updated", "Updated " + new Date(now).toLocaleTimeString("en-US"));
   byId("bypass-on").hidden = status.bypass !== true;
   byId("no-copy").hidden = status.bypass !== null;

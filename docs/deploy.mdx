@@ -164,11 +164,11 @@ helm install superheavy deploy/helm/superheavy -n superheavy -f values.yaml \
 | `metrics.serviceMonitor.enabled` | A ServiceMonitor for the Prometheus Operator. |
 | `bypass` | Send every query live to Snowflake, with no restart. |
 | `telemetry` | Send anonymous usage telemetry from the servers. |
+| `server.ui.enabled` | The dashboard on port 8086 of every pod, with the counts of every pod through a headless Service. `server.allow` must include the pod network. |
 
 [`ci/eks-values.yaml`](https://github.com/superheavy-dev/superheavy/blob/main/deploy/helm/superheavy/ci/eks-values.yaml)
 is a complete example. The chart serves metrics on port 9090 and uses `/healthz` for its probes.
-It does not run the dashboard or the Postgres listener; run those from the same image with their
-own configuration.
+It does not run the Postgres listener; run it from the same image with its own configuration.
 
 To send every query live, set `bypass`. It reaches every server pod, including pods that start
 later, through the mounted ConfigMap, with no restart and no dropped connection:

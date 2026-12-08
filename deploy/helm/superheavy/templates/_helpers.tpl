@@ -77,4 +77,10 @@ tolerance_seconds = {{ .Values.copy.toleranceSeconds | int }}
 {{ $table | quote }} = {{ $seconds | int }}
 {{- end }}
 {{- end }}
+{{- if $server.ui.enabled }}
+
+[ui]
+listen = "0.0.0.0:8086"
+peers_dns = "{{ include "superheavy.fullname" . }}-peers.{{ .Release.Namespace }}.svc:8086"
+{{- end }}
 {{- end }}
