@@ -1349,17 +1349,24 @@ mod tests {
     }
 
     async fn privileges_with(account: crate::Rows) -> (Result<Vec<String>, Error>, Vec<String>) {
+        privileges_walking(Ok(account), "APPLY JOIN POLICY").await
+    }
+
+    async fn privileges_walking(
+        account: Result<crate::Rows, String>,
+        walk_lacks: &'static str,
+    ) -> (Result<Vec<String>, Error>, Vec<String>) {
         let (client, requests) = crate::fake::fake_account(move |statement| match statement {
             "select current_role()" => Ok(crate::Rows {
                 columns: vec!["CURRENT_ROLE()".into()],
                 rows: vec![vec![Some("POLICY_READER".into())]],
             }),
-            "show grants on account" => Ok(account.clone()),
+            "show grants on account" => account.clone(),
             r#"show grants to role "POLICY_READER""# => Ok(crate::Rows {
                 columns: vec!["privilege".into(), "granted_on".into(), "name".into()],
                 rows: POLICY_PRIVILEGES
                     .iter()
-                    .filter(|p| **p != "APPLY JOIN POLICY")
+                    .filter(|p| **p != walk_lacks)
                     .map(|p| {
                         vec![
                             Some(p.to_string()),
@@ -1421,6 +1428,40 @@ mod tests {
                 r#"show grants to role "POLICY_READER""#
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_show_grants_on_account_falls_back_to_the_role_walk() {
+        let (missing, sent) = privileges_walking(
+            Err("003001 Insufficient privileges to operate on account 'ACCT'".into()),
+            "APPLY PRIVACY POLICY",
+        )
+        .await;
+        assert_eq!(missing.unwrap(), ["APPLY PRIVACY POLICY"]);
+        assert_eq!(
+            sent,
+            [
+                "select current_role()",
+                "show grants on account",
+                r#"show grants to role "POLICY_READER""#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_role_without_apply_privacy_policy_directly_or_through_its_roles_lacks_it() {
+        let direct: Vec<(&str, &str, &str)> = POLICY_PRIVILEGES
+            .iter()
+            .filter(|p| **p != "APPLY PRIVACY POLICY")
+            .map(|p| (*p, "ROLE", "POLICY_READER"))
+            .collect();
+        let (missing, sent) =
+            privileges_walking(Ok(on_account(&direct)), "APPLY PRIVACY POLICY").await;
+        assert_eq!(missing.unwrap(), ["APPLY PRIVACY POLICY"]);
+        assert_eq!(
+            sent.last().unwrap(),
+            r#"show grants to role "POLICY_READER""#
+        );
     }
 
     #[tokio::test]
