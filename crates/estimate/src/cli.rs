@@ -320,7 +320,7 @@ pub async fn run(
     if let Some(footer) = contact_footer(
         args.json,
         std::io::stdout().is_terminal(),
-        console::colors_enabled(),
+        hyperlinks(console::colors_enabled(), |name| std::env::var(name).ok()),
     ) {
         println!("\n{footer}");
     }
@@ -328,6 +328,10 @@ pub async fn run(
 }
 
 const CONTACT_URL: &str = "https://superheavy.dev/contact";
+
+fn hyperlinks(colors: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+    colors && env("CLICOLOR").as_deref() != Some("0") && env("TERM").as_deref() != Some("dumb")
+}
 
 fn contact_footer(json: bool, terminal: bool, hyperlink: bool) -> Option<String> {
     if json || !terminal {
@@ -1127,6 +1131,31 @@ mod tests {
             contact_footer(false, true, false).as_deref(),
             Some("Questions or want to review these numbers? https://superheavy.dev/contact")
         );
+    }
+
+    #[test]
+    fn explicit_opt_outs_turn_off_the_hyperlink_even_when_colors_are_forced() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(hyperlinks(true, env(&[("TERM", "xterm-256color")])));
+        assert!(!hyperlinks(false, env(&[("TERM", "xterm-256color")])));
+        assert!(!hyperlinks(
+            true,
+            env(&[
+                ("CLICOLOR", "0"),
+                ("CLICOLOR_FORCE", "1"),
+                ("TERM", "xterm-256color")
+            ])
+        ));
+        assert!(!hyperlinks(
+            true,
+            env(&[("CLICOLOR_FORCE", "1"), ("TERM", "dumb")])
+        ));
     }
 
     #[test]
