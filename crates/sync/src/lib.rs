@@ -332,6 +332,15 @@ async fn preview(
 /// failures. On a stop it sends no new statement, cancels the statements Snowflake is still
 /// running and returns within `SUPERHEAVY_STOP_WITHIN_SECONDS` (20 s by default).
 pub async fn run(settings: &Settings, telemetry: &Telemetry, stop: impl Future<Output = ()>) {
+    restarting(settings, || settings.connect(), telemetry, stop).await;
+}
+
+async fn restarting(
+    settings: &Settings,
+    connect: impl Fn() -> Result<(Client, Client), Box<dyn Error>>,
+    telemetry: &Telemetry,
+    stop: impl Future<Output = ()>,
+) {
     let (stopping, stopped) = tokio::sync::watch::channel(false);
     let stop = async {
         stop.await;
@@ -344,7 +353,7 @@ pub async fn run(settings: &Settings, telemetry: &Telemetry, stop: impl Future<O
             let mut until = stopped.clone();
             let ran = daemon(
                 settings,
-                || settings.connect(),
+                &connect,
                 async move {
                     let _ = until.wait_for(|stopped| *stopped).await;
                 },
@@ -391,11 +400,26 @@ async fn daemon(
         client.tracked_by(&statements),
         policy_client.tracked_by(&statements),
     );
-    let account = settings.connected(&client).await?;
-    let store = open_store(&settings.store).await?;
-    let copied = store.copied(&account).await?;
-    let stage = settings.stage(store.stage_kind(settings.storage_integration.as_ref()));
-    client.query(&stage.create_statement(), &[]).await?;
+    let mut stop = std::pin::pin!(stop);
+    let (account, store, copied, stage) = {
+        let started = async {
+            let account = settings.connected(&client).await?;
+            let store = open_store(&settings.store).await?;
+            let copied = store.copied(&account).await?;
+            let stage = settings.stage(store.stage_kind(settings.storage_integration.as_ref()));
+            client.query(&stage.create_statement(), &[]).await?;
+            Ok::<_, Box<dyn Error>>((account, store, copied, stage))
+        };
+        let mut started = std::pin::pin!(started);
+        tokio::select! {
+            started = &mut started => started?,
+            () = &mut stop => {
+                statements.stop();
+                statements.cancel(run::stop_deadline(settings.stop_within)).await;
+                return Ok(());
+            }
+        }
+    };
     let replanner = Replanner {
         client: client.clone(),
         policy_client: policy_client.clone(),
@@ -949,6 +973,19 @@ fn intervals(
             RESUME_MINIMUM_SECONDS as u64..=LONGEST_POLL.as_secs(),
         )?,
     })
+}
+
+/// Runs WORK to completion on a new multi-threaded Tokio runtime, then shuts the runtime down
+/// without waiting for blocking work WORK left behind, such as the local copy a stopped daemon
+/// was building, so that a stop ends the process within its deadline.
+pub fn block_on<T>(work: impl Future<Output = T>) -> T {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the Tokio runtime starts");
+    let output = runtime.block_on(work);
+    runtime.shutdown_timeout(run::EXIT_MARGIN / 2);
+    output
 }
 
 #[cfg(test)]
