@@ -66,6 +66,12 @@ private_key = "/etc/superheavy/tls/tls.key"
 {{- end }}
 
 {{ include "superheavy.copyConfig" . }}
+{{- if $server.ui.enabled }}
+
+[ui]
+listen = "0.0.0.0:8086"
+peers_dns = "{{ include "superheavy.fullname" . }}-peers.{{ .Release.Namespace }}.svc:8086"
+{{- end }}
 {{- end }}
 
 {{- define "superheavy.copyConfig" -}}
@@ -80,12 +86,6 @@ tolerance_seconds = {{ .Values.copy.toleranceSeconds | int }}
 {{- range $table, $seconds := . }}
 {{ $table | quote }} = {{ $seconds | int }}
 {{- end }}
-{{- end }}
-{{- if $server.ui.enabled }}
-
-[ui]
-listen = "0.0.0.0:8086"
-peers_dns = "{{ include "superheavy.fullname" . }}-peers.{{ .Release.Namespace }}.svc:8086"
 {{- end }}
 {{- end }}
 
