@@ -620,32 +620,44 @@ pub(crate) fn missing(held: &BTreeSet<String>) -> Vec<String> {
 }
 
 fn granted_directly(on_account: &crate::Rows, role: &str) -> Result<BTreeSet<String>, Error> {
+    let unexpected = || {
+        malformed(
+            "SHOW GRANTS ON ACCOUNT columns",
+            &on_account.columns.join(", "),
+        )
+    };
     let column = |name: &str| {
-        on_account
+        let mut named = on_account
             .columns
             .iter()
-            .position(|c| c.eq_ignore_ascii_case(name))
-            .ok_or_else(|| {
-                malformed(
-                    "SHOW GRANTS ON ACCOUNT columns",
-                    &on_account.columns.join(", "),
-                )
-            })
+            .enumerate()
+            .filter(|(_, c)| c.eq_ignore_ascii_case(name));
+        match (named.next(), named.next()) {
+            (Some((at, _)), None) => Ok(at),
+            _ => Err(unexpected()),
+        }
     };
     let (privilege, granted_to, grantee) = (
         column("privilege")?,
         column("granted_to")?,
         column("grantee_name")?,
     );
-    Ok(on_account
-        .rows
-        .iter()
-        .filter(|row| {
-            row.get(granted_to).and_then(|c| c.as_deref()) == Some("ROLE")
-                && row.get(grantee).and_then(|c| c.as_deref()) == Some(role)
-        })
-        .filter_map(|row| row.get(privilege).and_then(|c| c.clone()))
-        .collect())
+    let mut held = BTreeSet::new();
+    for row in &on_account.rows {
+        if row.len() != on_account.columns.len() {
+            return Err(malformed(
+                "SHOW GRANTS ON ACCOUNT row",
+                &format!("{} of {} columns", row.len(), on_account.columns.len()),
+            ));
+        }
+        if row[granted_to].as_deref() == Some("ROLE")
+            && row[grantee].as_deref() == Some(role)
+            && let Some(privilege) = &row[privilege]
+        {
+            held.insert(privilege.clone());
+        }
+    }
+    Ok(held)
 }
 
 async fn held_privileges(
@@ -1382,6 +1394,82 @@ mod tests {
         let missing = missing_policy_privileges(&client).await;
         let sent = requests.lock().unwrap().clone();
         (missing, sent)
+    }
+
+    #[tokio::test]
+    async fn duplicate_account_listing_columns_fall_back_to_the_role_walk() {
+        let grants = POLICY_PRIVILEGES.map(|p| (p, "ROLE", "POLICY_READER"));
+        let valid = on_account(&grants);
+        let mut bypassed = Vec::new();
+        for column in ["PRIVILEGE", "GRANTED_TO", "GRANTEE_NAME"] {
+            let mut malformed = valid.clone();
+            let at = valid
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(column))
+                .unwrap();
+            malformed.columns.push(column.into());
+            for row in &mut malformed.rows {
+                row.push(row[at].clone());
+            }
+            let (missing, sent) = privileges_walking(Ok(malformed), "").await;
+            assert!(missing.unwrap().is_empty());
+            if sent.len() == 2 {
+                bypassed.push(column);
+            }
+        }
+        assert!(
+            bypassed.is_empty(),
+            "no fallback for duplicate columns: {bypassed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ragged_account_listing_falls_back_to_the_role_walk() {
+        let grants = POLICY_PRIVILEGES.map(|p| (p, "ROLE", "POLICY_READER"));
+        let mut malformed = on_account(&grants);
+        malformed.rows.push(Vec::new());
+        let (missing, sent) = privileges_walking(Ok(malformed), "").await;
+        assert!(missing.unwrap().is_empty());
+        assert_eq!(
+            sent.last().unwrap(),
+            r#"show grants to role "POLICY_READER""#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grant_with_grant_option_counts_as_held() {
+        let grants = POLICY_PRIVILEGES.map(|p| (p, "ROLE", "POLICY_READER"));
+        let mut valid = on_account(&grants);
+        let at = valid
+            .columns
+            .iter()
+            .position(|c| c == "grant_option")
+            .unwrap();
+        for row in &mut valid.rows {
+            row[at] = Some("true".into());
+        }
+        let (missing, sent) = privileges_with(valid).await;
+        assert!(missing.unwrap().is_empty());
+        assert_eq!(sent, ["select current_role()", "show grants on account"]);
+    }
+
+    #[tokio::test]
+    async fn only_grants_to_the_exact_account_role_count_as_direct() {
+        for (kind, role) in [
+            ("ROLE", "policy_reader"),
+            ("ROLE", "\"POLICY_READER\""),
+            ("DATABASE ROLE", "POLICY_READER"),
+            ("DATABASE_ROLE", "POLICY_READER"),
+        ] {
+            let grants = POLICY_PRIVILEGES.map(|p| (p, kind, role));
+            let (missing, sent) = privileges_with(on_account(&grants)).await;
+            assert_eq!(missing.unwrap(), ["APPLY JOIN POLICY"], "{kind}/{role}");
+            assert_eq!(
+                sent.last().unwrap(),
+                r#"show grants to role "POLICY_READER""#
+            );
+        }
     }
 
     #[tokio::test]
