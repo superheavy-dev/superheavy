@@ -177,6 +177,13 @@ struct RowType {
     name: String,
 }
 
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("superheavy/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+}
+
 impl Client {
     pub fn new(connection: Connection, key: KeyPair) -> Result<Self, Error> {
         Self::with_credential(connection, Credential::KeyPair(key))
@@ -184,11 +191,7 @@ impl Client {
 
     pub fn with_credential(connection: Connection, credential: Credential) -> Result<Self, Error> {
         Ok(Self {
-            http: reqwest::Client::builder()
-                .user_agent(concat!("superheavy/", env!("CARGO_PKG_VERSION")))
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT)
-                .build()?,
+            http: http_client().build()?,
             base_url: account_url(&connection.account)?,
             connection,
             credential,
@@ -222,6 +225,7 @@ impl Client {
 
     #[cfg(any(test, feature = "fake"))]
     pub(crate) fn with_base_url(mut self, base_url: String) -> Self {
+        self.http = http_client().no_proxy().build().unwrap();
         self.base_url = base_url;
         self
     }

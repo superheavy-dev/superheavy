@@ -3476,20 +3476,26 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
+        let (reached, reading) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _writer = OpenOptions::new().write(true).open(fifo).unwrap();
+            let _ = reached.send(());
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        });
         let signalled = Mutex::new(None);
         let stop = async {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if reading.await.is_err() {
+                std::future::pending::<()>().await;
+            }
             *signalled.lock().unwrap() = Some(std::time::Instant::now());
         };
         let daemon = crate::daemon(&settings, || Ok((main, policy)), stop, |_| {});
         let ended = tokio::time::timeout(Duration::from_secs(10), daemon).await;
         let took = signalled.lock().unwrap().map(|s| s.elapsed());
-        let _ = OpenOptions::new().write(true).open(&fifo);
-        assert!(
-            ended.is_ok(),
-            "the daemon still ran 10 s after it started; {took:?}"
-        );
-        let took = took.expect("stopped on the signal");
+        drop(release);
+        assert!(ended.is_ok(), "the daemon still ran 10 s after it started");
+        let took = took.expect("the daemon returned before the runner opened the catalog entry");
         assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
