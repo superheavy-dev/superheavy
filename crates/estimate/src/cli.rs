@@ -317,7 +317,28 @@ pub async fn run(
             console::style(rerun_with_pdf(&args)).bold()
         );
     }
+    if let Some(footer) = contact_footer(
+        args.json,
+        std::io::stdout().is_terminal(),
+        console::colors_enabled(),
+    ) {
+        println!("\n{footer}");
+    }
     Ok(())
+}
+
+const CONTACT_URL: &str = "https://superheavy.dev/contact";
+
+fn contact_footer(json: bool, terminal: bool, hyperlink: bool) -> Option<String> {
+    if json || !terminal {
+        return None;
+    }
+    let url = if hyperlink {
+        format!("\x1b]8;;{CONTACT_URL}\x1b\\{CONTACT_URL}\x1b]8;;\x1b\\")
+    } else {
+        CONTACT_URL.to_string()
+    };
+    Some(format!("Questions or want to review these numbers? {url}"))
 }
 
 #[derive(Debug)]
@@ -1091,6 +1112,33 @@ mod tests {
             Cli::try_parse_from(["estimate", "--no-open"]).is_err(),
             "--no-open needs --pdf"
         );
+    }
+
+    #[test]
+    fn a_terminal_gets_the_contact_link_as_a_hyperlink() {
+        assert_eq!(
+            contact_footer(false, true, true).as_deref(),
+            Some(
+                "Questions or want to review these numbers? \
+                 \x1b]8;;https://superheavy.dev/contact\x1b\\https://superheavy.dev/contact\x1b]8;;\x1b\\"
+            )
+        );
+        assert_eq!(
+            contact_footer(false, true, false).as_deref(),
+            Some("Questions or want to review these numbers? https://superheavy.dev/contact")
+        );
+    }
+
+    #[test]
+    fn a_pipe_gets_no_contact_line() {
+        assert_eq!(contact_footer(false, false, true), None);
+        assert_eq!(contact_footer(false, false, false), None);
+    }
+
+    #[test]
+    fn json_output_gets_no_contact_line() {
+        assert_eq!(contact_footer(true, true, true), None);
+        assert_eq!(contact_footer(true, false, false), None);
     }
 
     #[test]
