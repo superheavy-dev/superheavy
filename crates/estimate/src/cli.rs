@@ -330,7 +330,10 @@ pub async fn run(
 const CONTACT_URL: &str = "https://superheavy.dev/contact";
 
 fn hyperlinks(colors: bool, env: impl Fn(&str) -> Option<String>) -> bool {
-    colors && env("CLICOLOR").as_deref() != Some("0") && env("TERM").as_deref() != Some("dumb")
+    colors
+        && env("NO_COLOR").is_none_or(|v| v.is_empty())
+        && env("CLICOLOR").as_deref() != Some("0")
+        && env("TERM").as_deref() != Some("dumb")
 }
 
 fn contact_footer(json: bool, terminal: bool, hyperlink: bool) -> Option<String> {
@@ -1155,6 +1158,14 @@ mod tests {
         assert!(!hyperlinks(
             true,
             env(&[("CLICOLOR_FORCE", "1"), ("TERM", "dumb")])
+        ));
+        assert!(!hyperlinks(
+            true,
+            env(&[
+                ("NO_COLOR", "1"),
+                ("CLICOLOR_FORCE", "1"),
+                ("TERM", "xterm-256color")
+            ])
         ));
     }
 
